@@ -172,6 +172,7 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
     }
     match op {
         "keypair" => Ok(pair()),
+        "checkVaultEnrollment" => vault::check_enrollment(q),
         "open" => {
             let mut guard = STORE
                 .lock()

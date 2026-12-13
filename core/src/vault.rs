@@ -7,6 +7,29 @@ use rusqlite::{Connection, OptionalExtension};
 const MAGIC: &[u8] = b"Draupnir/ML-KEM-768/v1\0";
 const HEADER: usize = MAGIC.len() + 1088; // FIPS 203 ML-KEM-768 ciphertext
 
+fn pin(db: &Connection) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT v FROM settings WHERE k='public'", [], |r| r.get(0))
+        .optional()?)
+}
+
+// Called only when the Mac has a database but no enclave representation.
+// Never synthesize a replacement for an already bound database.
+pub fn check_enrollment(q: &Value) -> Result<Value> {
+    let (db, _) = Store::connect(q, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let table = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'")?
+        .exists([])?;
+    if table && let Some(bound) = pin(&db)? {
+        ensure!(
+            !bound.starts_with("v1:"),
+            "Secure Enclave key missing for this database. Restore the original Keychain on this Mac."
+        );
+        ensure!(bound == req(q, "publicKey")?, "vault public key changed");
+    }
+    Ok(json!({}))
+}
+
 // Pin both public keys together. A pre-upgrade binary compares this same
 // setting with its bare Curve25519 key and refuses to write weaker entries.
 pub fn bind(
@@ -14,9 +37,7 @@ pub fn bind(
     public: Option<[u8; 32]>,
     kem: Option<&Value>,
 ) -> Result<Option<EncapsulationKey>> {
-    let stored: Option<String> = db
-        .query_row("SELECT v FROM settings WHERE k='public'", [], |r| r.get(0))
-        .optional()?;
+    let stored = pin(db)?;
     let Some(pk) = public else {
         ensure!(
             kem.is_none() && stored.is_none(),
@@ -113,6 +134,7 @@ mod tests {
         let legacy = original.native("generate", &json!({}))?;
         let legacy_id = req(&legacy, "id")?;
         drop(original);
+        check_enrollment(&options)?;
         let kem = DecapsulationKey::generate(&ML_KEM_768).unwrap();
         let public = kem.encapsulation_key().unwrap();
         options["vaultMLKEM768"] = json!(b64(public.key_bytes().unwrap().as_ref()));
@@ -170,6 +192,7 @@ mod tests {
         )?;
         assert!(db.unlock_vault("reveal", id, &private, None).is_err());
         drop(db);
+        assert!(check_enrollment(&options).is_err());
         options["vaultMLKEM768"] = json!(b64([0; 1184]));
         assert!(Store::open(&options).is_err());
         options.as_object_mut().unwrap().remove("vaultMLKEM768");

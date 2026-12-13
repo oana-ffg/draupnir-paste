@@ -13,7 +13,10 @@ enum VaultEnclave {
         guard let value = try Keychain.read(.vaultEnclave), let data = Data(base64Encoded: value) else {
             throw Failure("The Secure Enclave vault key is unavailable.")
         }
-        return try PrivateKey(dataRepresentation: data, authenticationContext: context)
+        do { return try PrivateKey(dataRepresentation: data, authenticationContext: context) }
+        catch {
+            throw Failure("Cannot restore this Mac’s Secure Enclave vault key. Unlock the original Mac and retry. (\((error as NSError).code))")
+        }
     }
 
     static func create(_ context: LAContext) throws -> PrivateKey {
@@ -22,13 +25,15 @@ enum VaultEnclave {
                                                         [.privateKeyUsage, .userPresence], &error) else {
             throw Failure("Cannot require user presence for the Secure Enclave vault key.")
         }
-        return try PrivateKey(accessControl: acl, authenticationContext: context)
+        do { return try PrivateKey(accessControl: acl, authenticationContext: context) }
+        catch { throw Failure("Secure Enclave vault key creation failed (\((error as NSError).code)).") }
     }
 
-    static func prepare() throws -> Data {
+    static func prepare(checkEnrollment: () throws -> Void) throws -> Data {
         let context = LAContext()
         context.interactionNotAllowed = true
         if try Keychain.read(.vaultEnclave) == nil {
+            try checkEnrollment()
             let key = try create(context)
             try Keychain.add(.vaultEnclave, key.dataRepresentation.base64EncodedString())
         }

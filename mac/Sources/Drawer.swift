@@ -253,12 +253,15 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             return
         }
         let id = clips[index].string("id"), context = vaultContext, version = generation
-        guard !protected || context != nil else { return }
+        guard !modal, !protected || context != nil else { return }
+        // A Secure Enclave prompt may temporarily take focus from the drawer.
+        if context != nil { modal = true }
         Core.background({
             if let context { return try Core.vault("reveal", id: id, context: context).item() }
             return try Core.call(["op": "get", "id": id, "mode": mode]).item()
         }) { [weak self] result in
             guard let self, version == self.generation, self.isVisible else { return }
+            self.modal = false
             do {
                 let item = try result.get()
                 self.hide()
@@ -282,9 +285,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 menu.addItem(ActionItem("Not a secret → Move to history…") { [weak self] in
                     guard let self, let context = self.vaultContext else { return }
                     self.modal = true
-                    defer { self.modal = false }
-                    guard confirm("Move this to regular history?", "It may become available to agents, sync and archives.", action: "Move") else { return }
-                    Core.background({ try Core.vault("rescue", id: id, context: context) }, then: self.app.changed)
+                    guard confirm("Move this to regular history?", "It may become available to agents, sync and archives.", action: "Move") else {
+                        self.modal = false
+                        return
+                    }
+                    Core.background({ try Core.vault("rescue", id: id, context: context) }) { [weak self, weak app = self.app] result in
+                        if self?.vaultContext === context { self?.modal = false }
+                        app?.changed(result)
+                    }
                 })
             }
         } else {

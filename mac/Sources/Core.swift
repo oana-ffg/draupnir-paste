@@ -155,7 +155,12 @@ enum Core {
         var request: JSON = ["op": "open", "db": db.path, "key": key, "publicKey": publicKey,
                              "blobs": blobs, "archive": archive, "device": device]
         if #available(macOS 26, *), SecureEnclave.isAvailable {
-            request["vaultMLKEM768"] = try VaultEnclave.prepare().base64EncodedString()
+            let recipient = try VaultEnclave.prepare {
+                if manager.fileExists(atPath: db.path) {
+                    try call(["op": "checkVaultEnrollment", "db": db.path, "key": key, "publicKey": publicKey])
+                }
+            }
+            request["vaultMLKEM768"] = recipient.base64EncodedString()
         }
         try call(request)
     }

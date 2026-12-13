@@ -316,6 +316,7 @@ mod tests {
             "open",
             "vault",
             "vaultChallenge",
+            "checkVaultEnrollment",
             "reveal",
             "sync",
             "audit",

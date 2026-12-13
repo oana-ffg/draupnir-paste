@@ -38,16 +38,27 @@ fn item(r: &Row) -> rusqlite::Result<Value> {
     )
 }
 impl Store {
-    pub fn open(q: &Value) -> Result<Self> {
+    pub(super) fn connect(
+        q: &Value,
+        flags: rusqlite::OpenFlags,
+    ) -> Result<(Connection, Zeroizing<[u8; 32]>)> {
         let k = Zeroizing::new(key(req(q, "key")?)?);
         let path = Path::new(req(q, "db")?);
         ensure!(path.is_absolute(), "absolute database path required");
-        fs::create_dir_all(path.parent().context("missing parent")?)?;
-        let db = Connection::open(path)?;
-        let hex = k.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        db.pragma_update(None, "key", format!("x'{hex}'"))?;
+        if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_CREATE) {
+            fs::create_dir_all(path.parent().context("missing parent")?)?;
+        }
+        let db = Connection::open_with_flags(path, flags)?;
+        let hex = Zeroizing::new(k.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let pragma = Zeroizing::new(format!("x'{}'", hex.as_str()));
+        db.pragma_update(None, "key", pragma.as_str())?;
         let version: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
         ensure!(!version.is_empty(), "SQLCipher missing");
+        Ok((db, k))
+    }
+
+    pub fn open(q: &Value) -> Result<Self> {
+        let (db, k) = Self::connect(q, rusqlite::OpenFlags::default())?;
         db.execute_batch(include_str!("schema.sql"))?;
         let public = q["publicKey"].as_str().map(key).transpose()?;
         let kem = vault::bind(&db, public, q.get("vaultMLKEM768"))?;
