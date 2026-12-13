@@ -43,12 +43,12 @@ internal sealed class TrayIcon : IDisposable
         if (!Shell_NotifyIconW(Add, ref data) && !Shell_NotifyIconW(Modify, ref data))
             MessageBox.Show("Tray icon unavailable. Use the shelf shortcut.", "Draupnir Paste");
         else if (!Shell_NotifyIconW(SetVersion, ref data))
-            Warn("Keyboard activation of the tray icon is unavailable. Use the shelf shortcut.");
+            Warn("Tray controls unavailable. Use the shelf shortcut.");
     }
 
     internal void Warn(string message)
     {
-        var data = Data(Info);
+        var data = Data(Info | ShowTip);
         data.Title = "Draupnir Paste";
         data.Body = message;
         data.InfoFlags = 2; // NIIF_WARNING
@@ -64,11 +64,10 @@ internal sealed class TrayIcon : IDisposable
         switch ((int)l & 0xffff)
         {
             case 0x0203: // WM_LBUTTONDBLCLK
-            case 0x0401: // NIN_KEYSELECT
+            case 0x0401 when !drawer.IsVisible: // NIN_KEYSELECT
                 drawer.Toggle();
                 break;
             case 0x007b: // WM_CONTEXTMENU
-            case 0x0205 when l == 0x0205: // Legacy WM_RBUTTONUP if version negotiation failed
                 ShowMenu();
                 break;
         }
@@ -94,10 +93,7 @@ internal sealed class TrayIcon : IDisposable
                 case 1: drawer.Toggle(); break;
                 case 2: drawer.Pause(); break;
                 case 3: drawer.Settings(); break;
-                case 4:
-                    drawer.Stop();
-                    Application.Current.Shutdown();
-                    break;
+                case 4: App.Quit(); break;
             }
         }
         catch (Win32Exception ex) { App.Report($"Could not open the tray menu. {ex.Message}"); }

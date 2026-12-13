@@ -58,8 +58,7 @@ internal sealed class App : Application
             Profile = await Profile.LoadAsync();
             drawer = new Drawer();
             MainWindow = drawer;
-            tray = new TrayIcon(drawer);
-            drawer.Start();
+            StartDesktop();
             await Identity.RegisterAsync();
             SystemEvents.PowerModeChanged += PowerChanged;
             syncTimer.Tick += async (_, _) => await SyncAsync();
@@ -110,11 +109,30 @@ internal sealed class App : Application
         Shutdown(rss > 100L * 1024 * 1024 ? 1 : 0);
     }
 
+    private static void StartDesktop()
+    {
+        tray = new TrayIcon(drawer);
+        drawer.Start();
+    }
+
+    // Clear temporary copies and unregister the icon while the shelf still owns its HWND.
+    private static void StopDesktop()
+    {
+        drawer?.Stop();
+        tray?.Dispose();
+        tray = null;
+    }
+
+    internal static void Quit()
+    {
+        StopDesktop();
+        Current.Shutdown();
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
         SystemEvents.PowerModeChanged -= PowerChanged;
-        tray?.Dispose();
-        drawer?.Stop();
+        StopDesktop();
         base.OnExit(e);
     }
 
@@ -219,11 +237,11 @@ internal sealed class App : Application
             }
             if (!Dialogs.Confirm($"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
             await manager.DownloadUpdatesAsync(update);
-            drawer.Stop();
+            StopDesktop();
             try { manager.ApplyUpdatesAndRestart(update); }
             catch
             {
-                drawer.Start();
+                StartDesktop();
                 throw;
             }
         }
