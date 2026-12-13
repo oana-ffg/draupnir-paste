@@ -57,6 +57,13 @@ final class MacIO {
 
     func target() -> String? { Foreground.current()?.target }
 
+    func copy(item: [String: Any], completion: @escaping (Result<Void, Error>) -> Void) {
+        boardQueue.async {
+            let result = Result { self.lastChange = try Paste.copy(item, to: .general) }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
     func paste(item: [String: Any], target: String, sensitive: Bool, completion: @escaping (String) -> Void) {
         let deadline = DispatchTime.now() + 5
         boardQueue.async {

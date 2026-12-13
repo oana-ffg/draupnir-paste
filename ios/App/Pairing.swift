@@ -9,6 +9,11 @@ struct Pairing: Sendable {
     init(_ raw: String) throws {
         let invalid = Problem("Scan a valid Draupnir pairing code with a trusted HTTPS Worker address.")
         guard raw.utf8.count <= 8192, let object = try JSONSerialization.jsonObject(with: Data(raw.utf8)) as? [String: Any],
+              object.count == 4,
+              let deviceID = object["deviceId"] as? String,
+              UUID(uuidString: deviceID)?.uuidString.lowercased() == deviceID,
+              let root = object["root"] as? String, Data(base64Encoded: root)?.count == 32,
+              let token = object["token"] as? String, Data(base64Encoded: token)?.count == 32,
               let value = object["url"] as? String,
               value.utf8.allSatisfy({ $0 < 128 }),
               let components = URLComponents(string: value),

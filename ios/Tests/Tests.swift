@@ -1,3 +1,4 @@
+import CoreImage
 import CryptoKit
 import Foundation
 
@@ -38,13 +39,76 @@ struct Tests {
         reject { try outbox.enqueue(InputStream(data: Data(count: 25*1024*1024+1)), kind: .image, source: .share) }
         let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
         precondition(files.count == 3 && files.allSatisfy { $0.hasSuffix(".share") })
-        let verified = try Pairing(#"{"url":"https://sync.example.org:8443/"}"#)
+        try scanQR()
+        try await refresh()
+        try await integration(directory)
+        print("Draupnir outbox, pairing, background refresh and Rust bridge checks passed")
+    }
+
+    static func scanQR() throws {
+        func randomKey() -> String {
+            SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
+        }
+        var config = ["url": "https://sync.example.org:8443/", "deviceId": UUID().uuidString.lowercased(),
+                      "root": randomKey(), "token": randomKey()]
+        let data = try JSONEncoder().encode(config)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        guard let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": data])?.outputImage,
+              let scanner = CIDetector(ofType: CIDetectorTypeQRCode, context: context),
+              let code = (scanner.features(in: qr.transformed(by: CGAffineTransform(scaleX: 8, y: 8))).first as? CIQRCodeFeature)?.messageString
+        else { throw Problem("Failed to scan synthetic pairing QR.") }
+        precondition(Data(code.utf8) == data)
+        let verified = try Pairing(code)
         precondition(verified.endpoint == "https://sync.example.org:8443")
         for value in ["http://localhost", "https://domain@another.org", "https://example.org/a", "https://example.org?x", "https://example.org#other", "https://.org:65536", "https://example.org\\@another.org"] {
-            reject { _ = try Pairing(String(decoding: JSONEncoder().encode(["url": value]), as: UTF8.self)) }
+            config["url"] = value
+            reject { _ = try Pairing(String(decoding: JSONEncoder().encode(config), as: UTF8.self)) }
         }
-        try await integration(directory)
-        print("Draupnir outbox, pairing and Rust bridge checks passed")
+        config["url"] = verified.endpoint
+        for field in ["root", "token", "deviceId"] {
+            var broken = config
+            broken[field] = "invalid"
+            reject { _ = try Pairing(String(decoding: JSONEncoder().encode(broken), as: UTF8.self)) }
+        }
+    }
+
+    @MainActor
+    static func refresh() async throws {
+        for unlocked in [false, true] {
+            for enabled in [false, true] {
+                var operations: [String] = []
+                try await RefreshCycle.run(
+                    available: { unlocked }, optedIn: { enabled },
+                    reschedule: { operations.append("schedule") },
+                    drain: { operations.append("import") },
+                    sync: { operations.append("sync") })
+                let expected = unlocked ? (enabled ? ["schedule", "import", "sync"] : ["import"]) : ["schedule"]
+                precondition(operations == expected)
+            }
+        }
+        for change in ["lock", "disable", "expire"] {
+            let job = Task { @MainActor in
+                var unlocked = true
+                var consent = true
+                var drained = false
+                do {
+                    try await RefreshCycle.run(
+                        available: { unlocked }, optedIn: { consent }, reschedule: {},
+                        drain: {
+                            drained = true
+                            switch change {
+                            case "lock": unlocked = false
+                            case "disable": consent = false
+                            default: withUnsafeCurrentTask { $0?.cancel() }
+                            }
+                        },
+                        sync: { fatalError("Refresh lost permission during import") })
+                    precondition(change != "expire")
+                } catch is CancellationError { precondition(change == "expire") }
+                precondition(drained)
+            }
+            try await job.value
+        }
     }
 
     static func integration(_ root: URL) async throws {
@@ -60,7 +124,12 @@ struct Tests {
         let stored = try Data(contentsOf: url)
         try outbox.enqueue(InputStream(data: Data("TOKEN=synthetic".utf8)), kind: .text, source: .share)
         let report = try await core.drain(outbox)
-        precondition(report.saved == 1 && report.sensitive == 1 && report.failed.isEmpty)
+        precondition(report.saved == 1 && report.flagged.count == 1 && report.failed.isEmpty)
+        let waiting = try outbox.entries()
+        precondition(waiting == [report.flagged[0].id])
+        let review = try await core.drain(outbox)
+        precondition(review.flagged.count == 1 && review.saved == 0)
+        try outbox.discard([review.flagged[0].id])
         let empty = try outbox.entries()
         precondition(empty.isEmpty)
         try stored.write(to: url)

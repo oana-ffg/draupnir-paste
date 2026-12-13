@@ -101,11 +101,15 @@ async function push({ DB, BLOBS }, device, body) {
       .bind(id, nonce, expires, cipher, key, deleted ? now() : 0, device, size, proof, expected),
     DB.prepare(`INSERT OR IGNORE INTO operations SELECT nonce,id FROM history WHERE nonce=?`).bind(nonce),
     DB.prepare(`SELECT (SELECT id FROM operations WHERE nonce=?1) AS owner,
+      EXISTS(SELECT 1 FROM history WHERE id=?2 AND deleted_at>0 AND expired=0) AS manual,
       EXISTS(SELECT 1 FROM retired WHERE id=?2) OR
       EXISTS(SELECT 1 FROM history WHERE id=?2 AND deleted_at>0) AS dead`).bind(nonce,id),
   ];
   const [, , result] = await DB.batch(statements);
-  const { owner, dead } = result.results[0];
+  const { owner, dead, manual } = result.results[0];
+  // Pull the signed delete before discarding a concurrent edit. Only an
+  // expiry or pruned ID can trigger recovery of an offline pin.
+  requireThat(deleted || !manual, 409);
   requireThat(owner === id || (owner === null && dead), 409);
   return json({ accepted: deleted || !dead });
 }
@@ -146,7 +150,6 @@ async function handle(request, env) {
   const { pathname } = new URL(request.url);
   const { DB, BLOBS } = env;
   if (pathname === "/health" && request.method === "GET") {
-    requireThat((await env.RATE.limit({ key: "health" })).success, 429);
     const state = await DB.prepare(`SELECT last_success, ${overdue} AS overdue FROM maintenance WHERE id=1`).first();
     await BLOBS.head("probe");
     const configured = [env.ACCOUNT_ID, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY].filter(Boolean).length;

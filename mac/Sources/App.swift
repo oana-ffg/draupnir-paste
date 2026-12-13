@@ -9,6 +9,7 @@ final class HotKey {
         ("⌃⇧V", kVK_ANSI_V, controlKey | shiftKey)
     ]
     private var reference: EventHotKeyRef?
+    private(set) var registered: String?
     func install(_ index: Int) throws {
         guard Self.options.indices.contains(index) else { throw Failure("Unknown shortcut") }
         let choice = Self.options[index]
@@ -19,6 +20,7 @@ final class HotKey {
         }
         if let reference { UnregisterEventHotKey(reference) }
         reference = key
+        registered = choice.0
     }
 
     init() {
@@ -61,8 +63,28 @@ final class App: NSObject, NSApplicationDelegate {
     var denied: Set<String> { Set(defaults.stringArray(forKey: "denied") ?? []) }
     lazy var io = MacIO(agent: { [weak self] data in
         let result = Core.agent(data)
-        DispatchQueue.main.async { [weak self] in self?.localChange() }
-        return result
+        do {
+            let operation = (try JSONSerialization.jsonObject(with: data) as? JSON)?.string("op")
+            if operation == "config", var reply = try JSONSerialization.jsonObject(with: result) as? JSON,
+               reply["ok"] as? Bool == true {
+                // AgentSocket runs on its own queue. Only the main thread touches AppKit.
+                let state = DispatchQueue.main.sync { [weak self] in
+                    (self?.hotkey.registered ?? "", self?.paused ?? true)
+                }
+                reply["shortcut"] = state.0
+                reply["capturePaused"] = state.1
+                reply["accessibility"] = AXIsProcessTrusted()
+                return try JSONSerialization.data(withJSONObject: reply)
+            }
+            if operation == "stage" || operation == "archive.restore" {
+                DispatchQueue.main.async { [weak self] in self?.localChange() }
+            } else {
+                DispatchQueue.main.async { [weak self] in self?.drawer?.refresh() }
+            }
+            return result
+        } catch {
+            return Data(#"{"ok":false,"error":"Invalid agent message"}"#.utf8)
+        }
     }, capture: { [weak self] request in
         do {
             try Core.call(request)

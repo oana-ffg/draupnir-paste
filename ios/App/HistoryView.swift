@@ -11,17 +11,20 @@ extension Color {
 
 @main
 struct Draupnir: App {
-    @StateObject private var model = HistoryModel()
+    @UIApplicationDelegateAdaptor(RefreshDelegate.self) private var delegate
     @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
-            HistoryView(model: model)
+            HistoryView(model: delegate.model)
                 .preferredColorScheme(.dark)
                 .tint(.gold)
                 .task(id: phase) {
-                    if phase == .active { await model.run() }
-                    else { model.pause() }
+                    if phase == .active { await delegate.model.run() }
+                    else {
+                        delegate.model.pause()
+                        if phase == .background { await delegate.model.scheduleIfEnabled() }
+                    }
                 }
                 .overlay {
                     if phase != .active {
@@ -49,6 +52,14 @@ private struct HistoryView: View {
                             .foregroundStyle(.orange).padding(.horizontal)
                     }
                 }
+                if !model.imports.flagged.isEmpty {
+                    Button {
+                        settings = true
+                    } label: {
+                        Label("Review \(model.imports.flagged.count) potentially sensitive shares in Settings", systemImage: "lock.trianglebadge.exclamationmark")
+                            .font(.subheadline.bold()).foregroundStyle(.orange).padding(.horizontal)
+                    }
+                }
                 if !model.imports.failed.isEmpty || model.syncWarning != nil || model.retentionWarning != nil {
                     Button("Check Settings for a storage or sync warning") { settings = true }
                         .font(.subheadline)
@@ -69,15 +80,13 @@ private struct HistoryView: View {
             .background(Color.midnight)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    HStack {
-                        Image(systemName: "circle.circle").foregroundStyle(Color.gold)
-                        Text("Draupnir").font(.title2.bold()).foregroundStyle(Color.ice)
-                    }
+                    Image(systemName: "circle.circle").foregroundStyle(Color.gold).accessibilityHidden(true)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { settings = true }
                 }
             }
+            .navigationTitle("Draupnir")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search history, boards and OCR")
             .task(id: model.query) {

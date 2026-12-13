@@ -6,6 +6,6 @@ trap '/usr/bin/trash "$work"' EXIT
 mkdir "$work/fixtures"
 cargo build --locked --package draupnir-paste-core
 xcrun swiftc -swift-version 6 -import-objc-header App/Bridge.h \
-  Shared/*.swift App/Pairing.swift App/Core.swift App/ImageCapture.swift Tests/Tests.swift \
+  Shared/*.swift App/Pairing.swift App/RefreshCycle.swift App/Core.swift App/ImageCapture.swift Tests/Tests.swift \
   ../target/debug/libdraupnir_paste_core.a -liconv -framework Security -o "$work/tests"
 "$work/tests" "$work/fixtures"

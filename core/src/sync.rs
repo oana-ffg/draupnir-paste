@@ -45,20 +45,152 @@ fn aad(id: &str, nonce: &str, expires: i64) -> String {
 fn deletion_proof(root: &[u8; 32], id: &str, nonce: &str) -> String {
     b64(blake3::keyed_hash(root, format!("draupnir/delete/v1/{id}/{nonce}").as_bytes()).as_bytes())
 }
+// Two offline devices pinning the same expired capture must converge on one
+// replacement. The account key keeps its relationship to the old ID private.
+fn replacement_id(root: &[u8; 32], id: &str) -> String {
+    let digest = blake3::keyed_hash(root, format!("draupnir/repin/v1/{id}").as_bytes());
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest.as_bytes()[..16]);
+    uuid::Builder::from_custom_bytes(bytes)
+        .into_uuid()
+        .to_string()
+}
+
+fn validate_clip(data: &Value, id: &str, expires: i64) -> Result<()> {
+    let label = data["label"].as_str().context("missing label")?;
+    let pinned = data["pinned"].as_bool().context("missing pin state")?;
+    ensure!(
+        s(data, "id") == id
+            && matches!(
+                s(data, "kind"),
+                "text" | "url" | "color" | "html" | "rtf" | "png" | "webp"
+            )
+            && data.get("importId").is_none()
+            && data.get("data").is_none_or(Value::is_string)
+            && ["text", "ocr", "purpose", "agent"]
+                .iter()
+                .all(|key| data[key].is_string())
+            && !s(data, "source").is_empty()
+            && !s(data, "device").is_empty()
+            && ["created", "grace"].iter().all(|key| data[key]
+                .as_i64()
+                .is_some_and(|v| (0..=253402300799).contains(&v)))
+            && label.len() <= 128
+            && !policy::sensitive(label)
+            && (expires == 0 || (!pinned && label.is_empty())),
+        "invalid remote capture"
+    );
+    Ok(())
+}
+
 impl Store {
     fn may_expire(&self, id: &str) -> Result<bool> {
         let days = self.days()?;
         Ok(days>0 && self.db.prepare("SELECT 1 FROM clips WHERE id=? AND created<=? AND grace<=? AND NOT pinned AND label=''")?
             .exists(params![id,now()-days*DAY,now()])?)
     }
-    fn expire_if_due(&mut self, id: &str) -> Result<()> {
-        // A server can withhold history, but cannot authorize local destruction.
+    fn has_clip(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare("SELECT 1 FROM clips WHERE id=?")?
+            .exists([id])?)
+    }
+
+    fn reissue_pin(&mut self, root: &[u8; 32], id: &str, blob: bool) -> Result<()> {
+        let new_id = replacement_id(root, id);
+        let exists = self.has_clip(&new_id)?;
+        let dest = self.blobs.join(&new_id);
+        let source = self.blobs.join(id);
+        if blob {
+            let bytes = decrypt(&self.key, &std::fs::read(&source)?, id)?;
+            if exists {
+                ensure!(
+                    bytes == decrypt(&self.key, &std::fs::read(&dest)?, &new_id)?,
+                    "replacement attachment mismatch"
+                );
+            } else {
+                archive::stage(&self.db, &dest, &[&encrypt(&self.key, &bytes, &new_id)?])?;
+            }
+        }
+        let tx = self.db.transaction()?;
+        if exists {
+            // A full snapshot can deliver a peer's reissue before the old
+            // version is found missing. Merge only the local metadata edit.
+            ensure!(
+                tx.execute(
+                    "UPDATE clips AS dest SET (pinned,label,grace)=
+             (SELECT pinned,label,grace FROM clips WHERE id=?1)
+             WHERE dest.id=?2 AND EXISTS(SELECT 1 FROM clips src WHERE src.id=?1
+               AND (src.kind,src.text,src.ocr,src.blob)=(dest.kind,dest.text,dest.ocr,dest.blob))",
+                    params![id, new_id]
+                )? == 1,
+                "replacement content mismatch"
+            );
+            tx.execute("DELETE FROM clips WHERE id=?", [id])?;
+        } else {
+            tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
+        }
+        if blob {
+            archive::retain(&tx, &dest)?;
+            archive::defer(&tx, &source)?;
+        }
+        tx.execute("UPDATE imports SET id=? WHERE id=?", params![new_id, id])?;
+        tx.execute("DELETE FROM versions WHERE id=?", [id])?;
+        tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+        queue(&tx, &new_id, "put")?;
+        tx.commit()?;
+        self.grants.remove(id);
+        Ok(())
+    }
+
+    fn retired(&mut self, root: &[u8; 32], id: &str) -> Result<()> {
+        // Only a pending user edit authorizes republishing on a fresh ID.
+        let protected = self
+            .db
+            .query_row(
+                "SELECT blob FROM clips JOIN pending USING(id)
+            WHERE id=? AND syncable AND op='put' AND (pinned OR label!='')",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?;
+        if let Some(blob) = protected {
+            return self.reissue_pin(root, id, blob);
+        }
+        // An expiry or missing server row never authorizes purging the hoard.
         if self.may_expire(id)? {
             if self.archive.is_some() {
                 self.archive_one(id)?;
             }
             self.delete_remote(id, false)?;
         }
+        self.db.execute("DELETE FROM versions WHERE id=?", [id])?;
+        Ok(())
+    }
+
+    fn finish_snapshot(&mut self, root: &[u8; 32]) -> Result<()> {
+        let gone = self
+            .db
+            .prepare("SELECT id FROM versions WHERE stale")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in gone {
+            if id != POLICY {
+                self.retired(root, &id)?;
+            }
+        }
+        self.db.execute("DELETE FROM versions WHERE stale", [])?;
+        Ok(())
+    }
+
+    fn finish_upload(&mut self, root: &[u8; 32], upload: &Upload, accepted: bool) -> Result<()> {
+        if !accepted && upload.id != POLICY {
+            self.retired(root, &upload.id)?;
+        }
+        self.db.execute(
+            "DELETE FROM pending WHERE id=? AND nonce=?",
+            params![upload.id, upload.nonce],
+        )?;
         Ok(())
     }
 
@@ -185,15 +317,18 @@ impl Store {
         let Some(cipher) = cipher else {
             if id != POLICY {
                 if expired {
-                    self.expire_if_due(&id)?;
+                    self.retired(root, &id)?;
                 } else {
                     ensure!(
                         proof.as_deref() == Some(&deletion_proof(root, &id, &nonce)),
                         "invalid deletion authentication"
                     );
-                    self.delete_remote(&id, true)?;
+                    // A replay for a retired ID cannot remove an archive-only item.
+                    if self.has_clip(&id)? {
+                        self.delete_remote(&id, true)?;
+                    }
+                    self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
                 }
-                self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
                 self.db.execute("DELETE FROM pending WHERE id=?", [&id])?;
             }
             return Ok(());
@@ -202,6 +337,12 @@ impl Store {
         drop(cipher);
         let data: Value = serde_json::from_slice(&raw).context("invalid encrypted clip")?;
         drop(raw);
+        if id != POLICY {
+            validate_clip(&data, &id, expires)?;
+            if !self.has_clip(&id)? && self.has_clip(&replacement_id(root, &id))? {
+                return Ok(());
+            }
+        }
         let pending: Option<String> = self
             .db
             .query_row("SELECT op FROM pending WHERE id=?", [&id], |r| r.get(0))
@@ -211,16 +352,12 @@ impl Store {
             if id == POLICY {
                 self.set_days(data["days"].as_i64().context("missing policy")?, false)?;
             } else {
-                ensure!(
-                    s(&data, "id") == id && s(&data, "kind") != "file",
-                    "invalid remote capture"
-                );
-                if !self
-                    .db
-                    .prepare("SELECT 1 FROM clips WHERE id=?")?
-                    .exists([&id])?
-                {
-                    self.capture(&data, Origin::Remote)?;
+                if !self.has_clip(&id)? {
+                    let result = self.capture(&data, Origin::Remote)?;
+                    ensure!(
+                        s(&result, "id") == id && result["ignored"] == false,
+                        "remote capture was not stored"
+                    );
                 }
                 self.db.execute(
                     "UPDATE clips SET pinned=?,label=?,grace=? WHERE id=?",
@@ -295,17 +432,7 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
             db.apply(&root, change)?;
         }
         if !downloading {
-            let gone = db
-                .db
-                .prepare("SELECT id FROM versions WHERE stale")?
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            for id in gone {
-                if id != POLICY {
-                    db.expire_if_due(&id)?;
-                }
-            }
-            db.db.execute("DELETE FROM versions WHERE stale", [])?;
+            db.finish_snapshot(&root)?;
         }
         db.db.execute(
             "UPDATE settings SET v=? WHERE k='cursor'",
@@ -344,16 +471,7 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
             proof.as_deref(),
             upload.expected.as_deref(),
         )?;
-        with_store(|db| {
-            if !accepted && upload.id != POLICY {
-                db.expire_if_due(&upload.id)?;
-            }
-            db.db.execute(
-                "DELETE FROM pending WHERE id=? AND nonce=?",
-                params![upload.id, upload.nonce],
-            )?;
-            Ok(())
-        })?;
+        with_store(|db| db.finish_upload(&root, &upload, accepted))?;
     }
     Ok(result)
 }
@@ -408,6 +526,151 @@ mod tests {
         assert_eq!(b.list(&json!({}))?["items"], json!([]));
         Ok(())
     }
+    fn tombstone(id: &str, expired: bool, root: &[u8; 32]) -> Change {
+        let nonce = Uuid::new_v4().to_string();
+        Change {
+            cursor: 2,
+            id: id.to_owned(),
+            proof: (!expired).then(|| deletion_proof(root, id, &nonce)),
+            nonce,
+            cipher: None,
+            expires: 0,
+            expired,
+        }
+    }
+
+    #[test]
+    fn expired_offline_pin_is_rekeyed_once_and_old_archive_survives() -> Result<()> {
+        let (tmp, mut db) = test_store();
+        let root = [7; 32];
+        db.paths(&json!({"blobs":db.blobs,"archive":tmp.path().join("archive")}))?;
+        let image = b64(b"encrypted attachment");
+        let capture = db.capture(
+            &json!({"kind":"png","text":"old title","source":"app","data":image,"importId":"item"}),
+            Origin::Local,
+        )?;
+        let id = req(&capture, "id")?;
+        db.archive_one(id)?;
+        db.native("edit", &json!({"id":id,"pinned":true,"label":""}))?;
+        let new_id = replacement_id(&root, id);
+        let source = db.blobs.join(id);
+        let hidden = tmp.path().join("disconnected");
+        std::fs::rename(&source, &hidden)?;
+        assert!(db.apply(&root, tombstone(id, true, &root)).is_err());
+        assert!(db.has_clip(id)?);
+        std::fs::rename(&hidden, &source)?;
+        db.apply(&root, tombstone(id, true, &root))?;
+        db.apply(&root, tombstone(id, true, &root))?;
+        db.apply(&root, tombstone(id, false, &root))?;
+        db.maintain()?;
+        assert!(!source.exists());
+        assert_eq!(db.archive_search(&json!({}))?["items"][0]["id"], id);
+        assert_eq!(db.full(&new_id)?["data"], image);
+        assert_eq!(
+            db.list(&json!({"query":"title"}))?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.db
+                .query_row("SELECT id FROM imports WHERE origin='item'", [], |r| r
+                    .get::<_, String>(
+                    0
+                ))?,
+            new_id
+        );
+        let recovered = db.next_upload(&root)?.unwrap();
+        assert_eq!(recovered.id, new_id);
+        assert_eq!(recovered.expected, None);
+        assert_eq!(recovered.expires, 0);
+        db.finish_upload(&root, &recovered, true)?;
+        assert!(db.next_upload(&root)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> {
+        let (_left, mut left) = test_store();
+        let (_right, mut right) = test_store();
+        let root = [8; 32];
+        let capture = left.capture(
+            &json!({"kind":"png","text":"same","source":"app","data":b64(b"image")}),
+            Origin::Local,
+        )?;
+        let id = req(&capture, "id")?;
+        right.apply(&root, next(&left, &root)?)?;
+        right.db.execute("UPDATE versions SET stale=1", [])?;
+        for db in [&mut left, &mut right] {
+            db.native("edit", &json!({"id":id,"pinned":false,"label":"Board"}))?;
+        }
+        let upload = left.next_upload(&root)?.unwrap();
+        left.finish_upload(&root, &upload, false)?;
+        left.finish_upload(&root, &upload, false)?;
+        let elected = next(&left, &root)?;
+        let new_id = elected.id.clone();
+        let nonce = elected.nonce.clone();
+        right.apply(&root, elected)?;
+        right.finish_snapshot(&root)?;
+        right.finish_snapshot(&root)?;
+        let merged = right.next_upload(&root)?.unwrap();
+        assert_eq!(merged.expected, Some(nonce));
+        assert_eq!(merged.id, new_id);
+        assert_eq!(merged.expires, 0);
+        for db in [left, right] {
+            assert_eq!(
+                db.list(&json!({"board":"Board"}))?["items"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(!db.has_clip(id)?);
+            assert_eq!(db.full(&new_id)?["data"], b64(b"image"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_rejected() -> Result<()> {
+        let (_a, mut a) = test_store();
+        let (_b, mut b) = test_store();
+        let root = [9; 32];
+        let keys = pair();
+        a.public = Some(key(req(&keys, "publicKey")?)?);
+        let capture = a.capture(
+            &json!({"kind":"text","text":"PASSWORD=synthetic","source":"app"}),
+            Origin::Local,
+        )?;
+        assert_eq!(capture["sensitive"], true);
+        let rescued = a.vault(
+            "rescue",
+            &json!({"id":capture["id"],"privateKey":keys["privateKey"]}),
+        )?;
+        let mut malformed = next(&a, &root)?;
+        let mut data = a.full(&malformed.id)?;
+        data["grace"] = json!(0);
+        data["importId"] = json!("foreign");
+        malformed.cipher = Some(encrypt(
+            &root,
+            &serde_json::to_vec(&data)?,
+            &aad(&malformed.id, &malformed.nonce, malformed.expires),
+        )?);
+        assert!(b.apply(&root, malformed).is_err());
+        assert!(!b.db.prepare("SELECT 1 FROM versions")?.exists([])?);
+        b.apply(&root, next(&a, &root)?)?;
+        b.apply(&root, next(&a, &root)?)?;
+        assert_eq!(b.full(req(&rescued, "id")?)?["text"], "PASSWORD=synthetic");
+        assert_eq!(b.list(&json!({}))?["items"].as_array().unwrap().len(), 1);
+        assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
+        assert_eq!(
+            b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+            json!([])
+        );
+        Ok(())
+    }
+
     #[test]
     fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
         let (_a, mut a) = test_store();

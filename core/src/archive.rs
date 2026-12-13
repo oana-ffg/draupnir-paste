@@ -21,7 +21,7 @@ fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode storage path")
 }
 
-fn defer(db: &Connection, path: &Path) -> Result<()> {
+pub(super) fn defer(db: &Connection, path: &Path) -> Result<()> {
     db.execute("INSERT OR IGNORE INTO garbage VALUES(?)", [path_str(path)?])?;
     Ok(())
 }

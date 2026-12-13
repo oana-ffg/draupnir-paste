@@ -29,6 +29,12 @@ struct Outbox: Sendable {
             .filter { $0.pathExtension == "share" }
     }
 
+    func discard(_ selected: [URL]) throws {
+        for url in try entries() where selected.contains(url) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
+
     func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
         let id = UUID().uuidString
         let temporary = directory.appending(path: id + ".partial")

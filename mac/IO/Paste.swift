@@ -109,6 +109,16 @@ enum Paste {
         return result
     }
 
+    /// Explicit user copy only. Never invoked by an agent or a failed paste.
+    static func copy(_ item: [String: Any], to board: NSPasteboard) throws -> Int {
+        let copy = try makeItem(item, sensitive: false)
+        let generation = board.prepareForNewContents(with: [.currentHostOnly])
+        guard board.writeObjects([copy]), board.changeCount == generation else {
+            throw Aborted("Clipboard changed during copy.")
+        }
+        return generation
+    }
+
     /// Call on the single paste queue. NSPasteboard has no compare-and-swap
     /// operation, so re-check ownership immediately before restoring.
     static func swap(_ board: NSPasteboard, item: NSPasteboardItem, target: String,

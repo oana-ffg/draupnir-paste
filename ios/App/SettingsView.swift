@@ -9,6 +9,7 @@ struct SettingsView: View {
     @State private var manual = ""
     @State private var pending: HistoryModel.Change?
     @State private var discard = false
+    @State private var flagged: FlaggedShare?
 
     var body: some View {
         NavigationStack {
@@ -17,6 +18,19 @@ struct SettingsView: View {
                     Section {
                         Text(failure).foregroundStyle(.orange)
                         Button("Dismiss") { model.failure = nil }
+                    }
+                }
+                if !model.imports.flagged.isEmpty {
+                    Section("Potential secrets") {
+                        Text("These shares are encrypted on this device. They stay out of history and sync. Check the originals before discarding them.")
+                        ForEach(model.imports.flagged) { share in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("\(share.header.source.rawValue) · \(share.header.kind.rawValue)")
+                                Text(Date(timeIntervalSince1970: Double(share.header.created)).formatted())
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Button("Discard this share", role: .destructive) { flagged = share }
+                            }
+                        }
                     }
                 }
                 Section {
@@ -54,11 +68,11 @@ struct SettingsView: View {
                 } header: {
                     Text(model.account?.enabled == true ? "Cloud sync on" : "Cloud sync off")
                 } footer: {
-                    Text("Pair only with a QR code from your own desktop. Encrypted history syncs while this app is open. Incoming clips never overwrite your live clipboard.")
+                    Text("Pair only with a QR code from your own desktop. Encrypted history syncs while open and during background refresh when unlocked. Incoming clips never overwrite your live clipboard.")
                 }
                 .disabled(model.configuring || !model.ready)
                 Section("Encrypted outbox") {
-                    Text("Share from another app, then open Draupnir to import. Potential secrets are skipped. Detection can miss sensitive content.")
+                    Text("Open Draupnir to import immediately if background refresh hasn’t run. Potential secrets stay in the encrypted outbox for review. Detection can miss sensitive content.")
                     if let reason = model.imports.reason {
                         Text("\(model.imports.failed.count) waiting. \(reason)").foregroundStyle(.orange)
                         Button("Retry import") { Task { await model.refresh() } }
@@ -100,8 +114,14 @@ struct SettingsView: View {
                     Text("Revoke this device on the server and forget its pairing key? Local history will remain.")
                 }
             }
+            .alert("Discard this potential secret?", isPresented: Binding(get: { flagged != nil }, set: { if !$0 { flagged = nil } }), presenting: flagged) { share in
+                Button("Discard", role: .destructive) { Task { await model.discard([share.id]) } }
+                Button("Keep encrypted", role: .cancel) {}
+            } message: { _ in
+                Text("This permanently removes the selected encrypted share. Draupnir cannot recover it.")
+            }
             .alert("Discard failed shares?", isPresented: $discard) {
-                Button("Discard", role: .destructive) { Task { await model.discardFailed() } }
+                Button("Discard", role: .destructive) { Task { await model.discard(model.imports.failed) } }
                 Button("Cancel", role: .cancel) {}
             }
         }

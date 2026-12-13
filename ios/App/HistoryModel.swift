@@ -50,6 +50,44 @@ final class HistoryModel: ObservableObject {
 
     func pause() { active = false }
 
+    func scheduleIfEnabled() async {
+        if Core.syncEnabled { await scheduleRefresh() }
+    }
+
+    private func scheduleRefresh() async {
+        do { try await RefreshRequest.submit(after: 15 * 60) }
+        catch { failure = "Background refresh unavailable. Open Draupnir to import and sync." }
+    }
+
+    func backgroundRefresh() async -> Bool {
+        do {
+            try await RefreshCycle.run(
+                available: { !active && UIApplication.shared.isProtectedDataAvailable },
+                optedIn: { Core.syncEnabled },
+                reschedule: { await scheduleRefresh() },
+                drain: {
+                    try await core.open()
+                    try Task.checkCancellation()
+                    guard UIApplication.shared.isProtectedDataAvailable else { return }
+                    imports = try await core.drain()
+                },
+                sync: {
+                    guard !syncing, !configuring, Date.now >= nextSync || retry == 30 else { return }
+                    syncing = true
+                    defer { syncing = false }
+                    let result = try await core.sync()
+                    try Task.checkCancellation()
+                    syncWarning = result.warning
+                    if active { await load() }
+                })
+            return imports.failed.isEmpty
+        } catch is CancellationError { return false }
+        catch {
+            failure = "Background import or sync failed. Open Draupnir to retry."
+            return false
+        }
+    }
+
     func refresh() async {
         do {
             try await core.open()
@@ -103,17 +141,16 @@ final class HistoryModel: ObservableObject {
                 message = "Saved \(imports.saved) to history"
                 scheduleSync(in: 2)
             }
-            if imports.sensitive > 0 {
-                failure = "Skipped \(imports.sensitive) potentially sensitive item(s). They weren’t added to history."
-            }
-        } catch { failure = error.localizedDescription }
+        } catch is CancellationError { return }
+        catch { failure = error.localizedDescription }
     }
 
-    func discardFailed() async {
+    func discard(_ selected: [URL]) async {
         do {
-            try await core.discard(imports.failed)
-            imports = ImportReport()
+            try Storage.outbox(initialize: false).discard(selected)
+            message = "Discarded encrypted shares"
         } catch { failure = error.localizedDescription }
+        await importShares()
     }
 
     func edit(_ item: Clip, pinned: Bool, label: String) async {

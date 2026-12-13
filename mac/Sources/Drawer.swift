@@ -213,7 +213,11 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         contentView?.layoutSubtreeIfNeeded()
         select(0)
         loadImages()
-        let hint = activity ? "Read-only" : "← →  Select     ↩  Paste     ⌘1–9  Quick paste     Right-click for actions"
+        let hint: String
+        if activity { hint = "Read-only" }
+        else if !AXIsProcessTrusted() {
+            hint = protected ? "Enable Accessibility in Settings to paste secrets" : "⌘C  Copy     Enable Accessibility in Settings for direct paste"
+        } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     Right-click for actions" }
         footer.stringValue = "Page \(page + 1)     \(hint)     esc  Close"
     }
 
@@ -224,6 +228,22 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let views = cards
         for (i, card) in views.enumerated() { card.selected = i == index }
         if views.indices.contains(index) { strip.scrollToVisible(views[index].frame) }
+    }
+
+    private func copyRegular(_ index: Int) {
+        guard !activity, !protected, clips.indices.contains(index) else { return }
+        let id = clips[index].string("id"), version = generation
+        Core.background({ try Core.call(["op": "get", "id": id]).item() }) { [weak self] result in
+            guard let self, self.isVisible, self.generation == version else { return }
+            do {
+                self.app.io.copy(item: try result.get()) { [weak self] copied in
+                    switch copied {
+                    case .success: self?.hide()
+                    case .failure(let error): self?.footer.stringValue = error.localizedDescription
+                    }
+                }
+            } catch { self.footer.stringValue = error.localizedDescription }
+        }
     }
 
     private func paste(_ index: Int, mode: String = "original") {
@@ -268,6 +288,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 })
             }
         } else {
+            menu.addItem(ActionItem("Copy to this Mac    ⌘C") { [weak self] in self?.copyRegular(index) })
             menu.addItem(ActionItem("Paste literal plain text") { [weak self] in self?.paste(index, mode: "plain") })
             menu.addItem(ActionItem("Strip Markdown / HTML") { [weak self] in self?.paste(index, mode: "strip") })
             menu.addItem(.separator())
@@ -319,6 +340,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
             let command = event.modifierFlags.contains(.command)
+            if command, event.keyCode == 8, !protected, !activity {
+                if let editor = search.currentEditor(), editor.selectedRange.length > 0 {
+                    editor.copy(nil)
+                } else { copyRegular(selected) }
+                return
+            }
             if command, let digit = Int(event.charactersIgnoringModifiers ?? ""), digit > 0 { paste(digit-1); return }
             switch event.keyCode {
             case 53: hide(); return

@@ -28,7 +28,7 @@ private struct ShareView: View {
             VStack(spacing: 20) {
                 Image(systemName: "lock.doc.fill").font(.largeTitle).foregroundStyle(.orange)
                 Text("Save to Draupnir").font(.title2.bold())
-                Text("Open Draupnir to import your encrypted shares and sync if enabled. Items detected as sensitive will be skipped.")
+                Text("Draupnir imports encrypted shares during background refresh or the next time you open it. Potential secrets stay encrypted for review in Settings.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
                 if let failure {
                     Text(failure).foregroundStyle(.red)
@@ -67,6 +67,11 @@ private struct ShareView: View {
             for provider in providers {
                 try await Input.enqueue(provider, outbox: outbox, source: .share)
                 saved += 1
+            }
+            do { try await RefreshRequest.submit(after: 0) }
+            catch {
+                failure = "Saved \(saved). Background refresh unavailable. Open Draupnir to import."
+                return
             }
             finish()
         } catch {

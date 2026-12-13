@@ -91,7 +91,7 @@ test("idempotence, delete wins, snapshot continuation and tombstone pruning", as
   assert.equal(changes[0].deleted, true);
   assert.equal(changes[0].expired, false);
   assert.equal(changes[0].proof, remove.proof);
-  assert.equal((await call("push", b)).accepted, false);
+  await call("push", b, 409);
   await db.prepare("UPDATE history SET deleted_at=1 WHERE deleted_at>0").run();
   await sweep();
   assert.equal((await call("pull", { cursor: first.cursor })).reset, true);
@@ -120,6 +120,7 @@ test("receipts cover exact version, grace is bounded, pinned items survive", asy
   const before = await call("pull", { cursor: 0 });
   assert.equal(before.overdue, true);
   assert.ok(before.changes.find(row => row.id === lost.id).expired);
+  assert.equal((await call("push", { ...lost, nonce: id(), expires: 0 })).accepted, false);
   assert.ok(before.changes.find(row => row.id === due.id).cipher);
   await call("receipt", { id: due.id, nonce: due.nonce }, 204);
   await sweep();

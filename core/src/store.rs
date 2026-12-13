@@ -166,14 +166,14 @@ impl Store {
         } else {
             now()
         };
-        let flagged = origin != Origin::Rescue
+        let flagged = origin == Origin::Local
             && (policy::sensitive(text)
                 || policy::sensitive(ocr)
-                || (!image && policy::sensitive(&String::from_utf8_lossy(&data))));
+                || (!image && policy::embedded_secret(&String::from_utf8_lossy(&data))));
         let mut result = json!({"id":id,"sensitive":flagged});
         if flagged {
             if self.public.is_none() {
-                bail!("Possible secret. This device has no Sensitive Vault. Nothing was stored.");
+                return Ok(json!({"ignored":true,"sensitive":true}));
             }
             if created <= now() - 30 * DAY {
                 return Ok(json!({"ignored":true,"sensitive":true}));

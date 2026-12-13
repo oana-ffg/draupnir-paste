@@ -17,6 +17,10 @@ struct IOTests {
     private static func clipboardTests() throws {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
+        let copied = try Paste.copy(["kind":"text", "text":"explicit local copy"], to: board)
+        try check(board.changeCount == copied && board.string(forType: .string) == "explicit local copy")
+        try check(board.types?.contains(.transaction) == true)
+
         func replace(_ item: NSPasteboardItem) throws {
             let count = board.prepareForNewContents(with: [.currentHostOnly])
             try check(board.writeObjects([item]))

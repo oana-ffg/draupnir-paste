@@ -9,9 +9,14 @@ struct Clip: Decodable, Identifiable, Sendable {
     var isImage: Bool { kind == "png" || kind == "webp" }
 }
 
+struct FlaggedShare: Identifiable, Sendable {
+    let id: URL
+    let header: Outbox.Header
+}
+
 struct ImportReport: Sendable {
     var saved = 0
-    var sensitive = 0
+    var flagged: [FlaggedShare] = []
     var failed: [URL] = []
     var reason: String?
 }
@@ -20,7 +25,8 @@ struct ImportReport: Sendable {
 /// is independent so network waits need not block local history actions.
 actor Core {
     private var opened = false
-    private let enabledKey = "CloudSyncEnabled"
+    private static let enabledKey = "CloudSyncEnabled"
+    static var syncEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
     private struct Reply: Decodable, Sendable {
         let ok: Bool
         let items: [Clip]?
@@ -91,8 +97,9 @@ actor Core {
     func drain(_ outbox: Outbox) throws -> ImportReport {
         var report = ImportReport()
         for url in try outbox.entries() {
+            try Task.checkCancellation()
             do {
-                let result = try autoreleasepool {
+                let (header, result) = try autoreleasepool {
                     let (header, bytes) = try outbox.read(url)
                     var fields: [String: Any] = [
                         "source": header.source.rawValue, "created": header.created,
@@ -105,24 +112,22 @@ actor Core {
                         fields["text"] = text
                         fields["kind"] = header.kind.rawValue
                     }
-                    return try call("capture", fields)
+                    try Task.checkCancellation()
+                    return (header, try call("capture", fields))
                 }
-                if result.sensitive == true { report.sensitive += 1 }
-                else if result.ignored != true { report.saved += 1 }
+                if result.sensitive == true {
+                    report.flagged.append(FlaggedShare(id: url, header: header))
+                    continue
+                }
+                if result.ignored != true { report.saved += 1 }
                 try FileManager.default.removeItem(at: url)
-            } catch {
+            } catch is CancellationError { throw CancellationError() }
+            catch {
                 report.failed.append(url)
                 report.reason = (error as? Problem)?.message ?? "Could not read or finish an encrypted share."
             }
         }
         return report
-    }
-
-    func discard(_ failed: [URL]) throws {
-        let outbox = try Storage.outbox(initialize: false)
-        for url in try outbox.entries() where failed.contains(url) {
-            try FileManager.default.removeItem(at: url)
-        }
     }
 
     private func connection() throws -> Connection? {
@@ -133,7 +138,7 @@ actor Core {
     func account() throws -> Account? {
         guard let saved = try connection() else { return nil }
         return Account(endpoint: try Pairing(saved.config).endpoint, deviceID: saved.deviceID,
-                       enabled: UserDefaults.standard.bool(forKey: enabledKey))
+                       enabled: Self.syncEnabled)
     }
 
     func join(_ pairing: Pairing) throws {
@@ -145,7 +150,7 @@ actor Core {
         setEnabled(true)
     }
 
-    func setEnabled(_ enabled: Bool) { UserDefaults.standard.set(enabled, forKey: enabledKey) }
+    func setEnabled(_ enabled: Bool) { UserDefaults.standard.set(enabled, forKey: Self.enabledKey) }
 
     func revoke() throws {
         guard let saved = try connection() else { throw Problem("No paired device.") }
@@ -155,7 +160,8 @@ actor Core {
     }
 
     func sync() async throws -> (more: Bool, warning: String?) {
-        guard UserDefaults.standard.bool(forKey: enabledKey), let saved = try connection()
+        try Task.checkCancellation()
+        guard Self.syncEnabled, let saved = try connection()
         else { throw Problem("Cloud sync is disabled.") }
         let result = try await Task.detached(priority: .utility) {
             try self.call("sync", ["config": saved.config])
