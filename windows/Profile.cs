@@ -48,36 +48,42 @@ internal sealed record Profile(byte[] Key, byte[] PublicKey, WrappedKey Vault, P
         {
             if (Directory.GetFileSystemEntries(Root).Length > 0)
                 throw new InvalidOperationException("Local data exists but the key file is missing. Restore your profile before starting.");
-            var pair = await Core.CallAsync(new { op = "keypair" });
-            byte[] secret = pair.GetProperty("privateKey").GetBytesFromBase64();
-            try
-            {
-                Profile SaveNew(WrappedKey vault)
-                {
-                    var fresh = new Profile(RandomNumberGenerator.GetBytes(32),
-                        pair.GetProperty("publicKey").GetBytesFromBase64(), vault, new());
-                    fresh.Save(false);
-                    return fresh;
-                }
-                var availability = await UserConsentVerifier.CheckAvailabilityAsync();
-                profile = availability switch
-                {
-                    UserConsentVerifierAvailability.Available =>
-                        await Task.Run(() => HelloVault.Enroll(secret, SaveNew)),
-                    UserConsentVerifierAvailability.DisabledByPolicy or
-                    UserConsentVerifierAvailability.DeviceNotPresent or
-                    UserConsentVerifierAvailability.NotConfiguredForUser =>
-                        Dialogs.Confirm("Windows Hello isn't available. Use your Windows account password for the local vault instead? Select No to cancel setup.")
-                            ? SaveNew(WrappedKey.Create(secret))
-                            : throw new OperationCanceledException(),
-                    _ => throw new InvalidOperationException($"Windows Hello is unavailable ({availability}).")
-                };
-            }
-            finally { CryptographicOperations.ZeroMemory(secret); }
+            profile = await CreateAsync();
         }
         await Core.CallAsync(new { op = "open", db = Database, blobs = profile.Settings.Blobs, archive = profile.Settings.Archive,
             key = profile.Key, device = profile.Settings.Device, publicKey = profile.PublicKey });
         return profile;
+    }
+
+    // Only first-run enrollment needs the WinRT Windows Hello availability probe.
+    private static async Task<Profile> CreateAsync()
+    {
+        var pair = await Core.CallAsync(new { op = "keypair" });
+        byte[] secret = pair.GetProperty("privateKey").GetBytesFromBase64();
+        try
+        {
+            Profile SaveNew(WrappedKey vault)
+            {
+                var fresh = new Profile(RandomNumberGenerator.GetBytes(32),
+                    pair.GetProperty("publicKey").GetBytesFromBase64(), vault, new());
+                fresh.Save(false);
+                return fresh;
+            }
+            var availability = await UserConsentVerifier.CheckAvailabilityAsync();
+            return availability switch
+            {
+                UserConsentVerifierAvailability.Available =>
+                    await Task.Run(() => HelloVault.Enroll(secret, SaveNew)),
+                UserConsentVerifierAvailability.DisabledByPolicy or
+                UserConsentVerifierAvailability.DeviceNotPresent or
+                UserConsentVerifierAvailability.NotConfiguredForUser =>
+                    Dialogs.Confirm("Windows Hello isn't available. Use your Windows account password for the local vault instead? Select No to cancel setup.")
+                        ? SaveNew(WrappedKey.Create(secret))
+                        : throw new OperationCanceledException(),
+                _ => throw new InvalidOperationException($"Windows Hello is unavailable ({availability}).")
+            };
+        }
+        finally { CryptographicOperations.ZeroMemory(secret); }
     }
 
     public void Save(bool replace = true)

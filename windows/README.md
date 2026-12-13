@@ -12,6 +12,12 @@ $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-
 
 Velopack writes the installer, portable build and update feed to `windows/bin/releases`. The app and `draupnir.exe` ship together. The app uses the shared x64 .NET 10 Desktop Runtime to reduce memory usage and download size. Portable installs require that runtime and the x64 Visual C++ 14.x runtime. The installer checks for both prerequisites and can install missing runtimes, which may require elevation. Update checks and cloud sync each default to off.
 
+## Resident memory
+
+The drawer uses WPF software rendering. This spends CPU while drawing the shelf to avoid retaining a GPU driver context while hidden. Card menus are created on demand. The tray uses the existing shelf window and the Windows shell API, so no Windows Forms message loop or controls are needed. Only new profile enrollment and optional package registration need the Windows Runtime projections at startup. The updater, QR encoder and OCR engines stay separate from the rendering code.
+
+Measure the total working set and its private portion separately on a live installation. DLL file sizes and mapped address ranges do not measure resident RAM. Compare the same session and drawer state, including the actual watcher, tray and IPC. The CI test below measures a smaller, repeatable baseline.
+
 ## First launch
 
 New profiles use Windows Hello where configured. Enter a PIN or use biometrics only in the Windows Security prompt. Windows protects a device-specific RSA key. The Passport provider can reject OAEP, so the profile uses RSA-PKCS#1 v1.5 solely to wrap a random local vault key. Keep this operation inaccessible to the network and agent APIs. Revisit OAEP when supported across target providers. Draupnir tests an authenticated decrypt before saving the local vault. It never receives your PIN. Cancel to leave setup without capturing data. Removing your Windows Hello keys can make existing vault entries inaccessible.

@@ -1,9 +1,13 @@
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Windows;
+using System.Windows.Media;
+using Imaging = System.Windows.Media.Imaging;
 using Windows.Graphics.Imaging;
 using Windows.Media.Ocr;
 
@@ -141,15 +145,19 @@ internal static class OcrWorker
     // the user's desktop, profile or clipboard. Run against unpackaged output.
     internal static async Task<int> TestAsync()
     {
-        using var image = new System.Drawing.Bitmap(800, 170);
-        using (var graphics = System.Drawing.Graphics.FromImage(image))
-        using (var font = new System.Drawing.Font("Arial", 48))
+        var image = new DrawingVisual();
+        using (var context = image.RenderOpen())
         {
-            graphics.Clear(System.Drawing.Color.White);
-            graphics.DrawString("Draupnir 4826", font, System.Drawing.Brushes.Black, 40, 32);
+            context.DrawRectangle(Brushes.White, null, new Rect(0, 0, 800, 170));
+            context.DrawText(new FormattedText("Draupnir 4826", CultureInfo.InvariantCulture,
+                FlowDirection.LeftToRight, new Typeface("Arial"), 64, Brushes.Black, 1), new Point(40, 32));
         }
+        var bitmap = new Imaging.RenderTargetBitmap(800, 170, 96, 96, PixelFormats.Pbgra32);
+        bitmap.Render(image);
+        var encoder = new Imaging.BmpBitmapEncoder();
+        encoder.Frames.Add(Imaging.BitmapFrame.Create(bitmap));
         using var stream = new MemoryStream();
-        image.Save(stream, System.Drawing.Imaging.ImageFormat.Bmp);
+        encoder.Save(stream);
         var dib = new Content("dib", "", stream.ToArray()[14..]);
         var (png, text) = await ScanAsync(dib, CancellationToken.None);
         if (!text.Contains("4826") || png.Kind != "png") return 10;

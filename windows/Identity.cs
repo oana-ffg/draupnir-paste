@@ -23,9 +23,12 @@ internal static class Identity
 
     // The sparse package binds the external EXE to its identity. Newly launched
     // OCR workers acquire it immediately, even before restarting the tray app.
-    internal static async Task RegisterAsync()
+    internal static Task RegisterAsync() =>
+        Available && !HasIdentity() ? RegisterPackageAsync() : Task.CompletedTask;
+
+    // Keep the WinRT types out of the unsigned tray process.
+    private static async Task RegisterPackageAsync()
     {
-        if (!Available || HasIdentity()) return;
         try
         {
             var options = new AddPackageOptions { ExternalLocationUri = new Uri(AppContext.BaseDirectory) };

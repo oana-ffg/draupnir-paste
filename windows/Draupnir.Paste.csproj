@@ -6,7 +6,6 @@
     <UseWPF>true</UseWPF>
     <!-- Keep idle memory predictable after opening and dismissing the drawer. -->
     <TieredCompilation>false</TieredCompilation>
-    <UseWindowsForms>true</UseWindowsForms>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Draupnir</RootNamespace>

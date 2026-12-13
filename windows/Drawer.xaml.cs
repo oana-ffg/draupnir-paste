@@ -349,7 +349,15 @@ internal partial class Drawer : Window
             if (e.ClickCount == 2 && actionable) Run(() => Paste(row));
         };
         card.MouseRightButtonDown += (_, _) => Select(index);
-        if (actionable) card.ContextMenu = Actions(row);
+        // A full page would otherwise allocate 40 menus and hundreds of commands on every refresh.
+        if (actionable) card.ContextMenuOpening += (_, e) =>
+        {
+            if (card.ContextMenu != null) return;
+            e.Handled = true;
+            var menu = card.ContextMenu = Actions(row);
+            menu.PlacementTarget = card;
+            menu.IsOpen = true;
+        };
         return card;
     }
 

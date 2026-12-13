@@ -10,7 +10,6 @@ using System.Windows.Threading;
 using Microsoft.Win32;
 using Velopack;
 using Velopack.Sources;
-using Forms = System.Windows.Forms;
 
 namespace Draupnir;
 
@@ -19,7 +18,7 @@ internal sealed class App : Application
     internal static Profile Profile { get; private set; } = null!;
     public static Preferences Preferences => Profile.Settings;
     private static Drawer drawer = null!;
-    private static Forms.NotifyIcon? tray;
+    private static TrayIcon? tray;
     private static readonly DispatcherTimer syncTimer = new();
     private static int failures;
     private static bool syncing, updating;
@@ -34,6 +33,8 @@ internal sealed class App : Application
         using var owner = WindowsIdentity.GetCurrent();
         using var mutex = new Mutex(true, @"Local\Draupnir.Paste." + owner.User!.Value, out var first);
         if (!first && args is not ["--benchmark"]) return 0;
+        // Avoid keeping a graphics driver context for a usually hidden shelf.
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         var app = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.DispatcherUnhandledException += (_, e) =>
         {
@@ -57,17 +58,7 @@ internal sealed class App : Application
             Profile = await Profile.LoadAsync();
             drawer = new Drawer();
             MainWindow = drawer;
-            var menu = new Forms.ContextMenuStrip();
-            menu.Items.Add("Show shelf", null, (_, _) => drawer.Toggle());
-            menu.Items.Add("Pause or resume", null, (_, _) => drawer.Pause());
-            menu.Items.Add("Settings…", null, (_, _) => drawer.Settings());
-            menu.Items.Add("Quit", null, (_, _) => { drawer.Stop(); Shutdown(); });
-            tray = new Forms.NotifyIcon
-            {
-                Icon = System.Drawing.Icon.ExtractAssociatedIcon(Environment.ProcessPath!),
-                Text = "Draupnir Paste", ContextMenuStrip = menu, Visible = true
-            };
-            tray.DoubleClick += (_, _) => drawer.Toggle();
+            tray = new TrayIcon(drawer);
             drawer.Start();
             await Identity.RegisterAsync();
             SystemEvents.PowerModeChanged += PowerChanged;
@@ -149,7 +140,7 @@ internal sealed class App : Application
     public static void Report(string message) => Current.Dispatcher.InvokeAsync(() =>
     {
         drawer.Status.Text = message;
-        tray?.ShowBalloonTip(5000, "Draupnir Paste", message, Forms.ToolTipIcon.Warning);
+        tray?.Warn(message);
     });
 
     private static void PowerChanged(object sender, PowerModeChangedEventArgs e)

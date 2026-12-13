@@ -29,7 +29,11 @@ internal sealed record WindowTarget(nint Handle, uint Pid, string Name)
     {
         nint window = GetForegroundWindow();
         if (window == 0 || window == GetShellWindow() || !GetWindowRect(window, out var rect)) return false;
-        var screen = System.Windows.Forms.Screen.FromHandle(window).Bounds;
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        const uint nearest = 2;
+        if (!GetMonitorInfoW(MonitorFromWindow(window, nearest), ref info))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        var screen = info.Bounds;
         return rect.Left <= screen.Left && rect.Top <= screen.Top &&
                rect.Right >= screen.Right && rect.Bottom >= screen.Bottom;
     }
@@ -118,6 +122,11 @@ internal sealed record WindowTarget(nint Handle, uint Pid, string Name)
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int Left, Top, Right, Bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MonitorInfo { public int Size; public Rect Bounds, Work; public uint Flags; }
+
+    [DllImport("user32")] private static extern nint MonitorFromWindow(nint hwnd, uint flags);
+    [DllImport("user32", SetLastError = true)] private static extern bool GetMonitorInfoW(nint monitor, ref MonitorInfo info);
     [DllImport("user32")] private static extern nint GetForegroundWindow();
     [DllImport("user32")] private static extern nint GetShellWindow();
     [DllImport("user32")] private static extern bool GetWindowRect(nint hwnd, out Rect rect);
