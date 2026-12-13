@@ -202,8 +202,28 @@ internal partial class Drawer : Window
             if (next == Pane.Vault && secret == null)
             {
                 Dialogs.Protect(handle);
-                secret = Modal(() => App.Profile.Vault.Unlock(handle));
-                lockTimer.Start();
+                // Windows Hello owns a separate window. Keep processing focus
+                // changes while the provider waits, then relock if focus was lost.
+                modal = true;
+                IsEnabled = false;
+                try
+                {
+                    var unlocked = await Task.Run(() => App.Profile.Vault.Unlock(handle));
+                    IsEnabled = true;
+                    if (!IsVisible || (!IsActive && !Activate()))
+                    {
+                        CryptographicOperations.ZeroMemory(unlocked);
+                        Dismiss();
+                        return;
+                    }
+                    secret = unlocked;
+                    lockTimer.Start();
+                }
+                finally
+                {
+                    IsEnabled = true;
+                    modal = false;
+                }
             }
             if (next != Pane.Vault) Lock();
             pane = next;

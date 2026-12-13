@@ -633,6 +633,30 @@ mod tests {
     }
 
     #[test]
+    fn local_vault_items_never_enter_device_sync() -> Result<()> {
+        let (_a, mut a) = test_store();
+        let (_b, mut b) = test_store();
+        let keys = pair();
+        a.public = Some(key(req(&keys, "publicKey")?)?);
+        let generated = a.native("generate", &json!({}))?;
+        let flagged = a.capture(
+            &json!({"kind":"text","text":"PASSWORD=synthetic","source":"app"}),
+            Origin::Local,
+        )?;
+        assert_eq!(flagged["sensitive"], true);
+        let local = json!({"privateKey": keys["privateKey"], "id": generated["id"]});
+        assert_eq!(
+            a.vault("vault", &local)?["items"].as_array().unwrap().len(),
+            2
+        );
+        assert!(a.vault("rescue", &local).is_err());
+        assert!(a.next_upload(&[1; 32])?.is_none());
+        assert!(b.vault("vault", &local).is_err());
+        assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
     fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_rejected() -> Result<()> {
         let (_a, mut a) = test_store();
         let (_b, mut b) = test_store();

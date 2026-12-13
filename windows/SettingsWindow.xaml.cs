@@ -146,9 +146,10 @@ internal partial class SettingsWindow : Window
         return url.GetLeftPart(UriPartial.Authority);
     }
 
-    private void Authenticate()
+    private async Task AuthenticateAsync()
     {
-        var key = App.Profile.Vault.Unlock(new WindowInteropHelper(this).Handle);
+        var handle = new WindowInteropHelper(this).Handle;
+        var key = await Task.Run(() => App.Profile.Vault.Unlock(handle));
         CryptographicOperations.ZeroMemory(key);
     }
 
@@ -156,7 +157,7 @@ internal partial class SettingsWindow : Window
     {
         string url = Validate(Worker.Text.Trim());
         if (!Dialogs.Confirm($"Create a new encrypted history account for {url}?")) return;
-        Authenticate();
+        await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "bootstrap", url });
         var id = result.Text("deviceId");
         App.Save(Current with { DeviceId = id, EnrollmentDigest = result.Text("digest"), SyncConfig = result.Text("config"), SyncEnabled = false });
@@ -175,28 +176,27 @@ internal partial class SettingsWindow : Window
     {
         var config = Dialogs.Input("Paste a private pairing code", "", true)?.Trim();
         if (config == null || !Dialogs.Confirm($"Validate this device with {Origin(config)}? History sync will stay off.")) return;
-        Authenticate();
+        await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "join", config });
         App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = config, SyncEnabled = false });
         Status.Text = "Paired. Enable sync when ready.";
     });
 
-    private void ToggleSync(object sender, RoutedEventArgs e) => Run(() =>
+    private void ToggleSync(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!Current.SyncEnabled)
         {
-            if (!Dialogs.Confirm($"Sync existing and future encrypted history with {Origin(Current.SyncConfig!)}?")) return Task.CompletedTask;
-            Authenticate();
+            if (!Dialogs.Confirm($"Sync existing and future encrypted history with {Origin(Current.SyncConfig!)}?")) return;
+            await AuthenticateAsync();
         }
         App.Save(Current with { SyncEnabled = !Current.SyncEnabled });
         Status.Text = Current.SyncEnabled ? "Sync enabled." : "Sync disabled. A request already running may finish.";
-        return Task.CompletedTask;
     });
 
     private void Pair(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!Dialogs.Confirm("Issue a new credential that grants access to your encrypted history?")) return;
-        Authenticate();
+        await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "pair", config = Current.SyncConfig });
         Status.Text = $"Issued device ID  {result.Text("deviceId")}";
         Dialogs.Transfer(io, result.Text("deviceId"), result.Text("config"), true);
@@ -208,20 +208,19 @@ internal partial class SettingsWindow : Window
         if (id == null) return;
         if (!Guid.TryParseExact(id, "D", out _)) throw new FormatException("Enter a valid device ID.");
         if (!Dialogs.Confirm($"Revoke device {id}? It may still have local history.")) return;
-        Authenticate();
+        await AuthenticateAsync();
         await Core.SyncAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
         if (string.Equals(id, Current.DeviceId, StringComparison.OrdinalIgnoreCase)) ClearCredentials();
         Status.Text = "Device revoked.";
     });
 
-    private void Forget(object sender, RoutedEventArgs e) => Run(() =>
+    private void Forget(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (Dialogs.Confirm("Forget credentials on this device? This does not revoke them on the Worker. Keep another paired device for recovery."))
         {
-            Authenticate();
+            await AuthenticateAsync();
             ClearCredentials();
         }
-        return Task.CompletedTask;
     });
 
     private static void ClearCredentials() => App.Save(Current with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });

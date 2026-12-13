@@ -1,0 +1,105 @@
+using System;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+
+namespace Draupnir;
+
+// A persistent, user-specific Passport key performs the private operation.
+// The profile holds ciphertext, never the PIN or an unguarded decryption key.
+internal static class HelloVault
+{
+    private static readonly CngProvider Passport = new("Microsoft Passport Key Storage Provider");
+    private const string CachePolicy = "NgcCacheType";
+    private const int RequireAuthentication = 1;
+
+    private static string Name(Guid id)
+    {
+        using var user = WindowsIdentity.GetCurrent();
+        var sid = user.User?.Value ?? throw new InvalidOperationException("Missing Windows account identity.");
+        return $"{sid}//Draupnir.Paste/Vault/{id:N}";
+    }
+
+    private static T Step<T>(string operation, Func<T> work)
+    {
+        try { return work(); }
+        catch (CryptographicException ex) when (ex.HResult is unchecked((int)0x80090036) or unchecked((int)0x800704C7))
+        {
+            throw new OperationCanceledException("Windows Hello was cancelled.", ex);
+        }
+        catch (CryptographicException ex)
+        {
+            throw new InvalidOperationException($"Windows Hello could not {operation} (0x{ex.HResult:X8}). {ex.Message}", ex);
+        }
+    }
+
+    private static void Check(CngKey key)
+    {
+        byte[]? policy = key.GetProperty(CachePolicy, CngPropertyOptions.None).GetValue();
+        if (policy is not { Length: 4 } || BitConverter.ToInt32(policy) != RequireAuthentication ||
+            (key.KeyUsage & CngKeyUsages.Decryption) == 0 || key.KeySize < 2048)
+            throw new CryptographicException("Windows Hello cannot enforce vault authentication.");
+    }
+
+    internal static Profile Enroll(byte[] secret, Func<WrappedKey, Profile> save)
+    {
+        var id = Guid.NewGuid();
+        var options = new CngKeyCreationParameters
+        {
+            Provider = Passport,
+            Parameters =
+            {
+                new CngProperty("Length", BitConverter.GetBytes(2048), CngPropertyOptions.None),
+                // The KeyUsage shortcut forces NCRYPT_PERSIST_FLAG, which the
+                // Passport provider rejects during key creation.
+                new CngProperty("Key Usage", BitConverter.GetBytes((int)CngKeyUsages.Decryption), CngPropertyOptions.None),
+                new CngProperty(CachePolicy, BitConverter.GetBytes(RequireAuthentication), CngPropertyOptions.None)
+            }
+        };
+        using var created = Step("create key", () => CngKey.Create(CngAlgorithm.Rsa, Name(id), options));
+        try
+        {
+            Check(created);
+            using var rsa = new RSACng(created);
+            // The Passport provider can reject OAEP. This key is dedicated to
+            // wrapping the local random 32-byte secret, never network input.
+            var wrapped = Step("wrap vault", () => rsa.Encrypt(secret, RSAEncryptionPadding.Pkcs1));
+            var vault = new WrappedKey([], [], wrapped, [], id);
+            // Exercise the same fresh handle used on later unlocks before saving
+            // anything. A cancelled or unsupported enrollment must remain retryable.
+            var test = vault.Unlock(0);
+            try
+            {
+                if (!CryptographicOperations.FixedTimeEquals(secret, test))
+                    throw new CryptographicException("Windows Hello vault check failed.");
+            }
+            finally { CryptographicOperations.ZeroMemory(test); }
+            return save(vault);
+        }
+        catch (Exception failure)
+        {
+            try { created.Delete(); }
+            catch (CryptographicException cleanup)
+            {
+                throw new AggregateException("Vault setup failed and Windows could not remove its new unused key.", failure, cleanup);
+            }
+            throw;
+        }
+    }
+
+    internal static byte[] Unlock(Guid id, byte[] ciphertext, nint owner)
+    {
+        if (id == Guid.Empty || ciphertext.Length != 256)
+            throw new CryptographicException("Invalid Windows Hello vault profile.");
+        using var key = CngKey.Open(Name(id), Passport);
+        Check(key);
+        if (owner != 0) key.ParentWindowHandle = owner;
+        key.SetProperty(new CngProperty("Use Context",
+            Encoding.Unicode.GetBytes("Unlock Draupnir Paste on this PC\0"), CngPropertyOptions.None));
+        using var rsa = new RSACng(key);
+        var secret = Step("decrypt vault", () => rsa.Decrypt(ciphertext, RSAEncryptionPadding.Pkcs1));
+        if (secret.Length == 32) return secret;
+        CryptographicOperations.ZeroMemory(secret);
+        throw new CryptographicException("Invalid Windows Hello vault key.");
+    }
+}

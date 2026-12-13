@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
+using Windows.Security.Credentials.UI;
 
 namespace Draupnir;
 
@@ -51,9 +52,26 @@ internal sealed record Profile(byte[] Key, byte[] PublicKey, WrappedKey Vault, P
             byte[] secret = pair.GetProperty("privateKey").GetBytesFromBase64();
             try
             {
-                profile = new(RandomNumberGenerator.GetBytes(32), pair.GetProperty("publicKey").GetBytesFromBase64(),
-                    WrappedKey.Create(secret), new());
-                profile.Save(false);
+                Profile SaveNew(WrappedKey vault)
+                {
+                    var fresh = new Profile(RandomNumberGenerator.GetBytes(32),
+                        pair.GetProperty("publicKey").GetBytesFromBase64(), vault, new());
+                    fresh.Save(false);
+                    return fresh;
+                }
+                var availability = await UserConsentVerifier.CheckAvailabilityAsync();
+                profile = availability switch
+                {
+                    UserConsentVerifierAvailability.Available =>
+                        await Task.Run(() => HelloVault.Enroll(secret, SaveNew)),
+                    UserConsentVerifierAvailability.DisabledByPolicy or
+                    UserConsentVerifierAvailability.DeviceNotPresent or
+                    UserConsentVerifierAvailability.NotConfiguredForUser =>
+                        Dialogs.Confirm("Windows Hello isn't available. Use your Windows account password for the local vault instead? Select No to cancel setup.")
+                            ? SaveNew(WrappedKey.Create(secret))
+                            : throw new OperationCanceledException(),
+                    _ => throw new InvalidOperationException($"Windows Hello is unavailable ({availability}).")
+                };
             }
             finally { CryptographicOperations.ZeroMemory(secret); }
         }
@@ -75,9 +93,9 @@ internal sealed record Profile(byte[] Key, byte[] PublicKey, WrappedKey Vault, P
     }
 }
 
-// Use the Windows password-only credential dialog. Windows Hello consent APIs may accept a PIN.
+// Preserve existing password profiles. Failure to unlock a Hello profile never falls back to a password.
 // Even possession of this user's DPAPI context is insufficient to recover the sealed-box secret.
-internal sealed record WrappedKey(byte[] Salt, byte[] Nonce, byte[] Ciphertext, byte[] Tag)
+internal sealed record WrappedKey(byte[] Salt, byte[] Nonce, byte[] Ciphertext, byte[] Tag, Guid? HelloId = null)
 {
     public static WrappedKey Create(byte[] secret)
     {
@@ -89,6 +107,7 @@ internal sealed record WrappedKey(byte[] Salt, byte[] Nonce, byte[] Ciphertext, 
 
     public byte[] Unlock(nint owner)
     {
+        if (HelloId is Guid id) return HelloVault.Unlock(id, Ciphertext, owner);
         using var cipher = Authenticate(owner, "Unlock Sensitive Vault with your Windows sign-in password.");
         byte[] secret = new byte[32];
         cipher.Decrypt(Nonce, Ciphertext, Tag, secret);
