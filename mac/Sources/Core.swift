@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import LocalAuthentication
 import Security
@@ -123,29 +124,49 @@ enum Core {
         try manager.createDirectory(at: directory, withIntermediateDirectories: true,
                                     attributes: [.posixPermissions: 0o700])
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let history = try Keychain.read(.history)
-        let vault = try Keychain.read(.vaultPublic)
-        let key: String, publicKey: String
-        if let history, let vault {
-            key = history
-            publicKey = vault
-        } else {
-            guard history == nil, vault == nil, !manager.fileExists(atPath: db.path) else {
-                throw Failure("Missing keys for existing storage. Restore the original Keychain before opening Draupnir.")
-            }
-            var random = [UInt8](repeating: 0, count: 32)
-            guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else {
-                throw Failure("Cannot generate a history key.")
-            }
-            key = Data(random).base64EncodedString()
-            let pair = try call(["op": "keypair"])
-            publicKey = try pair.required("publicKey")
-            try Keychain.add(.vaultPrivate, pair.required("privateKey"))
-            try Keychain.add(.vaultPublic, publicKey)
-            try Keychain.add(.history, key)
-        }
+        let (key, publicKey) = try startupKeys(databaseExists: manager.fileExists(atPath: db.path),
+            read: { account in
+                guard account == .vaultPrivate else { return try Keychain.read(account) }
+                let context = LAContext()
+                context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
+                return try Keychain.read(account, context: context)
+            }, add: Keychain.add)
         try call(["op": "open", "db": db.path, "key": key, "publicKey": publicKey,
                   "blobs": blobs, "archive": archive, "device": device])
+    }
+
+    // Keychain writes are independent. Resume interrupted setup before the
+    // first database open, without ever replacing keys for existing storage.
+    static func startupKeys(databaseExists: Bool, read: (Keychain.Account) throws -> String?,
+                            add: (Keychain.Account, String) throws -> Void) throws -> (String, String) {
+        let history = try read(.history)
+        let vault = try read(.vaultPublic)
+        if let history, let vault { return (history, vault) }
+        guard !databaseExists, history == nil else {
+            throw Failure("Missing keys for existing storage. Restore the original Keychain before opening Draupnir.")
+        }
+        let publicKey: String
+        if let vault {
+            publicKey = vault
+        } else {
+            if let stored = try read(.vaultPrivate) {
+                guard let bytes = Data(base64Encoded: stored) else { throw Failure("Unreadable vault key") }
+                let secret = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes)
+                publicKey = secret.publicKey.rawRepresentation.base64EncodedString()
+            } else {
+                let pair = try call(["op": "keypair"])
+                publicKey = try pair.required("publicKey")
+                try add(.vaultPrivate, pair.required("privateKey"))
+            }
+            try add(.vaultPublic, publicKey)
+        }
+        var random = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, random.count, &random) == errSecSuccess else {
+            throw Failure("Cannot generate a history key.")
+        }
+        let key = Data(random).base64EncodedString()
+        try add(.history, key)
+        return (key, publicKey)
     }
 
     static func vault(_ operation: String, id: String = "", context: LAContext) throws -> JSON {

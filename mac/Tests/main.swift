@@ -4,6 +4,38 @@ func expect(_ condition: Bool, line: Int = #line) throws {
     guard condition else { throw Failure("Check failed at line \(line)") }
 }
 
+func verifyKeySetup() throws {
+    var fresh: [Keychain.Account: String] = [:]
+    let created = try Core.startupKeys(databaseExists: false, read: { fresh[$0] }, add: {
+        fresh[$0] = $1
+    })
+    try expect(fresh.count == 3 && fresh[.history] == created.0 && fresh[.vaultPublic] == created.1)
+    try expect(Data(base64Encoded: created.0)?.count == 32)
+    let pair = try Core.call(["op": "keypair"])
+    let original = try pair.required("privateKey")
+    let expected = try pair.required("publicKey")
+    for interruptedAfter in [Keychain.Account.vaultPrivate, .vaultPublic] {
+        var entries: [Keychain.Account: String] = [.vaultPrivate: original]
+        if interruptedAfter == .vaultPublic { entries[.vaultPublic] = expected }
+        func add(_ account: Keychain.Account, _ value: String) throws {
+            try expect(entries[account] == nil)
+            entries[account] = value
+        }
+        do {
+            _ = try Core.startupKeys(databaseExists: true, read: { entries[$0] }, add: add)
+            throw Failure("Accepted incomplete keys for existing storage")
+        } catch let failure as Failure where failure.errorDescription?.contains("Missing keys") == true {}
+        try expect(entries[.history] == nil)
+        let first = try Core.startupKeys(databaseExists: false, read: { entries[$0] }, add: add)
+        try expect(first.1 == expected && entries[.vaultPrivate] == original)
+        let next = try Core.startupKeys(databaseExists: true, read: {
+            try expect($0 != .vaultPrivate)
+            return entries[$0]
+        }, add: add)
+        try expect(first == next)
+    }
+}
+
 func verify(workspace: URL) throws {
     let store = workspace.appending(path: "store.json")
     let time = Date.now.timeIntervalSinceReferenceDate
@@ -58,6 +90,7 @@ func verify(workspace: URL) throws {
 }
 
 do {
+    try verifyKeySetup()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
     print("Synthetic Pesty, SQLCipher, vault, IPC restrictions and drawer checks passed.")
 } catch {
