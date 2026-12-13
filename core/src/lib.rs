@@ -6,6 +6,7 @@ mod policy;
 mod store;
 mod sync;
 mod transport;
+mod vault;
 use anyhow::{Context, Result, bail, ensure};
 use crypto::*;
 use rand::{Rng, rngs::OsRng};
@@ -153,6 +154,7 @@ impl Store {
                 stored?;
                 Ok(json!({"id":id}))
             }
+            "vaultChallenge" => self.vault_challenge(req(q, "id")?),
             "vault" | "reveal" | "rescue" => self.vault(op, q),
             "forget" => {
                 self.db
@@ -183,7 +185,7 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
     }
 }
 fn bridge(input: *const c_char, agent: bool) -> *mut c_char {
-    let response = std::panic::catch_unwind(|| -> Result<Value> {
+    reply(|| {
         ensure!(!input.is_null(), "null request");
         // SAFETY: the caller keeps the NUL-terminated UTF-8 buffer alive for the call.
         let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
@@ -193,18 +195,59 @@ fn bridge(input: *const c_char, agent: bool) -> *mut c_char {
         );
         let q: Value =
             serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid JSON"))?;
-        let mut out = dispatch(&q, agent)?;
-        out["ok"] = json!(true);
-        Ok(out)
-    });
-    let out = match response {
-        Ok(Ok(value)) => value,
+        dispatch(&q, agent)
+    })
+}
+
+fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_char {
+    let mut out = match std::panic::catch_unwind(f) {
+        Ok(Ok(mut value)) => {
+            value["ok"] = json!(true);
+            value
+        }
         Ok(Err(e)) => json!({"ok":false,"error":e.to_string()}),
         Err(_) => json!({"ok":false,"error":"core failure, restart required"}),
     };
-    CString::new(out.to_string())
-        .expect("JSON escapes NUL")
-        .into_raw()
+    let encoded = out.to_string();
+    // In particular, wipe the parsed payload of a vault reveal after encoding.
+    if let Some(fields) = out.get_mut("item").and_then(Value::as_object_mut) {
+        for value in fields.values_mut() {
+            if let Value::String(data) = value {
+                data.zeroize();
+            }
+        }
+    }
+    CString::new(encoded).expect("JSON escapes NUL").into_raw()
+}
+
+/// Native vault entry point. Keep raw key material out of strings and JSON.
+///
+/// # Safety
+/// Both strings must be live and NUL-terminated. Non-null key pointers must
+/// reference 32 readable bytes until return. Free the result with draupnir_free.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn draupnir_vault(
+    operation: *const c_char,
+    id: *const c_char,
+    private_key: *const [u8; 32],
+    entry_key: *const [u8; 32],
+) -> *mut c_char {
+    reply(|| {
+        ensure!(
+            !operation.is_null() && !id.is_null() && !private_key.is_null(),
+            "missing vault input"
+        );
+        // SAFETY: all buffers are borrowed from the native caller for this call only.
+        let (op, id, private, entry) = unsafe {
+            (
+                CStr::from_ptr(operation).to_str()?,
+                CStr::from_ptr(id).to_str()?,
+                &*private_key,
+                entry_key.as_ref(),
+            )
+        };
+        with_store(|store| store.unlock_vault(op, id, private, entry))
+    })
 }
 /// # Safety
 /// Pass a live NUL-terminated request. Release the result once with draupnir_free.

@@ -18,6 +18,14 @@ Manual deletion removes active and archived entries in one transaction and queue
 
 The Sensitive Vault always expires entries at 30 days. Maintenance removes expired records and unreferenced daily epoch keys independently of ordinary retention. Logical deletion cannot erase prior filesystem snapshots or backups.
 
+## Mac Sensitive Vault
+
+On macOS 26 and later with Secure Enclave support, new vault records gain an additional local layer. The app creates a device-bound ML-KEM-768 key whose private operations require user presence. The data protection Keychain stores the hardware-bound representation with device-only, unlocked accessibility. Capturing a secret needs only the public keys.
+
+Each record uses a fresh encapsulation. Its shared secret is the single-use 256-bit XChaCha20-Poly1305 key wrapping the existing epoch-encrypted Curve25519 sealed box. The record ID is authenticated. The versioned envelope contains the ML-KEM ciphertext and authenticated encrypted payload. The CLI, relay and archive never receive these records. Earlier records keep their original protection until they expire.
+
+Opening a database with hardware protection pins both public keys. A different or absent key, including a downgrade to an older app, blocks opening the database. Keep the original Mac and Keychain. Replacing the hardware or losing the enclave key can make protected entries unrecoverable. Save permanent credentials in a password manager.
+
 ## Archive format and access
 
 Each `.clip` file begins with a four-byte little-endian header length, followed by an XChaCha20-Poly1305 encrypted JSON header and any encrypted binary payload. The header authenticates the capture ID and binds the BLAKE3 digest of the encrypted payload. The SQLCipher manifest stores the ID, creation time and encrypted header digest. The core reads back and authenticates the complete file before committing the manifest entry used for preservation receipts.

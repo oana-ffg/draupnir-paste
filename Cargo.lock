@@ -450,6 +450,7 @@ name = "draupnir-paste-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "aws-lc-rs",
  "base64 0.22.1",
  "blake3",
  "chacha20poly1305",

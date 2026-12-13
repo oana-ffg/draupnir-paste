@@ -23,7 +23,7 @@ extension Dictionary where Key == String, Value == Any {
 }
 
 enum Keychain {
-    enum Account: String { case history, vaultPrivate, vaultPublic, cloud, cloudEnabled }
+    enum Account: String { case history, vaultPrivate, vaultPublic, vaultEnclave, cloud, cloudEnabled }
     private static func query(_ account: Account) -> JSON {
         [kSecClass as String: kSecClassGenericPassword,
          kSecUseDataProtectionKeychain as String: true,
@@ -39,6 +39,12 @@ enum Keychain {
     }
 
     static func read(_ account: Account, context: LAContext? = nil) throws -> String? {
+        guard let data = try readData(account, context: context) else { return nil }
+        guard let value = String(data: data, encoding: .utf8), !value.isEmpty else { throw Failure("Unreadable Keychain item") }
+        return value
+    }
+
+    static func readData(_ account: Account, context: LAContext? = nil) throws -> Data? {
         var request = query(account)
         request[kSecReturnData as String] = true
         if let context { request[kSecUseAuthenticationContext as String] = context }
@@ -46,9 +52,8 @@ enum Keychain {
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         try check(status)
-        guard let data = result as? Data, let value = String(data: data, encoding: .utf8), !value.isEmpty
-        else { throw Failure("Unreadable Keychain item") }
-        return value
+        guard let data = result as? Data, !data.isEmpty else { throw Failure("Unreadable Keychain item") }
+        return data
     }
 
     static func add(_ account: Account, _ value: String) throws {
@@ -93,22 +98,38 @@ enum Core {
         }
     }
 
-    private static func exchange(_ data: Data, agent: Bool) throws -> Data {
-        guard !data.contains(0), let request = String(data: data, encoding: .utf8),
-              let reply = request.withCString({ agent ? draupnir_agent($0) : draupnir_call($0) })
-        else { throw Failure("Invalid bridge message") }
+    private static func exchange(_ data: inout Data, agent: Bool) throws -> Data {
+        defer { data.resetBytes(in: data.indices) }
+        guard !data.contains(0) else { throw Failure("Invalid bridge message") }
+        data.append(0)
+        let result = data.withUnsafeBytes { bytes in
+            let request = bytes.baseAddress!.assumingMemoryBound(to: CChar.self)
+            return agent ? draupnir_agent(request) : draupnir_call(request)
+        }
+        return try takeReply(result)
+    }
+
+    private static func takeReply(_ result: UnsafeMutablePointer<CChar>?) throws -> Data {
+        guard let reply = result else { throw Failure("Invalid bridge message") }
         defer { draupnir_free(reply) }
         return Data(bytes: reply, count: strlen(reply))
     }
 
     static func agent(_ data: Data) -> Data {
-        do { return try exchange(data, agent: true) }
+        var request = data
+        do { return try exchange(&request, agent: true) }
         catch { return Data(#"{"ok":false,"error":"Invalid IPC message"}"#.utf8) }
     }
 
     @discardableResult
     static func call(_ request: JSON) throws -> JSON {
-        let reply = try exchange(JSONSerialization.data(withJSONObject: request), agent: false)
+        var data = try JSONSerialization.data(withJSONObject: request)
+        var reply = try exchange(&data, agent: false)
+        return try parse(&reply)
+    }
+
+    private static func parse(_ reply: inout Data) throws -> JSON {
+        defer { reply.resetBytes(in: reply.indices) }
         guard let response = try JSONSerialization.jsonObject(with: reply) as? JSON else {
             throw Failure("Invalid core response")
         }
@@ -131,8 +152,12 @@ enum Core {
                 context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
                 return try Keychain.read(account, context: context)
             }, add: Keychain.add)
-        try call(["op": "open", "db": db.path, "key": key, "publicKey": publicKey,
-                  "blobs": blobs, "archive": archive, "device": device])
+        var request: JSON = ["op": "open", "db": db.path, "key": key, "publicKey": publicKey,
+                             "blobs": blobs, "archive": archive, "device": device]
+        if #available(macOS 26, *), SecureEnclave.isAvailable {
+            request["vaultMLKEM768"] = try VaultEnclave.prepare().base64EncodedString()
+        }
+        try call(request)
     }
 
     // Keychain writes are independent. Resume interrupted setup before the
@@ -170,9 +195,35 @@ enum Core {
     }
 
     static func vault(_ operation: String, id: String = "", context: LAContext) throws -> JSON {
-        guard let secret = try Keychain.read(.vaultPrivate, context: context) else {
+        guard var encoded = try Keychain.readData(.vaultPrivate, context: context) else {
             throw Failure("Vault key unavailable. Restore the original Keychain.")
         }
-        return try call(["op": operation, "privateKey": secret, "id": id])
+        defer { encoded.resetBytes(in: encoded.indices) }
+        var entry: SymmetricKey?
+        if operation != "vault",
+           let challenge = try call(["op": "vaultChallenge", "id": id])["encapsulation"] as? String {
+            guard #available(macOS 26, *), let bytes = Data(base64Encoded: challenge) else {
+                throw Failure("Cannot open this device-bound vault entry.")
+            }
+            entry = try VaultEnclave.restore(context).decapsulate(bytes)
+        }
+        return try unlock(operation, id: id, encoded: encoded, entry: entry)
+    }
+
+    static func unlock(_ operation: String, id: String, encoded: Data, entry: SymmetricKey?) throws -> JSON {
+        guard var secret = Data(base64Encoded: encoded), secret.count == 32,
+              entry == nil || entry?.bitCount == 256, !id.utf8.contains(0) else {
+            throw Failure("Invalid vault input.")
+        }
+        defer { secret.resetBytes(in: secret.indices) }
+        let result = secret.withUnsafeBytes { bytes in
+            let key = bytes.bindMemory(to: UInt8.self).baseAddress!
+            if let entry {
+                return entry.withUnsafeBytes { draupnir_vault(operation, id, key, $0.bindMemory(to: UInt8.self).baseAddress!) }
+            }
+            return draupnir_vault(operation, id, key, nil)
+        }
+        var reply = try takeReply(result)
+        return try parse(&reply)
     }
 }

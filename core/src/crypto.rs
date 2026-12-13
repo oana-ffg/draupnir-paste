@@ -53,9 +53,9 @@ pub fn seal(public: [u8; 32], data: &[u8]) -> Result<Vec<u8>> {
         .seal(&mut OsRng, data)
         .map_err(|_| anyhow::anyhow!("vault encryption failed"))
 }
-pub fn unseal(private: &str, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+pub fn unseal(private: &SecretKey, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     ensure!(data.len() >= 48, "truncated vault box");
-    SecretKey::from(key(private)?)
+    private
         .unseal(data)
         .map(Zeroizing::new)
         .map_err(|_| anyhow::anyhow!("vault key rejected"))

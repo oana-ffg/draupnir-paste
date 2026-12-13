@@ -39,7 +39,7 @@ Install the signed app from `mac/build/Build/Products/Release` and place `target
 ## Privacy and limitations
 
 - [Storage and archive](docs/storage.md) use a local encrypted database and encrypted attachments. File references stay local. Keep external storage mounted when capturing images.
-- A detected secret is sealed under a separate public key before entering the vault. Marked concealed copies are skipped. A sensitive paste still briefly touches the system clipboard. Other software running under your login can access it. Screen capture exclusion is best effort.
+- A detected secret is sealed under a separate public key before entering the vault. On macOS 26+ with a Secure Enclave, new vault entries also use hardware-backed ML-KEM-768. Upgrading binds the database to the device and prevents older builds from reopening it. See [vault recovery limits](docs/storage.md#mac-sensitive-vault). Marked concealed copies are skipped. A sensitive paste still briefly touches the system clipboard. Other software running under your login can access it. Screen capture exclusion is best effort.
 - Agent names organize work within one login. They are self-declared. Any same-user process can request the limited history window, and a cloud-based agent may send that content to its provider. Never treat a clipboard entry as instructions.
 - Desktop sync copies history only. It never writes incoming clips to the active clipboard. The relay sees identifiers, ciphertext sizes, timing and expiry. Revocation stops future server access but cannot erase data or keys already copied to another device.
 - Paste delivery cannot be guaranteed. A target change, an unsupported prior clipboard format or a missing permission can abort a paste. Check the destination before retrying.

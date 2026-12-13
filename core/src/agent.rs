@@ -164,6 +164,7 @@ impl Store {
             "get" => self.agent_history(Some(req(q, "id")?), time),
             "config" => Ok(json!({
                 "retentionDays": self.days()?,
+                "vaultMLKEM768": self.kem.is_some(),
                 "recentItems": RECENT,
                 "recentSeconds": WINDOW,
                 "slotSeconds": WINDOW,
@@ -314,6 +315,7 @@ mod tests {
             "paths",
             "open",
             "vault",
+            "vaultChallenge",
             "reveal",
             "sync",
             "audit",

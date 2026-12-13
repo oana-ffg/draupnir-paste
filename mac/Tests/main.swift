@@ -1,4 +1,6 @@
 import AppKit
+import CryptoKit
+import LocalAuthentication
 
 func expect(_ condition: Bool, line: Int = #line) throws {
     guard condition else { throw Failure("Check failed at line \(line)") }
@@ -36,6 +38,31 @@ func verifyKeySetup() throws {
     }
 }
 
+// Exercise Rust encapsulation and the Swift binary-key bridge on physical
+// Macs as well as CI machines where only the software KEM is available.
+@available(macOS 26, *)
+func testRecipient() throws -> (Data, (Data) throws -> SymmetricKey) {
+    if SecureEnclave.isAvailable {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        let guarded = try VaultEnclave.create(context)
+        let challenge = try guarded.publicKey.encapsulate()
+        let fresh = LAContext()
+        fresh.interactionNotAllowed = true
+        let reopened = try VaultEnclave.PrivateKey(dataRepresentation: guarded.dataRepresentation, authenticationContext: fresh)
+        do {
+            _ = try reopened.decapsulate(challenge.encapsulated)
+            throw Failure("Opened a protected key without user presence")
+        } catch let error as NSError where error.code == LAError.notInteractive.rawValue || error.code == Int(errSecInteractionNotAllowed) {
+            // Expected: this test must never present an authentication prompt.
+        }
+        let key = try VaultEnclave.PrivateKey(authenticationContext: context)
+        return (key.publicKey.rawRepresentation, { try key.decapsulate($0) })
+    }
+    let key = try MLKEM768.PrivateKey.generate()
+    return (key.publicKey.rawRepresentation, { try key.decapsulate($0) })
+}
+
 func verify(workspace: URL) throws {
     let store = workspace.appending(path: "store.json")
     let time = Date.now.timeIntervalSinceReferenceDate
@@ -48,8 +75,15 @@ func verify(workspace: URL) throws {
     let pair = try Core.call(["op": "keypair"])
     let key = try Core.call(["op": "keypair"]).required("privateKey")
     let database = workspace.appending(path: "test.db")
-    try Core.call(["op": "open", "key": key, "publicKey": pair.required("publicKey"),
-                   "device": "Test", "db": database.path, "blobs": workspace.appending(path: "images").path])
+    var open: JSON = ["op": "open", "key": key, "publicKey": try pair.required("publicKey"),
+                      "device": "Test", "db": database.path, "blobs": workspace.appending(path: "images").path]
+    var decapsulate: ((Data) throws -> SymmetricKey)?
+    if #available(macOS 26, *) {
+        let (recipient, unlock) = try testRecipient()
+        open["vaultMLKEM768"] = recipient.base64EncodedString()
+        decapsulate = unlock
+    }
+    try Core.call(open)
     func migrate() throws -> Pesty.Summary {
         try Pesty.migrate(from: workspace, denied: ["excluded"], ocr: { _ in throw Failure("Unexpected OCR") }, capture: Core.call)
     }
@@ -64,7 +98,21 @@ func verify(workspace: URL) throws {
     try expect(items.count == 1 && clip.string("kind") == "url" && clip["pinned"] as? Bool == true)
     try expect(!Data(contentsOf: database).starts(with: "SQLite format".utf8))
     let generated = try Core.call(["op": "generate", "length": 24])
-    let vault = try Core.call(["op": "vault", "privateKey": pair.required("privateKey")])
+    let encoded = Data(try pair.required("privateKey").utf8)
+    let id = try generated.required("id")
+    let vault = try Core.unlock("vault", id: "", encoded: encoded, entry: nil)
+    var entry: SymmetricKey?
+    if let decapsulate {
+        let challenge = try Core.call(["op": "vaultChallenge", "id": id]).required("encapsulation")
+        guard let raw = Data(base64Encoded: challenge) else { throw Failure("Invalid challenge") }
+        entry = try decapsulate(raw)
+        do {
+            _ = try Core.unlock("reveal", id: id, encoded: encoded, entry: nil)
+            throw Failure("Vault accepted an absent hardware secret")
+        } catch let error as Failure where error.errorDescription == "Secure Enclave unlock required" {}
+    }
+    let revealed = try Core.unlock("reveal", id: id, encoded: encoded, entry: entry).item()
+    try expect(revealed.string("text").count == 24)
     try expect((vault["items"] as? [JSON])?.first?.string("id") == generated.string("id"))
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)

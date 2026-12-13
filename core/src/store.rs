@@ -11,6 +11,7 @@ pub(crate) struct Store {
     pub archive: Option<PathBuf>,
     pub key: Zeroizing<[u8; 32]>,
     pub public: Option<[u8; 32]>,
+    pub kem: Option<aws_lc_rs::kem::EncapsulationKey>,
     pub device: String,
     pub slots: agent::Slots,
     pub grants: std::collections::HashMap<String, i64>,
@@ -49,18 +50,7 @@ impl Store {
         ensure!(!version.is_empty(), "SQLCipher missing");
         db.execute_batch(include_str!("schema.sql"))?;
         let public = q["publicKey"].as_str().map(key).transpose()?;
-        if let Some(pk) = public {
-            db.execute(
-                "INSERT OR IGNORE INTO settings VALUES('public',?)",
-                [b64(pk)],
-            )?;
-            ensure!(
-                db.query_row("SELECT v FROM settings WHERE k='public'", [], |r| r
-                    .get::<_, String>(0))?
-                    == b64(pk),
-                "vault public key changed"
-            );
-        }
+        let kem = vault::bind(&db, public, q.get("vaultMLKEM768"))?;
         let (blobs, archive) = Self::storage_paths(&db, q)?;
         Ok(Self {
             db,
@@ -71,6 +61,7 @@ impl Store {
                 k.as_slice(),
             )),
             public,
+            kem,
             device: req(q, "device")?.into(),
             slots: Default::default(),
             grants: Default::default(),
@@ -256,6 +247,10 @@ impl Store {
             &seal(public, &Zeroizing::new(serde_json::to_vec(item)?))?,
             id,
         )?;
+        let boxed = match &self.kem {
+            Some(pk) => vault::protect(pk, &boxed, id)?,
+            None => boxed,
+        };
         tx.execute(
             "INSERT INTO vault VALUES(?,?,?,?,?,?)",
             params![id, created, source, kind, boxed, epoch],
@@ -267,28 +262,40 @@ impl Store {
         Ok(())
     }
     pub fn vault(&mut self, op: &str, q: &Value) -> Result<Value> {
-        let private = req(q, "privateKey")?;
+        let private = Zeroizing::new(key(req(q, "privateKey")?)?);
+        self.unlock_vault(op, s(q, "id"), &private, None)
+    }
+    pub fn unlock_vault(
+        &mut self,
+        op: &str,
+        id: &str,
+        private: &[u8; 32],
+        entry: Option<&[u8; 32]>,
+    ) -> Result<Value> {
         ensure!(
-            Some(
-                *crypto_box::SecretKey::from(key(private)?)
-                    .public_key()
-                    .as_bytes()
-            ) == self.public,
+            matches!(op, "vault" | "reveal" | "rescue"),
+            "invalid vault operation"
+        );
+        let secret = crypto_box::SecretKey::from(*private);
+        ensure!(
+            Some(*secret.public_key().as_bytes()) == self.public,
             "vault key rejected"
         );
         if op == "vault" {
             let items=self.db.prepare("SELECT id,created,source,kind FROM vault WHERE created>? ORDER BY created DESC,rowid DESC")?.query_map([now()-30*DAY],|r|Ok(json!({"id":r.get::<_,String>(0)?,"created":r.get::<_,i64>(1)?,"source":r.get::<_,String>(2)?,"kind":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             return Ok(json!({"items":items}));
         }
-        let id = req(q, "id")?;
         let (k, data, kind): ([u8; 32], Vec<u8>, String) = self.db.query_row(
             "SELECT key,boxed,kind FROM vault JOIN epochs USING(epoch) WHERE id=? AND created>?",
             params![id, now() - 30 * DAY],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let value: Value = serde_json::from_slice(&unseal(private, &decrypt(&k, &data, id)?)?)?;
+        let boxed = vault::open(data, entry, id)?;
+        let value: Value = serde_json::from_slice(&unseal(&secret, &decrypt(&k, &boxed, id)?)?)?;
         if op == "reveal" {
-            return Ok(json!({"item":value}));
+            let mut response = json!({});
+            response["item"] = value;
+            return Ok(response);
         }
         ensure!(
             kind != "password",
