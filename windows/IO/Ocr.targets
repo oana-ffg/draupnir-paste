@@ -17,4 +17,11 @@
     <VerifyFileHash File="$(PkgTesseractOCR_Languages_Danish)/tessdata/dan.traineddata"
                     Hash="acb1fd074487a31d1294fcdfd7d7c673467ffd8aeacb2ccd61ebcbf04eb4e2fa" />
   </Target>
+
+  <!-- Only the library is used. Do not ship the package's standalone CLI. -->
+  <Target Name="ExcludeOcrCommand" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'tesseract.exe'" />
+    </ItemGroup>
+  </Target>
 </Project>

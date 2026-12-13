@@ -112,7 +112,7 @@ enum Paste {
     /// Call on the single paste queue. NSPasteboard has no compare-and-swap
     /// operation, so re-check ownership immediately before restoring.
     static func swap(_ board: NSPasteboard, item: NSPasteboardItem, target: String,
-                     deadline: DispatchTime, restored: (Int) -> Void) throws -> String {
+                     deadline: DispatchTime, connected: () -> Bool, restored: (Int) -> Void) throws -> String {
         guard AXIsProcessTrusted() else { throw Aborted("Allow Accessibility access for Draupnir to paste.") }
         guard let before = Foreground.current(), before.target == target else { throw Aborted("Target window changed.") }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
@@ -120,7 +120,7 @@ enum Paste {
         else { throw Aborted("Could not prepare paste events.") }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        return try transaction(board, item: item, deadline: deadline, verify: {
+        return try transaction(board, item: item, deadline: deadline, connected: connected, verify: {
             guard let current = Foreground.current() else { return false }
             return current.target == target && current.pid == before.pid
         }, send: {
@@ -131,16 +131,16 @@ enum Paste {
     }
 
     static func transaction(_ board: NSPasteboard, item: NSPasteboardItem, deadline: DispatchTime,
-                            verify: () -> Bool, send: () -> Void, restored: (Int) -> Void) throws -> String {
+                            connected: () -> Bool, verify: () -> Bool, send: () -> Void, restored: (Int) -> Void) throws -> String {
         let count = board.changeCount
         let original = try snapshot(board)
         guard DispatchTime.now() + .milliseconds(350) < deadline,
-              verify(), board.changeCount == count
-        else { throw Aborted("Clipboard or target changed, or paste timed out.") }
+              verify(), board.changeCount == count, connected()
+        else { throw Aborted("Clipboard or target changed, or paste request expired.") }
 
         let own = board.prepareForNewContents(with: [.currentHostOnly])
         let wrote = board.writeObjects([item])
-        let inject = wrote && verify() && board.changeCount == own && DispatchTime.now() < deadline
+        let inject = wrote && verify() && board.changeCount == own && DispatchTime.now() < deadline && connected()
         if inject { send() }
         if board.changeCount == own {
             let newCount = board.prepareForNewContents(with: [.currentHostOnly])

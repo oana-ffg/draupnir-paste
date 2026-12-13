@@ -21,7 +21,7 @@ final class AgentSocket {
     private let listener: DispatchSourceRead
     private static let limit = 1024 * 1024 - 1 // Reserve the newline.
 
-    init(directory: URL, handle: @escaping (Data, DispatchTime) throws -> Data,
+    init(directory: URL, handle: @escaping (Data, DispatchTime, () -> Bool) throws -> Data,
          report: @escaping (String) -> Void) throws {
         let lock = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard lock >= 0 else { throw Failure.directory }
@@ -83,7 +83,13 @@ final class AgentSocket {
                 let reply: Data
                 do {
                     let request = try Self.read(client, deadline)
-                    let data = try handle(request, deadline)
+                    let data = try handle(request, deadline) {
+                        // One request per connection. After the newline a healthy peer
+                        // waits for its reply. EOF, extra input, HUP and errors all
+                        // cancel a pending paste, including time spent in the backlog.
+                        var peer = pollfd(fd: client, events: Int16(POLLIN), revents: 0)
+                        return poll(&peer, 1, 0) == 0
+                    }
                     guard data.count <= Self.limit else { throw Failure.oversized }
                     reply = data
                 } catch Failure.connection {

@@ -40,7 +40,7 @@ struct IOTests {
 
         func transaction(verify: () -> Bool, send: () -> Void) throws -> String {
             try Paste.transaction(board, item: Paste.makeItem(["text": "test"], sensitive: true),
-                                  deadline: .now() + 5, verify: verify, send: send,
+                                  deadline: .now() + 5, connected: { true }, verify: verify, send: send,
                                   restored: { precondition(board.changeCount == $0) })
         }
         let restored = try transaction(verify: { true }, send: {
@@ -104,34 +104,65 @@ struct IOTests {
         let directory = root.appendingPathComponent("io-\(getpid())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let socketURL = directory.appendingPathComponent("agent.sock")
-        let service = try AgentSocket(directory: directory, handle: { request, _ in request },
-                                      report: { fatalError($0) })
+        let swapped = DispatchSemaphore(value: 0)
+        let disconnected = DispatchSemaphore(value: 0)
+        let aborted = DispatchSemaphore(value: 0)
+        let service = try AgentSocket(directory: directory, handle: { request, deadline, connected in
+            if request == Data("cancel".utf8) {
+                let board = NSPasteboard.withUniqueName()
+                defer { board.releaseGlobally() }
+                board.clearContents()
+                board.setString("original", forType: .string)
+                let item = try Paste.makeItem(["text": "test"], sensitive: true)
+                do {
+                    _ = try Paste.transaction(board, item: item, deadline: deadline, connected: connected, verify: {
+                        if board.string(forType: .string) == "test" {
+                            swapped.signal()
+                            precondition(disconnected.wait(timeout: deadline) == .success)
+                        }
+                        return true
+                    }, send: { fatalError("Disconnected peer triggered a paste.") }, restored: { _ in })
+                } catch is Paste.Aborted {
+                    try check(board.string(forType: .string) == "original")
+                    aborted.signal()
+                }
+            }
+            return request
+        }, report: { fatalError($0) })
         defer { withExtendedLifetime(service) {} }
         do {
-            _ = try AgentSocket(directory: directory, handle: { request, _ in request }, report: { fatalError($0) })
+            _ = try AgentSocket(directory: directory, handle: { request, _, _ in request }, report: { fatalError($0) })
             throw Check(line: #line)
         } catch AgentSocket.Failure.running { /* A second instance must not take over. */ }
         for (url, expected) in [(directory, 0o700), (socketURL, 0o600)] {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             try check(attributes[.posixPermissions] as? Int == expected)
         }
-        let client = socket(AF_UNIX, SOCK_STREAM, 0)
-        try check(client >= 0)
-        defer { close(client) }
-        var address = sockaddr_un()
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: socketURL.path.utf8) }
-        let connected = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+        func connectClient() throws -> FileHandle {
+            let client = socket(AF_UNIX, SOCK_STREAM, 0)
+            try check(client >= 0)
+            var address = sockaddr_un()
+            address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            address.sun_family = sa_family_t(AF_UNIX)
+            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: socketURL.path.utf8) }
+            let connected = withUnsafePointer(to: &address) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+                }
             }
+            try check(connected == 0)
+            return FileHandle(fileDescriptor: client, closeOnDealloc: true)
         }
-        try check(connected == 0)
         let request = Data("{\"op\":\"target\"}\n".utf8)
-        let handle = FileHandle(fileDescriptor: client, closeOnDealloc: false)
+        let handle = try connectClient()
         try handle.write(contentsOf: request)
         try check(try handle.readToEnd() == request)
+        let peer = try connectClient()
+        try peer.write(contentsOf: Data("cancel\n".utf8))
+        try check(swapped.wait(timeout: .now() + 5) == .success)
+        try peer.close()
+        disconnected.signal()
+        try check(aborted.wait(timeout: .now() + 5) == .success)
     }
 
     static func main() {

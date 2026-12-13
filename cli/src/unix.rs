@@ -3,7 +3,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::{env, fs};
 
-pub fn connect() -> Result<UnixStream> {
+pub fn connect(_deadline: std::time::Instant) -> Result<UnixStream> {
     let dir = env::home_dir()
         .context("home directory unavailable")?
         .join("Library/Application Support/Draupnir");

@@ -29,7 +29,7 @@ internal partial class SettingsWindow : Window
         Archive.Text = Current.Archive ?? "";
         Blobs.Text = Current.Blobs;
         Packaging.Text = Identity.Available ? "OCR identity package included." :
-            "Unsigned build. Windows OCR may be unavailable. Images that cannot be checked are skipped.";
+            "Local OCR uses bundled English and Danish models when Windows OCR is unavailable.";
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => SyncStatus.Text = App.SyncStatus;
         Closing += (_, e) => e.Cancel = busy;
@@ -129,6 +129,7 @@ internal partial class SettingsWindow : Window
         bool paired = Current.SyncConfig != null;
         NewSync.Visibility = paired ? Visibility.Collapsed : Visibility.Visible;
         Paired.Visibility = paired ? Visibility.Visible : Visibility.Collapsed;
+        Enrollment.Visibility = Current.EnrollmentDigest == null ? Visibility.Collapsed : Visibility.Visible;
         SyncStatus.Text = App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nDevice ID  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
@@ -156,11 +157,18 @@ internal partial class SettingsWindow : Window
         string url = Validate(Worker.Text.Trim());
         if (!Dialogs.Confirm($"Create a new encrypted history account for {url}?")) return;
         Authenticate();
-        var result = await Core.CallAsync(new { op = "bootstrap", url });
+        var result = await Core.SyncAsync(new { op = "bootstrap", url });
         var id = result.Text("deviceId");
-        App.Save(Current with { DeviceId = id, SyncConfig = result.Text("config"), SyncEnabled = false });
+        App.Save(Current with { DeviceId = id, EnrollmentDigest = result.Text("digest"), SyncConfig = result.Text("config"), SyncEnabled = false });
         Dialogs.Transfer(io, id, result.Text("digest"), false);
         Status.Text = "Enroll on the Worker before enabling sync.";
+    });
+
+    private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
+    {
+        if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
+            Dialogs.Transfer(io, id, digest, false);
+        return Task.CompletedTask;
     });
 
     private void Join(object sender, RoutedEventArgs e) => Run(async () =>
@@ -168,7 +176,7 @@ internal partial class SettingsWindow : Window
         var config = Dialogs.Input("Paste a private pairing code", "", true)?.Trim();
         if (config == null || !Dialogs.Confirm($"Validate this device with {Origin(config)}? History sync will stay off.")) return;
         Authenticate();
-        var result = await Core.CallAsync(new { op = "join", config });
+        var result = await Core.SyncAsync(new { op = "join", config });
         App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = config, SyncEnabled = false });
         Status.Text = "Paired. Enable sync when ready.";
     });
@@ -189,7 +197,7 @@ internal partial class SettingsWindow : Window
     {
         if (!Dialogs.Confirm("Issue a new credential that grants access to your encrypted history?")) return;
         Authenticate();
-        var result = await Core.CallAsync(new { op = "pair", config = Current.SyncConfig });
+        var result = await Core.SyncAsync(new { op = "pair", config = Current.SyncConfig });
         Status.Text = $"Issued device ID  {result.Text("deviceId")}";
         Dialogs.Transfer(io, result.Text("deviceId"), result.Text("config"), true);
     });
@@ -201,7 +209,7 @@ internal partial class SettingsWindow : Window
         if (!Guid.TryParseExact(id, "D", out _)) throw new FormatException("Enter a valid device ID.");
         if (!Dialogs.Confirm($"Revoke device {id}? It may still have local history.")) return;
         Authenticate();
-        await Core.CallAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
+        await Core.SyncAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
         if (string.Equals(id, Current.DeviceId, StringComparison.OrdinalIgnoreCase)) ClearCredentials();
         Status.Text = "Device revoked.";
     });
@@ -216,5 +224,5 @@ internal partial class SettingsWindow : Window
         return Task.CompletedTask;
     });
 
-    private static void ClearCredentials() => App.Save(Current with { DeviceId = null, SyncConfig = null, SyncEnabled = false });
+    private static void ClearCredentials() => App.Save(Current with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
 }

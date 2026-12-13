@@ -2,7 +2,6 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Graphics.Imaging;
@@ -20,11 +19,24 @@ internal static class OcrWorker
         var start = new ProcessStartInfo(Environment.ProcessPath!, "--ocr-worker")
         {
             UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardInput = true, RedirectStandardOutput = true
+            RedirectStandardInput = true, RedirectStandardOutput = true,
+            StandardInputEncoding = Content.Utf8
         };
         start.Environment["OMP_THREAD_LIMIT"] = "1";
         start.Environment.Remove("TESSDATA_PREFIX");
         using var worker = Process.Start(start) ?? throw new IOException("OCR process did not start.");
+        // Windows process streams can block inside a synchronous pipe read
+        // even after token cancellation. Killing the worker releases the read.
+        using var deadline = token.Register(() =>
+        {
+            try { if (!worker.HasExited) worker.Kill(); }
+            catch (Exception ex)
+            {
+                string message = $"Stopping OCR failed ({ex.GetType().Name}).";
+                if (System.Windows.Application.Current != null) App.Report(message);
+                else Console.Error.WriteLine(message);
+            }
+        });
         try
         {
             var input = worker.StandardInput.BaseStream;
@@ -32,7 +44,7 @@ internal static class OcrWorker
             await input.WriteAsync(BitConverter.GetBytes(bytes.Length), token);
             await input.WriteAsync(new byte[] { clip.Kind switch { "dib" => 1, "png" => 2, _ => 3 } }, token);
             await input.WriteAsync(bytes, token);
-            input.Close();
+            worker.StandardInput.Close();
             var output = worker.StandardOutput.BaseStream;
             var png = await ReadBytesAsync(output, Content.MaxBlob, token);
             var text = await ReadBytesAsync(output, Content.MaxText, token);
@@ -75,10 +87,7 @@ internal static class OcrWorker
                 1 => BitmapDecoder.BmpDecoderId, 2 => BitmapDecoder.PngDecoderId, _ => BitmapDecoder.WebpDecoderId
             };
             if (decoder.DecoderInformation.CodecId != expected) return 4;
-            uint length = 0;
-            const int InsufficientBuffer = 122;
-            bool packaged = GetCurrentPackageFullName(ref length, 0) == InsufficientBuffer;
-            var engine = packaged ? OcrEngine.TryCreateFromUserProfileLanguages() : null;
+            var engine = Identity.HasIdentity() ? OcrEngine.TryCreateFromUserProfileLanguages() : null;
 
             byte[] png = [];
             if (kind == 1)
@@ -88,8 +97,7 @@ internal static class OcrWorker
             }
 
             uint cap = engine == null ? 4096 : Math.Min(4096, OcrEngine.MaxImageDimension);
-            var scale = Math.Min(1d, cap /
-                (double)Math.Max(decoder.PixelWidth, decoder.PixelHeight));
+            var scale = Math.Min(1d, cap / (double)Math.Max(decoder.PixelWidth, decoder.PixelHeight));
             var transform = new BitmapTransform
             {
                 ScaledWidth = Math.Max(1, (uint)(scale * decoder.PixelWidth)),
@@ -143,7 +151,4 @@ internal static class OcrWorker
         var (_, second) = await ScanAsync(png, CancellationToken.None);
         return second.Contains("4826") && second.Contains("Draupnir", StringComparison.OrdinalIgnoreCase) ? 0 : 11;
     }
-
-    [DllImport("kernel32")]
-    private static extern int GetCurrentPackageFullName(ref uint length, nint name);
 }

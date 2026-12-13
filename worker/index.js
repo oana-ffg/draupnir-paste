@@ -22,8 +22,12 @@ function uuid(value) {
   return typeof value === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 }
 
+function base64Digest(value) {
+  return typeof value === "string" && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(value);
+}
+
 async function digest(token) {
-  requireThat(typeof token === "string" && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(token), 401);
+  requireThat(base64Digest(token), 401);
   const bytes = new TextEncoder().encode(token);
   const hash = await crypto.subtle.digest("SHA-256", bytes);
   return btoa(String.fromCharCode(...new Uint8Array(hash)));
@@ -33,10 +37,10 @@ async function authenticate(request, env) {
   const device = request.headers.get("X-Device");
   const auth = request.headers.get("Authorization");
   requireThat(uuid(device) && auth?.startsWith("Bearer "), 401);
-  requireThat((await env.RATE.limit({ key: device })).success, 429);
   const known = await env.DB.prepare("SELECT 1 FROM devices WHERE id=? AND digest=? AND revoked=0")
     .bind(device, await digest(auth.slice(7))).first();
   requireThat(known, 401);
+  requireThat((await env.RATE.limit({ key: device })).success, 429);
   return device;
 }
 
@@ -61,10 +65,12 @@ async function reserve(env, device, { nonce, size }) {
 }
 
 async function push({ DB, BLOBS }, device, body) {
-  const { id, nonce, expires, deleted, cipher = null, key = null } = body;
+  const { id, nonce, expires, deleted, cipher = null, key = null, proof = null, expected = null } = body;
   let size = 0;
   requireThat(uuid(id) && uuid(nonce) && typeof deleted === "boolean");
   requireThat(Number.isSafeInteger(expires) && expires >= 0);
+  requireThat(expected === null || uuid(expected));
+  requireThat(deleted ? base64Digest(proof) : proof === null);
   if (deleted) {
     requireThat(cipher === null && key === null && expires === 0);
   } else if (key !== null) {
@@ -81,17 +87,18 @@ async function push({ DB, BLOBS }, device, body) {
   // All admission predicates must hold at the write, including the upload
   // lease. An old operation may never overwrite a later edit or a deletion.
   const statements = [
-    DB.prepare(`INSERT INTO history(id,nonce,expires,cipher,object_key,deleted_at)
-      SELECT ?1,?2,?3,?4,?5,?6
+    DB.prepare(`INSERT INTO history(id,nonce,expires,cipher,object_key,deleted_at,proof)
+      SELECT ?1,?2,?3,?4,?5,?6,?9
       WHERE NOT EXISTS (SELECT 1 FROM retired WHERE id=?1)
         AND NOT EXISTS (SELECT 1 FROM history WHERE id=?1 AND deleted_at>0)
         AND NOT EXISTS (SELECT 1 FROM operations WHERE nonce=?2)
+        AND (?6>0 OR ?10 IS (SELECT nonce FROM history WHERE id=?1))
         AND (?5 IS NULL OR EXISTS (SELECT 1 FROM uploads
           WHERE object_key=?5 AND nonce=?2 AND device=?7 AND size=?8 AND deadline>unixepoch()))
       ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce,
         expires=excluded.expires, cipher=excluded.cipher, object_key=excluded.object_key,
-        deleted_at=excluded.deleted_at, preserved=0`)
-      .bind(id, nonce, expires, cipher, key, deleted ? now() : 0, device, size),
+        deleted_at=excluded.deleted_at, proof=excluded.proof, preserved=0`)
+      .bind(id, nonce, expires, cipher, key, deleted ? now() : 0, device, size, proof, expected),
     DB.prepare(`INSERT OR IGNORE INTO operations SELECT nonce,id FROM history WHERE nonce=?`).bind(nonce),
     DB.prepare(`SELECT (SELECT id FROM operations WHERE nonce=?1) AS owner,
       EXISTS(SELECT 1 FROM retired WHERE id=?2) OR
@@ -106,10 +113,10 @@ async function push({ DB, BLOBS }, device, body) {
 const overdue = "EXISTS(SELECT 1 FROM history WHERE expires>0 AND expires<=unixepoch() AND preserved=0)";
 
 async function pull(DB, cursor) {
-  requireThat(Number.isSafeInteger(cursor) && Math.abs(cursor) <= Number.MAX_SAFE_INTEGER);
+  requireThat(Number.isSafeInteger(cursor));
   const [status, rows] = await DB.batch([
     DB.prepare(`SELECT coalesce(max(cursor),0) AS floor, ${overdue} AS overdue FROM retired`),
-    DB.prepare(`SELECT cursor,id,nonce,expires,expired,cipher,object_key IS NOT NULL AS blob, deleted_at>0 AS deleted
+    DB.prepare(`SELECT cursor,id,nonce,expires,expired,proof,cipher,object_key IS NOT NULL AS blob, deleted_at>0 AS deleted
       FROM history WHERE cursor>? ORDER BY cursor LIMIT 16`).bind(Math.abs(cursor)),
   ]);
   const state = status.results[0];
@@ -132,6 +139,10 @@ async function pull(DB, cursor) {
 }
 
 async function handle(request, env) {
+  // Bound DB and R2 work before parsing credentials. The edge sets this
+  // header. A rotating self-asserted device ID must not reset the budget.
+  const source = request.headers.get("CF-Connecting-IP") || "unknown";
+  requireThat((await env.RATE.limit({ key: "ip:" + source })).success, 429);
   const { pathname } = new URL(request.url);
   const { DB, BLOBS } = env;
   if (pathname === "/health" && request.method === "GET") {

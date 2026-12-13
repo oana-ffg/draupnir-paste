@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
 import plistlib
 import re
 import select
@@ -14,7 +13,7 @@ import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
-
+from pathlib import Path
 
 BUILD = Path("mac/build")
 APP = BUILD / "Build/Products/Release/Draupnir.app"
@@ -67,17 +66,29 @@ def candidate():
     archive(APP, BUILD / "Draupnir.zip")
 
 
+def footprint_mib(summary):
+    match = re.search(r"^Physical footprint:\s+([0-9.]+)([KMGT]?)B?\s*$", summary, re.MULTILINE)
+    require(match, "Missing physical footprint in vmmap summary")
+    mib_per_unit = {"": 1 / 1024**2, "K": 1 / 1024, "M": 1, "G": 1024, "T": 1024**2}
+    return float(match[1]) * mib_per_unit[match[2]]
+
+
 def benchmark():
     temp = tempfile.mkdtemp(dir=BUILD.resolve())
     command = [APP / "Contents/MacOS/Draupnir", "--idle-probe"]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, env=dict(os.environ, TMPDIR=temp)) as app:
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, env=dict(os.environ, TMPDIR=temp)
+    ) as app:
         try:
             require(select.select([app.stdout], [], [], 30)[0], "Probe startup timed out")
             require(app.stdout.readline().strip() == b"ready", "Probe failed to initialize")
             time.sleep(5)
             rss = int(output("ps", "-o", "rss=", "-p", str(app.pid)))
             print(f"AppKit idle RSS {rss} KiB")
-            require(0 < rss <= 40 * 1024, "Expected at most 40 MiB idle RSS")
+            # RSS counts shared system frameworks. Gate on the app's physical footprint.
+            footprint = footprint_mib(output("vmmap", "-summary", str(app.pid)))
+            print(f"AppKit physical footprint {footprint:.2f} MiB")
+            require(0 < footprint <= 40, "Expected at most 40 MiB physical footprint")
         finally:
             app.kill()
             app.wait()
@@ -133,30 +144,55 @@ def provision(app, info, work):
     bundle = info["CFBundleIdentifier"]
     prefix = metadata["ApplicationIdentifierPrefix"][0] + "."
     app_id = metadata["Entitlements"]["com.apple.application-identifier"]
-    require(app_id == prefix + bundle and metadata.get("ProvisionsAllDevices"),
-            "Expected a matching Developer ID distribution profile")
+    require(
+        app_id == prefix + bundle and metadata.get("ProvisionsAllDevices"),
+        "Expected a matching Developer ID distribution profile",
+    )
     shutil.copyfile(profile, app / "Contents/embedded.provisionprofile")
     source = Path("mac/Draupnir.entitlements").read_text()
     entitlements = work / "Draupnir.entitlements"
-    entitlements.write_text(source.replace("$(AppIdentifierPrefix)", prefix)
-                            .replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle))
+    entitlements.write_text(
+        source.replace("$(AppIdentifierPrefix)", prefix).replace(
+            "$(PRODUCT_BUNDLE_IDENTIFIER)", bundle
+        )
+    )
     return entitlements
 
 
 def sign_and_notarize(app, info, work, tools):
     identity = os.environ["MAC_SIGNING_IDENTITY"]
-    require(identity.startswith("Developer ID Application: "), "Select a Developer ID Application identity")
+    require(
+        identity.startswith("Developer ID Application: "),
+        "Select a Developer ID Application identity",
+    )
     entitlements = provision(app, info, work)
     info["SUPublicEDKey"] = output(tools / "generate_keys", "--account", ACCOUNT, "-p")
-    require(info["SUPublicEDKey"] and info["SURequireSignedFeed"] and info["SUVerifyUpdateBeforeExtraction"],
-            "Expected a public key and mandatory Sparkle signature checks")
+    require(
+        info["SUPublicEDKey"]
+        and info["SURequireSignedFeed"]
+        and info["SUVerifyUpdateBeforeExtraction"],
+        "Expected a public key and mandatory Sparkle signature checks",
+    )
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
     sign(app, identity, entitlements)
     submission = work / "submit.zip"
     archive(app, submission)
-    result = json.loads(output("xcrun", "notarytool", "submit", submission, "--wait",
-                               "--keychain-profile", os.environ["NOTARY_PROFILE"], "--output-format", "json"))
-    require(result["status"] == "Accepted", f"Notarization failed. Inspect submission {result['id']}")
+    result = json.loads(
+        output(
+            "xcrun",
+            "notarytool",
+            "submit",
+            submission,
+            "--wait",
+            "--keychain-profile",
+            os.environ["NOTARY_PROFILE"],
+            "--output-format",
+            "json",
+        )
+    )
+    require(
+        result["status"] == "Accepted", f"Notarization failed. Inspect submission {result['id']}"
+    )
     run("xcrun", "stapler", "staple", app)
     run("xcrun", "stapler", "validate", app)
     run("spctl", "--assess", "--type", "execute", app)
@@ -170,9 +206,15 @@ def appcast(app, tools, assets, prefix, version):
     verify = [tools / "sign_update", "--account", ACCOUNT, "--verify"]
     run(*verify, feed)
     enclosure = ET.parse(feed).find("./channel/item/enclosure")
-    require(enclosure is not None and enclosure.get("url") == prefix + update.name,
-            "Unexpected Sparkle download URL")
-    run(*verify, update, enclosure.attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"])
+    require(
+        enclosure is not None and enclosure.get("url") == prefix + update.name,
+        "Unexpected Sparkle download URL",
+    )
+    run(
+        *verify,
+        update,
+        enclosure.attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"],
+    )
     return [feed, update]
 
 
@@ -183,7 +225,10 @@ def draft(number):
     repo = output("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
     base = f"https://github.com/{repo}/releases/"
     feed = base + "latest/download/appcast.xml"
-    require(plistlib.loads(Path("mac/Info.plist").read_bytes())["SUFeedURL"] == feed, "Unexpected repository")
+    require(
+        plistlib.loads(Path("mac/Info.plist").read_bytes())["SUFeedURL"] == feed,
+        "Unexpected repository",
+    )
     artifacts = approved_run(repo, number, commit)
     Path("target").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"release-{number}-", dir="target")).resolve()
@@ -195,17 +240,24 @@ def draft(number):
     run("codesign", "--verify", "--strict", "--deep", app)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     version = info["CFBundleShortVersionString"]
-    require(info["SUFeedURL"] == feed and re.fullmatch(r"\d+\.\d+\.\d+", version),
-            "Check candidate version and feed URL")
+    require(
+        info["SUFeedURL"] == feed and re.fullmatch(r"\d+\.\d+\.\d+", version),
+        "Check candidate version and feed URL",
+    )
     files = sorted(windows.glob("*"))
-    require(any(p.name.endswith(f"-{version}-full.nupkg") for p in files)
-            and any(p.match("releases.*.json") for p in files)
-            and any(p.match("*Setup.exe") for p in files), "Incomplete or mismatched Windows package")
+    require(
+        any(p.name.endswith(f"-{version}-full.nupkg") for p in files)
+        and any(p.match("releases.*.json") for p in files)
+        and any(p.match("*Setup.exe") for p in files),
+        "Incomplete or mismatched Windows package",
+    )
     tag = f"v{version}"
     refs = json.loads(output("gh", "api", f"repos/{repo}/git/matching-refs/tags/{tag}"))
     require(all(ref["ref"] != "refs/tags/" + tag for ref in refs), "Tag already exists")
-    require(input(f"Type {tag} to sign {commit}, notarize and upload a GitHub draft: ") == tag,
-            "Cancelled")
+    require(
+        input(f"Type {tag} to sign {commit}, notarize and upload a GitHub draft: ") == tag,
+        "Cancelled",
+    )
     sparkle = work / "sparkle"
     run("mac/sparkle.sh", sparkle)
     tools = sparkle / "bin"
@@ -213,8 +265,21 @@ def draft(number):
     assets = work / "assets"
     assets.mkdir()
     files.extend(appcast(app, tools, assets, base + f"download/{tag}/", version))
-    run("gh", "release", "create", tag, "--repo", repo, "--draft", "--target", commit,
-        "--title", f"Draupnir Paste {version}", "--generate-notes", *files)
+    run(
+        "gh",
+        "release",
+        "create",
+        tag,
+        "--repo",
+        repo,
+        "--draft",
+        "--target",
+        commit,
+        "--title",
+        f"Draupnir Paste {version}",
+        "--generate-notes",
+        *files,
+    )
 
 
 if __name__ == "__main__":

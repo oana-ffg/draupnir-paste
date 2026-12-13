@@ -96,6 +96,7 @@ internal partial class Drawer : Window
         Left = area.Left + (area.Width - Width) / 2;
         Top = area.Bottom - Height - 14;
         pane = Pane.History;
+        label = null;
         offset = 0;
         Search.Clear();
         Show();
@@ -178,6 +179,8 @@ internal partial class Drawer : Window
         Hint.Visibility = Search.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden;
         if (!IsVisible) return;
         offset = 0;
+        items.Clear();
+        Shelf.Children.Clear();
         Run(async () =>
         {
             int version = ++revision;
@@ -255,8 +258,8 @@ internal partial class Drawer : Window
                 Pane.Vault => new { op = "vault", privateKey = secret },
                 Pane.Activity => new { op = "audit" },
                 Pane.Slots => new { op = "slots" },
-                _ => (object)new { op = "list", board = pane == Pane.Label ? label : pane.ToString().ToLowerInvariant() switch
-                    { "history" => "all", var value => value }, query = Search.Text, limit = Page + 1, offset }
+                _ => (object)new { op = "list", board = pane switch
+                    { Pane.Label => label, Pane.Pinned => "pinned", Pane.Staged => "staged", _ => "all" }, query = Search.Text, limit = Page + 1, offset }
             });
             if (version != revision) return;
             IEnumerable<JsonElement> results = response.GetProperty("items").EnumerateArray();
@@ -464,6 +467,7 @@ internal partial class Drawer : Window
     private void KeyPressed(object sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape) Dismiss();
+        else if (e.OriginalSource is Button && e.Key == Key.Enter) return;
         else if (e.Key is Key.Left or Key.Right) Select(selected + (e.Key == Key.Right ? 1 : -1));
         else if (items.Count > 0 && e.Key == Key.Enter) Run(() => Paste(items[selected]));
         else if (e.Key is >= Key.D1 and <= Key.D9 && Keyboard.Modifiers == ModifierKeys.Control &&

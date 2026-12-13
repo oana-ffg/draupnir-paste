@@ -38,8 +38,8 @@ func verify(workspace: URL) throws {
     try expect(rejected?["ok"] as? Bool == false)
     _ = NSApplication.shared
     let app = App()
-    let drawer = app.drawer
-    drawer.show(Array(repeating: clip, count: 8))
+    let drawer = Drawer(app)
+    drawer.show(Array(repeating: clip, count: 8), labels: ["Sites"])
     guard let content = drawer.contentView else { throw Failure("Missing drawer content") }
     content.layoutSubtreeIfNeeded()
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }

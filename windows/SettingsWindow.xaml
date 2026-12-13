@@ -72,6 +72,7 @@
             </StackPanel>
             <WrapPanel Name="Paired">
               <Button Name="Enable" Click="ToggleSync"/>
+              <Button Name="Enrollment" Content="Enrollment fingerprint" Click="ShowEnrollment"/>
               <Button Content="Pair another device" Click="Pair"/>
               <Button Content="Revoke device" Click="Revoke"/>
               <Button Content="Forget local credentials" Click="Forget"/>

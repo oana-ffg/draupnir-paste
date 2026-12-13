@@ -8,7 +8,7 @@
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>Draupnir</RootNamespace>
-    <ApplicationIcon Condition="Exists('../assets/AppIcon.ico')">../assets/AppIcon.ico</ApplicationIcon>
+    <ApplicationIcon>../assets/AppIcon.ico</ApplicationIcon>
     <ApplicationManifest Condition="'$(ApplicationManifest)' == ''">app.manifest</ApplicationManifest>
     <DebugType>embedded</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=windows</PathMap>
@@ -21,5 +21,5 @@
           Condition="Exists('../target/release/draupnir_paste_core.dll') and Exists('../target/release/draupnir.exe')"
           Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
-  <Import Project="IO/Ocr.targets" Condition="Exists('IO/Ocr.targets')" />
+  <Import Project="IO/Ocr.targets" />
 </Project>

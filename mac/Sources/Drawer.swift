@@ -51,7 +51,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         search.sendsSearchStringImmediately = true
         search.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let settings = ActionButton("Settings", symbol: "gearshape") { [weak self] in
-            self?.hide(); self?.app.showSettings()
+            guard let self else { return }; self.hide(); self.app.showSettings()
         }
         let header = row([label("◎  Draupnir", 20, .gold, .bold), search, pause, settings])
         length.addItems(withTitles: ["16", "20", "24", "32", "48", "64"])
@@ -109,11 +109,13 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         generation += 1
         searchTask?.cancel()
         resetVault()
+        modal = true
         orderOut(nil)
         clips = []
         strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
         tabs.arrangedSubviews.forEach { $0.removeFromSuperview() }
         search.stringValue = ""
+        app.releaseDrawer(self)
     }
 
     private func resetVault() {
@@ -185,9 +187,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             self.makeKeyAndOrderFront(nil)
             do {
                 let (labels, items) = try result.get()
-                self.updateTabs(labels)
                 self.canAdvance = items.count > limit
-                self.show(Array(items.prefix(limit)))
+                self.show(Array(items.prefix(limit)), labels: labels)
             } catch {
                 if self.protected { self.resetVault(); self.passwordBar.isHidden = true }
                 self.footer.stringValue = error.localizedDescription
@@ -195,7 +196,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
     }
 
-    func show(_ items: [JSON]) {
+    func show(_ items: [JSON], labels: [String]) {
+        updateTabs(labels)
         clips = items
         if items.isEmpty {
             strip.addArrangedSubview(label("No items here", 16, .muted))
@@ -240,8 +242,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             do {
                 let item = try result.get()
                 self.hide()
-                self.app.io.paste(item: item, target: destination, sensitive: context != nil) { [weak self] status in
-                    self?.app.report(status, alert: !status.hasPrefix("Paste sent"))
+                self.app.io.paste(item: item, target: destination, sensitive: context != nil) { [weak app = self.app] status in
+                    app?.report(status, alert: !status.hasPrefix("Paste sent"))
                 }
             } catch { self.footer.stringValue = error.localizedDescription }
         }
@@ -296,7 +298,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
         let request: JSON = ["op": "edit", "id": item.string("id"), "pinned": pinned.state == .on, "label": value]
         hide()
-        authenticate("Edit this pinboard") { [weak self] _ in self?.app.change(request) }
+        authenticate("Edit this pinboard") { [weak app] _ in app?.change(request) }
     }
 
     private func delete(_ item: JSON) {

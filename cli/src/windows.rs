@@ -24,7 +24,7 @@ struct User {
     sid: [u8; SECURITY_MAX_SID_SIZE as usize],
 }
 
-pub fn connect() -> Result<File> {
+pub fn connect(deadline: std::time::Instant) -> Result<File> {
     // SAFETY: token owns the newly opened handle. The aligned TOKEN_USER buffer
     // includes space for a SID and stays in scope until the last EqualSid call.
     let mut user = std::mem::MaybeUninit::<User>::uninit();
@@ -57,11 +57,13 @@ pub fn connect() -> Result<File> {
         LocalFree(p.cast());
         name?
     };
-    let pipe = OpenOptions::new()
+    let path = format!(r"\\.\pipe\Draupnir.Paste.v1.{name}");
+    let mut options = OpenOptions::new();
+    options
         .read(true)
         .write(true)
-        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-        .open(format!(r"\\.\pipe\Draupnir.Paste.v1.{name}"))?;
+        .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+    let pipe = crate::pipe::open_until(deadline, || options.open(&path))?;
     // SAFETY: GetSecurityInfo returns the owner inside the allocated descriptor.
     // Compare while it is live, before sending any bytes to this handle.
     let matches = unsafe {

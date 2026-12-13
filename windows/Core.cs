@@ -2,7 +2,6 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
@@ -36,6 +35,10 @@ internal static class Core
         try { return Marshal.PtrToStringUTF8(reply) ?? throw new InvalidDataException("Missing reply."); }
         finally { if (reply != 0) draupnir_free(reply); }
     });
+
+    // A network wait must never block captures or IPC. The Rust sync mutex
+    // serializes these operations and only holds the store during local work.
+    public static Task<JsonElement> SyncAsync(object request) => Task.Run(() => Call(request));
 
     public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
 

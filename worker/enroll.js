@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline/promises";
 
 const device = process.argv[2];
@@ -18,8 +19,9 @@ const sql = `INSERT INTO devices(id,digest)
   SELECT '${device}','${digest}' WHERE NOT EXISTS(SELECT 1 FROM devices);
   SELECT EXISTS(SELECT 1 FROM devices
     WHERE id='${device}' AND digest='${digest}' AND revoked=0) AS enrolled;`;
+const config = JSON.parse(readFileSync("wrangler.json", "utf8"));
 const result = JSON.parse(execFileSync("wrangler", [
-  "d1", "execute", "DB", "--config", ".env.production.json", "--remote", "--json", "--command", sql,
+  "d1", "execute", config.d1_databases[0].database_name, "--remote", "--json", "--command", sql,
 ], { encoding: "utf8" }));
 if (!result.at(-1)?.results?.[0]?.enrolled) {
   throw new Error("Account already enrolled. Pair from an active device.");

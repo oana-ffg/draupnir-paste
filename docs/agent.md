@@ -17,7 +17,7 @@ Staging deliberately adds regular history that may sync and be archived. Slot wr
 
 For a paste, use `draupnir target --agent review` while the intended window is foreground. Confirm that window independently. Supply the returned value verbatim with `paste-once --target` and provide `--agent`, `--purpose` and either stdin or `--slot`. The app checks the foreground window again. Clipboard restoration cannot confirm delivery. Check the destination before retrying any failed or timed-out operation.
 
-Responses on stdout are single JSON objects. The exit code is zero on `ok:true`. A CLI or transport failure can produce only a diagnostic on stderr. There is a five-second IPC deadline and no automatic retry.
+Responses on stdout are single JSON objects. The exit code is zero on `ok:true`. A CLI or transport failure can produce only a diagnostic on stderr. The five-second IPC deadline includes connection setup. Windows retries opening a busy or temporarily absent pipe within that deadline. The CLI never resends a request.
 
 ## Wire operations
 

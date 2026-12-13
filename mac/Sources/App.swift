@@ -94,6 +94,7 @@ final class App: NSObject, NSApplicationDelegate {
                     FileHandle.standardOutput.write(Data("ready\n".utf8))
                     return
                 }
+                try cloud.restore()
                 configureIO()
                 try io.start(directory: Core.directory)
                 ready = true

@@ -79,6 +79,7 @@ jobs:
           retention-days: 10
       - run: cargo test --workspace --release --locked
       - run: dotnet run --project windows/IO/Tests/Tests.csproj -c Release
+      - run: dotnet run --project windows/Tests/Bridge.csproj -c Release
       - name: Build Velopack packages
         run: |
           $packages = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages
@@ -125,7 +126,7 @@ jobs:
           path: mac/build/Draupnir.zip
           if-no-files-found: error
           retention-days: 10
-      - name: Measure AppKit idle RSS (40 MiB)
+      - name: Measure AppKit idle RSS and enforce physical footprint (40 MiB)
         timeout-minutes: 3
         run: python3 scripts/release.py benchmark
 

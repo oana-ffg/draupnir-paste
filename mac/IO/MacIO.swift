@@ -37,9 +37,9 @@ final class MacIO {
     }
 
     func start(directory: URL) throws {
-        server = try AgentSocket(directory: directory, handle: { [weak self] data, deadline in
+        server = try AgentSocket(directory: directory, handle: { [weak self] data, deadline, connected in
             guard let self else { throw AgentSocket.Failure.connection }
-            return try self.handle(data, deadline: deadline)
+            return try self.handle(data, deadline: deadline, connected: connected)
         }, report: report)
         let timer = DispatchSource.makeTimerSource(queue: boardQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(240), leeway: .milliseconds(30))
@@ -69,12 +69,14 @@ final class MacIO {
         }
     }
 
-    private func inject(_ item: [String: Any], target: String, sensitive: Bool, deadline: DispatchTime) throws -> String {
+    private func inject(_ item: [String: Any], target: String, sensitive: Bool, deadline: DispatchTime,
+                        connected: () -> Bool = { true }) throws -> String {
+        guard connected() else { throw AgentSocket.Failure.connection }
         let transient = try Paste.makeItem(item, sensitive: sensitive)
-        return try Paste.swap(.general, item: transient, target: target, deadline: deadline) { self.lastChange = $0 }
+        return try Paste.swap(.general, item: transient, target: target, deadline: deadline, connected: connected) { self.lastChange = $0 }
     }
 
-    private func handle(_ data: Data, deadline: DispatchTime) throws -> Data {
+    private func handle(_ data: Data, deadline: DispatchTime, connected: () -> Bool) throws -> Data {
         guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AgentSocket.Failure.connection
         }
@@ -92,7 +94,7 @@ final class MacIO {
                   let target = reply["target"] as? String, let text = reply["text"] as? String
             else { throw Paste.Aborted("Invalid paste request.") }
             let status = try boardQueue.sync {
-                try inject(["text": text], target: target, sensitive: true, deadline: deadline)
+                try inject(["text": text], target: target, sensitive: true, deadline: deadline, connected: connected)
             }
             result = ["ok": true, "status": status, "delivery": "delivery_unverified"]
         } catch {

@@ -4,8 +4,10 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(any(windows, test))]
+mod pipe;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -165,11 +167,15 @@ fn read_reply(stream: impl Read) -> Result<Value> {
     Ok(reply)
 }
 
-fn send(q: &Value) -> Result<Value> {
+fn send(q: &Value, deadline: Instant) -> Result<Value> {
     let mut line = serde_json::to_vec(q)?;
     line.push(b'\n');
     ensure!(line.len() as u64 <= MAX_FRAME, "oversized request");
-    let mut stream = connect().context("cannot connect to the local Draupnir app")?;
+    let mut stream = connect(deadline).context("cannot connect to the local Draupnir app")?;
+    ensure!(
+        Instant::now() < deadline,
+        "connection timed out before sending"
+    );
     stream.write_all(&line)?;
     stream.flush()?;
     read_reply(stream)
@@ -178,13 +184,14 @@ fn send(q: &Value) -> Result<Value> {
 fn main() -> Result<ExitCode> {
     let q = Cli::parse().request(io::stdin().lock())?;
     // One deadline also covers a stalled connect or a blocked synchronous pipe write.
+    let deadline = Instant::now() + Duration::from_secs(5);
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         // The receiver is gone only if the CLI has already timed out.
-        let _ = tx.send(send(&q));
+        let _ = tx.send(send(&q, deadline));
     });
     let reply = rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .context("lost contact with Draupnir. Delivery unknown. Check before retrying")??;
     writeln!(io::stdout().lock(), "{reply}")?;
     Ok(if reply["ok"] == true {

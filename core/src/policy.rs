@@ -4,9 +4,12 @@ use std::{collections::HashMap, sync::LazyLock};
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
- r"(?i)(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|eyJ)[A-Za-z0-9._/-]{10,}|(?:password|passwd|secret|api[_-]?key|token|authorization|private[_-]?key)\s*[:=]\s*\S|bearer\s+\S+|://[^/\s:]+:[^/\s]+@|(?m:^\s*(?:export +)?[A-Z_][A-Z0-9_]*=\S+))"
-).expect("constant credential pattern")
+    Regex::new(concat!(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----|",
+        r"\b(?:sk-|gh[pousr]_|github_pat_|AKIA|ASIA|xox[baprs]-|eyJ)[A-Za-z0-9._/-]{10,}|",
+        r"(?i:(?:password|passwd|secret|api[_-]?key|token|authorization|private[_-]?key)\s*[:=]\s*\S|\bbearer\s+[-A-Za-z0-9._~/+=]{12,})|",
+        r"://[^/\s:]+:[^/\s]+@|(?m:^\s*(?:export +)?[A-Z_][A-Z0-9_]*=\S{12,})"
+    )).expect("constant credential pattern")
 });
 pub fn visible(text: &str) -> String {
     text.chars()
@@ -30,6 +33,13 @@ pub fn sensitive(text: &str) -> bool {
             || !token.is_ascii()
             || token.starts_with("https://")
             || token.starts_with("http://")
+        {
+            return false;
+        }
+        // Exempt canonical version identifiers. A 32/64-digit hex string
+        // is ambiguous with real keys, so keep those conservative.
+        if (token.len() == 40 && token.bytes().all(|c| c.is_ascii_hexdigit()))
+            || (token.len() == 36 && uuid::Uuid::parse_str(token).is_ok())
         {
             return false;
         }
@@ -111,7 +121,17 @@ mod tests {
     fn classification() {
         assert!(sensitive("TOKEN=abc"));
         assert!(sensitive("ghp_abcdefghij123456"));
-        assert!(!sensitive("a normal sentence"));
+        for ordinary in [
+            "a normal sentence",
+            "task-management",
+            "risk-assessment",
+            "bearer of bad news",
+            "count=0",
+            "5cf3f35970f804c29cad201f2b729372d5501111",
+            "6ab2614c-431c-4c93-8465-1bb9c30796de",
+        ] {
+            assert!(!sensitive(ordinary), "{ordinary}");
+        }
         assert_eq!(visible("a\u{202e}b\nc"), "ab\nc");
     }
 }

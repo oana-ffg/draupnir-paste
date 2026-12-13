@@ -1,23 +1,24 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readFile, readdir } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
 
 const { outputFiles } = await build({ entryPoints: ["index.js"], write: false, format: "esm", bundle: true });
-const migration = await readFile("migrations/0001_sync.sql", "utf8");
+const migration = (await Promise.all((await readdir("migrations")).sort()
+  .map(name => readFile("migrations/" + name, "utf8")))).join("\n");
 const id = randomUUID;
 const credential = () => ({ device: id(), token: randomBytes(32).toString("base64") });
 const text = () => ({ id: id(), nonce: id(), expires: 0, deleted: false, cipher: randomBytes(64).toString("base64") });
-const deletion = (id) => ({ id, nonce: randomUUID(), expires: 0, deleted: true });
+const deletion = (id) => ({ id, nonce: randomUUID(), expires: 0, deleted: true, proof: randomBytes(32).toString("base64") });
 const time = Math.floor(Date.now() / 1000);
 
-async function fixture(t, bindings = {}) {
+async function fixture(t, bindings = {}, limit = 120) {
   const mf = new Miniflare(convertV4MiniflareOptions({
     script: outputFiles[0].text, modules: true, compatibilityDate: "2026-12-01",
     d1Databases: ["DB"], r2Buckets: ["BLOBS"], bindings,
-    ratelimits: { RATE: { namespace_id: "1", simple: { limit: 120, period: 60 } } },
+    ratelimits: { RATE: { namespace_id: "1", simple: { limit, period: 60 } } },
   }));
   t.after(() => mf.dispose());
   const db = await mf.getD1Database("DB");
@@ -47,6 +48,13 @@ async function fixture(t, bindings = {}) {
   };
 }
 
+test("rotating unknown credentials cannot evade the pre-authentication limit", async t => {
+  const { client, health } = await fixture(t, {}, 2);
+  await client(credential())("pull", { cursor: 0 }, 401);
+  await client(credential())("pull", { cursor: 0 }, 401);
+  assert.equal(await health(), 429);
+});
+
 test("pairing binds credentials to device, revocation is irreversible", async t => {
   const { client, call, owner } = await fixture(t);
   const peer = credential();
@@ -64,20 +72,25 @@ test("pairing binds credentials to device, revocation is irreversible", async t 
 test("idempotence, delete wins, snapshot continuation and tombstone pruning", async t => {
   const { call, sweep, db } = await fixture(t);
   const a = text();
-  const b = { ...text(), id: a.id };
+  const b = { ...text(), id: a.id, expected: a.nonce };
   await call("push", a);
   const first = await call("pull", { cursor: 0 });
+  await call("push", { ...b, expected: null }, 409);
   await call("push", b);
+  await call("push", { ...b, nonce: id() }, 409);
   await call("push", a);
   const second = await call("pull", { cursor: first.cursor });
   assert.equal(second.changes.length, 1);
   assert.equal(second.changes[0].cipher, b.cipher);
   assert.ok(second.cursor > first.cursor);
   for (let i=0; i<17; i++) await call("push", text());
-  await call("push", deletion(a.id));
+  const remove = deletion(a.id);
+  await call("push", { ...remove, proof: null }, 400);
+  await call("push", remove);
   const { changes } = await call("pull", { cursor: second.cursor+17 });
   assert.equal(changes[0].deleted, true);
   assert.equal(changes[0].expired, false);
+  assert.equal(changes[0].proof, remove.proof);
   assert.equal((await call("push", b)).accepted, false);
   await db.prepare("UPDATE history SET deleted_at=1 WHERE deleted_at>0").run();
   await sweep();

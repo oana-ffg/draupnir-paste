@@ -36,12 +36,32 @@ struct Upload {
     id: String,
     nonce: String,
     cipher: Option<Vec<u8>>,
+    expected: Option<String>,
     expires: i64,
 }
 fn aad(id: &str, nonce: &str, expires: i64) -> String {
     format!("draupnir/v1/{id}/{nonce}/{expires}")
 }
+fn deletion_proof(root: &[u8; 32], id: &str, nonce: &str) -> String {
+    b64(blake3::keyed_hash(root, format!("draupnir/delete/v1/{id}/{nonce}").as_bytes()).as_bytes())
+}
 impl Store {
+    fn may_expire(&self, id: &str) -> Result<bool> {
+        let days = self.days()?;
+        Ok(days>0 && self.db.prepare("SELECT 1 FROM clips WHERE id=? AND created<=? AND grace<=? AND NOT pinned AND label=''")?
+            .exists(params![id,now()-days*DAY,now()])?)
+    }
+    fn expire_if_due(&mut self, id: &str) -> Result<()> {
+        // A server can withhold history, but cannot authorize local destruction.
+        if self.may_expire(id)? {
+            if self.archive.is_some() {
+                self.archive_one(id)?;
+            }
+            self.delete_remote(id, false)?;
+        }
+        Ok(())
+    }
+
     pub fn days(&self) -> Result<i64> {
         Ok(self
             .db
@@ -61,7 +81,12 @@ impl Store {
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in ids {
-                queue(&tx, &id, "put")?;
+                if !tx
+                    .prepare("SELECT 1 FROM pending WHERE id=?")?
+                    .exists([&id])?
+                {
+                    queue(&tx, &id, "retime")?;
+                }
             }
         }
         tx.commit()?;
@@ -95,7 +120,8 @@ impl Store {
         let row = self
             .db
             .query_row(
-                "SELECT id,nonce,op FROM pending ORDER BY op='delete' DESC,rowid LIMIT 1",
+                "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
+                 ORDER BY p.op='delete' DESC,coalesce(c.blob,0),p.rowid LIMIT 1",
                 [],
                 |r| {
                     Ok((
@@ -134,7 +160,12 @@ impl Store {
                 &aad(&id, &nonce, expires),
             )?)
         };
+        let expected = self
+            .db
+            .query_row("SELECT nonce FROM versions WHERE id=?", [&id], |r| r.get(0))
+            .optional()?;
         Ok(Some(Upload {
+            expected,
             id,
             nonce,
             cipher,
@@ -148,11 +179,20 @@ impl Store {
             cipher,
             expires,
             expired,
+            proof,
             ..
         } = change;
         let Some(cipher) = cipher else {
             if id != POLICY {
-                self.delete_remote(&id, !expired)?;
+                if expired {
+                    self.expire_if_due(&id)?;
+                } else {
+                    ensure!(
+                        proof.as_deref() == Some(&deletion_proof(root, &id, &nonce)),
+                        "invalid deletion authentication"
+                    );
+                    self.delete_remote(&id, true)?;
+                }
                 self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
                 self.db.execute("DELETE FROM pending WHERE id=?", [&id])?;
             }
@@ -162,11 +202,12 @@ impl Store {
         drop(cipher);
         let data: Value = serde_json::from_slice(&raw).context("invalid encrypted clip")?;
         drop(raw);
-        let pending = self
+        let pending: Option<String> = self
             .db
-            .prepare("SELECT 1 FROM pending WHERE id=?")?
-            .exists([&id])?;
-        if !pending {
+            .query_row("SELECT op FROM pending WHERE id=?", [&id], |r| r.get(0))
+            .optional()?;
+        // A retention-only write must preserve a concurrent pin/label change.
+        if pending.is_none() || pending.as_deref() == Some("retime") {
             if id == POLICY {
                 self.set_days(data["days"].as_i64().context("missing policy")?, false)?;
             } else {
@@ -261,7 +302,7 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for id in gone {
                 if id != POLICY {
-                    db.delete(&id, false)?;
+                    db.expire_if_due(&id)?;
                 }
             }
             db.db.execute("DELETE FROM versions WHERE stale", [])?;
@@ -291,15 +332,21 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
             result["more"] = json!(false);
             break;
         };
+        let proof = upload
+            .cipher
+            .is_none()
+            .then(|| deletion_proof(&root, &upload.id, &upload.nonce));
         let accepted = client.push(
             &upload.id,
             &upload.nonce,
             upload.cipher.as_deref(),
             upload.expires,
+            proof.as_deref(),
+            upload.expected.as_deref(),
         )?;
         with_store(|db| {
             if !accepted && upload.id != POLICY {
-                db.delete(&upload.id, false)?;
+                db.expire_if_due(&upload.id)?;
             }
             db.db.execute(
                 "DELETE FROM pending WHERE id=? AND nonce=?",
@@ -309,4 +356,84 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
         })?;
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
+        let u = store.next_upload(root)?.context("missing upload")?;
+        let proof = u
+            .cipher
+            .is_none()
+            .then(|| deletion_proof(root, &u.id, &u.nonce));
+        Ok(Change {
+            cursor: 1,
+            id: u.id,
+            nonce: u.nonce,
+            cipher: u.cipher,
+            expires: u.expires,
+            expired: false,
+            proof,
+        })
+    }
+    #[test]
+    fn encrypted_roundtrip_and_authenticated_deletion() -> Result<()> {
+        let (_a, mut a) = test_store();
+        let (_b, mut b) = test_store();
+        let root = [4; 32];
+        let id = a.capture(
+            &json!({"kind":"text","text":"alpha","source":"editor"}),
+            Origin::Local,
+        )?["id"]
+            .clone();
+        assert!(b.apply(&[9; 32], next(&a, &root)?).is_err());
+        b.apply(&root, next(&a, &root)?)?;
+        assert_eq!(b.list(&json!({"query":"lph"}))?["items"][0]["remote"], true);
+        assert_eq!(
+            b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+            json!([])
+        );
+        a.delete(id.as_str().unwrap(), true)?;
+        let mut forged = next(&a, &root)?;
+        forged.proof = None;
+        assert!(b.apply(&root, forged).is_err());
+        let mut early = next(&a, &root)?;
+        early.expired = true;
+        early.proof = None;
+        b.apply(&root, early)?;
+        assert_eq!(b.list(&json!({}))?["items"][0]["text"], "alpha");
+        b.apply(&root, next(&a, &root)?)?;
+        assert_eq!(b.list(&json!({}))?["items"], json!([]));
+        Ok(())
+    }
+    #[test]
+    fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
+        let (_a, mut a) = test_store();
+        let (_b, mut b) = test_store();
+        let root = [6; 32];
+        let created = a.capture(
+            &json!({"kind":"text","text":"retain me","source":"editor"}),
+            Origin::Local,
+        )?;
+        b.apply(&root, next(&a, &root)?)?;
+        b.set_days(10, true)?;
+        a.native(
+            "edit",
+            &json!({"id":created["id"],"pinned":true,"label":"Board"}),
+        )?;
+        let change = next(&a, &root)?;
+        let nonce = change.nonce.clone();
+        b.apply(&root, change)?;
+        b.db.execute("DELETE FROM pending WHERE id=?", [POLICY])?;
+        let update = b.next_upload(&root)?.unwrap();
+        assert_eq!(update.expected, Some(nonce));
+        assert_eq!(update.expires, 0);
+        assert_eq!(
+            b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
+            true
+        );
+        Ok(())
+    }
 }

@@ -4,14 +4,17 @@ import CoreImage.CIFilterBuiltins
 final class Cloud {
     private unowned let app: App
     private let network = DispatchQueue(label: "Draupnir.cloud", qos: .utility)
-    private let defaults = UserDefaults.standard
     private var timer: Timer?
     private var busy = false
     private var retry: TimeInterval = 0
-    private var enabled: Bool { defaults.bool(forKey: "cloudEnabled") }
-    let status = label("Cloud Sync is off", 12, .secondaryLabelColor)
+    private var enabled = false
+    lazy var status = label("Cloud Sync is off", 12, .secondaryLabelColor)
 
     init(_ app: App) { self.app = app }
+
+    func restore() throws {
+        enabled = try Keychain.read(.cloudEnabled) == "enabled"
+    }
 
     func modified() { if retry == 0 { schedule(4) } }
 
@@ -27,7 +30,7 @@ final class Cloud {
                 let time = Date.now.formatted(date: .omitted, time: .shortened)
                 self.status.stringValue = reply["warning"] as? String ?? "Synced at \(time)"
                 if let warning = reply["warning"] as? String { self.app.report(warning) }
-                if self.app.drawer.isVisible { self.app.drawer.refresh() }
+                self.app.drawer?.refresh()
                 self.schedule(reply["more"] as? Bool == true ? 2 : 60)
             }
         }
@@ -90,9 +93,10 @@ final class Cloud {
     private func manage(_ op: String) throws {
         if op == "disable" {
             guard confirm("Turn off Cloud Sync?", "An in-flight request may finish. Local history and credentials are kept.", action: "Turn off") else { return }
+            if enabled { try Keychain.setCloudEnabled(false) }
+            enabled = false
             timer?.invalidate()
             timer = nil
-            defaults.set(false, forKey: "cloudEnabled")
             status.stringValue = "Cloud Sync is off"
             return
         }
@@ -129,7 +133,8 @@ final class Cloud {
         switch op {
         case "enable":
             guard confirm("Enable Cloud Sync?", "Sync eligible history and retention policy with \(endpoint). Live clipboards stay local.", action: "Enable") else { return }
-            defaults.set(true, forKey: "cloudEnabled")
+            if !enabled { try Keychain.setCloudEnabled(true) }
+            enabled = true
             schedule(0)
         case "pair":
             guard confirm("Issue a device credential?", "A new device will have access to encrypted history at \(endpoint).", action: "Pair") else { return }

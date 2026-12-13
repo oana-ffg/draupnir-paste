@@ -188,7 +188,7 @@ internal sealed class App : Application
         SyncStatus = "Syncing…";
         try
         {
-            var reply = await Core.CallAsync(new { op = "sync", config });
+            var reply = await Core.SyncAsync(new { op = "sync", config });
             if (!Preferences.SyncEnabled || config != Preferences.SyncConfig) return;
             failures = 0;
             var warning = reply.Text("warning");
@@ -229,7 +229,12 @@ internal sealed class App : Application
             if (!Dialogs.Confirm($"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
             await manager.DownloadUpdatesAsync(update);
             drawer.Stop();
-            manager.ApplyUpdatesAndRestart(update);
+            try { manager.ApplyUpdatesAndRestart(update); }
+            catch
+            {
+                drawer.Start();
+                throw;
+            }
         }
         catch (Exception ex) { Report("Update failed. " + ex.Message); }
         finally { updating = false; }

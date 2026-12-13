@@ -15,7 +15,7 @@ internal static class Identity
     [DllImport("kernel32")]
     private static extern int GetCurrentPackageFullName(ref uint length, nint name);
 
-    private static bool HasIdentity()
+    internal static bool HasIdentity()
     {
         uint length = 0;
         return GetCurrentPackageFullName(ref length, 0) == 122; // ERROR_INSUFFICIENT_BUFFER

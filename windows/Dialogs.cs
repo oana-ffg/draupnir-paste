@@ -61,6 +61,8 @@ internal static class Dialogs
             TextWrapping = TextWrapping.Wrap
         });
         stack.Children.Add(new TextBox { Text = id, IsReadOnly = true, Margin = new Thickness(0, 12, 0, 12) });
+        if (!pairing)
+            stack.Children.Add(new TextBox { Text = value, IsReadOnly = true, Margin = new Thickness(0, 0, 0, 12) });
         if (pairing)
         {
             using var qr = QRCodeGenerator.GenerateQrCode(value, QRCodeGenerator.ECCLevel.M);

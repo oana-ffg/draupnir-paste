@@ -29,16 +29,6 @@ pub fn dir(path: &str) -> Result<PathBuf> {
     fs::create_dir_all(p)?;
     Ok(fs::canonicalize(p)?)
 }
-pub fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
-}
 const FIELDS: &str =
     "id,kind,substr(text,1,512),device,source,created,pinned,label,agent,purpose,remote";
 fn item(r: &Row) -> rusqlite::Result<Value> {
@@ -76,7 +66,10 @@ impl Store {
             db,
             blobs,
             archive,
-            key: k,
+            key: Zeroizing::new(blake3::derive_key(
+                "Draupnir local attachment and archive v1",
+                k.as_slice(),
+            )),
             public,
             device: req(q, "device")?.into(),
             slots: Default::default(),
@@ -180,17 +173,18 @@ impl Store {
         let mut result = json!({"id":id,"sensitive":flagged});
         if flagged {
             if self.public.is_none() {
-                return Ok(json!({"ignored":true,"sensitive":true}));
+                bail!("Possible secret. This device has no Sensitive Vault. Nothing was stored.");
             }
             if created <= now() - 30 * DAY {
                 return Ok(json!({"ignored":true,"sensitive":true}));
             }
-            self.deposit(
+            self.deposit_import(
                 &id,
                 created,
                 source,
                 kind,
                 &json!({"kind":kind,"text":text,"ocr":ocr,"data":s(q,"data"),"source":source}),
+                import,
             )?;
         } else {
             let device = if remote {
@@ -206,19 +200,25 @@ impl Store {
             let label = s(q, "label");
             let pinned = q["pinned"].as_bool().unwrap_or(false);
             if !data.is_empty() {
-                write_new(&self.blobs.join(&id), &encrypt(&self.key, &data, &id)?)?;
+                archive::stage(
+                    &self.db,
+                    &self.blobs.join(&id),
+                    &[&encrypt(&self.key, &data, &id)?],
+                )?;
             }
             let tx = self.db.transaction()?;
             tx.execute("INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,visible,syncable,hoardable,blob) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",params![id,kind,text,ocr,created,source,device,remote,pinned,label,s(q,"agent"),s(q,"purpose"),visible,syncable,syncable,!data.is_empty()])?;
+            if !data.is_empty() {
+                archive::retain(&tx, &self.blobs.join(&id))?;
+            }
+            if !import.is_empty() {
+                tx.execute("INSERT INTO imports VALUES(?,?)", params![import, id])?;
+            }
             if !remote && syncable {
                 queue(&tx, &id, "put")?;
             }
             tx.commit()?;
             result["ignored"] = json!(false);
-        }
-        if !import.is_empty() {
-            self.db
-                .execute("INSERT INTO imports VALUES(?,?)", params![import, id])?;
         }
         Ok(result)
     }
@@ -229,6 +229,17 @@ impl Store {
         source: &str,
         kind: &str,
         item: &Value,
+    ) -> Result<()> {
+        self.deposit_import(id, created, source, kind, item, "")
+    }
+    fn deposit_import(
+        &mut self,
+        id: &str,
+        created: i64,
+        source: &str,
+        kind: &str,
+        item: &Value,
+        import: &str,
     ) -> Result<()> {
         let public = self.public.context("vault unavailable")?;
         let epoch = created / DAY;
@@ -249,6 +260,9 @@ impl Store {
             "INSERT INTO vault VALUES(?,?,?,?,?,?)",
             params![id, created, source, kind, boxed, epoch],
         )?;
+        if !import.is_empty() {
+            tx.execute("INSERT INTO imports VALUES(?,?)", params![import, id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -291,4 +305,52 @@ pub fn queue(db: &Connection, id: &str, op: &str) -> Result<()> {
         params![id, op, uuid::Uuid::new_v4().to_string()],
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sealed_ingestion_import_and_generated_password() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let keys = pair();
+        db.public = Some(key(req(&keys, "publicKey")?)?);
+        let q = json!({"kind":"text","source":"editor","text":"PASSWORD=synthetic","importId":"source1"});
+        let flagged = db.capture(&q, Origin::Local)?;
+        assert_eq!(flagged["sensitive"], true);
+        assert_eq!(db.capture(&q, Origin::Local)?["ignored"], true);
+        assert_eq!(db.list(&json!({}))?["items"], json!([]));
+        assert!(!db.db.prepare("SELECT 1 FROM pending")?.exists([])?);
+        let generated = db.native("generate", &json!({"length":32}))?;
+        assert!(generated.get("text").is_none());
+        let access = json!({"privateKey":keys["privateKey"],"id":generated["id"]});
+        assert_eq!(
+            db.vault("reveal", &access)?["item"]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(db.vault("rescue", &access).is_err());
+        assert!(db.vault("vault", &pair()).is_err());
+        let rescued = db.vault(
+            "rescue",
+            &json!({"privateKey":keys["privateKey"],"id":flagged["id"]}),
+        )?;
+        assert_eq!(db.full(req(&rescued, "id")?)?["text"], q["text"]);
+        Ok(())
+    }
+    #[test]
+    fn encrypted_file_and_idempotent_import() -> Result<()> {
+        let (t, mut db) = test_store();
+        let q = json!({"kind":"text","text":"synthetic private history","source":"editor","importId":"source2"});
+        let result = db.capture(&q, Origin::Local)?;
+        db.delete(req(&result, "id")?, true)?;
+        assert_eq!(db.capture(&q, Origin::Local)?["ignored"], true);
+        drop(db);
+        let bytes = fs::read(t.path().join("db"))?;
+        assert!(!bytes.starts_with(b"SQLite format"));
+        assert!(Store::open(&json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test","key":b64([43;32])})).is_err());
+        Ok(())
+    }
 }

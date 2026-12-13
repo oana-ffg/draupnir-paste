@@ -22,6 +22,7 @@ internal sealed record Preferences
     public string? Archive { get; init; }
     public bool Updates { get; init; }
     public string? SyncConfig { get; init; }
+    public string? EnrollmentDigest { get; init; }
     public string? DeviceId { get; init; }
     public bool SyncEnabled { get; init; }
 }

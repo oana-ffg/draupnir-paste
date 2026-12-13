@@ -2,15 +2,26 @@
 
 import io
 import json
-from pathlib import Path
 import unittest
+from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import release
 
 
+class Footprint(unittest.TestCase):
+    def test_idle_footprint(self):
+        summary = "Physical footprint:      13.9M\nPhysical footprint (peak): 47.8M"
+        self.assertEqual(release.footprint_mib(summary), 13.9)
+        self.assertEqual(release.footprint_mib("Physical footprint: 1024K"), 1)
+        self.assertEqual(release.footprint_mib("Physical footprint: 1G"), 1024)
+        with self.assertRaises(SystemExit):
+            release.footprint_mib("Physical footprint (peak): 47.8M")
+
+
 class SigningGate(unittest.TestCase):
-    workflow = {
+    workflow: ClassVar = {
         "path": ".github/workflows/release.yml",
         "event": "workflow_dispatch",
         "head_branch": "main",
@@ -19,7 +30,7 @@ class SigningGate(unittest.TestCase):
         "conclusion": "success",
         "run_attempt": 1,
     }
-    approval = {"state": "approved", "environments": [{"name": "release-signing"}]}
+    approval: ClassVar = {"state": "approved", "environments": [{"name": "release-signing"}]}
 
     def review(self, workflow, approvals):
         responses = [json.dumps(body) for body in (workflow, approvals, {"artifacts": [1]})]
@@ -43,15 +54,26 @@ class SigningGate(unittest.TestCase):
                 self.review({**self.workflow, key: value}, [self.approval])
 
     def test_unreviewed_or_rejected(self):
-        for reviews in ([], [{**self.approval, "state": "rejected"}],
-                        [{**self.approval, "environments": [{"name": "other"}]}]):
+        for reviews in (
+            [],
+            [{**self.approval, "state": "rejected"}],
+            [{**self.approval, "environments": [{"name": "other"}]}],
+        ):
             with self.subTest(reviews=reviews), self.assertRaises(SystemExit):
                 self.review(self.workflow, reviews)
 
     def test_corrupt_download_rejected_before_extraction(self):
-        artifact = {"name": "macos-arm64", "id": 1, "digest": "sha256:" + "0" * 64, "expired": False}
-        with patch.object(Path, "open", side_effect=[io.BytesIO(), io.BytesIO(b"corrupt")]), \
-                patch.object(release.subprocess, "run"), self.assertRaisesRegex(SystemExit, "checksum"):
+        artifact = {
+            "name": "macos-arm64",
+            "id": 1,
+            "digest": "sha256:" + "0" * 64,
+            "expired": False,
+        }
+        with (
+            patch.object(Path, "open", side_effect=[io.BytesIO(), io.BytesIO(b"corrupt")]),
+            patch.object(release.subprocess, "run"),
+            self.assertRaisesRegex(SystemExit, "checksum"),
+        ):
             release.download("upstream/project", [artifact], "macos-arm64", Path("."))
 
 

@@ -22,7 +22,7 @@ extension Dictionary where Key == String, Value == Any {
 }
 
 enum Keychain {
-    enum Account: String { case history, vaultPrivate, vaultPublic, cloud }
+    enum Account: String { case history, vaultPrivate, vaultPublic, cloud, cloudEnabled }
     private static func query(_ account: Account) -> JSON {
         [kSecClass as String: kSecClassGenericPassword,
          kSecUseDataProtectionKeychain as String: true,
@@ -63,6 +63,14 @@ enum Keychain {
             request[kSecAttrAccessible as String] = protection
         }
         try check(SecItemAdd(request as CFDictionary, nil))
+    }
+
+    static func setCloudEnabled(_ enabled: Bool) throws {
+        if enabled {
+            try add(.cloudEnabled, "enabled")
+        } else {
+            try check(SecItemDelete(query(.cloudEnabled) as CFDictionary))
+        }
     }
 
     static func forgetCloud() throws {

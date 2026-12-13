@@ -31,6 +31,7 @@ pub(crate) struct Change {
     pub nonce: String,
     pub expires: i64,
     pub expired: bool,
+    pub proof: Option<String>,
     pub cipher: Option<Vec<u8>>,
 }
 
@@ -50,6 +51,7 @@ struct WireChange {
     expires: i64,
     deleted: bool,
     expired: bool,
+    proof: Option<String>,
     blob: bool,
     cipher: Option<String>,
 }
@@ -144,11 +146,28 @@ impl Client {
             .map_err(|_| anyhow!("invalid sync response"))
     }
 
-    pub fn push(&self, id: &str, nonce: &str, cipher: Option<&[u8]>, expires: i64) -> Result<bool> {
+    pub fn push(
+        &self,
+        id: &str,
+        nonce: &str,
+        cipher: Option<&[u8]>,
+        expires: i64,
+        proof: Option<&str>,
+        expected: Option<&str>,
+    ) -> Result<bool> {
         check_uuid(id)?;
         check_uuid(nonce)?;
-        let mut payload =
-            json!({"id":id,"nonce":nonce,"expires":expires,"deleted":cipher.is_none()});
+        ensure!(
+            proof.is_some() == cipher.is_none(),
+            "proof required only for manual deletion"
+        );
+        if let Some(version) = expected {
+            check_uuid(version)?;
+        }
+        let mut payload = json!({
+            "id":id,"nonce":nonce,"expires":expires,"deleted":cipher.is_none(),
+            "proof":proof,"expected":expected,
+        });
         if let Some(bytes) = cipher {
             ensure!(
                 (1..=MAX_BLOB).contains(&bytes.len()),
@@ -203,6 +222,10 @@ impl Client {
                 row.cursor > previous && row.expires >= 0 && (!row.expired || row.deleted),
                 "invalid sync metadata"
             );
+            ensure!(
+                row.proof.is_some() == (row.deleted && !row.expired),
+                "invalid deletion proof"
+            );
             previous = row.cursor;
             let cipher = match (row.deleted, row.blob, row.cipher) {
                 (true, false, None) => None,
@@ -234,6 +257,7 @@ impl Client {
                 nonce: row.nonce,
                 expires: row.expires,
                 expired: row.expired,
+                proof: row.proof,
                 cipher,
             });
         }
