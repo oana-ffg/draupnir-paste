@@ -41,8 +41,8 @@ internal static class OcrWorker
         {
             var input = worker.StandardInput.BaseStream;
             var bytes = clip.Data!;
-            await input.WriteAsync(BitConverter.GetBytes(bytes.Length), token);
             await input.WriteAsync(new byte[] { clip.Kind switch { "dib" => 1, "png" => 2, _ => 3 } }, token);
+            await input.WriteAsync(BitConverter.GetBytes(bytes.Length), token);
             await input.WriteAsync(bytes, token);
             worker.StandardInput.Close();
             var output = worker.StandardOutput.BaseStream;
@@ -73,8 +73,8 @@ internal static class OcrWorker
         try
         {
             using var input = Console.OpenStandardInput();
-            byte[] data = await ReadBytesAsync(input, 64 * 1024 * 1024 + 128, CancellationToken.None);
             int kind = input.ReadByte();
+            byte[] data = await ReadBytesAsync(input, 64 * 1024 * 1024 + 128, CancellationToken.None);
             if (kind == 1) data = Content.WrapBitmap(data);
             else if (data.Length > Content.MaxBlob || kind is not (2 or 3)) return 2;
 
@@ -103,7 +103,7 @@ internal static class OcrWorker
                 ScaledWidth = Math.Max(1, (uint)(scale * decoder.PixelWidth)),
                 ScaledHeight = Math.Max(1, (uint)(scale * decoder.PixelHeight))
             };
-            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Gray8, BitmapAlphaMode.Ignore,
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore,
                 transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.DoNotColorManage);
             string recognized = engine == null
                 ? LocalOcr.Read(await PngAsync(bitmap))
@@ -118,7 +118,12 @@ internal static class OcrWorker
             }
             return 0;
         }
-        catch (Exception) { return 1; } // Parent fails closed on any nonzero exit or truncated response.
+        catch (Exception ex)
+        {
+            // Keep clipboard data and decoded text out of diagnostics.
+            Console.Error.WriteLine($"OCR worker failed ({ex.GetType().Name}).");
+            return 1;
+        }
     }
 
     private static async Task<byte[]> PngAsync(SoftwareBitmap bitmap)

@@ -82,6 +82,7 @@ jobs:
       - run: dotnet run --project windows/IO/Tests/Tests.csproj -c Release
       - run: dotnet run --project windows/Tests/Bridge.csproj -c Release
       - name: Build Velopack packages
+        id: packages
         run: |
           $packages = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages
           $version = ($packages | Where-Object name -eq 'draupnir-paste-core').version
@@ -95,9 +96,19 @@ jobs:
       - name: Test unpackaged OCR on a synthetic image
         timeout-minutes: 3
         run: |
-          $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList '--test-ocr' -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "OCR test exited with $($process.ExitCode)" }
+          $start = Get-Date
+          $stderr = Join-Path $env:RUNNER_TEMP 'ocr-test.log'
+          $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList '--test-ocr' -RedirectStandardError $stderr -Wait -PassThru
+          Get-Content $stderr
+          if ($process.ExitCode -ne 0) {
+            # GUI executables can report unhandled exceptions only to the Application log.
+            Get-WinEvent -LogName Application -MaxEvents 100 |
+              Where-Object { $_.TimeCreated -ge $start -and $_.ProviderName -eq '.NET Runtime' -and $_.Message -like '*Draupnir.Paste.exe*' } |
+              Select-Object -ExpandProperty Message
+            throw "OCR test exited with $($process.ExitCode)"
+          }
       - name: Measure WPF idle working set after first open (100 MiB)
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList '--benchmark' -Wait -PassThru

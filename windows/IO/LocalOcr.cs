@@ -7,7 +7,7 @@ namespace Draupnir;
 
 internal static class LocalOcr
 {
-    // Only receive a bounded grayscale PNG re-encoded by the worker.
+    // Only receive a bounded PNG re-encoded by the worker.
     internal static string Read(byte[] png)
     {
         string models = Path.Combine(AppContext.BaseDirectory, "tessdata");
