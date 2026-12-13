@@ -1,0 +1,151 @@
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
+
+namespace Draupnir;
+
+internal sealed record Preferences
+{
+    public bool Paused { get; init; }
+    public bool PauseFullscreen { get; init; } = true;
+    public string[] Denylist { get; init; } = [];
+    public string Shortcut { get; init; } = "Alt+Win+V";
+    public string Device { get; init; } = "Windows";
+    public string Blobs { get; init; } = Path.Combine(Profile.Root, "images");
+    public string? Archive { get; init; }
+    public bool Updates { get; init; }
+    public string? SyncConfig { get; init; }
+    public string? DeviceId { get; init; }
+    public bool SyncEnabled { get; init; }
+}
+
+internal sealed record Profile(byte[] Key, byte[] PublicKey, WrappedKey Vault, Preferences Settings)
+{
+    internal static readonly string Root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Draupnir", "Data");
+    private static readonly string FileName = Path.Combine(Root, "profile.dat");
+    private static readonly string Database = Path.Combine(Root, "history.sqlite");
+
+    public static async Task<Profile> LoadAsync()
+    {
+        Directory.CreateDirectory(Root);
+        Profile profile;
+        if (File.Exists(FileName))
+        {
+            byte[] data = ProtectedData.Unprotect(File.ReadAllBytes(FileName), null, DataProtectionScope.CurrentUser);
+            try { profile = JsonSerializer.Deserialize<Profile>(data) ?? throw new InvalidDataException("Profile is damaged."); }
+            finally { CryptographicOperations.ZeroMemory(data); }
+        }
+        else
+        {
+            if (Directory.GetFileSystemEntries(Root).Length > 0)
+                throw new InvalidOperationException("Local data exists but the key file is missing. Restore your profile before starting.");
+            var pair = await Core.CallAsync(new { op = "keypair" });
+            byte[] secret = pair.GetProperty("privateKey").GetBytesFromBase64();
+            try
+            {
+                profile = new(RandomNumberGenerator.GetBytes(32), pair.GetProperty("publicKey").GetBytesFromBase64(),
+                    WrappedKey.Create(secret), new());
+                profile.Save(false);
+            }
+            finally { CryptographicOperations.ZeroMemory(secret); }
+        }
+        await Core.CallAsync(new { op = "open", db = Database, blobs = profile.Settings.Blobs, archive = profile.Settings.Archive,
+            key = profile.Key, device = profile.Settings.Device, publicKey = profile.PublicKey });
+        return profile;
+    }
+
+    public void Save(bool replace = true)
+    {
+        var data = JsonSerializer.SerializeToUtf8Bytes(this);
+        try
+        {
+            var encrypted = ProtectedData.Protect(data, null, DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(FileName + ".new", encrypted);
+            File.Move(FileName + ".new", FileName, replace);
+        }
+        finally { CryptographicOperations.ZeroMemory(data); }
+    }
+}
+
+// Use the Windows password-only credential dialog. Windows Hello consent APIs may accept a PIN.
+// Even possession of this user's DPAPI context is insufficient to recover the sealed-box secret.
+internal sealed record WrappedKey(byte[] Salt, byte[] Nonce, byte[] Ciphertext, byte[] Tag)
+{
+    public static WrappedKey Create(byte[] secret)
+    {
+        var key = new WrappedKey(RandomNumberGenerator.GetBytes(16), RandomNumberGenerator.GetBytes(12), new byte[32], new byte[16]);
+        using var cipher = key.Authenticate(0, "Set up Sensitive Vault. Enter your Windows sign-in password. A password reset can make existing vault entries inaccessible.");
+        cipher.Encrypt(key.Nonce, secret, key.Ciphertext, key.Tag);
+        return key;
+    }
+
+    public byte[] Unlock(nint owner)
+    {
+        using var cipher = Authenticate(owner, "Unlock Sensitive Vault with your Windows sign-in password.");
+        byte[] secret = new byte[32];
+        cipher.Decrypt(Nonce, Ciphertext, Tag, secret);
+        return secret;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CredUi
+    {
+        public int Size;
+        public nint Owner;
+        public string Message, Caption;
+        public nint Banner;
+    }
+
+    [DllImport("credui.dll", CharSet = CharSet.Unicode)]
+    private static extern unsafe int CredUIPromptForCredentialsW(ref CredUi info, string target, nint reserved, int error,
+        StringBuilder username, int nameLength, char* password, int length, nint save, int flags);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern unsafe bool LogonUserW(string user, string domain, char* password, int logonType, int provider,
+        out SafeAccessTokenHandle token);
+
+    private unsafe AesGcm Authenticate(nint owner, string message)
+    {
+        using var current = WindowsIdentity.GetCurrent();
+        var account = current.Name.Split('\\', 2);
+        if (account.Length != 2) throw new InvalidOperationException("A Windows account with a password is required.");
+        var info = new CredUi { Size = Marshal.SizeOf<CredUi>(), Owner = owner, Message = message, Caption = "Draupnir Paste" };
+        var user = new StringBuilder(current.Name, 514);
+        Span<char> password = stackalloc char[257];
+        Span<byte> key = stackalloc byte[32];
+        password.Clear();
+        try
+        {
+            fixed (char* ptr = password)
+            {
+                // ALWAYS_SHOW_UI | DO_NOT_PERSIST | GENERIC_CREDENTIALS | KEEP_USERNAME
+                int error = CredUIPromptForCredentialsW(ref info, "Draupnir.Paste", 0, 0, user, user.Capacity,
+                    ptr, password.Length, 0, 0x80 | 0x2 | 0x40000 | 0x100000);
+                if (error == 1223) throw new OperationCanceledException();
+                if (error != 0) throw new Win32Exception(error);
+                int count = password.IndexOf('\0');
+                if (count <= 0 || !current.Name.Equals(user.ToString(), StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Enter the current user's Windows password.");
+                if (!LogonUserW(account[1], account[0], ptr, 2, 0, out var token))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                using (token)
+                using (var verified = new WindowsIdentity(token.DangerousGetHandle()))
+                    if (verified.User == null || verified.User != current.User) throw new UnauthorizedAccessException();
+                Rfc2898DeriveBytes.Pbkdf2(MemoryMarshal.AsBytes(password[..count]), Salt, key, 600_000, HashAlgorithmName.SHA256);
+            }
+            return new AesGcm(key, 16);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(password));
+            CryptographicOperations.ZeroMemory(key);
+        }
+    }
+}

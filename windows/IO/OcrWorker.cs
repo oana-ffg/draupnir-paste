@@ -1,0 +1,149 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Windows.Graphics.Imaging;
+using Windows.Media.Ocr;
+
+namespace Draupnir;
+
+internal static class OcrWorker
+{
+    internal static async Task<(Content, string)> ScanAsync(Content clip, CancellationToken stop)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stop);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        var start = new ProcessStartInfo(Environment.ProcessPath!, "--ocr-worker")
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true
+        };
+        start.Environment["OMP_THREAD_LIMIT"] = "1";
+        start.Environment.Remove("TESSDATA_PREFIX");
+        using var worker = Process.Start(start) ?? throw new IOException("OCR process did not start.");
+        try
+        {
+            var input = worker.StandardInput.BaseStream;
+            var bytes = clip.Data!;
+            await input.WriteAsync(BitConverter.GetBytes(bytes.Length), token);
+            await input.WriteAsync(new byte[] { clip.Kind switch { "dib" => 1, "png" => 2, _ => 3 } }, token);
+            await input.WriteAsync(bytes, token);
+            input.Close();
+            var output = worker.StandardOutput.BaseStream;
+            var png = await ReadBytesAsync(output, Content.MaxBlob, token);
+            var text = await ReadBytesAsync(output, Content.MaxText, token);
+            await worker.WaitForExitAsync(token);
+            if (worker.ExitCode != 0 || (clip.Kind == "dib" && png.Length == 0))
+                throw new IOException("OCR worker failed.");
+            return (png.Length > 0 ? new Content("png", "", png) : clip, Content.Utf8.GetString(text));
+        }
+        finally { if (!worker.HasExited) worker.Kill(); }
+    }
+
+    private static async Task<byte[]> ReadBytesAsync(Stream stream, int cap, CancellationToken token)
+    {
+        byte[] prefix = new byte[4];
+        await stream.ReadExactlyAsync(prefix, token);
+        int size = BitConverter.ToInt32(prefix);
+        if (size < 0 || size > cap) throw new InvalidDataException("Worker message exceeds limit.");
+        byte[] data = new byte[size];
+        await stream.ReadExactlyAsync(data, token);
+        return data;
+    }
+
+    // Child process only. No profile, clipboard, history key or temporary files.
+    internal static async Task<int> RunAsync()
+    {
+        try
+        {
+            using var input = Console.OpenStandardInput();
+            byte[] data = await ReadBytesAsync(input, 64 * 1024 * 1024 + 128, CancellationToken.None);
+            int kind = input.ReadByte();
+            if (kind == 1) data = Content.WrapBitmap(data);
+            else if (data.Length > Content.MaxBlob || kind is not (2 or 3)) return 2;
+
+            using var stream = new MemoryStream(data).AsRandomAccessStream();
+            var decoder = await BitmapDecoder.CreateAsync(stream);
+            if (decoder.FrameCount != 1 || (long)decoder.PixelWidth * decoder.PixelHeight > 16_777_216 ||
+                decoder.PixelWidth > 16384 || decoder.PixelHeight > 16384) return 3;
+            var expected = kind switch
+            {
+                1 => BitmapDecoder.BmpDecoderId, 2 => BitmapDecoder.PngDecoderId, _ => BitmapDecoder.WebpDecoderId
+            };
+            if (decoder.DecoderInformation.CodecId != expected) return 4;
+            uint length = 0;
+            const int InsufficientBuffer = 122;
+            bool packaged = GetCurrentPackageFullName(ref length, 0) == InsufficientBuffer;
+            var engine = packaged ? OcrEngine.TryCreateFromUserProfileLanguages() : null;
+
+            byte[] png = [];
+            if (kind == 1)
+            {
+                using var original = await decoder.GetSoftwareBitmapAsync();
+                png = await PngAsync(original);
+            }
+
+            uint cap = engine == null ? 4096 : Math.Min(4096, OcrEngine.MaxImageDimension);
+            var scale = Math.Min(1d, cap /
+                (double)Math.Max(decoder.PixelWidth, decoder.PixelHeight));
+            var transform = new BitmapTransform
+            {
+                ScaledWidth = Math.Max(1, (uint)(scale * decoder.PixelWidth)),
+                ScaledHeight = Math.Max(1, (uint)(scale * decoder.PixelHeight))
+            };
+            using var bitmap = await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Gray8, BitmapAlphaMode.Ignore,
+                transform, ExifOrientationMode.RespectExifOrientation, ColorManagementMode.DoNotColorManage);
+            string recognized = engine == null
+                ? LocalOcr.Read(await PngAsync(bitmap))
+                : string.Join("\n", (await engine.RecognizeAsync(bitmap)).Lines.Select(line => line.Text));
+            var text = Content.Utf8.GetBytes(recognized);
+            if (text.Length > Content.MaxText) return 7;
+            using var stdout = Console.OpenStandardOutput();
+            foreach (var bytes in new[] { png, text })
+            {
+                await stdout.WriteAsync(BitConverter.GetBytes(bytes.Length));
+                await stdout.WriteAsync(bytes);
+            }
+            return 0;
+        }
+        catch (Exception) { return 1; } // Parent fails closed on any nonzero exit or truncated response.
+    }
+
+    private static async Task<byte[]> PngAsync(SoftwareBitmap bitmap)
+    {
+        using var buffer = new MemoryStream();
+        using var output = buffer.AsRandomAccessStream();
+        var encoder = await BitmapEncoder.CreateAsync(BitmapEncoder.PngEncoderId, output);
+        encoder.SetSoftwareBitmap(bitmap);
+        await encoder.FlushAsync();
+        if (buffer.Length > Content.MaxBlob) throw new InvalidDataException("PNG exceeds the image limit.");
+        return buffer.ToArray();
+    }
+
+    // Exercise DIB conversion, the IPC stream and real OCR without touching
+    // the user's desktop, profile or clipboard. Run against unpackaged output.
+    internal static async Task<int> TestAsync()
+    {
+        using var image = new System.Drawing.Bitmap(800, 170);
+        using (var graphics = System.Drawing.Graphics.FromImage(image))
+        using (var font = new System.Drawing.Font("Arial", 48))
+        {
+            graphics.Clear(System.Drawing.Color.White);
+            graphics.DrawString("Draupnir 4826", font, System.Drawing.Brushes.Black, 40, 32);
+        }
+        using var stream = new MemoryStream();
+        image.Save(stream, System.Drawing.Imaging.ImageFormat.Bmp);
+        var dib = new Content("dib", "", stream.ToArray()[14..]);
+        var (png, text) = await ScanAsync(dib, CancellationToken.None);
+        if (!text.Contains("4826") || png.Kind != "png") return 10;
+        var (_, second) = await ScanAsync(png, CancellationToken.None);
+        return second.Contains("4826") && second.Contains("Draupnir", StringComparison.OrdinalIgnoreCase) ? 0 : 11;
+    }
+
+    [DllImport("kernel32")]
+    private static extern int GetCurrentPackageFullName(ref uint length, nint name);
+}

@@ -1,0 +1,66 @@
+<Window x:Class="Draupnir.Drawer" x:ClassModifier="internal"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Draupnir Paste" WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False" Topmost="True"
+        Background="#101726" Foreground="#F2F5FF"
+        Width="1320" Height="324" WindowStartupLocation="Manual" FontFamily="Segoe UI" FontSize="14"
+        PreviewKeyDown="KeyPressed">
+  <Window.Resources>
+    <SolidColorBrush x:Key="Gold" Color="#FFCE73"/>
+    <SolidColorBrush x:Key="Muted" Color="#A9B6CE"/>
+    <Style TargetType="Button">
+      <Setter Property="Background" Value="#202D43"/>
+      <Setter Property="Foreground" Value="#F2F5FF"/>
+      <Setter Property="Padding" Value="12,5"/>
+      <Setter Property="Margin" Value="0,0,6,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border Background="{TemplateBinding Background}" CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/>
+            </Border>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+      <Style.Triggers>
+        <Trigger Property="IsMouseOver" Value="True"><Setter Property="Foreground" Value="{StaticResource Gold}"/></Trigger>
+        <Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="Foreground" Value="{StaticResource Gold}"/></Trigger>
+      </Style.Triggers>
+    </Style>
+  </Window.Resources>
+  <Border Background="#101726" BorderBrush="#40516F" BorderThickness="1" CornerRadius="18" Padding="18,12">
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="38"/><RowDefinition Height="48"/><RowDefinition/><RowDefinition Height="26"/>
+      </Grid.RowDefinitions>
+      <DockPanel>
+        <Ellipse Width="21" Height="21" Stroke="{StaticResource Gold}" StrokeThickness="4"/>
+        <TextBlock Text="Draupnir" Margin="9,0,24,0" VerticalAlignment="Center" FontSize="20" FontWeight="SemiBold"/>
+        <Button DockPanel.Dock="Right" Content="Settings" Click="OpenSettings"/>
+        <Button DockPanel.Dock="Right" Name="Capture" Click="TogglePause"/>
+        <Button DockPanel.Dock="Right" Content="Delete last" Click="DeleteLast"/>
+        <Border Background="#202D43" CornerRadius="8" Margin="0,0,12,0">
+          <Grid Margin="12,0">
+            <TextBlock x:Name="Hint" Text="Search text, labels or image text" VerticalAlignment="Center" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
+            <TextBox x:Name="Search" AutomationProperties.Name="Search history" Background="Transparent"
+                     Foreground="#F2F5FF" BorderThickness="0" CaretBrush="#FFCE73" VerticalContentAlignment="Center" TextChanged="SearchChanged"/>
+          </Grid>
+        </Border>
+      </DockPanel>
+      <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Hidden" PreviewMouseWheel="Scroll">
+        <StackPanel x:Name="Tabs" Orientation="Horizontal" VerticalAlignment="Center"/>
+      </ScrollViewer>
+      <Grid Grid.Row="2">
+        <ScrollViewer Name="Viewport" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Auto" PreviewMouseWheel="Scroll">
+          <StackPanel Name="Shelf" Orientation="Horizontal" VerticalAlignment="Top"/>
+        </ScrollViewer>
+        <TextBlock Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="16"/>
+      </Grid>
+      <DockPanel Grid.Row="3" VerticalAlignment="Bottom">
+        <Button Name="Next" DockPanel.Dock="Right" Content="Next →" Click="NextPage" Padding="8,2"/>
+        <Button Name="Previous" DockPanel.Dock="Right" Content="← Back" Click="PreviousPage" Padding="8,2"/>
+        <TextBlock Name="Status" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
+      </DockPanel>
+    </Grid>
+  </Border>
+</Window>

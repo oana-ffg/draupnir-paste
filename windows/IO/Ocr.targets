@@ -1,0 +1,20 @@
+<Project>
+  <ItemGroup>
+    <PackageReference Include="TesseractOCR" Version="[5.5.8]" GeneratePathProperty="true" />
+    <PackageReference Include="TesseractOCR.Languages.English" Version="[1.0.0]" GeneratePathProperty="true" />
+    <PackageReference Include="TesseractOCR.Languages.Danish" Version="[1.0.0]" GeneratePathProperty="true" />
+    <None Include="$(PkgTesseractOCR)/native-licenses/*.txt" Link="licenses/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Update="IO/OCR-NOTICES.md" Link="licenses/OCR-NOTICES.md"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="VerifyOcrAssets" BeforeTargets="CoreCompile">
+    <VerifyFileHash File="$(PkgTesseractOCR)/tesseractocr.5.5.8.nupkg"
+                    Hash="a4818a9a865d5adb93d3ca00dc66409cb48045f41169947c2b89a5c666d158e3" />
+    <VerifyFileHash File="$(PkgTesseractOCR_Languages_English)/tessdata/eng.traineddata"
+                    Hash="7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2" />
+    <VerifyFileHash File="$(PkgTesseractOCR_Languages_Danish)/tessdata/dan.traineddata"
+                    Hash="acb1fd074487a31d1294fcdfd7d7c673467ffd8aeacb2ccd61ebcbf04eb4e2fa" />
+  </Target>
+</Project>

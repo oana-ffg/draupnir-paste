@@ -1,0 +1,24 @@
+{
+  "name": "draupnir-paste-worker",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "test": "node --test",
+    "check": "wrangler deploy --dry-run",
+    "configure": "node configure.js",
+    "migrate": "wrangler d1 migrations apply DB --remote --config .env.production.json",
+    "deploy": "wrangler deploy --config .env.production.json",
+    "enroll": "node enroll.js"
+  },
+  "dependencies": {
+    "aws4fetch": "1.0.20"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261208.1",
+    "wrangler": "4.173.1"
+  }
+}

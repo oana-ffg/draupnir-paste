@@ -1,0 +1,44 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading.Tasks;
+using Windows.ApplicationModel;
+using Windows.Management.Deployment;
+
+namespace Draupnir;
+
+internal static class Identity
+{
+    private static readonly string FileName = Path.Combine(AppContext.BaseDirectory, "Draupnir.Identity.msix");
+    internal static bool Available => File.Exists(FileName);
+
+    [DllImport("kernel32")]
+    private static extern int GetCurrentPackageFullName(ref uint length, nint name);
+
+    private static bool HasIdentity()
+    {
+        uint length = 0;
+        return GetCurrentPackageFullName(ref length, 0) == 122; // ERROR_INSUFFICIENT_BUFFER
+    }
+
+    // The sparse package binds the external EXE to its identity. Newly launched
+    // OCR workers acquire it immediately, even before restarting the tray app.
+    internal static async Task RegisterAsync()
+    {
+        if (!Available || HasIdentity()) return;
+        try
+        {
+            var options = new AddPackageOptions { ExternalLocationUri = new Uri(AppContext.BaseDirectory) };
+            var result = await new PackageManager().AddPackageByUriAsync(new Uri(FileName), options);
+            if (result.ExtendedErrorCode != null) throw result.ExtendedErrorCode;
+        }
+        catch (Exception ex) { App.Report($"Windows OCR identity registration failed (0x{ex.HResult:X8})."); }
+    }
+
+    internal static void Remove()
+    {
+        if (!Available || !HasIdentity() || Package.Current.Id.Name != "Draupnir.Paste") return;
+        var result = new PackageManager().RemovePackageAsync(Package.Current.Id.FullName).AsTask().GetAwaiter().GetResult();
+        if (result.ExtendedErrorCode != null) throw result.ExtendedErrorCode;
+    }
+}

@@ -1,0 +1,131 @@
+import Darwin
+import Foundation
+
+/// One bounded request per same-user connection. The app owns the directory
+/// lock until the last in-flight operation and the listener have both stopped.
+final class AgentSocket {
+    enum Failure: LocalizedError {
+        case directory, running, path, listen, connection, oversized
+        var errorDescription: String? {
+            switch self {
+            case .directory: return "Draupnir requires a private application support directory."
+            case .running: return "Another copy of Draupnir is already running."
+            case .path: return "The agent socket path is too long."
+            case .listen: return "Could not open the local agent socket."
+            case .connection: return "Agent connection closed or timed out."
+            case .oversized: return "Agent request exceeds 1 MiB."
+            }
+        }
+    }
+
+    private let listener: DispatchSourceRead
+    private static let limit = 1024 * 1024 - 1 // Reserve the newline.
+
+    init(directory: URL, handle: @escaping (Data, DispatchTime) throws -> Data,
+         report: @escaping (String) -> Void) throws {
+        let lock = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard lock >= 0 else { throw Failure.directory }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        var bound = false
+        var started = false
+        defer {
+            if !started {
+                if fd >= 0 { close(fd) }
+                if bound { unlinkat(lock, "agent.sock", 0) }
+                close(lock)
+            }
+        }
+        var info = stat()
+        guard fstat(lock, &info) == 0, info.st_uid == geteuid(), fchmod(lock, 0o700) == 0
+        else { throw Failure.directory }
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0 else { throw Failure.running }
+        guard fd >= 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0
+        else { throw Failure.listen }
+
+        let path = Array(directory.appendingPathComponent("agent.sock").path.utf8) + [UInt8(0)]
+        var address = sockaddr_un()
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        address.sun_family = sa_family_t(AF_UNIX)
+        guard path.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw Failure.path }
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path) }
+        if fstatat(lock, "agent.sock", &info, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard info.st_mode & S_IFMT == S_IFSOCK, info.st_uid == geteuid(),
+                  unlinkat(lock, "agent.sock", 0) == 0 else { throw Failure.listen }
+        } else if errno != ENOENT { throw Failure.listen }
+        bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+            }
+        }
+        guard bound, fchmodat(lock, "agent.sock", 0o600, 0) == 0, listen(fd, 8) == 0
+        else { throw Failure.listen }
+
+        listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue(label: "Draupnir.agent"))
+        listener.setCancelHandler {
+            close(fd)
+            if unlinkat(lock, "agent.sock", 0) != 0 { report("Could not clean up the agent socket.") }
+            close(lock)
+        }
+        listener.setEventHandler {
+            let client = accept(fd, nil, nil)
+            guard client >= 0 else {
+                if errno != EAGAIN && errno != EINTR { report("Could not accept an agent connection.") }
+                return
+            }
+            defer { close(client) }
+            var uid: uid_t = 0, gid: gid_t = 0
+            var enabled: Int32 = 1
+            guard getpeereid(client, &uid, &gid) == 0, uid == geteuid(),
+                  fcntl(client, F_SETFD, FD_CLOEXEC) == 0, fcntl(client, F_SETFL, O_NONBLOCK) == 0,
+                  setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, 4) == 0 else { return }
+            autoreleasepool {
+                let deadline = DispatchTime.now() + 5
+                let reply: Data
+                do {
+                    let request = try Self.read(client, deadline)
+                    let data = try handle(request, deadline)
+                    guard data.count <= Self.limit else { throw Failure.oversized }
+                    reply = data
+                } catch Failure.connection {
+                    return // Client disconnected. Never log the body.
+                } catch {
+                    reply = Data(#"{"ok":false,"error":"Agent request failed or exceeded limits."}"#.utf8)
+                }
+                (reply + [10]).withUnsafeBytes { bytes in
+                    var offset = 0
+                    while offset < bytes.count && Self.ready(client, Int16(POLLOUT), deadline) {
+                        let count = send(client, bytes.baseAddress! + offset, bytes.count - offset, 0)
+                        guard count > 0 else { return } // Peer disconnected.
+                        offset += count
+                    }
+                }
+            }
+        }
+        started = true
+        listener.resume()
+    }
+
+    deinit { listener.cancel() }
+
+    private static func ready(_ fd: Int32, _ events: Int16, _ deadline: DispatchTime) -> Bool {
+        let now = DispatchTime.now()
+        guard now < deadline else { return false }
+        let remaining = (deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000
+        var descriptor = pollfd(fd: fd, events: events, revents: 0)
+        return poll(&descriptor, 1, Int32(remaining)) > 0 && descriptor.revents & events != 0
+    }
+
+    private static func read(_ fd: Int32, _ deadline: DispatchTime) throws -> Data {
+        var request = Data()
+        var bytes = [UInt8](repeating: 0, count: 8192)
+        while ready(fd, Int16(POLLIN), deadline) {
+            let n = recv(fd, &bytes, bytes.count, 0)
+            guard n > 0 else { throw Failure.connection }
+            let chunk = bytes.prefix(n).prefix { $0 != 10 }
+            guard request.count + chunk.count <= limit else { throw Failure.oversized }
+            request.append(contentsOf: chunk)
+            if chunk.count < n { return request }
+        }
+        throw Failure.connection
+    }
+}

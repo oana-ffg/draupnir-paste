@@ -1,0 +1,49 @@
+name: Draupnir
+options:
+  deploymentTarget:
+    macOS: '14.0'
+targets:
+  Draupnir:
+    type: application
+    platform: macOS
+    sources:
+      - Sources
+      - IO
+      - path: build/Sparkle/LICENSE
+        buildPhase: resources
+    dependencies:
+      - framework: build/Sparkle/Sparkle.xcframework
+        embed: true
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreFoundation.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.firefungames.draupnir
+        SWIFT_VERSION: 5.0
+        SWIFT_OBJC_BRIDGING_HEADER: Bridging.h
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Info.plist
+        CODE_SIGN_ENTITLEMENTS: Draupnir.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        RUST_DIR: $(SRCROOT)/../target/release
+        LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(RUST_DIR)']
+        OTHER_LDFLAGS: ['$(inherited)', '$(RUST_DIR)/libdraupnir_paste_core.a']
+        LD_RUNPATH_SEARCH_PATHS: ['$(inherited)', '@executable_path/../Frameworks']
+    postBuildScripts:
+      - name: Bundle icon
+        script: |
+          set -eu
+          icon="$SRCROOT/../assets/AppIcon.png"
+          test -f "$icon" || { echo "error: Missing assets/AppIcon.png"; exit 1; }
+          dir="$DERIVED_FILE_DIR/AppIcon.iconset"
+          mkdir -p "$dir"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" "$icon" --out "$dir/icon_${size}x${size}.png" >/dev/null
+            sips -z "$((size*2))" "$((size*2))" "$icon" --out "$dir/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$dir" -o "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/AppIcon.icns"
+        inputFiles: [$(SRCROOT)/../assets/AppIcon.png]
+        outputFiles: [$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns]

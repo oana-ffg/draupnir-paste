@@ -1,0 +1,9 @@
+# Optional sync GUI
+Native draupnir_call operations (UTF-8 JSON, same envelope as bridge). Network calls are blocking, invoke on background thread only. Keep credentials in OS key store. Never log any response. Always prompt for explicit confirmation before pairing, enabling sync, changing URL or revoking. Sync off by default. Display current status, failures, archive warning and retry with exponential backoff from 30s to 15 min. Hourly maintain even if offline.
+
+* bootstrap {url} -> {config:string,deviceId:string,digest:string}. Create first-device credentials locally for the operator's HTTPS Worker origin. Display the ID and enrollment fingerprint (standard padded Base64 of SHA-256 over the UTF-8 bytes of the standard padded Base64 bearer token). Enroll only the fingerprint via [the Worker tool](../worker/README.md). Never display the bearer token. Keep config in the OS key store.
+* pair {config:string} -> {config:string,deviceId:string}. Returns a fresh credential for a new device. Existing device shows returned config as a private QR code / selectable recovery string. Never replace local config on issuing side.
+* join {config:string} -> {deviceId:string}. On receiving device validate pasted/scanned config and confirm with server, then save it securely. No config on general clipboard automatically. Config is a compact UTF-8 JSON string, not an object.
+* sync {config:string} -> {more:bool,warning?:string}. Run after enable and every 60s while enabled and on resume. Trigger sooner after local changes with coalescing. If more true, continue after 2 seconds. Does not touch live clipboard.
+* revoke {config:string,deviceId:string}. Revokes the named device on server. Forget local config on disabling if user wants.
+* grantArchive {} authorizes CLI archive search/restore for 15 minutes. GUI only.

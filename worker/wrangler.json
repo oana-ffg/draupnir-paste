@@ -1,0 +1,17 @@
+{
+  "name": "draupnir-paste",
+  "main": "index.js",
+  "compatibility_date": "2026-12-01",
+  "preview_urls": false,
+  "d1_databases": [
+    { "binding": "DB", "database_name": "draupnir-paste" }
+  ],
+  "r2_buckets": [
+    { "binding": "BLOBS", "bucket_name": "draupnir-paste" }
+  ],
+  "vars": { "R2_BUCKET": "draupnir-paste" },
+  "ratelimits": [
+    { "name": "RATE", "namespace_id": "732941", "simple": { "limit": 120, "period": 60 } }
+  ],
+  "triggers": { "crons": ["7,22,37,52 * * * *"] }
+}

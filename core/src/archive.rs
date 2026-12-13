@@ -26,14 +26,14 @@ fn defer(db: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn retain(db: &Connection, path: &Path) -> Result<()> {
+pub(super) fn retain(db: &Connection, path: &Path) -> Result<()> {
     db.execute("DELETE FROM garbage WHERE path=?", [path_str(path)?])?;
     Ok(())
 }
 
 // The single writer journals each new file before writing its first byte. A
 // crash before the commit leaves only the destination scheduled for cleanup.
-fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
     let mut file = File::options().create_new(true).write(true).open(path)?;
     defer(db, path)?;
     for bytes in parts {
@@ -45,7 +45,7 @@ fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
     Ok(())
 }
 
-fn cleanup(db: &Connection) -> Result<()> {
+fn drain(db: &Connection) -> Result<usize> {
     let mut stmt = db.prepare("SELECT path FROM garbage")?;
     let paths = stmt
         .query_map([], |r| r.get::<_, String>(0))?
@@ -64,6 +64,11 @@ fn cleanup(db: &Connection) -> Result<()> {
         }
         retain(db, Path::new(&path))?;
     }
+    Ok(pending)
+}
+
+fn cleanup(db: &Connection) -> Result<()> {
+    let pending = drain(db)?;
     ensure!(
         pending == 0,
         "{pending} encrypted files await removal. Reconnect storage and check write access."
@@ -190,11 +195,20 @@ impl Store {
 
     pub fn delete(&mut self, id: &str, manual: bool) -> Result<Value> {
         self.remove_clip(id, manual, manual)?;
+        if manual {
+            cleanup(&self.db)?;
+        } else {
+            drain(&self.db)?;
+        }
         Ok(json!({}))
     }
 
     pub fn delete_remote(&mut self, id: &str, manual: bool) -> Result<()> {
-        self.remove_clip(id, manual, false)
+        self.remove_clip(id, manual, false)?;
+        // An unplugged volume must not block processing further tombstones.
+        // Pending removals remain journalled and reported by maintenance.
+        drain(&self.db)?;
+        Ok(())
     }
 
     fn remove_clip(&mut self, id: &str, purge: bool, publish: bool) -> Result<()> {
@@ -219,7 +233,7 @@ impl Store {
         }
         tx.commit()?;
         self.grants.remove(id);
-        cleanup(&self.db)
+        Ok(())
     }
 
     pub fn maintain(&mut self) -> Result<Value> {
@@ -228,7 +242,12 @@ impl Store {
         self.grants.retain(|_, expires| *expires > time);
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM vault WHERE created<=?", [time - 30 * DAY])?;
-        tx.execute("DELETE FROM epochs WHERE NOT EXISTS(SELECT 1 FROM vault WHERE vault.epoch=epochs.epoch)",[])?;
+        tx.execute(
+            "DELETE FROM epochs WHERE NOT EXISTS(
+                SELECT 1 FROM vault WHERE vault.epoch=epochs.epoch
+            )",
+            [],
+        )?;
         tx.commit()?;
         let days: i64 = self.days()?;
         let synced = self
@@ -236,11 +255,13 @@ impl Store {
             .prepare("SELECT 1 FROM settings WHERE k='account'")?
             .exists([])?;
         let mut warnings = Vec::new();
-        if let Err(e) = cleanup(&self.db) {
-            warnings.push(e.to_string());
-        }
+        drain(&self.db)?;
+        let mut failed = 0;
         if days > 0 {
-            let mut statement=self.db.prepare("SELECT id,hoardable,syncable FROM clips WHERE created<=? AND grace<=? AND NOT pinned AND label=''")?;
+            let mut statement = self.db.prepare(
+                "SELECT id,hoardable,syncable FROM clips
+                 WHERE created<=? AND grace<=? AND NOT pinned AND label=''",
+            )?;
             let expired = statement
                 .query_map(params![time - days * DAY, time], |r| {
                     Ok((
@@ -256,16 +277,22 @@ impl Store {
                     && self.archive.is_some()
                     && let Err(e) = self.archive_one(&id)
                 {
-                    warnings.push(format!("Preservation failed. {e}"));
-                    break;
+                    if failed == 0 {
+                        warnings.push(format!("Preservation failed. {e}"));
+                    }
+                    failed += 1;
+                    continue;
                 }
-                if (!synced || !syncable)
-                    && let Err(e) = self.delete(&id, false)
-                {
-                    warnings.push(e.to_string());
-                    break;
+                if !synced || !syncable {
+                    self.remove_clip(&id, false, false)?;
                 }
             }
+        }
+        if failed > 0 {
+            warnings.push(format!("Retained {failed} items in history for retry."));
+        }
+        if let Err(e) = cleanup(&self.db) {
+            warnings.push(e.to_string());
         }
         if warnings.is_empty() {
             Ok(json!({}))
@@ -461,14 +488,21 @@ mod tests {
         let mut bytes = fs::read(&file)?;
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(&file, &bytes)?;
+        store.capture(
+            &json!({"kind":"text","text":"healthy","source":"test"}),
+            Origin::Local,
+        )?;
+        store.db.execute("UPDATE clips SET created=0", [])?;
         assert!(store.maintain()?["warning"].is_string());
+        assert_eq!(count(&store, "clips")?, 1);
+        assert_eq!(count(&store, "archives")?, 2);
         assert!(store.archive_restore(&json!({"id":id})).is_err());
         assert!(store.full(&id).is_ok());
         bytes[4] ^= 1;
         fs::write(&file, bytes)?;
         assert!(store.archive_search(&json!({"query":"pic"})).is_err());
         store.delete_remote(&id, true)?;
-        assert_eq!(count(&store, "archives")?, 0);
+        assert_eq!(count(&store, "archives")?, 1);
         assert_eq!(count(&store, "pending")?, 0);
         assert!(!file.exists());
         Ok(())

@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>Draupnir</RootNamespace>
+    <ApplicationIcon Condition="Exists('../assets/AppIcon.ico')">../assets/AppIcon.ico</ApplicationIcon>
+    <ApplicationManifest Condition="'$(ApplicationManifest)' == ''">app.manifest</ApplicationManifest>
+    <DebugType>embedded</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=windows</PathMap>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="IO/Tests/**/*.cs;Tests/**/*.cs" />
+    <PackageReference Include="Velopack" Version="1.2.161" />
+    <PackageReference Include="QRCoder" Version="1.9.0" />
+    <None Include="../target/release/draupnir_paste_core.dll;../target/release/draupnir.exe"
+          Condition="Exists('../target/release/draupnir_paste_core.dll') and Exists('../target/release/draupnir.exe')"
+          Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Import Project="IO/Ocr.targets" Condition="Exists('IO/Ocr.targets')" />
+</Project>
