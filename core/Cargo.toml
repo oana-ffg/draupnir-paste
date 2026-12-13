@@ -1,0 +1,32 @@
+[package]
+name = "draupnir-paste-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib","cdylib","rlib"]
+
+[dependencies]
+anyhow = "1"
+ureq = { version="3",default-features=false,features=["rustls","json"] }
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = "0.10"
+crypto_box = { version = "0.9.1", features = ["seal"] }
+rand = "0.8"
+serde = {version="1",features=["derive"]}
+serde_json = "1"
+sha2 = "0.10"
+uuid = {version="1",features=["v4"]}
+zeroize = {version="1",features=["derive"]}
+regex = "1"
+pulldown-cmark = "0.13"
+html2text = "0.16"
+unicode-general-category = "1"
+[target.'cfg(target_vendor="apple")'.dependencies]
+rusqlite = {version="0.44",features=["bundled-sqlcipher"]}
+[target.'cfg(not(target_vendor="apple"))'.dependencies]
+rusqlite = {version="0.44",features=["bundled-sqlcipher-vendored-openssl"]}
+[dev-dependencies]
+tempfile = "3"

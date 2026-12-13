@@ -1,0 +1,31 @@
+PRAGMA temp_store=MEMORY;
+PRAGMA secure_delete=ON;
+PRAGMA foreign_keys=ON;
+CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+INSERT OR IGNORE INTO settings VALUES ('days','30');
+CREATE TABLE IF NOT EXISTS clips(
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, text TEXT NOT NULL, ocr TEXT NOT NULL,
+ created INTEGER NOT NULL, source TEXT NOT NULL, device TEXT NOT NULL, remote INTEGER NOT NULL,
+ pinned INTEGER DEFAULT 0, label TEXT DEFAULT '', agent TEXT DEFAULT '', purpose TEXT DEFAULT '',
+ visible INTEGER NOT NULL, syncable INTEGER NOT NULL, hoardable INTEGER NOT NULL,
+ grace INTEGER DEFAULT 0, blob INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS by_time ON clips(created DESC);
+CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(text,ocr,label,purpose,tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS added AFTER INSERT ON clips BEGIN
+ INSERT INTO search(rowid,text,ocr,label,purpose) VALUES(new.rowid,new.text,new.ocr,new.label,new.purpose);
+END;
+CREATE TRIGGER IF NOT EXISTS relabeled AFTER UPDATE OF label ON clips BEGIN
+ UPDATE search SET label=new.label WHERE rowid=new.rowid;
+END;
+CREATE TRIGGER IF NOT EXISTS removed AFTER DELETE ON clips BEGIN
+ DELETE FROM search WHERE rowid=old.rowid;
+END;
+CREATE TABLE IF NOT EXISTS imports(origin TEXT PRIMARY KEY, id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vault(id TEXT PRIMARY KEY, created INTEGER, source TEXT, kind TEXT, boxed BLOB, epoch INTEGER);
+CREATE TABLE IF NOT EXISTS epochs(epoch INTEGER PRIMARY KEY, key BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS audit(created INTEGER,op TEXT,agent TEXT,purpose TEXT);
+CREATE TABLE IF NOT EXISTS pending(id TEXT PRIMARY KEY,op TEXT,nonce TEXT);
+CREATE TABLE IF NOT EXISTS archives(id TEXT PRIMARY KEY, digest TEXT NOT NULL, created INTEGER);
+CREATE TABLE IF NOT EXISTS garbage(path TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS versions(id TEXT PRIMARY KEY, nonce TEXT NOT NULL, received INTEGER DEFAULT 0, stale INTEGER DEFAULT 0);
+INSERT OR IGNORE INTO settings VALUES ('cursor','0');
