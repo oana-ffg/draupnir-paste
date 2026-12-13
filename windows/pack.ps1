@@ -54,7 +54,7 @@ if ($IdentityCertificateThumbprint) {
     $manifest = Join-Path $PSScriptRoot 'obj/signed.manifest'
     $app.Save($manifest)
 }
-dotnet publish "$PSScriptRoot/Draupnir.Paste.csproj" -c Release -r win-x64 --self-contained true "-p:Version=$Version" "-p:ApplicationManifest=$manifest" -o $output
+dotnet publish "$PSScriptRoot/Draupnir.Paste.csproj" -c Release -r win-x64 --self-contained false "-p:Version=$Version" "-p:ApplicationManifest=$manifest" -o $output
 if ($LASTEXITCODE) { throw 'Windows publish failed' }
 foreach ($file in 'Draupnir.Paste.exe','draupnir.exe','draupnir_paste_core.dll') {
     if (!(Test-Path "$output/$file")) { throw "Missing $file from publish directory" }
@@ -71,5 +71,5 @@ dotnet tool install vpk --version 1.2.161 --tool-path $tools
 if ($LASTEXITCODE) { throw 'Velopack installation failed' }
 & "$tools/vpk.exe" pack --packId Draupnir.Paste --packTitle 'Draupnir Paste' --packAuthors 'Draupnir contributors' `
     --packVersion $Version --packDir $output --mainExe Draupnir.Paste.exe --outputDir $releases --icon $icon `
-    --runtime win-x64 --framework vcredist143-x64
+    --runtime win-x64 --framework 'net10.0-x64-desktop,vcredist143-x64'
 if ($LASTEXITCODE) { throw 'Velopack packaging failed' }

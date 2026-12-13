@@ -10,7 +10,7 @@ $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-
 ./windows/pack.ps1 -Version $version
 ```
 
-Velopack writes the installer, portable build and update feed to `windows/bin/releases`. The app and `draupnir.exe` ship together. Portable installs require the x64 Visual C++ 14.x runtime. The installer can install that prerequisite, which may require elevation. Update checks and cloud sync each default to off.
+Velopack writes the installer, portable build and update feed to `windows/bin/releases`. The app and `draupnir.exe` ship together. The app uses the shared x64 .NET 10 Desktop Runtime to reduce memory usage and download size. Portable installs require that runtime and the x64 Visual C++ 14.x runtime. The installer checks for both prerequisites and can install missing runtimes, which may require elevation. Update checks and cloud sync each default to off.
 
 ## First launch
 
