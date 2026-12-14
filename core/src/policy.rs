@@ -91,13 +91,46 @@ fn known_secret(text: &str) -> bool {
         .any(|env| &env[1] != "PATH" || !STRUCTURED.is_match(env[2].trim_matches(['\'', '"'])))
 }
 
-/// Check credential signatures in rich representations. The plain-text
-/// fallback is screened independently, including its entropy.
-pub fn embedded_secret(text: &str) -> bool {
+/// How a clip may be stored and shared. Ordered from least to most restricted
+/// so the strictest verdict across a clip's representations wins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Class {
+    /// Regular history: may sync, be archived and be read by agents.
+    Ordinary,
+    /// Possibly a secret. Stays in this device's history only.
+    #[expect(
+        dead_code,
+        reason = "constructed once the tiered detector replaces the stub"
+    )]
+    Private,
+    /// A credential. Goes to the Sensitive Vault.
+    Secret,
+}
+
+/// Classify plain text, including its entropy.
+pub fn classify(text: &str) -> Class {
+    if sensitive(text) {
+        Class::Secret
+    } else {
+        Class::Ordinary
+    }
+}
+
+/// Classify an HTML or RTF representation by credential signatures only.
+/// Its plain-text fallback is classified separately.
+pub fn classify_markup(raw: &str) -> Class {
+    if embedded_secret(raw) {
+        Class::Secret
+    } else {
+        Class::Ordinary
+    }
+}
+
+fn embedded_secret(text: &str) -> bool {
     known_secret(&normalized(text))
 }
 
-pub fn sensitive(text: &str) -> bool {
+fn sensitive(text: &str) -> bool {
     let text = normalized(text);
     known_secret(&text)
         || text.split_whitespace().any(|token| {

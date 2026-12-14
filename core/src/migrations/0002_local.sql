@@ -1,0 +1,1 @@
+-- Local history changes (classification tiers, thumbnails, search). Version 2.

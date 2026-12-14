@@ -2,6 +2,7 @@
 mod agent;
 mod archive;
 mod crypto;
+mod migrate;
 mod policy;
 mod store;
 mod sync;
@@ -81,7 +82,7 @@ impl Store {
                 let id = req(q, "id")?;
                 let label = s(q, "label");
                 ensure!(
-                    label.len() <= 128 && !policy::sensitive(label),
+                    label.len() <= 128 && policy::classify(label) != policy::Class::Secret,
                     "invalid or sensitive label"
                 );
                 let pinned = q["pinned"].as_bool().context("missing pinned")?;

@@ -58,8 +58,8 @@ impl Store {
     }
 
     pub fn open(q: &Value) -> Result<Self> {
-        let (db, k) = Self::connect(q, rusqlite::OpenFlags::default())?;
-        db.execute_batch(include_str!("schema.sql"))?;
+        let (mut db, k) = Self::connect(q, rusqlite::OpenFlags::default())?;
+        migrate::apply(&mut db, Path::new(req(q, "db")?))?;
         let public = q["publicKey"].as_str().map(key).transpose()?;
         let kem = vault::bind(&db, public, q.get("vaultMLKEM768"))?;
         let (blobs, archive) = Self::storage_paths(&db, q)?;
@@ -169,9 +169,14 @@ impl Store {
             now()
         };
         let flagged = origin == Origin::Local
-            && (policy::sensitive(text)
-                || policy::sensitive(ocr)
-                || (!image && policy::embedded_secret(&String::from_utf8_lossy(&data))));
+            && policy::classify(text)
+                .max(policy::classify(ocr))
+                .max(if image {
+                    policy::Class::Ordinary
+                } else {
+                    policy::classify_markup(&String::from_utf8_lossy(&data))
+                })
+                == policy::Class::Secret;
         let mut result = json!({"id":id,"sensitive":flagged});
         if flagged {
             if self.public.is_none() {

@@ -395,8 +395,8 @@ impl Store {
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let item = self.read_archive(&id, &row.get::<_, String>(1)?, ReadMode::Header)?;
-            if !policy::sensitive(s(&item, "text"))
-                && !policy::sensitive(s(&item, "ocr"))
+            if policy::classify(s(&item, "text")) == policy::Class::Ordinary
+                && policy::classify(s(&item, "ocr")) == policy::Class::Ordinary
                 && ["text", "label", "purpose"]
                     .iter()
                     .any(|field| s(&item, field).to_lowercase().contains(&query))

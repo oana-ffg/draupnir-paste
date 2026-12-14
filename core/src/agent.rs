@@ -76,7 +76,7 @@ fn name<'a>(q: &'a Value, key: &str) -> Result<&'a str> {
             && value
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            && !policy::sensitive(value),
+            && policy::classify(value) != policy::Class::Secret,
         "invalid agent or slot name"
     );
     Ok(value)
@@ -89,7 +89,7 @@ fn purpose(q: &Value) -> Result<&str> {
             && value.len() <= 256
             && !value.contains(char::is_control)
             && policy::visible(value) == value
-            && !policy::sensitive(value),
+            && policy::classify(value) != policy::Class::Secret,
         "invalid or sensitive purpose"
     );
     Ok(value)
@@ -100,7 +100,10 @@ fn ordinary(text: &str) -> Result<&str> {
         !text.is_empty() && text.len() <= MAX_INPUT && !text.contains('\0'),
         "invalid or oversized text"
     );
-    ensure!(!policy::sensitive(text), "sensitive content refused");
+    ensure!(
+        policy::classify(text) != policy::Class::Secret,
+        "sensitive content refused"
+    );
     Ok(text)
 }
 
@@ -230,7 +233,7 @@ impl Store {
             else {
                 continue;
             };
-            if policy::sensitive(&text) {
+            if policy::classify(&text) != policy::Class::Ordinary {
                 continue;
             }
             let clean = policy::visible(&text);
