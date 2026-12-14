@@ -42,6 +42,33 @@ fn req<'a>(q: &'a Value, k: &str) -> Result<&'a str> {
         .filter(|v| !v.is_empty())
         .with_context(|| format!("missing {k}"))
 }
+/// A failure with a stable machine-readable class. Shells and the CLI branch
+/// on `code`; `message` is for people and never contains clip content.
+#[derive(Debug)]
+struct Coded {
+    code: &'static str,
+    message: String,
+}
+impl std::fmt::Display for Coded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl std::error::Error for Coded {}
+/// Build a classified failure. Unclassified failures report the code `error`.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "first production callers arrive with the classified sync and capture failures"
+    )
+)]
+fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error {
+    anyhow::Error::new(Coded {
+        code,
+        message: message.into(),
+    })
+}
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     let mut guard = STORE
@@ -207,8 +234,11 @@ fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_c
             value["ok"] = json!(true);
             value
         }
-        Ok(Err(e)) => json!({"ok":false,"error":e.to_string()}),
-        Err(_) => json!({"ok":false,"error":"core failure, restart required"}),
+        Ok(Err(e)) => {
+            let code = e.downcast_ref::<Coded>().map_or("error", |c| c.code);
+            json!({"ok":false,"error":e.to_string(),"code":code})
+        }
+        Err(_) => json!({"ok":false,"error":"core failure, restart required","code":"error"}),
     };
     let encoded = out.to_string();
     // In particular, wipe the parsed payload of a vault reveal after encoding.
@@ -278,4 +308,26 @@ fn test_store() -> (tempfile::TempDir, Store) {
     let t = tempfile::tempdir().unwrap();
     let db=Store::open(&json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test","key":b64([42;32]),"publicKey":pair()["publicKey"]})).unwrap();
     (t, db)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failure(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> Value {
+        let raw = reply(f);
+        // SAFETY: `reply` returns an owned NUL-terminated string.
+        let value = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes()).unwrap();
+        unsafe { draupnir_free(raw) };
+        value
+    }
+
+    #[test]
+    fn failures_carry_a_stable_code_through_added_context() {
+        let plain = failure(|| bail!("unexpected"));
+        assert_eq!(plain["code"], "error");
+        let wrapped = failure(|| Err(coded("offline", "relay unreachable")).context("sync"));
+        assert_eq!(wrapped["code"], "offline");
+        assert_eq!(wrapped["error"], "sync");
+        assert_eq!(wrapped["ok"], false);
+    }
 }
