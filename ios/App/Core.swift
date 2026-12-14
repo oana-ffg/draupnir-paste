@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct Clip: Decodable, Identifiable, Sendable {
@@ -78,6 +79,19 @@ actor Core {
         guard let item = try call("get", ["id": id, "mode": mode]).item
         else { throw Problem("Item no longer available.") }
         return item
+    }
+
+    // Keep the full attachment and ImageIO temporaries inside the serial core.
+    func thumbnail(_ id: String) throws -> CGImage {
+        try Task.checkCancellation()
+        return try autoreleasepool {
+            let clip: Clip
+            do { clip = try item(id, mode: "original") }
+            catch { throw Problem("Couldn’t load the stored image.") }
+            guard clip.isImage, let data = clip.data else { throw Problem("This clip contains no image.") }
+            try Task.checkCancellation()
+            return try ImageCapture.thumbnail(data)
+        }
     }
 
     func edit(_ id: String, pinned: Bool, label: String) throws {

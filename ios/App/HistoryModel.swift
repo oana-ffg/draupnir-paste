@@ -169,6 +169,10 @@ final class HistoryModel: ObservableObject {
         } catch { failure = error.localizedDescription }
     }
 
+    func thumbnail(_ id: String) async throws -> CGImage {
+        try await core.thumbnail(id)
+    }
+
     func copy(_ clip: Clip, mode: String = "original") async {
         guard !copying else { return }
         copying = true

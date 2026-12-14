@@ -193,7 +193,7 @@ private struct HistoryView: View {
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(clip.created)), style: .relative)
             }.font(.caption).foregroundStyle(Color.muted)
-            if clip.isImage { Label(clip.kind.uppercased() + " image", systemImage: "photo") }
+            if clip.isImage { ClipThumbnail(model: model, clip: clip) }
             else { Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5) }
             if clip.pinned || !clip.label.isEmpty || !clip.agent.isEmpty {
                 HStack {
@@ -206,6 +206,48 @@ private struct HistoryView: View {
         .foregroundStyle(Color.ice)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+    }
+}
+
+private struct ClipThumbnail: View {
+    @Environment(\.scenePhase) private var phase
+    let model: HistoryModel
+    let clip: Clip
+    @State private var image: CGImage?
+    @State private var failure: String?
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .resizable().scaledToFit()
+            } else if let failure {
+                Label(failure, systemImage: "exclamationmark.triangle")
+                    .font(.subheadline).foregroundStyle(Color.muted).padding()
+            } else {
+                ProgressView("Loading image")
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 176)
+        .background(Color.midnight.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(failure ?? "\(clip.kind.uppercased()) image")
+        .task(id: phase == .active ? clip.id : nil) {
+            image = nil
+            failure = nil
+            guard phase == .active else { return }
+            do {
+                let preview = try await model.thumbnail(clip.id)
+                try Task.checkCancellation()
+                image = preview
+            } catch is CancellationError { return }
+            catch {
+                guard !Task.isCancelled else { return }
+                failure = (error as? Problem)?.message ?? "Couldn’t create the preview."
+            }
+        }
+        .onDisappear { image = nil }
     }
 }
 

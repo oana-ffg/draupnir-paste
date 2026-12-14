@@ -144,9 +144,42 @@ struct Tests {
         let plain = try await core.item(id, mode: "plain")
         let stripped = try await core.item(id, mode: "strip")
         precondition(plain.text == text && stripped.text == "Hello from a café")
+        do {
+            _ = try await core.thumbnail(id)
+            fatalError("A text clip cannot produce an image preview.")
+        } catch is Problem { /* Expected for a text clip. */ }
         try await core.delete(id)
         let (afterDeletion, _) = try await core.list(query: "", board: "all", offset: 0)
         precondition(afterDeletion.isEmpty)
+        try await imagePreview(core)
         _ = try await core.maintain()
+    }
+
+    static func imagePreview(_ core: Core) async throws {
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        let canvas = CIImage(color: .blue).cropped(to: CGRect(x: 0, y: 0, width: 800, height: 1600))
+        guard let png = context.pngRepresentation(of: canvas, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        else { throw Problem("Cannot create test image.") }
+        // Start with a stored image, without depending on Vision's OCR models.
+        let fields = ["op": "capture", "kind": "png", "source": "Test", "data": png.base64EncodedString()]
+        let json = String(decoding: try JSONEncoder().encode(fields), as: UTF8.self)
+        guard let response = json.withCString({ draupnir_call($0) }) else { throw Problem("Capture failed.") }
+        defer { draupnir_free(response) }
+        let result = try JSONSerialization.jsonObject(with: Data(bytes: response, count: strlen(response))) as? [String: Any]
+        precondition(result?["ok"] as? Bool == true)
+        let (items, _) = try await core.list(query: "", board: "all", offset: 0)
+        precondition(items.count == 1 && items[0].isImage && items[0].data == nil)
+        let id = items[0].id
+        let preview = try await core.thumbnail(id)
+        precondition(preview.width == 320 && preview.height == 640)
+        let original = try await core.item(id, mode: "original")
+        precondition(original.data == png)
+        // A 100 × 50 solid blue lossless WebP, encoded with cwebp.
+        guard let webp = Data(base64Encoded: "UklGRiIAAABXRUJQVlA4TBUAAAAvY0AMAAcQ0f/+B4CE8H++FNH/FBEA")
+        else { throw Problem("Invalid WebP fixture.") }
+        let small = try ImageCapture.thumbnail(webp)
+        precondition(small.width == 100 && small.height == 50)
+        reject { _ = try ImageCapture.thumbnail(Data(png.prefix(12))) }
+        try await core.delete(id)
     }
 }
