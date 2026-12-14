@@ -109,7 +109,7 @@ impl Store {
                 let id = req(q, "id")?;
                 let label = s(q, "label");
                 ensure!(
-                    label.len() <= 128 && policy::classify(label) != policy::Class::Secret,
+                    label.len() <= 128 && !policy::signature(label),
                     "invalid or sensitive label"
                 );
                 let pinned = q["pinned"].as_bool().context("missing pinned")?;

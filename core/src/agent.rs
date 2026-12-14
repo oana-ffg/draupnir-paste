@@ -76,7 +76,7 @@ fn name<'a>(q: &'a Value, key: &str) -> Result<&'a str> {
             && value
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            && policy::classify(value) != policy::Class::Secret,
+            && !policy::signature(value),
         "invalid agent or slot name"
     );
     Ok(value)
@@ -89,7 +89,7 @@ fn purpose(q: &Value) -> Result<&str> {
             && value.len() <= 256
             && !value.contains(char::is_control)
             && policy::visible(value) == value
-            && policy::classify(value) != policy::Class::Secret,
+            && !policy::signature(value),
         "invalid or sensitive purpose"
     );
     Ok(value)

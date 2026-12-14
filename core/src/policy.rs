@@ -118,6 +118,12 @@ pub fn classify(text: &str) -> Class {
 
 /// Classify an HTML or RTF representation by credential signatures only.
 /// Its plain-text fallback is classified separately.
+/// Whether short metadata (an agent or slot name, a purpose, a label) carries
+/// a recognisable credential. Metadata is shown in the UI and the audit log,
+/// so it is checked for credential signatures only, never for randomness.
+pub fn signature(text: &str) -> bool {
+    sensitive(text)
+}
 pub fn classify_markup(raw: &str) -> Class {
     if embedded_secret(raw) {
         Class::Secret

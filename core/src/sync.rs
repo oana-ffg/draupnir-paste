@@ -76,7 +76,7 @@ fn validate_clip(data: &Value, id: &str, expires: i64) -> Result<()> {
                 .as_i64()
                 .is_some_and(|v| (0..=253402300799).contains(&v)))
             && label.len() <= 128
-            && policy::classify(label) != policy::Class::Secret
+            && !policy::signature(label)
             && (expires == 0 || (!pinned && label.is_empty())),
         "invalid remote capture"
     );
