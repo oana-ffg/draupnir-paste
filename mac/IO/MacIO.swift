@@ -102,6 +102,42 @@ final class MacIO {
 
     func target() -> String? { PasteTarget.current()?.name }
 
+    /// How far ahead an agent request deadline may lie, as the core allows.
+    private static let maxDeadlineAhead: Int64 = 60_000
+
+    private static let agentNameBytes = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-".utf8)
+
+    private static func nowMillis() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+
+    /// Answer `target`, the one agent operation the shell handles itself. It
+    /// checks the delivery fields the core checks for every other operation
+    /// (agent name syntax, a UUID `requestId`, a whole-millisecond `deadline`
+    /// at most 60 s ahead) before asking the system, and the deadline again
+    /// afterwards, so a late answer never names a past moment's window. Being
+    /// read-only, it is not audited or replayed, and the core's
+    /// credential-looking-name check does not apply.
+    static func answerTarget(_ request: [String: Any], now: () -> Int64 = nowMillis,
+                             query: () -> String?) -> [String: Any] {
+        func refusal(_ code: String, _ error: String) -> [String: Any] { ["ok": false, "code": code, "error": error] }
+        let agent = request["agent"] as? String ?? ""
+        guard (1...64).contains(agent.utf8.count), agent.utf8.allSatisfy(agentNameBytes.contains)
+        else { return refusal("invalid", "agent must be 1–64 letters, digits, '.', '_' or '-'") }
+        guard let id = request["requestId"] as? String, UUID(uuidString: id) != nil
+        else { return refusal("invalid", "requestId must be a UUID") }
+        // JSON true and 1.5 are numbers to Foundation, but not deadlines.
+        guard let number = request["deadline"] as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(), !CFNumberIsFloatType(number)
+        else { return refusal("invalid", "deadline must be whole Unix milliseconds") }
+        let deadline = number.int64Value
+        guard deadline <= now() + maxDeadlineAhead else { return refusal("invalid", "deadline too far ahead") }
+        let expired = refusal("expired", "the request deadline passed before Draupnir could run it")
+        guard now() <= deadline else { return expired }
+        let window = query()
+        guard now() <= deadline else { return expired }
+        guard let window else { return refusal("not_found", "No unambiguous foreground window.") }
+        return ["ok": true, "target": window]
+    }
+
     /// Whether secure event input is on system-wide (a password field, or
     /// Secure Keyboard Entry in a terminal). Nothing is captured meanwhile.
     /// Readable from any thread.
@@ -191,8 +227,7 @@ final class MacIO {
             throw AgentSocket.Failure.connection
         }
         if request["op"] as? String == "target" {
-            if let target = target() { return try JSONSerialization.data(withJSONObject: ["ok": true, "target": target]) }
-            return Data(#"{"ok":false,"error":"No unambiguous foreground window.","code":"not_found"}"#.utf8)
+            return try JSONSerialization.data(withJSONObject: Self.answerTarget(request, query: target))
         }
         let response = agent(data)
         guard let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any]
@@ -205,7 +240,7 @@ final class MacIO {
             else { throw Paste.Abort(.invalid, "Invalid paste request.") }
             // The agent's own deadline, when it is sooner than the connection's.
             let requested = (request["deadline"] as? NSNumber).map {
-                DispatchTime.now() + .milliseconds(Int($0.int64Value - Int64(Date().timeIntervalSince1970 * 1000)))
+                DispatchTime.now() + .milliseconds(Int($0.int64Value - Self.nowMillis()))
             }
             // Text Input Sources answer only on the main thread, which never waits on this queue.
             let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }

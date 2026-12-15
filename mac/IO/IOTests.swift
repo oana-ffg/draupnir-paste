@@ -659,6 +659,43 @@ struct IOTests {
         focused = main.bounds
         listed = [twin, main]
         try check(PasteTarget.current(system) == nil)
+
+        // The `target` operation checks the agent request fields before the
+        // query and the deadline again after it.
+        var clock: Int64 = 1_000_000
+        var asked = 0
+        let request: [String: Any] = ["op": "target", "agent": "dev", "requestId": UUID().uuidString,
+                                      "deadline": NSNumber(value: clock + 5_000)]
+        func answer(_ request: [String: Any], slow: Int64 = 0, window: String? = "editor#1") -> [String: Any] {
+            MacIO.answerTarget(request, now: { clock }, query: {
+                asked += 1
+                clock += slow
+                return window
+            })
+        }
+        func code(_ reply: [String: Any]) -> String? { reply["ok"] as? Bool == false ? reply["code"] as? String : nil }
+        let good = answer(request)
+        try check(good["ok"] as? Bool == true && good["target"] as? String == "editor#1" && asked == 1)
+        try check(code(answer(request, window: nil)) == "not_found")
+        asked = 0
+        let malformed: [(String, Any?)] = [
+            ("agent", nil), ("agent", "has space"), ("agent", ""), ("agent", String(repeating: "a", count: 65)),
+            ("agent", 7), ("requestId", nil), ("requestId", "not-a-uuid"), ("deadline", nil),
+            ("deadline", "soon"), ("deadline", NSNumber(value: 1_005_000.5)), ("deadline", NSNumber(value: true)),
+            ("deadline", NSNumber(value: clock + 60_001)),
+        ]
+        for (key, value) in malformed {
+            var bad = request
+            bad[key] = value
+            try check(code(answer(bad)) == "invalid")
+        }
+        var late = request
+        late["deadline"] = NSNumber(value: clock - 1)
+        try check(code(answer(late)) == "expired")
+        try check(asked == 0) // No malformed or expired request reaches the system.
+        // A query that outlasts the deadline answers nothing about a past moment.
+        let stale = answer(request, slow: 5_001)
+        try check(code(stale) == "expired" && stale["target"] == nil && asked == 1)
     }
 
     // MARK: Images
