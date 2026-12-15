@@ -18,7 +18,7 @@ internal static class ImagePolicy
         : throw new InvalidDataException("Unknown image code.");
 
     // One full BGRA bitmap including a padded V5 header must fit the empty capture queue.
-    internal const int InputLimit = 128 * 1024 * 1024;
+    internal const int InputLimit = 256 * 1024 * 1024 + 128;
     internal const int EncodedLimit = 64 * 1024 * 1024;
     internal const int MaxPixels = 24_000_000;
     internal const int MaxDib = MaxPixels * 4 + 124;

@@ -118,8 +118,8 @@ internal static class CaptureTests
             _ => limited.Read(4, () => new byte[4]), limited);
         Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 } && limited.TryTake(1),
             "an optional alternate outside the remaining budget is not a read failure");
-        var maximum = new ByteBudget(128 * 1024 * 1024);
-        Check(maximum.TryTake(Content.MaxBitmapPixels * 4 + 128) && !maximum.TryTake(1),
+        var maximum = new ByteBudget(ImagePolicy.InputLimit);
+        Check(Content.MaxBitmapPixels == 64L * 1024 * 1024 && maximum.TryTake(Content.MaxBitmapPixels * 4 + 128) && !maximum.TryTake(1),
             "one maximum BGRA bitmap including its header fits an empty queue exactly");
         var unsupported = CapturePolicy.Images([(1u, "png")], _ => false, _ => throw new Exception(), budget);
         Check(unsupported.Skipped != null, "unsupported data is distinct from a deliberate exclusion");
