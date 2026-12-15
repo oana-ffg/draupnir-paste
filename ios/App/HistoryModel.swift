@@ -13,6 +13,7 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var ready = false
     @Published private(set) var hasMore = false
+    @Published private(set) var listVisible = false
     @Published private(set) var sync = SyncCoordinator.Status()
     @Published private(set) var syncing = false
     @Published private(set) var configuring = false
@@ -95,12 +96,20 @@ final class HistoryModel: ObservableObject {
         active = false
         gate.end()
         detail = nil
-    }
-
-    func protectedDataLost() {
-        endVisit()
+        // Discard both the displayed page and the pager's copy. Invalidate
+        // a read suspended over lock, even if its query hasn't changed.
+        generation += 1
+        ready = false
+        listVisible = false
+        clips = []
+        labels = []
+        pager = Pager()
+        shown = nil
+        hasMore = false
         Task { await thumbnails.clear() }
     }
+
+    func protectedDataLost() { endVisit() }
 
     /// iOS would not register or schedule background refresh.
     func refreshUnavailable() {
@@ -173,12 +182,12 @@ final class HistoryModel: ObservableObject {
     /// Open history, import shares, reload and sync. When the user asks
     /// (pull to refresh, returning to Draupnir), reset transient backoff only.
     func refresh(userInitiated: Bool = false) async {
-        guard await openHistory(background: false) else { return }
+        guard let visit = gate.current, await openHistory(background: false) else { return }
         show(await coordinator.load())
-        guard !Task.isCancelled else { return }
-        ready = true
+        guard valid(visit) else { return }
         await importShares()
-        guard !Task.isCancelled else { return }
+        guard valid(visit) else { return }
+        ready = true
         await load()
         if userInitiated { await coordinator.resume() }
         show(await coordinator.current())
@@ -227,13 +236,13 @@ final class HistoryModel: ObservableObject {
     /// Reload keeps as many clips as are shown, so earlier "Load more" pages
     /// survive syncs and edits. `more` appends the next keyset page.
     func load(more: Bool = false) async {
-        guard ready else { return }
+        guard ready, let visit = gate.current, valid(visit) else { return }
         generation += 1
         let request = generation
         let search = query
         let filter = board
         let continuing = shown?.query == search && shown?.board == filter
-        func current() -> Bool { request == generation && query == search && board == filter }
+        func current() -> Bool { valid(visit) && request == generation && query == search && board == filter }
         let core = core
         func fetch(_ cursor: Clip?, _ limit: Int) async throws -> [Clip] {
             try await core.page(query: search, board: filter, after: cursor, limit: limit)
@@ -257,7 +266,10 @@ final class HistoryModel: ObservableObject {
             }
             clips = pager.clips
             hasMore = pager.more
-        } catch { failure = "History could not be read. " + readable(error) }
+            listVisible = true
+        } catch {
+            if current() { failure = "History could not be read. " + readable(error) }
+        }
     }
 
     func paste(_ providers: [NSItemProvider]) async {

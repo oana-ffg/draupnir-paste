@@ -101,3 +101,36 @@ extension Tests {
         expect(phone.publications.count == 2)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func clearHistoryOnLock(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        let ordinary = ModelRig.row(text: "Ordinary before reclassification", hidden: false)
+        try rig.calls.reply("list", ["items": [ordinary]])
+        await model.activate()
+        expect(model.clips.count == 1)
+        model.endVisit()
+        expect(!model.listVisible && model.clips.isEmpty && model.labels.isEmpty && !model.hasMore)
+        expect(await model.backgroundRefresh())
+        await model.load()
+        expect(model.clips.isEmpty)
+        let held = rig.calls.hold("list")
+        try rig.calls.reply("list", ["items": [ModelRig.row()]])
+        let visit = Task { await model.activate() }
+        await held.entered()
+        expect(model.clips.isEmpty)
+        held.release()
+        await visit.value
+        expect(model.listVisible && model.clips.first?.isPrivate == true)
+        let pending = rig.calls.hold("list")
+        try rig.calls.reply("list", ["items": [ordinary]])
+        let load = Task { await model.load() }
+        await pending.entered()
+        model.protectedDataLost()
+        pending.release()
+        await load.value
+        expect(model.clips.isEmpty && model.labels.isEmpty)
+    }
+}
