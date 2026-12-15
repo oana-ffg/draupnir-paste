@@ -215,11 +215,51 @@ internal static class AccountTests
         }
     }
 
+    private static void HelloRecovery(string root)
+    {
+        var profile = new ProfileStore(root, new Protector());
+        AccountCoordinator Open() => new(profile, _ => throw new Exception("Unexpected relay contact"), TimeProvider.System);
+        var account = Open();
+        var id = Guid.NewGuid();
+        account.Save(account.Value with { RetryHello = id });
+        account = Open();
+        Require(account.TakeHelloRetry(id) && !Open().TakeHelloRetry(id), "A normal Hello retry is consumed once");
+
+        string primary = Path.Combine(root, "settings.dat");
+        string backup = primary + ".bak";
+        File.WriteAllText(primary, "[");
+        byte[] intact = File.ReadAllBytes(backup);
+        Require(profile.LoadSettings().Value.RetryHello == id, "The backup contains the consumed permission");
+        account = Open();
+        Require(account.Review && !account.TakeHelloRetry(id), "Recovery cannot replay a Hello prompt");
+        void Unchanged() => Require(File.ReadAllText(primary) == "[" && File.ReadAllBytes(backup).AsSpan().SequenceEqual(intact)
+            && Open().RecoveryNote == account.RecoveryNote, "Startup must preserve the damaged settings, intact backup and recovery diagnostic");
+        Unchanged();
+        var committed = new StoragePaths(Path.Combine(root, "committed"), null);
+        account.SetStorage(committed);
+        Require(account.Value.Blobs == committed.Blobs, "Review shows the authoritative folders immediately");
+        Unchanged();
+        try { account.Save(account.Value with { RetryHello = id }); throw new Exception("Scheduled a Hello retry during review"); }
+        catch (InvalidOperationException) { Require(account.Value.RetryHello == null, "Rejected retry never enters the live settings"); }
+        Unchanged();
+        account.ConfirmReview();
+        account = Open();
+        Require(!account.Review && account.Value.RetryHello == null && account.Value.Blobs == committed.Blobs,
+            "Review commits the active paths without restoring the previous Hello permission");
+        account.Save(account.Value with { RetryHello = id });
+        Require(Open().TakeHelloRetry(id), "A new retry is available after review");
+        account = Open();
+        account.Save(account.Value with { RetryHello = id });
+        Require(!Open().TakeHelloRetry(Guid.NewGuid()) && Open().Value.RetryHello == null,
+            "A different key cannot inherit or defer the retry");
+    }
+
     internal static async Task RunAsync()
     {
         var root = Directory.CreateTempSubdirectory("Account-");
         try
         {
+            HelloRecovery(root.CreateSubdirectory("hello").FullName);
             var damaged = new ProfileStore(root.CreateSubdirectory("ledger").FullName, new Protector());
             damaged.SaveSettings(Paired() with { HasAccountLedger = true });
             File.WriteAllText(damaged.Accounts.Current, "[");

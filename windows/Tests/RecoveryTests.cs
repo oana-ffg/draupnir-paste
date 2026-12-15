@@ -128,6 +128,8 @@ internal static class RecoveryTests
                 var fresh = new AccountCoordinator(restart, _ => throw new Exception("relay contact"), TimeProvider.System);
                 Require(!fresh.Active && fresh.Value.SyncConfig == null && fresh.Value.Paused && fresh.Review && !restart.HasHistory &&
                     restart.ResumeMove() == null, "Old account stays parked after interrupted recovery");
+                fresh.ConfirmReview();
+                File.Move(Path.Combine(store.Root, "settings.dat"), Path.Combine(store.Root, "prior"));
                 Directory.CreateDirectory(Path.Combine(store.Root, "settings.dat"));
                 try { fresh.SetStorage(moved); throw new Exception("Could not simulate failed preferences write"); }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Require(fresh.Value.Blobs == moved.Blobs, "Display reflects committed folders on preference failure"); }

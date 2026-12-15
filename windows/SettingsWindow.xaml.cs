@@ -572,10 +572,11 @@ internal partial class SettingsWindow : Window
         {
             VaultState.RestartRequired => "Restart to check Sensitive Vault",
             VaultState.NotSetUp => "Set up Sensitive Vault…",
+            VaultState.Unverified when App.HelloNeedsReview => "Review recovered settings before checking Windows Hello",
             VaultState.Unverified => "Check Windows Hello again…",
             _ => "Reset Sensitive Vault…"
         };
-        VaultButton.IsEnabled = App.Vault != VaultState.RestartRequired && App.Keys != null;
+        VaultButton.IsEnabled = App.Keys != null && App.Vault != VaultState.RestartRequired && !App.HelloNeedsReview;
     }
 
     // A configuration that cannot be read is dropped when settings load (Preferences.Validated).

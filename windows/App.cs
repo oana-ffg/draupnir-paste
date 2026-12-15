@@ -381,6 +381,7 @@ internal sealed class App : Application
             throw new InvalidOperationException("Settings changed. Review them again.");
         token.ThrowIfCancellationRequested();
         Account.ConfirmReview();
+        if (Vault == VaultState.Unverified) ReportUnverified("Windows Hello could not verify the saved key.");
         await MaintainAsync();
     }
 
@@ -517,14 +518,11 @@ internal sealed class App : Application
         if (selection?.Fit == KeyFit.VaultMismatch) return (VaultState.Lost, "The key file holds a different vault key than this history.");
         if (keys.Vault == null) return (VaultState.NotSetUp, null);
         if (keys.Vault.HelloId is not Guid id) return (VaultState.Ready, null);
-        bool retry = !Account.Review && Preferences.RetryHello == id;
-        if (Preferences.RetryHello != null)
+        bool retry;
+        try { retry = Account.TakeHelloRetry(id); }
+        catch (Exception ex) when (ProfileError(ex))
         {
-            try { Account.Save(Preferences with { RetryHello = null }); }
-            catch (Exception ex) when (ProfileError(ex))
-            {
-                return (VaultState.Unverified, "Could not clear the Windows Hello retry request. " + ex.Message);
-            }
+            return (VaultState.Unverified, "Could not clear the Windows Hello retry request. " + ex.Message);
         }
         return await VaultAccess.CheckHelloAsync(() => HelloVault.Exists(id),
             retry ? () => VaultLock.UnlockAsync(keys.Vault, null, drawer.Session) : null);
@@ -546,9 +544,7 @@ internal sealed class App : Application
                 Problems.Clear(VaultProblem);
                 break;
             case VaultState.Unverified:
-                Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
-                    lost + " Vault entries are unchanged. New possible secrets stay masked on this computer.",
-                    new("Check Windows Hello again…", () => SetUpVaultAsync(null)));
+                ReportUnverified(lost);
                 break;
             case VaultState.NotSetUp:
                 Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
@@ -559,6 +555,17 @@ internal sealed class App : Application
                 ReportVaultLost(lost ?? reply.Text("vaultReason"));
                 break;
         }
+    }
+
+    internal static bool HelloNeedsReview => Vault == VaultState.Unverified && Account.Review;
+
+    private static void ReportUnverified(string? reason)
+    {
+        string message = reason + " Vault entries are unchanged. New possible secrets stay masked on this computer.";
+        if (HelloNeedsReview)
+            Problems.Report(VaultProblem, CoreCode.VaultUnavailable, message + " Review recovered settings before checking Windows Hello again.");
+        else
+            Problems.Report(VaultProblem, CoreCode.VaultUnavailable, message, new("Check Windows Hello again…", () => SetUpVaultAsync(null)));
     }
 
     private static void ReportVaultLost(string reason) =>
@@ -597,6 +604,7 @@ internal sealed class App : Application
         var keys = Keys ?? throw new InvalidOperationException("Open the clipboard history first.");
         if (Vault == VaultState.Unverified)
         {
+            if (HelloNeedsReview) throw new InvalidOperationException("Review recovered settings before checking Windows Hello again.");
             var token = drawer.Session;
             if (!Dialogs.Confirm(owner, "Check the saved key with Windows Hello? No entries will be deleted. " +
                 "Restart Draupnir after this check. If Windows cannot verify the key silently, it will ask once more at that launch.",
