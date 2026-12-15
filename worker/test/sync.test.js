@@ -5,18 +5,25 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
 
-const { outputFiles } = await build({ entryPoints: ["index.js"], write: false, format: "esm", bundle: true });
+const bundle = async options => (await build({ ...options, write: false, format: "esm", bundle: true })).outputFiles[0].text;
+const worker = await bundle({ entryPoints: ["index.js"] });
 const migrations = await Promise.all((await readdir("migrations")).sort()
   .map(async name => ({ name, sql: await readFile("migrations/" + name, "utf8") })));
 const id = randomUUID;
 const key32 = () => randomBytes(32).toString("base64");
 const sha256 = value => createHash("sha256").update(value).digest("base64");
 const credential = () => ({ device: id(), token: key32() });
-const text = () => ({ id: id(), nonce: id(), expires: 0, deleted: false, cipher: randomBytes(64).toString("base64") });
-const deletion = (id) => ({ id, nonce: randomUUID(), expires: 0, deleted: true, proof: key32() });
 const time = Math.floor(Date.now() / 1000);
 const DAY = 86400;
+const today = Math.floor(time / DAY) * DAY;
 const INLINE_PLUS = 32 * 1024 + 1;
+// Versions as v2 clients send them: retention inputs instead of an expiry.
+const text = (anchor = today) => ({
+  id: id(), nonce: id(), keep: false, anchor, grace: 0, deleted: false, cipher: randomBytes(64).toString("base64"),
+});
+const deletion = id => ({ id, nonce: randomUUID(), keep: false, anchor: 0, grace: 0, deleted: true, proof: key32() });
+const policy = days => ({ days, at: time, nonce: id(), mac: key32() });
+const POLICY_RECORD = "00000000-0000-4000-8000-000000000001";
 
 async function migrate(db, names) {
   for (const { sql } of migrations.filter(m => names(m.name))) {
@@ -26,9 +33,10 @@ async function migrate(db, names) {
   }
 }
 
-async function fixture(t, { bindings = {}, limit = 120, upgrade = true } = {}) {
+async function fixture(t, { bindings = {}, limit = 120, upgrade = true, script = worker } = {}) {
+  const logs = [];
   const mf = new Miniflare(convertV4MiniflareOptions({
-    script: outputFiles[0].text, modules: true, compatibilityDate: "2026-12-01",
+    script, modules: true, compatibilityDate: "2026-12-01", handleStructuredLogs: log => logs.push(log),
     d1Databases: ["DB"], r2Buckets: ["BLOBS"], bindings,
     ratelimits: { RATE: { namespace_id: "1", simple: { limit, period: 60 } } },
   }));
@@ -41,19 +49,22 @@ async function fixture(t, { bindings = {}, limit = 120, upgrade = true } = {}) {
     return auth;
   };
   const owner = await enroll();
-  const fetch = (path, init) => mf.dispatchFetch("https://example.org/v1/" + path, init);
+  const fetch = (path, init) => mf.dispatchFetch("https://example.org/" + path, init);
+  const headers = auth => auth ? { Authorization: "Bearer " + auth.token, "X-Device": auth.device } : {};
   const client = (auth = owner) => async (path, body = {}, status = 200) => {
-    const headers = auth ? { Authorization: "Bearer " + auth.token, "X-Device": auth.device } : {};
     const stream = path === "stream";
-    if (stream) headers["X-Object"] = body.key;
-    const reply = await fetch(path, { method: stream ? "PUT" : "POST", headers, body: stream ? body.bytes : JSON.stringify(body) });
+    const extra = stream ? { "X-Object": body.key } : {};
+    const reply = await fetch("v2/" + path, {
+      method: stream ? "PUT" : "POST", headers: { ...headers(auth), ...extra },
+      body: stream ? body.bytes : JSON.stringify(body),
+    });
     assert.equal(reply.status, status, path);
     if (status === 204) return;
     if (path === "blob" && status === 200) return Buffer.from(await reply.arrayBuffer());
     return reply.json();
   };
   return {
-    mf, db, owner, enroll, client, call: client(), bucket: await mf.getR2Bucket("BLOBS"),
+    mf, db, owner, enroll, client, call: client(), bucket: await mf.getR2Bucket("BLOBS"), fetch, headers, logs,
     migrate: names => migrate(db, names),
     sweep: async () => (await mf.getWorker()).scheduled(),
     health: async () => (await mf.dispatchFetch("https://example.org/health")).status,
@@ -96,13 +107,55 @@ test("pairing tickets are single use, expire, need the root MAC and store only d
   await db.prepare("UPDATE tickets SET expires=unixepoch()-1 WHERE digest=?").bind(sha256(late)).run();
   await anonymous("join", { ...request, ticket: late, device: thief.device, digest: sha256(thief.token) }, 403);
 
+  // A ticket never admits a device ID that is already registered.
+  const taken = key32();
+  await call("ticket", { digest: sha256(taken), check });
+  await anonymous("join", { ticket: taken, check, device: owner.device, digest: sha256(key32()), label: null }, 403);
+
   const issuer = await enroll();
   for (let i = 0; i < 4; i++) await client(issuer)("ticket", { digest: sha256(key32()), check });
   await client(issuer)("ticket", { digest: sha256(key32()), check }, 409);
   await call("revoke", { device: issuer.device }, 204);
   const open = await db.prepare("SELECT count(*) AS n FROM tickets WHERE issuer=?").bind(issuer.device).first();
   assert.equal(open.n, 0);
-  await call("pair", { device: id(), token: key32() }, 410);
+});
+
+test("a ticket of an issuer revoked after authentication is never written", async t => {
+  // Revoke the issuer between its authentication and the ticket write.
+  const source = (await readFile("index.js", "utf8")).replace("const [insert, row] = await DB.batch([", `await DB.batch([
+      DB.prepare("UPDATE devices SET revoked=1 WHERE id=?").bind(device),
+      DB.prepare("DELETE FROM tickets WHERE issuer=? AND device IS NULL").bind(device),
+    ]);
+    const [insert, row] = await DB.batch([`);
+  const script = await bundle({ stdin: { contents: source, resolveDir: process.cwd() } });
+  const { call, client, db } = await fixture(t, { script });
+  const ticket = key32(), check = key32();
+  await call("ticket", { digest: sha256(ticket), check }, 409);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM tickets").first()).n, 0);
+  const peer = credential();
+  await client(null)("join", { ticket, check, device: peer.device, digest: sha256(peer.token) }, 403);
+  await client(peer)("pull", { cursor: 0 }, 401);
+});
+
+test("a ticket of a revoked issuer is not redeemable, and one expiry decision admits a device", async t => {
+  const { call, client, db } = await fixture(t);
+  const issuer = credential();
+  await db.prepare("INSERT INTO devices(id,digest) VALUES(?,?)").bind(issuer.device, sha256(issuer.token)).run();
+  const stale = key32(), check = key32();
+  await client(issuer)("ticket", { digest: sha256(stale), check });
+  // Revoked without the ticket cleanup, as by a concurrent request.
+  await db.prepare("UPDATE devices SET revoked=1 WHERE id=?").bind(issuer.device).run();
+  const peer = credential();
+  await client(null)("join", { ticket: stale, check, device: peer.device, digest: sha256(peer.token) }, 403);
+  await client(peer)("pull", { cursor: 0 }, 401);
+
+  // A ticket that expires while the device is admitted still admits it.
+  const ticket = key32();
+  await call("ticket", { digest: sha256(ticket), check });
+  await db.prepare(`CREATE TRIGGER expire_during_admission AFTER INSERT ON devices
+    BEGIN UPDATE tickets SET expires=unixepoch()-1; END`).run();
+  await client(null)("join", { ticket, check, device: peer.device, digest: sha256(peer.token) }, 204);
+  await client(peer)("pull", { cursor: 0 });
 });
 
 test("device registry lists encrypted labels and last use, self-revocation works", async t => {
@@ -124,32 +177,35 @@ test("device registry lists encrypted labels and last use, self-revocation works
   await call("revoke", { device: id() }, 404);
 });
 
-test("idempotence, delete wins, snapshot continuation and tombstone pruning", async t => {
+test("idempotence reports the current version, delete wins, snapshots continue past pruning", async t => {
   const { call, sweep, db } = await fixture(t);
   const a = text();
   const b = { ...text(), id: a.id, expected: a.nonce };
-  await call("push", a);
+  assert.deepEqual(await call("push", a), { accepted: true, current: a.nonce });
   const first = await call("pull", { cursor: 0 });
   await call("push", { ...b, expected: null }, 409);
   await call("push", b);
   await call("push", { ...b, nonce: id() }, 409);
-  await call("push", a);
+  // A replay of an operation that a later version replaced says so.
+  assert.deepEqual(await call("push", { ...a, expected: b.nonce }), { accepted: true, current: b.nonce });
   const second = await call("pull", { cursor: first.cursor });
   assert.equal(second.changes.length, 1);
   assert.equal(second.changes[0].cipher, b.cipher);
   assert.ok(second.cursor > first.cursor);
-  for (let i=0; i<17; i++) await call("push", text());
+  for (let i = 0; i < 17; i++) await call("push", text());
   const remove = deletion(a.id);
   await call("push", { ...remove, proof: null }, 400);
+  await call("push", { ...remove, anchor: today }, 400);
   await call("push", remove);
-  const { changes } = await call("pull", { cursor: second.cursor+17 });
+  const { changes } = await call("pull", { cursor: second.cursor + 17 });
   assert.equal(changes[0].deleted, true);
   assert.equal(changes[0].expired, false);
   assert.equal(changes[0].proof, remove.proof);
   await call("push", b, 409);
   await db.prepare("UPDATE history SET deleted_at=1 WHERE deleted_at>0").run();
   await sweep();
-  assert.equal((await call("pull", { cursor: first.cursor })).reset, true);
+  const below = await call("pull", { cursor: first.cursor });
+  assert.deepEqual([below.reset, below.restore], [true, false]);
   const snapshot = await call("pull", { cursor: 0 });
   assert.equal(snapshot.changes.length, 16);
   assert.ok(snapshot.cursor < 0);
@@ -161,29 +217,91 @@ test("idempotence, delete wins, snapshot continuation and tombstone pruning", as
   assert.equal(end.cursor, changes[0].cursor);
   assert.equal(end.changes.length, 0);
   await call("push", b, 409);
-  assert.equal((await call("push", { ...remove, nonce: id() })).accepted, true);
-  assert.equal((await call("pull", { cursor: end.cursor })).changes.length, 0);
+});
+
+test("a later signed deletion replaces an earlier one, also after pruning", async t => {
+  const { call, sweep, db } = await fixture(t);
+  const a = text();
+  const bad = deletion(a.id);
+  await call("push", a);
+  await call("push", bad);
+  const page = await call("pull", { cursor: 0 });
+  // Peers rejected the first proof. A genuine deletion still reaches them.
+  const good = deletion(a.id);
+  assert.deepEqual(await call("push", good), { accepted: true, current: good.nonce });
+  const repaired = await call("pull", { cursor: page.cursor });
+  assert.deepEqual(repaired.changes.map(c => [c.id, c.proof]), [[a.id, good.proof]]);
+  await db.prepare("UPDATE history SET deleted_at=1 WHERE deleted_at>0").run();
+  await sweep();
+  const later = deletion(a.id);
+  assert.equal((await call("push", later)).accepted, true);
+  const rows = (await call("pull", { cursor: 0 })).changes.filter(c => c.id === a.id);
+  assert.deepEqual(rows.map(c => c.proof), [later.proof]);
+  // A put still never revives the ID.
+  await call("push", { ...text(), id: a.id }, 409);
+});
+
+test("records must use canonical Base64", async t => {
+  const { call, client } = await fixture(t);
+  const a = text();
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const at = a.cipher.length - 3;
+  const cipher = a.cipher.slice(0, at) + alphabet[alphabet.indexOf(a.cipher[at]) + 1] + a.cipher.slice(at + 1);
+  assert.equal(Buffer.from(cipher, "base64").toString("base64"), a.cipher);
+  await call("push", { ...a, cipher }, 400);
+  await call("push", { ...a, cipher: a.cipher.replace(/=*$/, "") }, 400);
+  await call("push", { ...a, anchor: today + 1 }, 400);
+  await call("push", a);
+  // 31 zero bytes end in "A=": "B=" decodes the same but is not canonical.
+  const label = Buffer.alloc(31).toString("base64");
+  await client()("label", { label: label.slice(0, -2) + "B=" }, 400);
+  await client()("label", { label }, 204);
+});
+
+test("nothing expires before a device sets the policy, which then applies to every row", async t => {
+  const { call, sweep } = await fixture(t);
+  const old = text(today - 60 * DAY);
+  const kept = { ...text(today - 60 * DAY), keep: true };
+  const graced = { ...text(today - 60 * DAY), grace: today + DAY };
+  for (const row of [old, kept, graced]) await call("push", row);
+  await call("receipt", { items: [old, kept, graced].map(({ id, nonce }) => ({ id, nonce })) }, 204);
+  await sweep();
+  const before = await call("pull", { cursor: 0 });
+  assert.equal(before.policy, null);
+  assert.ok(before.changes.every(row => !row.deleted));
+  await call("policy", { ...policy(0), mac: "short" }, 400);
+  await call("policy", policy(0), 204);
+  await sweep();
+  assert.equal((await call("pull", { cursor: before.cursor })).changes.length, 0);
+  const month = policy(30);
+  await call("policy", month, 204);
+  await sweep();
+  const after = await call("pull", { cursor: before.cursor });
+  assert.deepEqual(after.policy, month);
+  assert.deepEqual(after.changes.map(c => [c.id, c.expired]), [[old.id, true]]);
+  const row = (await call("pull", { cursor: 0 })).changes.find(c => c.id === kept.id);
+  assert.deepEqual([row.keep, row.anchor, row.grace], [true, kept.anchor, 0]);
 });
 
 test("health stays up in the normal archive window, overdue only past the threshold", async t => {
   const { call, sweep, health, db } = await fixture(t);
+  await call("policy", policy(1), 204);
   await sweep();
-  const due = { ...text(), expires: time - 60 };
-  const day = { ...text(), expires: time - DAY };
+  // Due today and yesterday: inside the window an archive needs.
+  const due = text(today - DAY);
+  const day = text(today - 2 * DAY);
   await call("push", due);
   await call("push", day);
   await db.prepare("UPDATE history SET received=0").run();
   assert.equal(await health(), 200);
   let page = await call("pull", { cursor: 0 });
-  assert.equal(page.overdue, false);
   assert.equal(page.overdueSince, null);
-  const late = { ...text(), expires: time - 3 * DAY };
+  const late = text(today - 3 * DAY);
   await call("push", late);
   await db.prepare("UPDATE history SET received=0").run();
   assert.equal(await health(), 503);
   page = await call("pull", { cursor: 0 });
-  assert.equal(page.overdue, true);
-  assert.equal(page.overdueSince, late.expires);
+  assert.equal(page.overdueSince, late.anchor + DAY);
   await call("receipt", { items: [due, day, late].map(({ id, nonce }) => ({ id, nonce })) }, 204);
   assert.equal(await health(), 200);
   await sweep();
@@ -191,11 +309,12 @@ test("health stays up in the normal archive window, overdue only past the thresh
   assert.deepEqual(page.changes.map(c => c.expired), [true, true, true]);
 });
 
-test("receipts cover exact version, grace is bounded from receipt time, pinned items survive", async t => {
+test("receipts cover exact version, grace is bounded from receipt time, kept items survive", async t => {
   const { call, sweep, health, db } = await fixture(t);
-  const due = { ...text(), expires: time - 1 };
-  const lost = { ...text(), expires: time - 15 * DAY };
-  const pinned = text();
+  await call("policy", policy(1), 204);
+  const due = text(today - DAY);
+  const lost = text(today - 16 * DAY);
+  const pinned = { ...text(today - 16 * DAY), keep: true };
   await call("push", due);
   await call("push", lost);
   await call("push", pinned);
@@ -203,32 +322,34 @@ test("receipts cover exact version, grace is bounded from receipt time, pinned i
   await sweep();
   let page = await call("pull", { cursor: 0 });
   assert.ok(page.changes.every(row => !row.deleted));
-  assert.equal(page.overdue, false);
-  await db.prepare("UPDATE history SET received=expires WHERE id=?").bind(lost.id).run();
-  await call("receipt", { id: due.id, nonce: id() }, 204);
+  assert.equal(page.overdueSince, null);
+  await db.prepare("UPDATE history SET received=0 WHERE id=?").bind(lost.id).run();
+  await call("receipt", { items: [{ id: due.id, nonce: id() }] }, 204);
   await sweep();
   assert.equal(await health(), 200);
   const before = await call("pull", { cursor: 0 });
-  assert.equal(before.overdue, false);
+  assert.equal(before.overdueSince, null);
   assert.ok(before.changes.find(row => row.id === lost.id).expired);
-  assert.equal((await call("push", { ...lost, nonce: id(), expires: 0 })).accepted, false);
+  assert.deepEqual(await call("push", { ...lost, nonce: id() }), { accepted: false, current: before.changes.find(row => row.id === lost.id).nonce });
   assert.ok(before.changes.find(row => row.id === due.id).cipher);
-  await call("receipt", { id: due.id, nonce: due.nonce }, 204);
+  await call("receipt", { items: [{ id: due.id, nonce: due.nonce }] }, 204);
   await sweep();
   const after = await call("pull", { cursor: before.cursor });
-  assert.equal(after.overdue, false);
+  assert.equal(after.overdueSince, null);
   assert.deepEqual(after.changes.map(row => row.id), [due.id]);
   assert.equal(after.changes[0].expired, true);
   assert.equal(await health(), 200);
   await call("receipt", { items: [] }, 400);
+  await call("receipt", { id: due.id, nonce: due.nonce }, 400);
   await call("receipt", { items: Array.from({ length: 65 }, () => ({ id: id(), nonce: id() })) }, 400);
 });
 
 test("a signed delete replaces an expiry so every archive purges the item", async t => {
   const { call, client, enroll, sweep, db } = await fixture(t);
+  await call("policy", policy(1), 204);
   const archiver = client(await enroll());
-  const item = { ...text(), expires: time - 60 };
-  const retired = { ...text(), expires: time - 60 };
+  const item = text(today - 2 * DAY);
+  const retired = text(today - 2 * DAY);
   await call("push", item);
   await call("push", retired);
   const seen = await archiver("pull", { cursor: 0 });
@@ -241,8 +362,6 @@ test("a signed delete replaces an expiry so every archive purges the item", asyn
   const purge = await archiver("pull", { cursor: expired.cursor });
   assert.deepEqual(purge.changes.map(({ id, deleted, expired, proof }) => ({ id, deleted, expired, proof })),
     [{ id: item.id, deleted: true, expired: false, proof: remove.proof }]);
-  assert.equal((await call("push", deletion(item.id))).accepted, true);
-  assert.equal((await archiver("pull", { cursor: purge.cursor })).changes.length, 0);
   // Also after the expiry tombstone itself was pruned.
   await db.prepare("UPDATE history SET deleted_at=1 WHERE id=?").bind(retired.id).run();
   await sweep();
@@ -253,19 +372,23 @@ test("a signed delete replaces an expiry so every archive purges the item", asyn
   await call("push", { ...text(), id: retired.id }, 409);
 });
 
-test("the epoch is stable and a restored database forces a rescan", async t => {
+test("the epoch and key check are stable, and a cursor beyond the head is a restore", async t => {
   const { call, db } = await fixture(t);
   const first = await call("pull", { cursor: 0 });
   assert.match(first.epoch, /^[0-9a-f]{32}$/);
-  assert.ok(Math.abs(first.serverTime - time) < 5);
+  assert.ok(Math.abs(first.serverTime - Date.now() / 1000) < 5);
+  assert.equal(first.keycheck, null);
+  const check = key32();
+  assert.deepEqual(await call("keycheck", { check }), { check });
+  assert.deepEqual(await call("keycheck", { check: key32() }), { check });
+  await call("keycheck", { check: "short" }, 400);
   for (let i = 0; i < 3; i++) await call("push", text());
   const page = await call("pull", { cursor: 0 });
-  assert.equal(page.epoch, first.epoch);
-  assert.equal(page.reset, false);
+  assert.deepEqual([page.epoch, page.keycheck, page.reset, page.restore], [first.epoch, check, false, false]);
+  // Restored from a copy older than this client's cursor, same epoch.
   await db.prepare("DELETE FROM history WHERE cursor=?").bind(page.cursor).run();
   const restored = await call("pull", { cursor: page.cursor });
-  assert.equal(restored.reset, true);
-  assert.equal(restored.cursor, 0);
+  assert.deepEqual([restored.reset, restored.restore, restored.cursor], [true, true, 0]);
 });
 
 test("a missing R2 object is gone, a superseded version conflicts, records resolve by version", async t => {
@@ -274,7 +397,7 @@ test("a missing R2 object is gone, a superseded version conflicts, records resol
   const nonce = id();
   const { key } = await call("upload", { nonce, size: bytes.length });
   await call("stream", { key, bytes }, 204);
-  const row = { id: id(), nonce, expires: 0, deleted: false, key };
+  const row = { id: id(), nonce, keep: false, anchor: today, grace: 0, deleted: false, key };
   await call("push", row);
   const { changes: [blob] } = await call("pull", { cursor: 0 });
   assert.equal(blob.blob, true);
@@ -288,9 +411,10 @@ test("a missing R2 object is gone, a superseded version conflicts, records resol
   assert.equal((await call("record", { id: row.id, nonce })).change, null);
   assert.equal((await call("record", { id: row.id, nonce: edit.nonce })).change.cipher, edit.cipher);
 });
+
 test("streamed R2 reservations are single-use, orphan cleanup protects live objects", async t => {
   const { call, db, bucket, sweep } = await fixture(t);
-  const bytes = randomBytes(2*1024*1024+1);
+  const bytes = randomBytes(2 * 1024 * 1024 + 1);
   const nonce = id();
   const { key, url } = await call("upload", { nonce, size: bytes.length });
   assert.equal(url, null);
@@ -300,7 +424,7 @@ test("streamed R2 reservations are single-use, orphan cleanup protects live obje
   await call("stream", { key: abandoned.key, bytes }, 204);
   await call("stream", { key, bytes }, 204);
   await call("stream", { key, bytes }, 409);
-  const row = { id: id(), nonce, expires: 0, deleted: false, key };
+  const row = { id: id(), nonce, keep: false, anchor: today, grace: 0, deleted: false, key };
   await call("push", { ...row, nonce: id() }, 409);
   await call("push", row);
   assert.deepEqual(await call("blob", row), bytes);
@@ -322,24 +446,27 @@ test("direct S3 presign binds size and prevents overwrite", async t => {
     ACCOUNT_ID: randomBytes(16).toString("hex"), R2_BUCKET: "test",
     R2_ACCESS_KEY_ID: id(), R2_SECRET_ACCESS_KEY: id(),
   } });
-  const result = await call("upload", { nonce: id(), size: 1024*1024 });
+  const result = await call("upload", { nonce: id(), size: 1024 * 1024 });
   const url = new URL(result.url);
   assert.equal(url.searchParams.get("X-Amz-SignedHeaders"), "content-length;host;if-none-match");
   assert.equal(url.searchParams.get("X-Amz-Expires"), "300");
   assert.equal(url.pathname, "/test/" + result.key);
 });
 
+// Rows exactly as the v1 Worker wrote them.
+const writeV1 = db => (row, deletedAt = 0, expired = 0, key = null) => db.prepare(`INSERT INTO history
+  (id,nonce,expires,cipher,object_key,deleted_at,expired,proof) VALUES(?,?,?,?,?,?,?,?)`)
+  .bind(row.id, row.nonce, row.expires ?? 0, deletedAt || key ? null : row.cipher, key, deletedAt, expired, row.proof ?? null).run();
+
 test("the v2 migration upgrades a populated database without losing rows or credentials", async t => {
   const { call, client, db, migrate, enroll, sweep, bucket, health } = await fixture(t, { upgrade: false });
   const peer = await enroll();
-  // Rows exactly as the previous Worker wrote them.
+  const write = writeV1(db);
   const live = text();
   const timed = { ...text(), expires: time + 10 * DAY };
   const manual = deletion(id());
   const blob = { id: id(), nonce: id(), key: id(), size: 40000 };
-  const write = (row, deletedAt = 0, expired = 0, key = null) => db.prepare(`INSERT INTO history
-    (id,nonce,expires,cipher,object_key,deleted_at,expired,proof) VALUES(?,?,?,?,?,?,?,?)`)
-    .bind(row.id, row.nonce, row.expires ?? 0, deletedAt || key ? null : row.cipher, key, deletedAt, expired, row.proof ?? null).run();
+  await write({ ...text(), id: POLICY_RECORD });
   await write(live);
   await write(timed);
   await write(manual, time);
@@ -349,45 +476,96 @@ test("the v2 migration upgrades a populated database without losing rows or cred
   await write(blob, 0, 0, blob.key);
   await db.prepare("INSERT INTO operations SELECT nonce,id FROM history").run();
   await db.prepare("INSERT INTO retired VALUES(?,?)").bind(id(), 1).run();
-  const before = (await db.prepare("SELECT * FROM history ORDER BY cursor").all()).results;
+  const before = (await db.prepare("SELECT * FROM history WHERE id!=? ORDER BY cursor").bind(POLICY_RECORD).all()).results;
 
   await migrate(name => name >= "0003");
   const after = (await db.prepare("SELECT * FROM history ORDER BY cursor").all()).results;
-  assert.deepEqual(after.map(({ received, due_at, ...row }) => row), before);
-  assert.deepEqual(after.map(row => row.due_at), [0, timed.expires, 0, 0, 0]);
+  assert.deepEqual(after.map(({ received, keep, anchor, grace, ...row }) => row), before);
+  assert.ok(after.every(row => row.received === 0 && row.keep === null && row.anchor === null && row.grace === 0));
+  // The v1 policy record is retired, so its cursor stays issued.
+  assert.ok(await db.prepare("SELECT 1 FROM retired WHERE id=?").bind(POLICY_RECORD).first());
   const { devices } = await call("devices");
   assert.deepEqual(devices.map(d => [d.created, d.lastSeen, d.label]), [[0, 0, null], [0, 0, null]]);
-  const page = await client(peer)("pull", { cursor: 1 });
-  assert.equal(page.reset, false);
-  assert.deepEqual(page.changes.map(c => [c.id, c.deleted, c.expired]).slice(0, 2), [[timed.id, false, false], [manual.id, true, false]]);
+  const page = await client(peer)("pull", { cursor: 2 });
+  assert.deepEqual([page.reset, page.restore], [false, false]);
+  assert.deepEqual(page.changes.map(c => [c.id, c.deleted, c.expired, c.anchor, c.expires]).slice(0, 2),
+    [[timed.id, false, false, null, timed.expires], [manual.id, true, false, null, 0]]);
   assert.equal(page.changes[2].expired, true);
   assert.match(page.epoch, /^[0-9a-f]{32}$/);
   const rest = await call("pull", { cursor: page.cursor });
   assert.deepEqual(rest.changes.map(c => [c.blob, c.size]), [[true, blob.size]]);
   assert.equal((await call("blob", blob)).length, blob.size);
   assert.equal((await call("push", { ...text(), id: timed.id, expected: timed.nonce })).accepted, true);
+  // A v1 row keeps the expiry it was written with.
+  await call("policy", policy(1), 204);
+  await db.prepare("UPDATE history SET expires=? WHERE id=?").bind(time - 15 * DAY, live.id).run();
   await sweep();
+  assert.equal((await db.prepare("SELECT expired FROM history WHERE id=?").bind(live.id).first()).expired, 1);
   assert.equal(await health(), 200);
 });
 
-test("previous clients keep their wire format for pull, push, blob, receipt and revoke", async t => {
-  const { call, client: as, enroll, sweep } = await fixture(t);
-  const old = as(await enroll());
-  const item = { ...text(), expires: time - 60 };
-  const update = { ...text(), id: item.id, expected: item.nonce, expires: time - 30 };
-  assert.deepEqual(await old("push", item), { accepted: true });
-  assert.deepEqual(await old("push", update), { accepted: true });
-  const page = await old("pull", { cursor: 0 });
-  for (const field of ["changes", "cursor", "reset", "overdue"]) assert.ok(field in page, field);
-  assert.equal(typeof page.overdue, "boolean");
-  assert.deepEqual(Object.keys(page.changes[0]).filter(k => k !== "size").sort(),
-    ["blob", "cipher", "cursor", "deleted", "expired", "expires", "id", "nonce", "proof"]);
-  assert.equal(page.changes[0].expires, update.expires);
-  await old("receipt", { id: update.id, nonce: update.nonce }, 204);
-  await sweep();
-  const expired = await old("pull", { cursor: page.cursor });
-  assert.deepEqual(expired.changes.map(c => [c.deleted, c.expired, c.proof]), [[true, true, null]]);
-  await call("blob", { id: id(), nonce: id() }, 409);
-  const other = await enroll();
-  await old("revoke", { device: other.device }, 204);
+test("the v2 migration refuses a manual deletion without a proof before changing anything", async t => {
+  const { db, migrate, call } = await fixture(t, { upgrade: false });
+  const proofless = { id: id(), nonce: id() };
+  await writeV1(db)(proofless, time);
+  await assert.rejects(migrate(name => name >= "0003"), /CHECK constraint/);
+  const columns = (await db.prepare("PRAGMA table_info(history)").all()).results.map(c => c.name);
+  assert.ok(!columns.includes("received"));
+  // The recovery in the README: such a deletion becomes an expiry.
+  await db.prepare("UPDATE history SET expired=1 WHERE deleted_at>0 AND expired=0 AND proof IS NULL").run();
+  await migrate(name => name >= "0003");
+  const { changes } = await call("pull", { cursor: 0 });
+  assert.deepEqual(changes.map(c => [c.id, c.deleted, c.expired, c.proof]), [[proofless.id, true, true, null]]);
+});
+
+test("the last protocol v1 client is told to update and nothing changes", async t => {
+  // The requests of the protocol v1 client (e7ad4fc), byte for byte in shape.
+  // It turns any non-2xx answer into an error before touching its store, so
+  // it keeps its history and queue and retries after it is updated.
+  const { db, fetch, headers, owner } = await fixture(t);
+  const before = JSON.stringify(await Promise.all(["history", "devices", "operations", "uploads", "tickets"]
+    .map(async table => (await db.prepare(`SELECT * FROM ${table}`).all()).results)));
+  const item = { id: id(), nonce: id(), expires: time + 30 * DAY, deleted: false, proof: null, expected: null,
+    cipher: randomBytes(64).toString("base64") };
+  const requests = [
+    ["pull", { cursor: 0 }],
+    ["push", item],
+    ["push", { ...item, nonce: id(), deleted: true, cipher: undefined, proof: key32() }],
+    ["upload", { nonce: id(), size: INLINE_PLUS }],
+    ["blob", { id: item.id, nonce: item.nonce }],
+    ["receipt", { id: item.id, nonce: item.nonce }],
+    ["pair", { device: id(), token: key32() }],
+    ["revoke", { device: owner.device }],
+  ];
+  for (const [route, body] of requests) {
+    for (const auth of [owner, null]) {
+      const reply = await fetch("v1/" + route, {
+        method: "POST", headers: { ...headers(auth), "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      assert.equal(reply.status, 426, route);
+      assert.deepEqual(await reply.json(), { ok: false, error: "update_required" });
+    }
+  }
+  const stream = await fetch("v1/stream", {
+    method: "PUT", headers: { ...headers(owner), "X-Object": id() }, body: randomBytes(INLINE_PLUS),
+  });
+  assert.equal(stream.status, 426);
+  const after = JSON.stringify(await Promise.all(["history", "devices", "operations", "uploads", "tickets"]
+    .map(async table => (await db.prepare(`SELECT * FROM ${table}`).all()).results)));
+  assert.equal(after, before);
+});
+
+test("failures are logged by route name, never by the request path", async t => {
+  const { db, fetch, headers, owner, logs } = await fixture(t);
+  await db.prepare("DROP TABLE devices").run();
+  const secret = randomBytes(24).toString("hex");
+  for (const path of ["v2/pull", "v2/" + secret, "v1x/" + secret]) {
+    const reply = await fetch(path, { method: "POST", headers: headers(owner), body: "{}" });
+    assert.equal(reply.status, 503, path);
+  }
+  const lines = logs.map(log => JSON.stringify(log));
+  assert.equal(lines.filter(line => line.includes("Sync request failed")).length, 3);
+  assert.ok(lines.some(line => line.includes("POST pull")));
+  assert.equal(lines.filter(line => line.includes("POST unknown")).length, 2);
+  assert.ok(lines.every(line => !line.includes(secret)));
 });

@@ -17,17 +17,24 @@ npm run migrate
 npm run deploy
 ```
 
-The check is a local bundle dry run. Configure looks up the database by name and creates an ignored `.env.production.json` with its ID. It refuses to overwrite an existing file. Subsequent code-only deployments need just the tests, migration and deploy commands, in that order. Migrations are additive: the previous Worker keeps serving correctly between `migrate` and `deploy`. If project bindings change, regenerate the private configuration after moving the previous copy aside.
+The check is a local bundle dry run. Configure looks up the database by name and creates an ignored `.env.production.json` with its ID. It refuses to overwrite an existing file. Subsequent code-only deployments need just the tests, migration and deploy commands, in that order. If project bindings change, regenerate the private configuration after moving the previous copy aside.
 
-Point an HTTPS monitor at `/health`. Expect HTTP 200 and `{"ok":true}`. A stale sweep (over one hour), an unpreserved item more than two days past due, a missing binding or a partial signing configuration degrades it. A POST to `/v1/pull` without credentials must return 401. Keep monitoring account-wide usage and billing independently. The 120-request/minute limit per source IP and per device is approximate per Cloudflare location. Limited responses carry `Retry-After`.
+Point an HTTPS monitor at `/health`. Expect HTTP 200 and `{"ok":true}`. A stale sweep (over one hour), an unpreserved item more than two days past due, a missing binding or a partial signing configuration degrades it. A POST to `/v2/pull` without credentials must return 401. Keep monitoring account-wide usage and billing independently. The 120-request/minute limit per source IP and per device is approximate per Cloudflare location. Limited responses carry `Retry-After`.
 
-After restoring D1 with Time Travel or importing a backup, rotate the database epoch so every client rescans:
+### Restoring D1
 
-```sh
-npx wrangler d1 execute draupnir-paste --remote --command "UPDATE meta SET v=lower(hex(randomblob(16))) WHERE k='epoch'"
-```
+After restoring D1 with Time Travel or importing a backup:
 
-Clients also rescan when their cursor lies beyond anything the database issued.
+1. Turn sync off on every device first, so none writes to the restored copy before the steps below.
+2. Reconcile the device registry: revoke again every device revoked after the backup was taken (`revoke`), and delete pairing tickets issued since (`DELETE FROM tickets`).
+3. Rotate the database epoch so every client rescans:
+
+   ```sh
+   npx wrangler d1 execute draupnir-paste --remote --command "UPDATE meta SET v=lower(hex(randomblob(16))) WHERE k='epoch'"
+   ```
+4. Turn sync on again, one device at a time. Each rescans, uploads what the copy lost, republishes manual deletions the copy forgot, and keeps pins and labels the copy dropped.
+
+Clients also treat a cursor beyond anything the database issued as a restore.
 
 ### First device
 
@@ -43,17 +50,24 @@ The device list shows every active credential with its creation time, last use (
 
 ## Storage and protocol
 
-* All operations use HTTPS with redirects disabled. The bearer is a random 32-byte device credential. D1 stores only its SHA-256 fingerprint. The Worker sees random IDs, operation order, sizes, expiry rounded to the day, receive times, preservation state, and transport metadata. E2EE protects content and device labels. Clients verify keyed proofs for explicit deletions. The relay and other devices are trusted for ordering, availability, expiry and preservation signals.
-* POST under `/v1/` with `X-Device` and `Authorization: Bearer`, except `join`, which the ticket authorizes. The client in [transport.rs](../core/src/transport.rs) defines wire fields. Times use Unix seconds from D1's clock. Puts require the previous nonce in `expected` (null for creation). A stale update or a put conflicting with a signed delete returns HTTP 409. Pull and resolve it before retrying. A new nonce replaces metadata and resets the receipt. An identical operation is safe to retry, including after a later edit. An offline pin, label or repeated copy whose previous ID expired is reissued under an account-keyed replacement UUID, so concurrent recovery converges. An explicit deletion requires a Base64-encoded 32-byte keyed proof bound to ID and nonce. It wins over all updates to that capture ID and also replaces an expiry, so archives purge the item.
+* All operations use HTTPS with redirects disabled. The bearer is a random 32-byte device credential. D1 stores only its SHA-256 fingerprint. The Worker sees random IDs, operation order, sizes, whether an item is pinned or labelled, its capture date and grace end rounded to the day, the retention policy, receive times, preservation state, and transport metadata. E2EE protects content and device labels. Clients verify keyed proofs for explicit deletions, a root-keyed MAC on the retention policy and a root-keyed account key check. The relay and other devices are trusted for ordering, availability, expiry and preservation signals.
+* POST under `/v2/` with `X-Device` and `Authorization: Bearer`, except `join`, which the ticket authorizes. The client in [transport.rs](../core/src/transport.rs) defines wire fields. Base64 fields must be canonical. Times use Unix seconds from D1's clock. Puts carry `keep`, `anchor` and `grace` (whole days; zero for a deletion) and require the previous nonce in `expected` (null for creation). A stale update or a put conflicting with a signed delete returns HTTP 409. Pull and resolve it before retrying. A new nonce replaces metadata and resets the receipt. An identical operation is safe to retry, including after a later edit: the reply's `current` names the version that replaced it. An offline pin, label or repeated copy whose previous ID expired is reissued under an account-keyed replacement UUID, so concurrent recovery converges. An explicit deletion requires a Base64-encoded 32-byte keyed proof bound to ID and nonce. It wins over all updates to that capture ID and also replaces an expiry or an earlier deletion, so archives purge the item and a proof peers rejected can be corrected.
+* `policy {days,at,nonce,mac}` sets the account retention policy; `keycheck {check}` stores the account key check once and returns the stored one. Pull returns both. Tickets are issued and redeemed only while their issuer is active.
 * Up to 32 KiB of ciphertext goes inline. Larger envelopes up to 48 MiB use an upload reservation, an immutable PUT, then a size-checked commit. The reservation lasts 10 minutes plus one second per 32 KiB. By default the authenticated Worker streams the PUT into its R2 binding. For direct [presigned R2 uploads](https://developers.cloudflare.com/r2/api/s3/presigned-urls/), create object read/write credentials restricted to this bucket. Supply `ACCOUNT_ID`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` separately through `npx wrangler secret put` on this Worker. Use a standard unjurisdictioned bucket for direct signing. Signed requests require exact Content-Length and `If-None-Match: *`. No client bearer is sent to R2.
-* Pull pages include at most 16 changes or one blob, with the blob's size. Each page also carries the database `epoch`, `serverTime` and `overdueSince` (the oldest unpreserved due time once it is two days late, else null; `overdue` mirrors it for older clients). Save the returned **signed** cursor after applying the entire page. A reset demands a full scan from zero before uploads. Negative cursors continue a snapshot below the tombstone floor. Remove unseen versions only at the end of the scan. Live records are compacted by capture ID. Tombstones last 60 days. Signed deletions stay in snapshots afterwards. Minimal opaque operation and retired-ID guards remain to reject stale replay. `record {id,nonce}` returns that version while it is current, so a client can retry one change it set aside. `blob` answers 409 for a superseded version and 410 for a lost object.
-* Expiry zero keeps pins, labels, policy and indefinite history. An item falls due at its expiry or at its receive time, whichever is later, so a slow client clock cannot shorten the grace. A receipt (single or up to 64 per request) must match the current version and only follows a verified archive write. Every 15 minutes a bounded sweep expires due preserved items and items 14 days past due. Manual deletes bypass receipt checks and immediately hide content. R2 cleanup removes detached objects and abandoned uploads once a second reservation period has passed. Backlog, provider backups, and offline devices may delay physical removal.
+* Pull pages include at most 16 changes or one blob, with the blob's size. Each page also carries the database `epoch`, `serverTime`, `overdueSince` (the oldest unpreserved due time once it is two days late, else null), `policy`, `keycheck` and `restore` (the cursor lies beyond anything this database issued). Save the returned **signed** cursor after applying the entire page. A reset demands a full scan from zero before uploads. Negative cursors continue a snapshot below the tombstone floor. Remove unseen versions only at the end of the scan. Live records are compacted by capture ID. Tombstones last 60 days. Signed deletions stay in snapshots afterwards. Minimal opaque operation and retired-ID guards remain to reject stale replay. `record {id,nonce}` returns that version while it is current, so a client can retry one change it set aside. `blob` answers 409 for a superseded version and 410 for a lost object.
+* Nothing expires until a device sets the policy, and a policy of zero days keeps everything. Pinned and labelled items never expire. Another item falls due at its capture date plus the policy, the end of its unpin grace period or its receive time, whichever is latest, so a policy change applies to every item at once and a slow client clock cannot shorten the grace. Items written by protocol v1 keep the expiry they were written with. A receipt (up to 64 per request) must match the current version and only follows a verified archive write. Every 15 minutes a bounded sweep expires due preserved items and items 14 days past due. Manual deletes bypass receipt checks and immediately hide content. R2 cleanup removes detached objects and abandoned uploads once a second reservation period has passed. Backlog, provider backups, and offline devices may delay physical removal.
 
 ## Upgrading from protocol v1
 
-Order: `npm test`, `npm run migrate`, `npm run deploy`, then update the apps one at a time, the archiving device first. Existing credentials, cursors and history stay valid.
+There is no rolling upgrade: protocol v2 changes what every version is encrypted with. Upgrade every device in one sitting.
+
+1. `npm test`, then `npm run migrate`. The migration first checks that every manual deletion carries a proof and stops, changing nothing, if one does not. Such a deletion predates proofs: turn it into an expiry with `UPDATE history SET expired=1 WHERE deleted_at>0 AND expired=0 AND proof IS NULL`, then migrate again.
+2. `npm run deploy`.
+3. Update the apps, the archiving device first. The first updated device publishes the retention policy and the account key check. A device paired from a configuration copy can join only after that.
 
 | | Previous Worker | Current Worker |
 | --- | --- | --- |
-| Previous app | as before | Sync, uploads, blobs, receipts and revocation work unchanged. Overdue warnings appear only past two days. Pairing fails (HTTP 410): pair from an updated app. |
-| Current app | Refuses to sync with "update the sync Worker"; local history and queued changes stay intact | Full protocol |
+| Previous app | as before | Every request answers HTTP 426 `{"ok":false,"error":"update_required"}`. The app shows a sync error and keeps its history and queued changes, which upload once it is updated. |
+| Current app | Refuses to sync with `worker_outdated`; local history and queued changes stay intact | Full protocol |
+
+Rolling the Worker back after an updated app synced is not supported: the previous Worker never expires items written by protocol v2, and previous apps cannot read them.
