@@ -76,5 +76,6 @@ Draupnir.Tests.ProfileStoreTests.Run();
 Draupnir.Tests.ShelfTests.Run();
 Draupnir.Tests.SyncTests.Run();
 await Draupnir.Tests.UpdateTests.RunAsync();
+Draupnir.Tests.RegistrationTests.Run();
 Console.WriteLine((OperatingSystem.IsWindows() && realClipboard ? "The real clipboard and agent pipe, " : "") +
-    "Windows clipboard formats, bitmaps, the image queue, paste sessions, agent replies, framing, problems, profile files, shelf, placement, shortcuts, the sync schedule and signed updates passed.");
+    "Windows clipboard formats, bitmaps, the image queue, paste sessions, agent replies, framing, problems, profile files, shelf, placement, shortcuts, the sync schedule, signed updates, the CLI PATH entry and Start with Windows passed.");

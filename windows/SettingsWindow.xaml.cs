@@ -45,6 +45,8 @@ internal partial class SettingsWindow : Window
         timer.Tick += (_, _) => RefreshSync();
         void ProblemsChanged() => Dispatcher.InvokeAsync(ShowProblems);
         App.Problems.Changed += ProblemsChanged;
+        // Task Manager can change the startup state while this window is open.
+        Activated += (_, _) => ShowStartup();
         Closing += (_, e) => e.Cancel = busy;
         Closed += (_, _) =>
         {
@@ -59,6 +61,7 @@ internal partial class SettingsWindow : Window
             await LoadDevicesAsync();
         };
         ShowProblems();
+        ShowStartup();
         RefreshSync();
     }
 
@@ -141,6 +144,47 @@ internal partial class SettingsWindow : Window
     });
 
     private void Update(object sender, RoutedEventArgs e) => Run(() => App.CheckUpdates(true));
+
+    private static string Exe => Environment.ProcessPath ?? throw new InvalidOperationException("The app's own path is unknown.");
+
+    // The registry's state, never a saved preference.
+    private void ShowStartup()
+    {
+        StartupState state;
+        try { state = StartWithWindows.Read(Exe); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            StartAtSignIn.IsEnabled = false;
+            StartupNote.Text = "The startup setting could not be read. " + ex.Message;
+            StartupNote.Visibility = Visibility.Visible;
+            return;
+        }
+        StartAtSignIn.IsChecked = state == StartupState.On;
+        StartAtSignIn.IsEnabled = state != StartupState.DisabledInTaskManager;
+        StartupNote.Text = state switch
+        {
+            StartupState.DisabledInTaskManager => "Turned off in Task Manager › Startup apps. Turn it on there.",
+            StartupState.OtherCopy => "Another copy of Draupnir starts with Windows. Checking this box starts this copy instead.",
+            _ => ""
+        };
+        StartupNote.Visibility = StartupNote.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    // Applies at once, without a confirmation.
+    private void ToggleStartup(object sender, RoutedEventArgs e)
+    {
+        bool on = StartAtSignIn.IsChecked == true;
+        try
+        {
+            StartWithWindows.Set(on, Exe);
+            Status.Text = on ? "Draupnir starts when you sign in to Windows." : "Draupnir no longer starts with Windows.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Status.Text = "The startup setting could not be changed. " + ex.Message;
+        }
+        ShowStartup();
+    }
 
     private void SetUpVault(object sender, RoutedEventArgs e) => Run(async () =>
     {

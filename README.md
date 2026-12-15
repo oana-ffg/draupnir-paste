@@ -31,7 +31,7 @@ Run the app and the CLI under the same user account. Update checks are off until
 
 ### Put the CLI on PATH
 
-The installers do not do this yet. The CLI ships inside the app:
+The CLI ships inside the app:
 
 | Platform | Installed CLI |
 | --- | --- |
@@ -45,16 +45,7 @@ mkdir -p ~/.local/bin
 ln -sf /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
 ```
 
-On Windows, add the stable `current` directory to your user `PATH` in PowerShell, then open a new terminal:
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Draupnir.Paste\current"
-$path = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($path -split ';') -notcontains $dir) {
-  $parts = @($path -split ';' | Where-Object { $_ }) + $dir
-  [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
-}
-```
+On Windows, setup and each update add the stable `current` directory to your user `PATH`, and uninstalling removes it; open a new terminal afterwards. When the directory is missing from `PATH`, the app lists a problem with **Add CLI to PATH**. The portable build leaves `PATH` alone; add its `current` directory yourself.
 
 Check with `draupnir --help`. The commands need the desktop app running.
 

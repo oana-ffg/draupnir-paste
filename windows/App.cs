@@ -21,7 +21,7 @@ internal sealed class App : Application
 {
     internal const string StartupProblem = "startup";
     private const string VaultProblem = "vault", SyncProblem = "sync",
-        MaintainProblem = "maintain-failed", UpdateProblem = "updates", OldHelloKeyProblem = "old-hello-key";
+        MaintainProblem = "maintain-failed", UpdateProblem = "updates", OldHelloKeyProblem = "old-hello-key", CliPathProblem = "cli-path";
 
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
@@ -49,7 +49,9 @@ internal sealed class App : Application
         VelopackApp.Build()
             // A package is applied only through CheckUpdates, after SignedUpdateSource verified it.
             .SetAutoApplyOnStartup(false)
-            .OnBeforeUninstallFastCallback(_ => Identity.Remove())
+            .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder))
+            .OnAfterUpdateFastCallback(_ => CliPath.Add(InstallFolder))
+            .OnBeforeUninstallFastCallback(_ => Uninstall())
             .Run();
         // One instance per user, decided before anything touches the history database.
         using var owner = WindowsIdentity.GetCurrent();
@@ -65,6 +67,23 @@ internal sealed class App : Application
             app.Shutdown(1);
         };
         return app.Run();
+    }
+
+    // The installed app's stable "current" folder, which also holds draupnir.exe across updates.
+    private static string InstallFolder =>
+        VelopackLocator.Current.AppContentDir ?? throw new InvalidOperationException("Velopack did not find the install folder.");
+
+    // Undo what the app registered for this Windows user. Every step runs even when one fails.
+    private static void Uninstall()
+    {
+        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("The app's own path is unknown.");
+        var failures = new List<Exception>();
+        foreach (var step in new Action[] { () => CliPath.Remove(InstallFolder), () => StartWithWindows.Remove(exe), Identity.Remove })
+        {
+            try { step(); }
+            catch (Exception ex) { failures.Add(ex); }
+        }
+        if (failures.Count > 0) throw new AggregateException("Draupnir could not undo all of its registrations.", failures);
     }
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -85,6 +104,7 @@ internal sealed class App : Application
             Problems.Announce += problem => Current.Dispatcher.InvokeAsync(() => tray?.Balloon(problem.Text, warning: true));
             bool migrated = Migrate();
             Preferences = LoadPreferences();
+            CheckCliPath();
             var review = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             review.Tick += (_, _) => Problems.Review();
             review.Start();
@@ -154,6 +174,36 @@ internal sealed class App : Application
                 }));
             return false;
         }
+    }
+
+    // The setup program puts draupnir.exe on the user PATH; say so when it is missing there.
+    private static void CheckCliPath()
+    {
+        var locator = VelopackLocator.Current;
+        if (locator.CurrentlyInstalledVersion == null || locator.IsPortable) return;
+        string folder = InstallFolder;
+        try
+        {
+            if (CliPath.Listed(folder))
+            {
+                Problems.Clear(CliPathProblem);
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Problems.Report(CliPathProblem, CoreCode.Error, "Could not check whether the draupnir command is on your PATH. " + ex.Message,
+                Problems.Dismiss(CliPathProblem));
+            return;
+        }
+        Problems.Report(CliPathProblem, CoreCode.Error, "The draupnir command is not on your PATH, so terminals and agents cannot find it.",
+            new("Add CLI to PATH", () =>
+            {
+                CliPath.Add(folder);
+                Problems.Clear(CliPathProblem);
+                Notice("The draupnir command is on your PATH. Terminals opened from now on can use it.");
+                return Task.CompletedTask;
+            }));
     }
 
     private static Preferences LoadPreferences()

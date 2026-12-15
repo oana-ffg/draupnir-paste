@@ -29,6 +29,8 @@
       <TabItem Header="General">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
+            <CheckBox Name="StartAtSignIn" Content="Start with Windows" Click="ToggleStartup" Margin="0,4,0,0"/>
+            <TextBlock Name="StartupNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
             <TextBlock Text="Keyboard shortcut"/><TextBox Name="ShortcutText" MaxLength="40"/>
             <TextBlock Text="Device label (applies after restart)"/><TextBox Name="Device" MaxLength="64"/>
             <TextBlock Text="Ignore copies from these apps (comma-separated executable names)"/><TextBox Name="Denylist"/>
