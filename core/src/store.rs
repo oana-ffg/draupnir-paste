@@ -139,6 +139,17 @@ pub(crate) fn validate(
     )?;
     validate_label(label)
 }
+/// A label chosen on this device. Labels are shown in every UI and synced,
+/// so the full detector must find them ordinary. Labels from peers and labels
+/// already stored keep the shared rule, so a detector update cannot reject or
+/// quarantine them.
+fn check_chosen_label(label: &str) -> Result<()> {
+    check(
+        policy::classify(label) == Class::Ordinary,
+        "refused",
+        "the label looks like a secret; choose another",
+    )
+}
 pub(crate) fn validate_label(label: &str) -> Result<()> {
     check(
         label.len() <= MAX_LABEL,
@@ -305,6 +316,9 @@ impl<'a> Clip<'a> {
             clip.source,
             clip.created,
         )?;
+        if origin == Origin::Native {
+            check_chosen_label(clip.label)?;
+        }
         Ok(clip)
     }
 
@@ -600,6 +614,7 @@ impl Store {
         // peer, never blocks a pin change.
         if label != current {
             validate_label(label)?;
+            check_chosen_label(label)?;
         }
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN ?3 ELSE grace END WHERE id=?4",

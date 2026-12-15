@@ -216,10 +216,11 @@ fn stated_purpose(q: &Value) -> Result<String> {
         "invalid",
         "purpose must be 1–256 bytes of printable text on one line",
     )?;
+    // Purposes are synced with staged clips and kept in the audit log.
     check(
-        !policy::signature(&value),
+        policy::classify(&value) == Class::Ordinary,
         "refused",
-        "purpose looks like a credential",
+        "the purpose looks like a secret; describe the task instead",
     )?;
     Ok(value)
 }
@@ -788,6 +789,98 @@ mod tests {
         assert_eq!(failure(call(&mut store, q.clone())), "invalid");
         q["purpose"] = json!(token());
         assert_eq!(failure(call(&mut store, q)), "refused");
+        Ok(())
+    }
+
+    #[test]
+    fn purposes_and_labels_must_be_ordinary_text() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        // A password the signature check alone let through.
+        let password = "Xk9#mPq2vL7nR4sTzW3e!Lp";
+        assert!(!policy::signature(password));
+        for q in [
+            json!({"op":"stage","agent":"dev","purpose":password,"text":"ok"}),
+            json!({"op":"slot.put","agent":"dev","purpose":password,"name":"a","text":"ok"}),
+            json!({"op":"paste-once","agent":"dev","purpose":password,"text":"ok","target":"Editor#1"}),
+        ] {
+            assert_eq!(failure(call(&mut store, q.clone())), "refused", "{q}");
+        }
+        let note = json!({"kind":"text","text":"note","source":"editor","label":password});
+        assert_eq!(failure(store.native("capture", &note)), "refused");
+        let id = store.native(
+            "capture",
+            &json!({"kind":"text","text":"note","source":"editor"}),
+        )?["id"]
+            .clone();
+        let edit = json!({"id":id,"label":password,"pinned":false});
+        assert_eq!(failure(store.native("edit", &edit)), "refused");
+        // Nothing recorded, stored or queued the refused value.
+        let leaks: i64 = store.db.query_row(
+            "SELECT (SELECT count(*) FROM audit WHERE purpose=?1 OR item=?1)
+                  + (SELECT count(*) FROM clips WHERE purpose=?1 OR label=?1)",
+            [password],
+            |r| r.get(0),
+        )?;
+        assert_eq!(leaks, 0);
+        // Purposes and labels that name credentials stay usable.
+        let stage = json!({"op":"stage","agent":"dev","text":"ok",
+            "purpose":"Rotate the staging API key and update the runbook"});
+        call(&mut store, stage)?;
+        store.native("edit", &json!({"id":id,"label":"API keys","pinned":false}))?;
+        Ok(())
+    }
+
+    /// Cases the review reproduced, through the operations an agent and a
+    /// shell use rather than the detector alone.
+    #[test]
+    fn detector_verdicts_hold_through_capture_stage_and_history() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let keys = pair();
+        store.public = Some(key(req(&keys, "publicKey")?)?);
+        let mut flagged: Vec<String> = [
+            "postgres://demo:%24Demo42!@db.example.org/test",
+            "https://example.org/login?token=DummY56!&redirect=https://example.org/",
+            "otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP&issuer=example.org",
+            "DATABASE=demo\nDB_PASSWORD=Demo.Clip42!\nPORT=8080",
+            "{\"password\":\"$Demo42!\"}",
+            "Huginn2026!",
+        ]
+        .map(String::from)
+        .into();
+        // Passwords from Draupnir's own generator across its whole range.
+        for length in [64, 65, 80, 96, 128] {
+            for _ in 0..8 {
+                let id = store.native("generate", &json!({"length":length}))?["id"].clone();
+                let access = json!({"privateKey":keys["privateKey"],"id":id});
+                flagged.push(s(&store.native("reveal", &access)?["item"], "text").to_owned());
+            }
+        }
+        for text in &flagged {
+            let captured = store.native(
+                "capture",
+                &json!({"kind":"text","text":text,"source":"editor"}),
+            )?;
+            assert_ne!(captured["class"], "ordinary", "{text}");
+            let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":text});
+            assert_eq!(failure(call(&mut store, stage)), "refused", "{text}");
+        }
+        let history = call(&mut store, json!({"op":"history","agent":"dev"}))?;
+        assert_eq!(history["items"], json!([]));
+        for text in [
+            "https://example.org/path?nextPageToken=2",
+            "x86_64-pc-windows-msvc",
+            "cv-2026.pdf",
+        ] {
+            let captured = store.native(
+                "capture",
+                &json!({"kind":"text","text":text,"source":"editor"}),
+            )?;
+            assert_eq!(captured["class"], "ordinary", "{text}");
+            let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":text});
+            let staged = call(&mut store, stage)?;
+            let get = json!({"op":"get","agent":"dev","id":staged["id"]});
+            assert_eq!(call(&mut store, get)?["item"]["text"], text);
+        }
         Ok(())
     }
 
