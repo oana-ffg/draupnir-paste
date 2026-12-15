@@ -58,6 +58,14 @@ internal static class IncidentTests
             log.Report("sync", CoreCode.Unauthorized, "revoked", new("Forget", () => { ran = true; return Task.CompletedTask; }));
             await log.RunAsync(log.Current.Single(p => p.Key == "sync"));
             Require(ran, "A fresh producer reattaches the action");
+            File.WriteAllText(file.Current, "[");
+            log = Restart();
+            log.Report("new", CoreCode.Error, "important");
+            log = Restart();
+            Require(log.Current.Any(p => p.Key == "new") && Directory.GetFiles(root.FullName, "incidents.dat.kept-damaged-*").Length == 1,
+                "Preserve the damaged journal and persist subsequent incidents");
+            await log.RunAsync(log.Current.Single(p => p.Key == "incidents-lost"));
+            Require(Restart().Current.Single().Key == "new", "Earlier loss can be acknowledged separately");
         }
         finally { root.Delete(true); }
     }

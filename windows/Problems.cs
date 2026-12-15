@@ -58,7 +58,15 @@ internal sealed class Problems(TimeProvider clock)
                     var existing = file.Read(file.Current, bytes => JsonSerializer.Deserialize<Incident[]>(bytes)!);
                     if (existing == null || existing.Any(item => item == null || string.IsNullOrEmpty(item.Key) ||
                         string.IsNullOrEmpty(item.Code) || item.Message == null))
-                        throw new InvalidDataException("The saved problems are damaged.");
+                    {
+                        file.Keep(file.Current, "damaged");
+                        const string lost = "incidents-lost";
+                        items.RemoveAll(item => item.Key == lost);
+                        items.Add(new(lost, CoreCode.Error,
+                            "Draupnir set aside an unreadable Problems file. Earlier incidents were lost from the list.",
+                            Dismiss(lost), clock.GetUtcNow()));
+                        existing = [];
+                    }
                     foreach (var item in existing)
                     {
                         if (items.Any(p => p.Key == item.Key)) continue;
