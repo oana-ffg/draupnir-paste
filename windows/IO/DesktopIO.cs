@@ -78,7 +78,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     // Take this on the UI thread, before fetching or converting the clip.
     internal readonly record struct PasteIntent(uint Sequence, long Generation, CancellationToken Session);
-    internal PasteIntent Intent() => new(clipboard.Sequence, ForegroundGeneration ?? 0, Session);
+    internal PasteIntent Intent() => new(clipboard.Sequence, foreground?.HumanGeneration ?? 0, Session);
 
     internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, (uint Sequence, string Reason)? consent,
         PasteIntent intent, Action dismiss) => Task.Run(async () =>
@@ -89,7 +89,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
             () => Application.Current.Dispatcher.InvokeAsync(() =>
             {
                 request.Token.ThrowIfCancellationRequested();
-                if (intent.Generation != (ForegroundGeneration ?? 0))
+                if (intent.Generation != (foreground?.HumanGeneration ?? 0))
                     throw new PasteRefusedException(PasteRefusal.TargetChanged, "The foreground changed during paste preparation.");
                 dismiss();
             }, System.Windows.Threading.DispatcherPriority.Normal, request.Token).Task, request.Token);

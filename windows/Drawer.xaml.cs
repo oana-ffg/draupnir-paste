@@ -67,7 +67,7 @@ internal partial class Drawer : Window
         handle = new WindowInteropHelper(this).EnsureHandle();
         shortcut = new(handle);
         HwndSource.FromHwnd(handle).AddHook(HostMessage);
-        try { foreground = new ForegroundTracker(); }
+        try { foreground = new ForegroundTracker(handle); }
         catch (Win32Exception ex)
         {
             App.Problems.Report("foreground", CoreCode.Error,
