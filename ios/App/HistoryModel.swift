@@ -479,18 +479,22 @@ final class HistoryModel: ObservableObject {
 
     var account: Account? { sync.account }
 
+    private func syncTime(_ date: Date) -> String {
+        let today = Calendar.current.isDate(date, inSameDayAs: services.clock.now)
+        return date.formatted(date: today ? .omitted : .abbreviated, time: .shortened)
+    }
+
     /// What the history screen says about sync.
     var syncState: String {
         if sync.pending != nil { return "Pairing change not finished" }
         guard sync.account != nil, sync.enabled else { return "Local history" }
         let now = services.clock.now
-        func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
         if sync.stop != nil { return "Sync stopped" }
         if syncing { return "Syncing…" }
-        if let wait = sync.notBefore, wait > now { return "The relay asked to wait until \(time(wait))" }
-        if sync.failure != nil, let retry = sync.retryAt { return "Sync failed. Retrying at \(time(retry))" }
+        if let wait = sync.notBefore, wait > now { return "The relay asked to wait until \(syncTime(wait))" }
+        if sync.failure != nil, let retry = sync.retryAt { return "Sync failed. Retrying at \(syncTime(retry))" }
         if sync.more { return "Receiving more history…" }
-        if let last = sync.lastSynced { return "Synced at \(time(last))" }
+        if let last = sync.lastSynced { return "Synced at \(syncTime(last))" }
         return "Waiting to sync"
     }
 
@@ -531,7 +535,7 @@ final class HistoryModel: ObservableObject {
         let outcome = await synchronize(.user)
         if outcome == .skipped, let wait = sync.notBefore, wait > services.clock.now {
             message = "The relay asked Draupnir to wait. Sync continues at "
-                + wait.formatted(date: .omitted, time: .shortened) + "."
+                + syncTime(wait) + "."
         }
     }
 

@@ -14,6 +14,9 @@ import Foundation
 struct SyncSchedule: Equatable, Sendable {
     static let initialBackoff: TimeInterval = 30
     static let maximumBackoff: TimeInterval = 900
+    static let maximumPause = 3600
+
+    static func pause(_ requested: Int) -> Int { min(maximumPause, max(requested, 1)) }
     static let interval: TimeInterval = 60
     /// While the relay has more to send, and after a local change.
     static let soon: TimeInterval = 2
@@ -64,7 +67,7 @@ struct SyncSchedule: Equatable, Sendable {
     mutating func succeeded(at now: Date, more: Bool, retryAfter: Int?) {
         backoff = Self.initialBackoff
         retryAt = nil
-        notBefore = retryAfter.map { now.addingTimeInterval(TimeInterval(max($0, 1))) }
+        notBefore = retryAfter.map { now.addingTimeInterval(TimeInterval(Self.pause($0))) }
         due = notBefore ?? now.addingTimeInterval(more ? Self.soon : Self.interval)
     }
 

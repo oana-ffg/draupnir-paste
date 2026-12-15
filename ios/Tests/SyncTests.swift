@@ -116,7 +116,7 @@ extension Tests {
         rig.clock.advance(3)
         await model.tick()
         await model.syncNow()
-        await model.loadDevices(explicit: true)
+        await model.loadDevices()
         model.endVisit()
         expect(await model.backgroundRefresh())
         let restored = rig.model()
@@ -410,5 +410,39 @@ extension Tests {
         expect(transient.phone.refreshes == 1)
         await background.activate()
         expect(background.ready && background.problems.all.isEmpty)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func boundedRelayPause(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: rig.clock.now))!
+        rig.clock.advance(tomorrow.timeIntervalSince(rig.clock.now) - 30)
+        try rig.calls.reply("sync", ["problems": [], "more": false, "quarantined": 0, "retryAfter": Int.max])
+        await model.syncNow()
+        let cap = rig.clock.now.addingTimeInterval(3600)
+        expect(try model.sync.notBefore == cap && rig.journal.load()?.notBefore == cap)
+        let formatted = cap.formatted(date: .abbreviated, time: .shortened)
+        expect(model.syncState.contains(formatted))
+        await model.syncNow()
+        expect(model.message?.contains(formatted) == true)
+        rig.clock.advance(-86400)
+        let restarted = rig.model()
+        await restarted.activate()
+        let corrected = rig.clock.now.addingTimeInterval(3600)
+        expect(try restarted.sync.notBefore == corrected && rig.journal.load()?.notBefore == corrected)
+        await restarted.syncNow()
+        await restarted.loadDevices()
+        expect(rig.relay == ["sync"])
+        try rig.devices()
+        await restarted.loadDevices(explicit: true)
+        expect(rig.relay == ["sync", "devices"])
+        await restarted.configure(.revoke(restarted.sync.devices!.items[1]))
+        expect(rig.relay == ["sync", "devices", "revoke"])
+        rig.clock.advance(3600)
+        await restarted.syncNow()
+        expect(rig.relay.last == "sync")
     }
 }

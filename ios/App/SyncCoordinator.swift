@@ -90,7 +90,7 @@ actor SyncCoordinator {
                 let saved = try services.journal.load()
                 loaded = true
                 state = saved ?? SyncJournal.State(enabled: services.preferences.bool(forKey: "CloudSyncEnabled"))
-                schedule.notBefore = state.notBefore
+                try restorePause()
                 status.unreadable = nil
                 // A verified, previously requested local deletion can be
                 // retried even when a damaged credential cannot be parsed.
@@ -149,6 +149,17 @@ actor SyncCoordinator {
             }
         }
         return current()
+    }
+
+    // A wall-clock correction can make a valid saved pause years long.
+    // Persist the correction so relaunching cannot restart the full wait.
+    private func restorePause() throws {
+        let ceiling = now.addingTimeInterval(TimeInterval(SyncSchedule.maximumPause))
+        schedule.notBefore = state.notBefore.map { min($0, ceiling) }
+        if state.notBefore != schedule.notBefore {
+            state.notBefore = schedule.notBefore
+            try save()
+        }
     }
 
     // MARK: Sync
@@ -212,7 +223,7 @@ actor SyncCoordinator {
             replace("archive_overdue", "The relay last reported unconfirmed items. \(deadline) Open Draupnir on the device that keeps the archive. The relay can delete overdue items after the grace period.")
         }
         if let wait = reply.retryAfter {
-            replace("rate_limited", "The relay requested a pause of \(wait) seconds.")
+            replace("rate_limited", "Sync will pause for \(SyncSchedule.pause(wait)) seconds.")
         }
         return problems
     }
@@ -224,10 +235,9 @@ actor SyncCoordinator {
         await exclusive {
             guard !Task.isCancelled, available, expected == state.device, let connection,
                   state.stop == nil, explicit || state.enabled else { return }
-            guard schedule.allowed(at: now) else {
-                if explicit { deviceFailure(Problem("Wait until the relay pause ends, then check devices again.")) }
-                return
-            }
+            // Explicit device administration must remain usable to revoke
+            // a lost phone, even when history sync is throttled.
+            guard explicit || schedule.allowed(at: now) else { return }
             do {
                 let items = try await network { bridge in
                     struct Devices: Decodable { let items: [Device] }
@@ -261,7 +271,6 @@ actor SyncCoordinator {
             guard available, state.stop == nil, let connection, state.device == expected,
                   let list = status.devices, list.confirmed, list.items.contains(device)
             else { throw Problem("Refresh the device list, then try again.") }
-            guard schedule.allowed(at: now) else { throw Problem("Wait until the relay pause ends before revoking a device.") }
             let previous = state
             if device.current {
                 try await begin(.init(change: .revoking, device: expected))
