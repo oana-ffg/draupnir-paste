@@ -1234,12 +1234,15 @@ struct IOTests {
             return reply["ok"] as? Bool == true ? "ok" : reply["code"] as? String ?? "invalid"
         }
         let locked = try request("paste-once") { io.clearConcealed() }
-        let fresh = try request("history") {}
+        let whileLocked = try request("history") {}
+        let resumed = try request("stage") { io.resume(newSession: true) }
+        let fresh = try request("history") { io.resume(newSession: false) }
         let stopped = try request("stage") { io.stop() }
-        guard locked == "refused", fresh == "ok", stopped == "refused" else {
-            throw Failure("Held across lock: \(locked), fresh: \(fresh), held across stop: \(stopped)")
+        guard locked == "refused", whileLocked == "ok", resumed == "refused", fresh == "ok", stopped == "refused" else {
+            throw Failure("Across lock: \(locked), while locked: \(whileLocked), across resume: \(resumed), "
+                          + "during retry: \(fresh), across stop: \(stopped)")
         }
-        try check(mutex.withLock { dispatched } == 1 && pasteboard.changeCount == generation)
+        try check(mutex.withLock { dispatched } == 2 && pasteboard.changeCount == generation)
     }
 
     private static func socketTests(_ directory: URL) throws {

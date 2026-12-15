@@ -285,6 +285,24 @@ func testRecipient() throws -> Startup.EnclaveKey {
                  decapsulate: { try key.decapsulate($0) })
 }
 
+/// The socket enters Rust directly, even while the Swift background queue is busy.
+func verifyAgentDispatch() throws {
+    let entered = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+    var held: Result<Bool, Error>?
+    Core.background({
+        entered.signal()
+        return release.wait(timeout: .now() + 5) == .success
+    }, then: { held = $0 })
+    try expect(entered.wait(timeout: .now() + 5) == .success)
+    let query: JSON = ["op": "config", "agent": "test", "requestId": UUID().uuidString,
+                       "deadline": Int((Date.now.timeIntervalSince1970 + 5) * 1000)]
+    let reply = Core.agent(try JSONSerialization.data(withJSONObject: query))
+    release.signal()
+    try waitFor { held != nil }
+    try expect(try held?.get() == true)
+    try expect((try JSONSerialization.jsonObject(with: reply) as? JSON)?["ok"] as? Bool == true)
+}
+
 func verify(workspace: URL) throws {
     let store = workspace.appending(path: "store.json")
     let time = Date.now.timeIntervalSinceReferenceDate
@@ -342,6 +360,7 @@ func verify(workspace: URL) throws {
     try expect((vault["items"] as? [JSON])?.first?.string("id") == generated.string("id"))
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)
+    try verifyAgentDispatch()
     try verifyIsolatedStartups(workspace)
     try verifyThumbnails()
     try verifySyncCore(workspace)

@@ -314,10 +314,11 @@ enum Startup {
     static func slotToKeep(_ current: VaultSlot, db: URL, store: KeyStore) throws -> VaultSlot {
         guard let history = try store.read(.history) else { throw MissingHistoryKey() }
         func matches(_ slot: VaultSlot) throws -> Bool? {
-            // A read error must abort the reset. A missing public key leaves
-            // any remaining private material unidentified.
+            // A read error must abort the reset. Missing or noncanonical
+            // public keys leave any remaining private material unidentified.
             var query: JSON = ["op": "vaultBinding", "db": db.path, "key": history]
-            if let key = try store.read(slot.publicKey), Data(base64Encoded: key)?.count == 32 {
+            if let key = try store.read(slot.publicKey), let decoded = Data(base64Encoded: key),
+               decoded.count == 32, decoded.base64EncodedString() == key {
                 query["publicKey"] = key
             }
             let binding = try Core.call(query)

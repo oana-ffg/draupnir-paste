@@ -95,6 +95,7 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
         try run("preserveHybrid", in: "committedHybrid")
     }
     try run("archiveLifecycle", in: "archiving")
+    try run("noncanonicalReset", in: "noncanonical")
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed", "aborted"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
@@ -268,6 +269,21 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         guard let keys = try Startup.open(profile).vault else { throw Failure("Restored key still marked damaged") }
         try expect(profile.preferences.strings(.vaultDamaged).isEmpty)
         try usable(keys)
+    case "noncanonicalReset":
+        guard let keys = try open().vault else { throw Failure("Vault unavailable") }
+        // Flip a padding bit. Foundation can still decode the original 32 bytes.
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
+        var encoded = Array(keys.publicKey.utf8)
+        guard encoded.count == 44, let last = alphabet.firstIndex(of: encoded[42]) else { throw Failure("Invalid test key") }
+        encoded[42] = alphabet[last ^ 1]
+        let damaged = String(decoding: encoded, as: UTF8.self)
+        keychain.items[.vaultPublicB] = damaged
+        try expect(try Startup.slotToKeep(.b, db: db, store: keychain.store) == .a)
+        keychain.items[.vaultPublic] = damaged
+        try expect(failure { try Startup.slotToKeep(.a, db: db, store: keychain.store) } != nil)
+        keychain.items[.vaultPublicB] = nil
+        try expect(try Startup.slotToKeep(.b, db: db, store: keychain.store) == .a)
+        try recover(.a)
     case "incompleteReset":
         // Stopped after writing the new private key: the old keys stay in use.
         let pair = try Core.call(["op": "keypair"])
