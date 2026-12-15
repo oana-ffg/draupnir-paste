@@ -21,6 +21,17 @@ const RETRY_AFTER = 10;
 const LAST_SEEN_STEP = 3600;
 const RECEIPTS = 64;
 const LABEL = 256;
+const MAX_DAYS = 36500;
+const DAYS = "(SELECT days FROM policy WHERE id=1)";
+// When a live row falls due under the account retention policy, so a policy
+// change applies to every item at once. A row written by protocol v1 has no
+// anchor and keeps the expiry it was written with.
+const DUE = `CASE WHEN anchor IS NULL THEN max(expires, received)
+  ELSE max(anchor + ${DAYS} * ${DAY}, grace, received) END`;
+const EXPIRABLE = `deleted_at=0 AND ${DAYS} > 0
+  AND CASE WHEN anchor IS NULL THEN expires > 0 ELSE keep = 0 END`;
+const ROUTES = new Set(["join", "upload", "push", "pull", "record", "blob", "receipt", "label",
+  "devices", "ticket", "revoke", "policy", "keycheck", "stream"]);
 const noStore = { "Cache-Control": "no-store" };
 const json = (body, status = 200) => Response.json(body, { status, headers: noStore });
 const empty = () => new Response(null, { status: 204, headers: noStore });
@@ -44,9 +55,18 @@ function key32(value) {
   return typeof value === "string" && /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(value);
 }
 
+// Exactly the encoding clients produce, so no row decodes differently there.
+function canonical(value) {
+  return typeof value === "string" && value.length > 0 && value.length % 4 === 0
+    && /^[A-Za-z0-9+/]+={0,2}$/.test(value) && btoa(atob(value)) === value;
+}
+
 function label(value) {
-  return value === null || (typeof value === "string" && value.length <= LABEL
-    && value.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(value));
+  return value === null || (canonical(value) && value.length <= LABEL);
+}
+
+function day(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value % DAY === 0;
 }
 
 async function digest(token) {
@@ -87,71 +107,82 @@ async function reserve(env, device, { nonce, size }) {
 }
 
 async function push({ DB, BLOBS }, device, body) {
-  const { id, nonce, expires, deleted, cipher = null, key = null, proof = null, expected = null } = body;
+  const { id, nonce, deleted, keep, anchor, grace } = body;
+  const { cipher = null, key = null, proof = null, expected = null } = body;
   let size = 0;
-  requireThat(uuid(id) && uuid(nonce) && typeof deleted === "boolean");
-  requireThat(Number.isSafeInteger(expires) && expires >= 0);
+  requireThat(uuid(id) && uuid(nonce) && typeof deleted === "boolean" && typeof keep === "boolean");
+  // Retention inputs, each rounded to a day. The relay applies the policy.
+  requireThat(day(anchor) && day(grace));
   requireThat(expected === null || uuid(expected));
   requireThat(deleted ? key32(proof) : proof === null);
   if (deleted) {
-    requireThat(cipher === null && key === null && expires === 0);
+    requireThat(cipher === null && key === null && !keep && anchor === 0 && grace === 0);
   } else if (key !== null) {
     requireThat(uuid(key) && cipher === null);
     const object = await BLOBS.head(key);
     requireThat(object && object.size > INLINE && object.size <= MAX_SIZE, 409);
     size = object.size;
   } else {
-    requireThat(typeof cipher === "string" && cipher.length > 0 && cipher.length <= Math.ceil(INLINE / 3) * 4);
-    requireThat(cipher.length % 4 === 0 && /^[A-Za-z0-9+/]+={0,2}$/.test(cipher));
-    requireThat(atob(cipher).length <= INLINE);
+    requireThat(canonical(cipher) && cipher.length <= Math.ceil(INLINE / 3) * 4);
   }
 
   // All admission predicates must hold at the write, including the upload
-  // lease. An old operation may never overwrite a later edit or a deletion.
-  // A signed deletion may still replace an expiry, so an item that the relay
-  // already expired can be purged from every archive.
-  const statements = [
-    DB.prepare(`INSERT INTO history(id,nonce,expires,cipher,object_key,deleted_at,proof,received)
-      SELECT ?1,?2,?3,?4,?5,CASE WHEN ?6 THEN unixepoch() ELSE 0 END,?9,unixepoch()
-      WHERE NOT EXISTS (SELECT 1 FROM deletions WHERE id=?1)
-        AND (?6 OR NOT EXISTS (SELECT 1 FROM retired WHERE id=?1))
-        AND NOT EXISTS (SELECT 1 FROM history WHERE id=?1 AND deleted_at>0 AND (expired=0 OR NOT ?6))
-        AND NOT EXISTS (SELECT 1 FROM operations WHERE nonce=?2)
-        AND (?6 OR ?10 IS (SELECT nonce FROM history WHERE id=?1))
-        AND (?5 IS NULL OR EXISTS (SELECT 1 FROM uploads
-          WHERE object_key=?5 AND nonce=?2 AND device=?7 AND size=?8 AND deadline>unixepoch()))
-      ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce,
-        expires=excluded.expires, cipher=excluded.cipher, object_key=excluded.object_key,
+  // lease. A put needs the current version as `expected` and never revives a
+  // tombstone or a retired ID. A signed deletion replaces anything, including
+  // an earlier deletion, so a deletion whose proof peers rejected can still be
+  // followed by one they accept, and an expired item is still purged from
+  // every archive.
+  const [, , , result] = await DB.batch([
+    DB.prepare(`INSERT INTO history(id,nonce,expires,keep,anchor,grace,cipher,object_key,deleted_at,proof,received)
+      SELECT ?1,?2,0,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN unixepoch() ELSE 0 END,?9,unixepoch()
+      WHERE NOT EXISTS (SELECT 1 FROM operations WHERE nonce=?2)
+        AND (?8 OR (NOT EXISTS (SELECT 1 FROM deletions WHERE id=?1)
+          AND NOT EXISTS (SELECT 1 FROM retired WHERE id=?1)
+          AND NOT EXISTS (SELECT 1 FROM history WHERE id=?1 AND deleted_at>0)
+          AND ?10 IS (SELECT nonce FROM history WHERE id=?1)))
+        AND (?7 IS NULL OR EXISTS (SELECT 1 FROM uploads
+          WHERE object_key=?7 AND nonce=?2 AND device=?11 AND size=?12 AND deadline>unixepoch()))
+      ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce, expires=0,
+        keep=excluded.keep, anchor=excluded.anchor, grace=excluded.grace,
+        cipher=excluded.cipher, object_key=excluded.object_key,
         deleted_at=excluded.deleted_at, proof=excluded.proof, received=excluded.received,
         expired=0, preserved=0`)
-      .bind(id, nonce, expires, cipher, key, deleted ? 1 : 0, device, size, proof, expected),
-    DB.prepare(`INSERT OR IGNORE INTO operations SELECT nonce,id FROM history WHERE nonce=?`).bind(nonce),
+      // A deletion has no retention inputs, like the deletions it replaces.
+      .bind(id, nonce, deleted ? null : keep ? 1 : 0, deleted ? null : anchor, grace, cipher, key,
+        deleted ? 1 : 0, proof, expected, device, size),
+    DB.prepare("INSERT OR IGNORE INTO operations SELECT nonce,id FROM history WHERE nonce=?").bind(nonce),
+    // The new deletion is the one snapshots deliver from now on.
+    DB.prepare("DELETE FROM deletions WHERE id=?1 AND EXISTS(SELECT 1 FROM history WHERE id=?1 AND nonce=?2)")
+      .bind(id, nonce),
     DB.prepare(`SELECT (SELECT id FROM operations WHERE nonce=?1) AS owner,
       EXISTS(SELECT 1 FROM history WHERE id=?2 AND deleted_at>0 AND expired=0)
         OR EXISTS(SELECT 1 FROM deletions WHERE id=?2) AS manual,
       EXISTS(SELECT 1 FROM retired WHERE id=?2) OR EXISTS(SELECT 1 FROM deletions WHERE id=?2)
-        OR EXISTS(SELECT 1 FROM history WHERE id=?2 AND deleted_at>0) AS dead`).bind(nonce, id),
-  ];
-  const [, , result] = await DB.batch(statements);
-  const { owner, dead, manual } = result.results[0];
+        OR EXISTS(SELECT 1 FROM history WHERE id=?2 AND deleted_at>0) AS dead,
+      coalesce((SELECT nonce FROM history WHERE id=?2), (SELECT nonce FROM deletions WHERE id=?2)) AS current`)
+      .bind(nonce, id),
+  ]);
+  const { owner, dead, manual, current } = result.results[0];
   // Pull the signed delete before discarding a concurrent edit. Only an
   // expiry or pruned ID can trigger recovery of an offline pin.
   requireThat(deleted || !manual, 409);
   requireThat(owner === id || (owner === null && dead), 409);
-  return json({ accepted: deleted || !dead });
+  // `current` differs from `nonce` when this operation was committed earlier
+  // and a later version has replaced it since.
+  return json({ accepted: deleted || !dead, current });
 }
 
 // Live versions and tombstones in history, plus signed deletions whose
 // tombstones were pruned. Snapshots below the tombstone floor include them.
 const CHANGES = `SELECT * FROM (
-    SELECT h.cursor, h.id, h.nonce, h.expires, h.expired, h.proof, h.cipher,
+    SELECT h.cursor, h.id, h.nonce, h.expires, h.keep, h.anchor, h.grace, h.expired, h.proof, h.cipher,
       h.object_key IS NOT NULL AS blob, h.deleted_at>0 AS deleted, u.size
     FROM history h LEFT JOIN uploads u ON u.object_key=h.object_key
     UNION ALL
-    SELECT cursor, id, nonce, 0, 0, proof, NULL, 0, 1, NULL FROM deletions)`;
+    SELECT cursor, id, nonce, 0, 0, NULL, 0, 0, proof, NULL, 0, 1, NULL FROM deletions)`;
 
 function change(row) {
-  return { ...row, expired: !!row.expired, blob: !!row.blob, deleted: !!row.deleted };
+  return { ...row, keep: !!row.keep, expired: !!row.expired, blob: !!row.blob, deleted: !!row.deleted };
 }
 
 async function pull({ DB }, device, { cursor }) {
@@ -162,14 +193,18 @@ async function pull({ DB }, device, { cursor }) {
       .bind(device, LAST_SEEN_STEP),
     DB.prepare(`SELECT (SELECT coalesce(max(cursor),0) FROM retired) AS floor,
       max((SELECT coalesce(max(cursor),0) FROM history), (SELECT coalesce(max(cursor),0) FROM retired)) AS head,
-      (SELECT min(due_at) FROM history WHERE expires>0 AND preserved=0) AS due,
-      (SELECT v FROM meta WHERE k='epoch') AS epoch, unixepoch() AS time`),
+      (SELECT min(${DUE}) FROM history WHERE ${EXPIRABLE} AND preserved=0) AS due,
+      (SELECT v FROM meta WHERE k='epoch') AS epoch, (SELECT v FROM meta WHERE k='keycheck') AS keycheck,
+      p.days, p.at, p.nonce, p.mac, unixepoch() AS time
+      FROM (SELECT 1) LEFT JOIN policy p ON p.id=1`),
     DB.prepare(`${CHANGES} WHERE cursor>? ORDER BY cursor LIMIT 16`).bind(from),
   ]);
   const state = status.results[0];
   // A cursor beyond everything this database ever issued means it was
-  // restored or replaced. Clients must rescan, exactly as after pruning.
-  const reset = cursor !== 0 && (from > state.head || (cursor > 0 && cursor < state.floor));
+  // restored or replaced: clients rescan and republish what it lost. A
+  // cursor below the tombstone floor only missed pruned tombstones.
+  const restore = cursor !== 0 && from > state.head;
+  const reset = restore || (cursor > 0 && cursor < state.floor);
   const changes = [];
   if (!reset) {
     for (const row of rows.results) {
@@ -182,15 +217,16 @@ async function pull({ DB }, device, { cursor }) {
   // rows to read below the tombstone floor. Never skip those rows on reset.
   const next = changes.at(-1)?.cursor ?? Math.max(state.floor, from);
   const overdueSince = state.due !== null && state.due <= state.time - OVERDUE_AFTER ? state.due : null;
+  const policy = state.nonce === null ? null : { days: state.days, at: state.at, nonce: state.nonce, mac: state.mac };
   return json({
-    changes, reset, overdue: overdueSince !== null, overdueSince,
+    changes, reset, restore, overdueSince, policy, keycheck: state.keycheck,
     epoch: state.epoch, serverTime: state.time,
     cursor: reset ? 0 : (next < state.floor ? -next : next),
   });
 }
 
 async function receipt(DB, body) {
-  const items = body.items ?? [{ id: body.id, nonce: body.nonce }];
+  const items = body.items;
   requireThat(Array.isArray(items) && items.length > 0 && items.length <= RECEIPTS
     && items.every(item => uuid(item?.id) && uuid(item?.nonce)));
   await DB.batch(items.map(({ id, nonce }) => DB
@@ -198,12 +234,36 @@ async function receipt(DB, body) {
   return empty();
 }
 
+// The account retention policy, with a MAC under the account root so devices
+// adopt only a policy one of them set, and `at` so they adopt only a newer
+// one. The relay applies it in the sweep.
+async function policy(DB, { days, at, nonce, mac }) {
+  requireThat(Number.isSafeInteger(days) && days >= 0 && days <= MAX_DAYS
+    && Number.isSafeInteger(at) && at >= 0 && uuid(nonce) && key32(mac));
+  await DB.prepare("INSERT OR REPLACE INTO policy(id,days,at,nonce,mac) VALUES(1,?,?,?,?)")
+    .bind(days, at, nonce, mac).run();
+  return empty();
+}
+
+// A MAC under the account root that a joining device checks its root against.
+// The first device that holds a verified root writes it; it never changes.
+async function keycheck(DB, { check }) {
+  requireThat(key32(check));
+  const [, stored] = await DB.batch([
+    DB.prepare("INSERT OR IGNORE INTO meta VALUES('keycheck',?)").bind(check),
+    DB.prepare("SELECT v FROM meta WHERE k='keycheck'"),
+  ]);
+  return json({ check: stored.results[0].v });
+}
+
 async function ticket(DB, device, { digest: hash, check }) {
   requireThat(key32(hash) && key32(check));
+  // The issuer must still be active when the ticket is written: a revocation
+  // that commits after authentication leaves nothing redeemable.
   const [insert, row] = await DB.batch([
     DB.prepare(`INSERT INTO tickets(digest,issuer,check_value,expires)
-      SELECT ?1,?2,?3,unixepoch()+?4 WHERE (SELECT count(*) FROM tickets
-        WHERE issuer=?2 AND device IS NULL AND expires>unixepoch()) < ?5`)
+      SELECT ?1,?2,?3,unixepoch()+?4 WHERE EXISTS(SELECT 1 FROM devices WHERE id=?2 AND revoked=0)
+        AND (SELECT count(*) FROM tickets WHERE issuer=?2 AND device IS NULL AND expires>unixepoch()) < ?5`)
       .bind(hash, device, check, TICKET_LIFETIME, OPEN_TICKETS),
     DB.prepare("SELECT expires FROM tickets WHERE digest=? AND issuer=?").bind(hash, device),
   ]);
@@ -213,19 +273,20 @@ async function ticket(DB, device, { digest: hash, check }) {
 
 // The joiner proves possession of the ticket and of the account root (through
 // the MAC) and registers only the digest of a credential it generated itself.
-// Retrying a successful join with the same credential succeeds again.
+// One ticket transition decides expiry and the issuer's standing; the device
+// is admitted only through it. Retrying a successful join succeeds again.
 async function join(DB, { ticket: secret, check, device, digest: hash, label: name = null }) {
   requireThat(key32(secret) && key32(check) && uuid(device) && key32(hash) && label(name));
   const id = await digest(secret);
   const [, , joined] = await DB.batch([
-    DB.prepare(`INSERT OR IGNORE INTO devices(id,digest,created,last_seen,label)
-      SELECT ?1,?2,unixepoch(),unixepoch(),?3 WHERE EXISTS(SELECT 1 FROM tickets
-        WHERE digest=?4 AND check_value=?5 AND expires>unixepoch() AND device IS NULL)`)
-      .bind(device, hash, name, id, check),
     DB.prepare(`UPDATE tickets SET device=?1 WHERE digest=?2 AND check_value=?3
-      AND expires>unixepoch() AND device IS NULL
-      AND EXISTS(SELECT 1 FROM devices WHERE id=?1 AND digest=?4 AND revoked=0)`)
-      .bind(device, id, check, hash),
+      AND device IS NULL AND expires>unixepoch()
+      AND EXISTS(SELECT 1 FROM devices WHERE id=tickets.issuer AND revoked=0)
+      AND NOT EXISTS(SELECT 1 FROM devices WHERE id=?1)`)
+      .bind(device, id, check),
+    DB.prepare(`INSERT OR IGNORE INTO devices(id,digest,created,last_seen,label)
+      SELECT ?1,?2,unixepoch(),unixepoch(),?3 WHERE EXISTS(SELECT 1 FROM tickets WHERE digest=?4 AND device=?1)`)
+      .bind(device, hash, name, id),
     DB.prepare(`SELECT 1 FROM tickets t JOIN devices d ON d.id=t.device
       WHERE t.digest=?1 AND t.check_value=?2 AND d.id=?3 AND d.digest=?4 AND d.revoked=0`)
       .bind(id, check, device, hash),
@@ -236,7 +297,7 @@ async function join(DB, { ticket: secret, check, device, digest: hash, label: na
 
 async function health(env) {
   const state = await env.DB.prepare(`SELECT last_success, unixepoch() AS time,
-    (SELECT min(due_at) FROM history WHERE expires>0 AND preserved=0) AS due
+    (SELECT min(${DUE}) FROM history WHERE ${EXPIRABLE} AND preserved=0) AS due
     FROM maintenance WHERE id=1`).first();
   await env.BLOBS.head("probe");
   const configured = [env.ACCOUNT_ID, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY].filter(Boolean).length;
@@ -252,9 +313,12 @@ async function handle(request, env, pathname) {
   requireThat((await env.RATE.limit({ key: "ip:" + source })).success, 429);
   const { DB, BLOBS } = env;
   if (pathname === "/health" && request.method === "GET") return health(env);
+  // Protocol v1 clients cannot be served safely. They keep their history and
+  // queue until they are updated.
+  if (pathname.startsWith("/v1/")) return json({ ok: false, error: "update_required" }, 426);
 
   const length = Number(request.headers.get("Content-Length"));
-  if (request.method === "PUT" && pathname === "/v1/stream") {
+  if (request.method === "PUT" && pathname === "/v2/stream") {
     const device = await authenticate(request, env);
     const key = request.headers.get("X-Object");
     requireThat(uuid(key) && length > INLINE && length <= MAX_SIZE && request.body);
@@ -267,7 +331,7 @@ async function handle(request, env, pathname) {
   }
   requireThat(request.method === "POST", 405);
   // The only unauthenticated write. The ticket stands in for a credential.
-  const device = pathname === "/v1/join" ? null : await authenticate(request, env);
+  const device = pathname === "/v2/join" ? null : await authenticate(request, env);
   requireThat(length > 0 && length <= 48 * 1024, 413);
   let body;
   try {
@@ -278,16 +342,16 @@ async function handle(request, env, pathname) {
   }
   requireThat(body && typeof body === "object");
   switch (pathname) {
-    case "/v1/join": return join(DB, body);
-    case "/v1/upload": return reserve(env, device, body);
-    case "/v1/push": return push(env, device, body);
-    case "/v1/pull": return pull(env, device, body);
-    case "/v1/record": {
+    case "/v2/join": return join(DB, body);
+    case "/v2/upload": return reserve(env, device, body);
+    case "/v2/push": return push(env, device, body);
+    case "/v2/pull": return pull(env, device, body);
+    case "/v2/record": {
       requireThat(uuid(body.id) && uuid(body.nonce));
       const row = await DB.prepare(`${CHANGES} WHERE id=? AND nonce=?`).bind(body.id, body.nonce).first();
       return json({ change: row && change(row) });
     }
-    case "/v1/blob": {
+    case "/v2/blob": {
       requireThat(uuid(body.id) && uuid(body.nonce));
       const row = await DB.prepare("SELECT object_key FROM history WHERE id=? AND nonce=?")
         .bind(body.id, body.nonce).first();
@@ -297,18 +361,20 @@ async function handle(request, env, pathname) {
       requireThat(object, 410);
       return new Response(object.body, { headers: { ...noStore, "Content-Type": "application/octet-stream" } });
     }
-    case "/v1/receipt": return receipt(DB, body);
-    case "/v1/label":
+    case "/v2/receipt": return receipt(DB, body);
+    case "/v2/policy": return policy(DB, body);
+    case "/v2/keycheck": return keycheck(DB, body);
+    case "/v2/label":
       requireThat(label(body.label));
       await DB.prepare("UPDATE devices SET label=? WHERE id=?").bind(body.label, device).run();
       return empty();
-    case "/v1/devices": {
+    case "/v2/devices": {
       const { results } = await DB.prepare(`SELECT id,label,created,last_seen AS lastSeen
         FROM devices WHERE revoked=0 ORDER BY created,id`).all();
       return json({ devices: results });
     }
-    case "/v1/ticket": return ticket(DB, device, body);
-    case "/v1/revoke": {
+    case "/v2/ticket": return ticket(DB, device, body);
+    case "/v2/revoke": {
       requireThat(uuid(body.device));
       const [result] = await DB.batch([
         DB.prepare("UPDATE devices SET revoked=1 WHERE id=?").bind(body.device),
@@ -317,11 +383,14 @@ async function handle(request, env, pathname) {
       requireThat(result.meta.changes, 404);
       return empty();
     }
-    // Replaced by tickets: it registered a permanent credential for a device
-    // that did not exist yet.
-    case "/v1/pair": throw new Rejected(410);
     default: throw new Rejected(404);
   }
+}
+
+// Only fixed route names, never the request path.
+function route(pathname) {
+  const name = pathname.split("/").at(-1);
+  return pathname === "/health" ? "health" : pathname === "/v2/" + name && ROUTES.has(name) ? name : "unknown";
 }
 
 // Keep provider detail for diagnosis, without URLs or credential-like runs.
@@ -330,6 +399,10 @@ function redact(message) {
     .replace(/https?:\/\/\S+/g, "<url>")
     .replace(/[A-Za-z0-9+/=_-]{32,}/g, "<redacted>")
     .slice(0, 200);
+}
+
+function kind(error) {
+  return ["TypeError", "RangeError", "SyntaxError"].includes(error?.name) ? error.name : "Error";
 }
 
 export default {
@@ -343,24 +416,24 @@ export default {
         if (error.status === 429) response.headers.set("Retry-After", String(RETRY_AFTER));
         return response;
       }
-      console.error("Sync request failed", request.method, pathname, error?.name, redact(error?.message));
+      console.error("Sync request failed", request.method, route(pathname), kind(error), redact(error?.message));
       return json({ ok: false }, 503);
     }
   },
 
   async scheduled(_event, { DB, BLOBS }) {
     const { time } = await DB.prepare("SELECT unixepoch() AS time").first();
-    const doomed = await DB.prepare(`
-      SELECT id,nonce,due_at FROM history WHERE expires>0 AND preserved=1 AND due_at<=?1
-      UNION ALL
-      SELECT id,nonce,due_at FROM history WHERE expires>0 AND preserved=0 AND due_at<=?1-?2
+    const doomed = await DB.prepare(`SELECT id, nonce, due_at FROM (
+        SELECT id, nonce, preserved, ${DUE} AS due_at FROM history WHERE ${EXPIRABLE})
+      WHERE due_at <= ?1 - CASE WHEN preserved THEN 0 ELSE ?2 END
       ORDER BY due_at LIMIT 25`).bind(time, GRACE).all();
     // An intervening metadata change (including a pin) invalidates the nonce.
     const writes = doomed.results.map(({ id, nonce }) => DB.prepare(`
       INSERT INTO history(id,nonce,deleted_at)
       SELECT id,?,? FROM history WHERE id=? AND nonce=?
       ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce,
-        deleted_at=excluded.deleted_at, expired=1, expires=0, preserved=0, cipher=NULL, object_key=NULL`)
+        deleted_at=excluded.deleted_at, expired=1, expires=0, keep=NULL, anchor=NULL, grace=0,
+        preserved=0, cipher=NULL, object_key=NULL`)
       .bind(crypto.randomUUID(), time, id, nonce));
     const cutoff = time - TOMBSTONE_LIFETIME;
     writes.push(

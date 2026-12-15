@@ -629,8 +629,10 @@ impl Store {
             .as_bool()
             .ok_or_else(|| coded("invalid", "missing pinned"))?;
         let tx = self.db.transaction()?;
-        let current: String = found(
-            tx.query_row("SELECT label FROM clips WHERE id=?", [id], |r| r.get(0)),
+        let (was_pinned, current): (bool, String) = found(
+            tx.query_row("SELECT pinned,label FROM clips WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }),
             "clip",
         )?;
         // Only a new label is checked; one already stored, perhaps from a
@@ -647,7 +649,9 @@ impl Store {
             .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
             .exists([id])?
         {
-            queue(&tx, id, "put")?;
+            let edits = if pinned == was_pinned { 0 } else { EDIT_PIN }
+                | if label == current { 0 } else { EDIT_LABEL };
+            queue_put(&tx, id, edits)?;
         }
         tx.commit()?;
         Ok(json!({}))
@@ -776,7 +780,7 @@ impl Store {
             tx.execute("INSERT INTO thumbs VALUES(?,?)", params![id, thumb])?;
         }
         if origin != Origin::Remote && syncable {
-            queue(&tx, &id, "put")?;
+            queue_put(&tx, &id, EDIT_ALL)?;
         }
         if let Some(receipt) = self.receipt.take() {
             receipt.record(&tx, Some(&json!({"id":id})), &id)?;
@@ -870,7 +874,7 @@ impl Store {
                 params![clip.created, id],
             )?;
             if syncable && !demote && clip.created > created {
-                queue(&tx, &id, "put")?;
+                queue_put(&tx, &id, EDIT_DATE)?;
             }
         }
         if visible && !private {
@@ -969,7 +973,7 @@ impl Store {
         )? == 1
             && syncable
         {
-            queue(&tx, id, "put")?;
+            queue_put(&tx, id, EDIT_ALL)?;
         }
         tx.commit()?;
         Ok(json!({}))
@@ -1239,10 +1243,28 @@ fn seal_entry(
     Ok(())
 }
 
-pub fn queue(db: &Connection, id: &str, op: &str) -> Result<()> {
+pub fn queue_delete(db: &Connection, id: &str) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO pending VALUES(?,?,?)",
-        params![id, op, uuid::Uuid::new_v4().to_string()],
+        "INSERT OR REPLACE INTO pending(id,op,nonce) VALUES(?,'delete',?)",
+        params![id, uuid::Uuid::new_v4().to_string()],
+    )?;
+    Ok(())
+}
+
+/// Which fields a queued upload changes. In a merge with a concurrent remote
+/// version, the fields it does not change take the remote value.
+pub(crate) const EDIT_DATE: i64 = 1;
+pub(crate) const EDIT_PIN: i64 = 2;
+pub(crate) const EDIT_LABEL: i64 = 4;
+pub(crate) const EDIT_ALL: i64 = 7;
+
+/// Queue an upload of `id`, adding `edits` to those already waiting.
+pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
+         ON CONFLICT(id) DO UPDATE SET nonce=?2,
+           edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
+        params![id, uuid::Uuid::new_v4().to_string(), edits],
     )?;
     Ok(())
 }

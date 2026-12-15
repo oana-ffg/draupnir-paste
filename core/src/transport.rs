@@ -203,16 +203,46 @@ pub(crate) struct Page {
     pub changes: Vec<Change>,
     pub cursor: i64,
     pub reset: bool,
+    /// The relay database was restored: rescan and republish what it lost.
+    pub restore: bool,
     pub epoch: String,
     pub server_time: i64,
     pub overdue_since: Option<i64>,
+    pub policy: Option<Policy>,
+    pub keycheck: Option<String>,
+}
+
+/// The account retention policy as a device set it, with its root-keyed MAC.
+/// `at` orders policies, so a relay cannot hand back an older one.
+#[derive(Deserialize, Clone, PartialEq, Debug)]
+pub(crate) struct Policy {
+    pub days: i64,
+    pub at: i64,
+    pub nonce: String,
+    pub mac: String,
+}
+
+/// What the relay needs to expire a version under the account policy, bound
+/// to the ciphertext. Protocol v1 versions carried a fixed expiry instead.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Retention {
+    V1 {
+        expires: i64,
+    },
+    /// Pinned or labelled; capture date and end of an unpin grace period,
+    /// each rounded up to a day.
+    V2 {
+        keep: bool,
+        anchor: i64,
+        grace: i64,
+    },
 }
 
 pub(crate) struct Change {
     pub cursor: i64,
     pub id: String,
     pub nonce: String,
-    pub expires: i64,
+    pub retention: Retention,
     pub payload: Payload,
 }
 
@@ -229,10 +259,15 @@ pub(crate) enum Payload {
     /// The version changed between the page and the attachment download.
     /// The newer version follows later in the stream.
     Superseded,
+    /// The relay sent a record that cannot be decoded. Set aside on its own.
+    Malformed,
 }
 
 pub(crate) enum Push {
     Accepted,
+    /// This operation was committed earlier, and the relay's current version
+    /// (this nonce) has replaced it since.
+    Superseded(String),
     /// The ID is dead on the relay (expired or retired).
     Rejected,
     /// Another version or a signed delete came first. Pull, then retry.
@@ -251,11 +286,14 @@ struct WirePage {
     changes: Vec<WireChange>,
     cursor: i64,
     reset: bool,
-    epoch: Option<String>,
+    restore: bool,
+    epoch: String,
     #[serde(rename = "serverTime")]
-    server_time: Option<i64>,
+    server_time: i64,
     #[serde(rename = "overdueSince")]
     overdue_since: Option<i64>,
+    policy: Option<Policy>,
+    keycheck: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -264,6 +302,9 @@ struct WireChange {
     id: String,
     nonce: String,
     expires: i64,
+    keep: bool,
+    anchor: Option<i64>,
+    grace: i64,
     deleted: bool,
     expired: bool,
     proof: Option<String>,
@@ -272,35 +313,43 @@ struct WireChange {
     size: Option<usize>,
 }
 
+/// One record. Its identity must be valid to set it aside; anything else
+/// wrong with it is a property of that record alone.
 fn change(row: WireChange) -> Result<Change> {
     let id = check_uuid(&row.id)?;
     let nonce = check_uuid(&row.nonce)?;
-    ensure!(
-        id == row.id
-            && nonce == row.nonce
-            && row.expires >= 0
-            && (!row.expired || row.deleted)
-            && row.proof.is_some() == (row.deleted && !row.expired),
-        invalid_response()
-    );
-    let payload = match (row.deleted, row.blob, row.cipher) {
-        (true, false, None) => match row.proof {
+    ensure!(id == row.id && nonce == row.nonce, invalid_response());
+    let retention = match row.anchor {
+        Some(anchor) => Retention::V2 {
+            keep: row.keep,
+            anchor,
+            grace: row.grace,
+        },
+        None => Retention::V1 {
+            expires: row.expires,
+        },
+    };
+    let consistent = row.expires >= 0
+        && (!row.expired || row.deleted)
+        && row.proof.is_some() == (row.deleted && !row.expired);
+    let payload = match (consistent, row.deleted, row.blob, row.cipher) {
+        (false, ..) => Payload::Malformed,
+        (true, true, false, None) => match row.proof {
             Some(proof) => Payload::Deleted(proof),
             None => Payload::Expired,
         },
-        (false, true, None) => Payload::Blob(row.size),
-        (false, false, Some(data)) => {
-            let bytes = STANDARD.decode(data).map_err(|_| invalid_response())?;
-            ensure!((1..=INLINE).contains(&bytes.len()), invalid_response());
-            Payload::Data(bytes)
-        }
-        _ => return Err(invalid_response()),
+        (true, false, true, None) => Payload::Blob(row.size),
+        (true, false, false, Some(data)) => match STANDARD.decode(data) {
+            Ok(bytes) if (1..=INLINE).contains(&bytes.len()) => Payload::Data(bytes),
+            _ => Payload::Malformed,
+        },
+        _ => Payload::Malformed,
     };
     Ok(Change {
         cursor: row.cursor,
         id,
         nonce,
-        expires: row.expires,
+        retention,
         payload,
     })
 }
@@ -341,7 +390,7 @@ impl Client {
         }
         self.http.send(Request {
             method: Method::Post,
-            url: format!("{}/v1/{route}", self.url),
+            url: format!("{}/v2/{route}", self.url),
             headers,
             body: &body,
             limit,
@@ -359,12 +408,14 @@ impl Client {
         Ok(())
     }
 
+    /// Upload a version, or a signed deletion when `cipher` is absent.
+    /// `retention` is `(keep, anchor, grace)`; a deletion has none.
     pub fn push(
         &self,
         id: &str,
         nonce: &str,
         cipher: Option<&[u8]>,
-        expires: i64,
+        retention: (bool, i64, i64),
         proof: Option<&str>,
         expected: Option<&str>,
     ) -> Result<Push> {
@@ -372,8 +423,10 @@ impl Client {
             proof.is_some() == cipher.is_none(),
             "proof required only for manual deletion"
         );
+        let (keep, anchor, grace) = retention;
+        let nonce = check_uuid(nonce)?;
         let mut payload = json!({
-            "id":check_uuid(id)?,"nonce":check_uuid(nonce)?,"expires":expires,
+            "id":check_uuid(id)?,"nonce":nonce,"keep":keep,"anchor":anchor,"grace":grace,
             "deleted":cipher.is_none(),"proof":proof,
             "expected":expected.map(check_uuid).transpose()?,
         });
@@ -403,7 +456,7 @@ impl Client {
                             coded("unauthorized", "This device has no sync credential.")
                         })?;
                         (
-                            format!("{}/v1/stream", self.url),
+                            format!("{}/v2/stream", self.url),
                             vec![
                                 ("Authorization", auth.as_str()),
                                 ("X-Device", device.as_str()),
@@ -433,26 +486,31 @@ impl Client {
             return Ok(Push::Conflict);
         }
         #[derive(Deserialize)]
-        struct Accepted {
+        struct Outcome {
             accepted: bool,
+            current: Option<String>,
         }
-        let accepted: Accepted =
+        let outcome: Outcome =
             serde_json::from_slice(&checked(reply)?).map_err(|_| invalid_response())?;
-        Ok(if accepted.accepted {
-            Push::Accepted
-        } else {
-            Push::Rejected
+        Ok(match outcome.current {
+            _ if !outcome.accepted => Push::Rejected,
+            Some(current) if current != nonce => Push::Superseded(check_uuid(&current)?),
+            _ => Push::Accepted,
         })
     }
 
     pub fn pull(&self, cursor: i64) -> Result<Page> {
-        let wire: WirePage = self.json("pull", json!({"cursor":cursor}))?;
-        let (Some(epoch), Some(server_time)) = (wire.epoch, wire.server_time) else {
-            return Err(coded(
-                "error",
+        let reply = self.post("pull", &json!({"cursor":cursor}), JSON_LIMIT)?;
+        // A Worker without protocol v2 has no such route.
+        ensure!(
+            reply.status != 404,
+            coded(
+                "worker_outdated",
                 "The sync Worker must be updated before this version of Draupnir can sync.",
-            ));
-        };
+            )
+        );
+        let wire: WirePage =
+            serde_json::from_slice(&checked(reply)?).map_err(|_| invalid_response())?;
         ensure!(
             wire.changes.len() <= 16
                 && (!wire.reset || (wire.changes.is_empty() && wire.cursor == 0)),
@@ -478,9 +536,12 @@ impl Client {
             changes,
             cursor: wire.cursor,
             reset: wire.reset,
-            epoch,
-            server_time,
+            restore: wire.restore,
+            epoch: wire.epoch,
+            server_time: wire.server_time,
             overdue_since: wire.overdue_since,
+            policy: wire.policy,
+            keycheck: wire.keycheck,
         })
     }
 
@@ -526,6 +587,23 @@ impl Client {
             .map(|(id, nonce)| json!({"id":id,"nonce":nonce}))
             .collect::<Vec<_>>();
         self.empty("receipt", json!({"items":items}))
+    }
+
+    pub fn policy(&self, policy: &Policy) -> Result<()> {
+        self.empty(
+            "policy",
+            json!({"days":policy.days,"at":policy.at,"nonce":policy.nonce,"mac":policy.mac}),
+        )
+    }
+
+    /// Store the account key check unless one exists. Returns the stored one.
+    pub fn keycheck(&self, check: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Stored {
+            check: String,
+        }
+        let stored: Stored = self.json("keycheck", json!({"check":check}))?;
+        Ok(stored.check)
     }
 
     pub fn label(&self, label: &str) -> Result<()> {

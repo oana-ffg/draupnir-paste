@@ -1,5 +1,26 @@
 -- Sync review fixes. Version 5.
 
+-- Fields a queued upload changes (1 date, 2 pin, 4 label). In a merge with a
+-- concurrent remote version the others take the remote value. NULL for
+-- uploads queued before: they merge without dropping a pin or label.
+ALTER TABLE pending ADD COLUMN edits INTEGER;
+-- Version conflicts this upload met in a row: the second rescans, from the
+-- third it waits behind every other upload.
+ALTER TABLE pending ADD COLUMN conflicts INTEGER NOT NULL DEFAULT 0;
+
+-- A replacement published after the relay expired the capture it replaces.
+-- Both are one capture: a manual deletion of either deletes both.
+CREATE TABLE lineage(id TEXT PRIMARY KEY, replaces TEXT NOT NULL);
+CREATE INDEX lineage_replaces ON lineage(replaces);
+
+-- History of a forgotten account stays here as local-only history: its IDs
+-- never go to another account, and its queued operations wait in parked
+-- until this device joins that account again.
+CREATE TABLE detached(id TEXT PRIMARY KEY, account TEXT NOT NULL);
+CREATE TABLE parked(
+ account TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, nonce TEXT NOT NULL,
+ edits INTEGER, PRIMARY KEY(account, id));
+
 -- Clips withdrawn from the relay while this device keeps them (made private).
 -- nonce is that of the signed deletion this device sent: its own echo leaves
 -- the local copy alone, any other deletion of the ID still removes it.
