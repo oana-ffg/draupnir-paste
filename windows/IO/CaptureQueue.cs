@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 
@@ -57,7 +58,7 @@ internal static class CapturePolicy
 
 // Notifications are hints about a single mutable clipboard. Only the newest one is useful.
 // Once the bytes have been read, keep FIFO snapshots independently of the reader and drain
-// both queues on exit. A blocked image decoder must not hold up text saves.
+// both queues within one shutdown budget. A blocked image decoder must not hold up text saves.
 internal sealed class CaptureQueue
 {
     private readonly Channel<uint> changes;
@@ -67,7 +68,12 @@ internal sealed class CaptureQueue
     private readonly ByteBudget imageBytes;
     private readonly Action<string> skipped;
     private readonly Task reading, saving;
+    private readonly CancellationTokenSource cutoff = new();
     private uint? last;
+
+    // Graceful shutdown stops inspection immediately, but still gives normalization,
+    // staging, recovery and text saves a chance to finish before cancelling them all.
+    internal CancellationToken Cutoff => cutoff.Token;
 
     internal CaptureQueue(Func<uint, Task<CaptureCopy?>> read, Func<CaptureCopy, Task> store, Func<CaptureCopy, Task> image,
         ByteBudget imageBytes, Action<string> missed, Action<string> skipped)
@@ -90,19 +96,34 @@ internal sealed class CaptureQueue
         if (changes.Writer.TryWrite(sequence)) last = sequence;
     }
 
-    internal async Task CompleteAsync(TimeSpan? readTimeout = null)
+    internal async Task<bool> CompleteAsync(TimeSpan? timeout = null, Task? background = null)
     {
         changes.Writer.TryComplete();
-        try { await reading.WaitAsync(readTimeout ?? TimeSpan.FromSeconds(2)).ConfigureAwait(false); }
+        var drain = ObserveAsync(Task.WhenAll(reading, saving, background ?? Task.CompletedTask));
+        try
+        {
+            await drain.WaitAsync(timeout ?? TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+            return true;
+        }
         catch (TimeoutException)
         {
-            // A foreign delayed renderer can block GetClipboardData indefinitely. Stop accepting
-            // snapshots, but always drain the ones we own. A late read returns its reservation.
+            // Neither a foreign renderer nor Process.Kill in a cancellation callback may
+            // hold up the dispatcher. Late reads and queued snapshots return their claims.
+            _ = ObserveAsync(cutoff.CancelAsync());
             text.Writer.TryComplete();
             images.Writer.TryComplete();
-            skipped("The clipboard was still being read when Draupnir stopped.");
+            return false;
         }
-        await saving.ConfigureAwait(false);
+    }
+
+    private async Task ObserveAsync(Task task)
+    {
+        try { await task.ConfigureAwait(false); }
+        catch (OperationCanceledException) when (Cutoff.IsCancellationRequested)
+        {
+            // The caller reports the unfinished work.
+        }
+        catch (Exception ex) { skipped($"Stopping capture failed ({ex.GetType().Name})."); }
     }
 
     private async Task ReadAsync(Func<uint, Task<CaptureCopy?>> read)
@@ -113,6 +134,7 @@ internal sealed class CaptureQueue
             {
                 try
                 {
+                    if (Cutoff.IsCancellationRequested) break;
                     if (await read(sequence) is not { } copy) continue;
                     // Image bytes were claimed before the native copy. Text and rich attachments
                     // are limited per read, and share a separate backlog allowance.
@@ -121,9 +143,10 @@ internal sealed class CaptureQueue
                     else if (!(copy.Image ? images : text).Writer.TryWrite(copy))
                     {
                         (copy.Image ? imageBytes : textBytes).Return(copy.Bytes);
-                        skipped("The clipboard history queue was full.");
+                        if (!Cutoff.IsCancellationRequested) skipped("The clipboard history queue was full.");
                     }
                 }
+                catch (OperationCanceledException) when (Cutoff.IsCancellationRequested) { break; }
                 catch (ClipboardBusyException) { skipped("Another app kept the clipboard open."); }
                 catch (Exception ex) { skipped($"Reading the clipboard failed ({ex.GetType().Name})."); }
             }
@@ -139,7 +162,14 @@ internal sealed class CaptureQueue
     {
         await foreach (var copy in reader.ReadAllAsync())
         {
-            try { await save(copy); }
+            try
+            {
+                if (!Cutoff.IsCancellationRequested) await save(copy);
+            }
+            catch (OperationCanceledException) when (Cutoff.IsCancellationRequested)
+            {
+                // The caller reports the unfinished drain.
+            }
             catch (Exception ex) { skipped($"Saving a copy failed ({ex.GetType().Name})."); }
             finally { budget.Return(copy.Bytes); }
         }

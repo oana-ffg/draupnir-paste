@@ -20,10 +20,9 @@ internal sealed class Capture : IDisposable
     internal Capture(ClipboardHost clipboard)
     {
         this.clipboard = clipboard;
+        queue = new CaptureQueue(ReadAsync, copy => StoreAsync(copy), ImageAsync, imageBytes, Missed, Skipped);
         // No new file can be staged until the startup scan is done.
-        recovery = Task.Run(() => pending.RecoverAsync(StoreImageAsync, RecoveryFailed));
-        queue = new CaptureQueue(sequence => clipboard.LockedAsync(() => Read(sequence), ReadBudget, default),
-            copy => StoreAsync(copy), ImageAsync, imageBytes, Missed, Skipped);
+        recovery = Task.Run(() => pending.RecoverAsync(StoreImageAsync, RecoveryFailed, queue.Cutoff));
         clipboard.Changed += Changed;
     }
 
@@ -32,6 +31,9 @@ internal sealed class Capture : IDisposable
         if (App.Preferences.Paused || WindowTarget.ProcessOf(NativeClipboard.Owner) == Environment.ProcessId) return;
         queue.Signal(NativeClipboard.Sequence);
     }
+
+    private Task<CaptureCopy?> ReadAsync(uint sequence) =>
+        clipboard.LockedAsync(() => Read(sequence), ReadBudget, queue.Cutoff);
 
     // Clipboard thread, clipboard open. Check the current policy after competing for the open.
     // Unknown owners (including OpenClipboard(NULL)) can only be filtered by markers or "Unknown".
@@ -80,17 +82,17 @@ internal sealed class Capture : IDisposable
 
     private async Task ImageAsync(CaptureCopy copy)
     {
-        await recovery;
-        await pending.ProcessAsync(copy, input => ImageWorker.NormalizeAsync(input, DesktopIO.WorkerFailed),
+        await recovery.WaitAsync(queue.Cutoff);
+        await pending.ProcessAsync(copy, input => ImageWorker.NormalizeAsync(input, DesktopIO.WorkerFailed, queue.Cutoff),
             still => ImageWorker.InspectAsync(still, DesktopIO.WorkerFailed, stopInspection.Token), StoreImageAsync,
             ex => App.Problems.Tally("capture-image", CoreCode.Error, count =>
                 $"Image processing failed {count} time(s). The last failure was {ex.GetType().Name}. Unchecked images are saved privately when possible."),
-            stopInspection.Token);
+            stopInspection.Token, queue.Cutoff);
     }
 
-    private static Task StoreImageAsync(ImageSave save) => StoreAsync(save.Copy, save.ImportId, save.Details);
+    private Task StoreImageAsync(ImageSave save) => StoreAsync(save.Copy, save.ImportId, save.Details);
 
-    private static async Task StoreAsync(CaptureCopy copy, string? importId = null, ImageDetails? details = null)
+    private async Task StoreAsync(CaptureCopy copy, string? importId = null, ImageDetails? details = null)
     {
         var clip = copy.Clip;
         bool uncheckedImage = copy.Image && details == null;
@@ -98,7 +100,7 @@ internal sealed class Capture : IDisposable
         {
             op = "capture", kind = clip.Kind, text = clip.Text, data = clip.Data, source = copy.Source, created = copy.Created,
             ocr = details?.Ocr, thumb = details?.Thumb, @private = uncheckedImage, importId
-        });
+        }, queue.Cutoff);
         if (reply.Flag("duplicate") && reply.Text("id").Length == 0) return;
         string verdict = reply.Text("class");
         if (verdict == "private" && uncheckedImage)
@@ -126,8 +128,10 @@ internal sealed class Capture : IDisposable
     {
         if (stopInspection.IsCancellationRequested) return;
         clipboard.Changed -= Changed;
-        stopInspection.Cancel();
-        // These tasks run entirely off the dispatcher. Saving never waits for a UI callback.
-        Task.WhenAll(queue.CompleteAsync(), recovery).GetAwaiter().GetResult();
+        var background = Task.WhenAll(stopInspection.CancelAsync(), recovery);
+        if (!queue.CompleteAsync(background: background).GetAwaiter().GetResult())
+            App.Problems.Report("capture-shutdown", CoreCode.Error,
+                "Capture was still running at shutdown. Copies in memory may have been lost. Staged images will be retried.",
+                App.Problems.Dismiss("capture-shutdown"));
     }
 }

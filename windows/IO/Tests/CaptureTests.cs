@@ -19,6 +19,7 @@ internal static class CaptureTests
     {
         await BurstAsync();
         await DrainAsync();
+        await BlockedNormalizationAsync();
         await ImagesAsync();
         Policy();
         int failures = 0;
@@ -98,9 +99,48 @@ internal static class CaptureTests
         }, _ => throw new Exception(), _ => throw new Exception(), budget, skipped.Enqueue, skipped.Enqueue);
         stuck.Signal(2);
         await blocked.Task.WaitAsync(Limit);
-        await stuck.CompleteAsync(TimeSpan.Zero).WaitAsync(Limit);
-        Check(skipped.Count == 2, "a stalled foreign renderer does not block the shutdown drain");
+        Check(!await stuck.CompleteAsync(TimeSpan.Zero).WaitAsync(Limit) && skipped.Count == 1,
+            "a stalled foreign renderer reports a drain timeout without miscounting skipped copies");
         release.SetResult();
+    }
+
+    private static async Task BlockedNormalizationAsync()
+    {
+        var budget = new ByteBudget(2);
+        var started = Signal();
+        var second = Signal();
+        var release = Signal();
+        int attempts = 0;
+        var skipped = new ConcurrentQueue<string>();
+        var queue = new CaptureQueue(n =>
+        {
+            Check(budget.TryTake(1), "reserve queued bytes");
+            if (n == 2) second.SetResult();
+            return Task.FromResult<CaptureCopy?>(new(new("png", "", [1]), "Synthetic", n));
+        }, _ => throw new Exception(), async _ =>
+        {
+            Interlocked.Increment(ref attempts);
+            started.TrySetResult();
+            await release.Task;
+        }, budget, skipped.Enqueue, skipped.Enqueue);
+        queue.Signal(1);
+        await started.Task.WaitAsync(Limit);
+        queue.Signal(2);
+        await second.Task.WaitAsync(Limit);
+        var stopping = queue.CompleteAsync(TimeSpan.Zero);
+        try
+        {
+            Check(stopping.IsCompleted && !await stopping && queue.Cutoff.IsCancellationRequested,
+                "an unresponsive image worker cannot keep shutdown waiting after the drain deadline");
+        }
+        finally { release.SetResult(); }
+        Check(await queue.CompleteAsync().WaitAsync(Limit) && attempts == 1 && budget.TryTake(2) && skipped.IsEmpty,
+            "the late worker releases its claim and queued work never starts after cutoff");
+        var recovery = Signal();
+        var recovering = new CaptureQueue(_ => throw new Exception(), _ => throw new Exception(), _ => throw new Exception(),
+            budget, skipped.Enqueue, skipped.Enqueue);
+        Check(!await recovering.CompleteAsync(TimeSpan.Zero, recovery.Task), "the recovery scan shares the same total deadline");
+        recovery.SetResult();
     }
 
     private static void Policy()
@@ -199,6 +239,14 @@ internal static class CaptureTests
             await pending.ProcessAsync(copy, Normalize, _ => throw new Exception("do not start optional work on quit"),
                 save => { stored.Enqueue(save); return Task.CompletedTask; }, _ => failures++, new CancellationToken(true));
             Check(stored.Count == 2 && stored.Last().Details == null, "normal quit persists accepted images privately");
+            using var cutoff = new CancellationTokenSource();
+            await Reject<OperationCanceledException>(() => pending.ProcessAsync(copy, Normalize, _ =>
+            {
+                cutoff.Cancel();
+                return Task.FromResult(new ImageDetails(null, "must not commit"));
+            }, _ => throw new Exception("too late"), _ => failures++, default, cutoff.Token));
+            await restart.RecoverAsync(save => { stored.Enqueue(save); return Task.CompletedTask; }, _ => throw new Exception());
+            Check(stored.Count == 3 && stored.Last().Details == null, "a staged image interrupted at cutoff resumes privately");
         }
         finally { dir.Delete(recursive: true); }
     }

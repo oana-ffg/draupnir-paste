@@ -25,9 +25,9 @@ internal static class ImageWorker
 
     // Send only the normalized primary frame to the parent. The parent stages it privately
     // before starting another worker on exactly those bytes for the optional work.
-    internal static async Task<Content> NormalizeAsync(Content clip, Action<Exception> failed)
+    internal static async Task<Content> NormalizeAsync(Content clip, Action<Exception> failed, CancellationToken stop)
     {
-        using var worker = new Worker(failed, CancellationToken.None);
+        using var worker = new Worker(failed, stop);
         await worker.StartAsync(Normalize, clip, ImageTime);
         var kind = await worker.ReadAsync(1);
         var stored = await worker.ReadAsync(Content.MaxBlob);
@@ -83,6 +83,7 @@ internal static class ImageWorker
 
         internal async Task StartAsync(byte mode, Content clip, TimeSpan time)
         {
+            stop.ThrowIfCancellationRequested();
             var start = new ProcessStartInfo(Environment.ProcessPath!, "--ocr-worker")
             {
                 UseShellExecute = false, CreateNoWindow = true,
@@ -322,18 +323,18 @@ internal static class ImageWorker
         tiff.Frames.Add(Imaging.BitmapFrame.Create(bitmap));
         using var encoded = new MemoryStream();
         tiff.Save(encoded);
-        var page = await NormalizeAsync(new Content("tiff", "", encoded.ToArray()), Failed);
+        var page = await NormalizeAsync(new Content("tiff", "", encoded.ToArray()), Failed, CancellationToken.None);
         if (page.Kind != "png" || ImageHeader.Size(page.Data!) is not (800, 170)) return 16;
-        var captured = await NormalizeAsync(new Content("dib", "", stream.ToArray()[14..]), Failed);
+        var captured = await NormalizeAsync(new Content("dib", "", stream.ToArray()[14..]), Failed, CancellationToken.None);
         var details = await InspectAsync(captured, Failed, CancellationToken.None);
         if (!details.Ocr.Contains("4826") || captured.Kind != "png" || details.Thumb is not { } thumb ||
             ImageHeader.Size(thumb) is not (512, _)) return 10;
-        var again = await NormalizeAsync(captured, Failed);
+        var again = await NormalizeAsync(captured, Failed, CancellationToken.None);
         if (!details.Ocr.Contains("Draupnir", StringComparison.OrdinalIgnoreCase) || ImageHeader.Size(again.Data!) is not (800, 170)) return 11;
         // An 8x8, two-frame APNG (red, green) with an ancillary tEXt comment.
         var animated = Convert.FromBase64String(
             "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAGnRFWHRDb21tZW50AHN5bnRoZXRpYy1tZXRhZGF0YYlZpssAAAAIYWNUTAAAAAIAAAAA842TcAAAABpmY1RMAAAAAAAAAAgAAAAIAAAAAAAAAAAAAQABAAD+G1WDAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAGmZjVEwAAAABAAAACAAAAAgAAAAAAAAAAAABAAEAAGVov1cAAAAUZmRBVAAAAAJ4nGNg+M+AHQ0tCQDpMD/Bl5L9DgAAAABJRU5ErkJggg==");
-        var still = await NormalizeAsync(new Content("png", "", animated), Failed);
+        var still = await NormalizeAsync(new Content("png", "", animated), Failed, CancellationToken.None);
         if (still.Data.AsSpan().IndexOf("synthetic-metadata"u8) >= 0 ||
             still.Data.AsSpan().IndexOf("acTL"u8) >= 0 || ImageHeader.Size(still.Data!) is not (8, 8)) return 14;
         var primary = await ConvertAsync(still, Failed, CancellationToken.None);

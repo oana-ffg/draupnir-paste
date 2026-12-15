@@ -25,15 +25,17 @@ internal sealed class PendingImages(string root, IDataProtector protector)
     }
 
     internal async Task ProcessAsync(CaptureCopy copy, Func<Content, Task<Content>> normalize,
-        Func<Content, Task<ImageDetails>> inspect, Func<ImageSave, Task> store, Action<Exception> problem, CancellationToken stopping)
+        Func<Content, Task<ImageDetails>> inspect, Func<ImageSave, Task> store, Action<Exception> problem,
+        CancellationToken stopping, CancellationToken cutoff = default)
     {
         Content still;
         try { still = await normalize(copy.Clip); }
-        catch (Exception ex) when (copy.Alternate != null)
+        catch (Exception ex) when (copy.Alternate != null && !cutoff.IsCancellationRequested)
         {
             problem(ex);
             still = await normalize(copy.Alternate);
         }
+        cutoff.ThrowIfCancellationRequested();
         var entry = new Entry(Guid.NewGuid(), copy.Source, copy.Created, still.Kind, still.Data!);
         string path = Path.Combine(root, Prefix + entry.Id.ToString("N"));
         bool staged = false;
@@ -56,12 +58,13 @@ internal sealed class PendingImages(string root, IDataProtector protector)
             try { details = await inspect(still); }
             catch (Exception ex) { problem(ex); }
         }
+        cutoff.ThrowIfCancellationRequested();
         await store(entry.Save(details));
         if (staged) File.Delete(path);
         else File.Delete(path + ".new");
     }
 
-    internal async Task RecoverAsync(Func<ImageSave, Task> store, Action<Exception> problem)
+    internal async Task RecoverAsync(Func<ImageSave, Task> store, Action<Exception> problem, CancellationToken cutoff = default)
     {
         try
         {
@@ -69,6 +72,7 @@ internal sealed class PendingImages(string root, IDataProtector protector)
                 path.EndsWith(".new", StringComparison.Ordinal) ? path[..^4] : path).Distinct().ToArray();
             foreach (string path in names)
             {
+                if (cutoff.IsCancellationRequested) return;
                 var suffix = Path.GetFileName(path)[Prefix.Length..];
                 if (!Guid.TryParseExact(suffix, "N", out Guid id)) continue;
                 try
@@ -90,9 +94,11 @@ internal sealed class PendingImages(string root, IDataProtector protector)
                         problem(ex);
                         continue;
                     }
+                    if (cutoff.IsCancellationRequested) return;
                     await store(entry.Save(null));
                     File.Delete(path);
                 }
+                catch (OperationCanceledException) when (cutoff.IsCancellationRequested) { return; }
                 catch (Exception ex) { problem(ex); }
             }
         }
