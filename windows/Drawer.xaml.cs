@@ -1157,7 +1157,8 @@ internal partial class Drawer : Window
     private async Task MoveToVaultAsync(string id)
     {
         if (!App.VaultReady) throw new InvalidOperationException("Set up the Sensitive Vault first, from the tray menu or Settings.");
-        await Core.CallAsync(new { op = "vaultMove", id }, Session);
+        var moved = await Core.CallAsync(new { op = "vaultMove", id }, Session);
+        App.Problems.Cleanup(moved.Problems());
         await ChangedAsync();
         Status.Text = "Moved to the Sensitive Vault.";
     }

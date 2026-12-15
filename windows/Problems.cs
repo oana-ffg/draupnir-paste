@@ -110,40 +110,45 @@ internal sealed class Problems(TimeProvider clock)
         get { lock (gate) return [.. items]; }
     }
 
-    internal void Report(string key, string code, string message, ProblemAction? action = null)
+    internal void Report(string key, string code, string message, ProblemAction? action = null) =>
+        Record(key, code, _ => message, action, counted: false);
+
+    // Counting, changing the incident's code and publishing its message are one
+    // update. Capture and deletion can report the same condition concurrently.
+    internal void Tally(string key, string code, Func<int, string> describe) =>
+        Record(key, code, describe, Dismiss(key), counted: true);
+
+    private void Record(string key, string code, Func<int, string> describe, ProblemAction? action, bool counted)
     {
         lock (gate)
         {
             int index = items.FindIndex(problem => problem.Key == key);
-            if (index < 0) items.Add(new(key, code, message, action, clock.GetUtcNow()));
-            else
+            bool same = index >= 0 && items[index].Code == code;
+            if (!same)
+            {
+                announced.Remove(key);
+                tallies.Remove(key);
+            }
+            int count = counted ? tallies.GetValueOrDefault(key) + 1 : 0;
+            string message = describe(count);
+            if (counted) tallies[key] = count;
+            if (same)
             {
                 var existing = items[index];
-                if (existing.Code != code)
-                {
-                    announced.Remove(key);
-                    tallies.Remove(key);
-                    items[index] = new(key, code, message, action, clock.GetUtcNow());
-                }
-                else
-                {
-                    if (existing.Message == message && existing.Action?.Label == action?.Label) return;
-                    items[index] = existing with { Message = message, Action = action,
-                        Failure = existing.Message == message ? existing.Failure : null };
-                }
+                if (!counted && existing.Message == message && existing.Action?.Label == action?.Label) return;
+                items[index] = existing with { Message = message, Action = action,
+                    Failure = existing.Message == message ? existing.Failure : null };
+            }
+            else
+            {
+                var item = new Problem(key, code, message, action, clock.GetUtcNow());
+                if (index < 0) items.Add(item);
+                else items[index] = item;
             }
             Persist();
         }
         Changed?.Invoke();
         Review();
-    }
-
-    // Count an occurrence (for example a copy that could not be saved) under one entry the user dismisses.
-    internal void Tally(string key, string code, Func<int, string> describe)
-    {
-        int count;
-        lock (gate) tallies[key] = count = tallies.GetValueOrDefault(key) + 1;
-        Report(key, code, describe(count), Dismiss(key));
     }
 
     // An action that removes a problem nothing else clears.
@@ -153,11 +158,16 @@ internal sealed class Problems(TimeProvider clock)
         return Task.CompletedTask;
     });
 
+    // Delete, vaultMove and paths can all leave file removals for maintenance.
+    // These are partial reports. Only maintain can declare the backlog clear.
+    internal void Cleanup(IEnumerable<(string Code, string Message)> issues) =>
+        ReportGroup("maintain", issues, partial: true);
+
     // Make the problems of one core reply (open, maintain, sync) the current set for that operation:
     // each stays listed until a later reply of the same operation no longer contains it. A problem
     // is identified by its code (and its place among problems with the same code), so a message
     // that changes from reply to reply, such as a count, updates the entry without announcing it again.
-    internal void ReportGroup(string operation, IEnumerable<(string Code, string Message)> current)
+    internal void ReportGroup(string operation, IEnumerable<(string Code, string Message)> current, bool partial = false)
     {
         string prefix = operation + ":";
         var keys = new HashSet<string>();
@@ -169,6 +179,7 @@ internal sealed class Problems(TimeProvider clock)
             keys.Add(key);
             Report(key, code, message);
         }
+        if (partial) return;
         List<string> stale;
         lock (gate) stale = items.Select(problem => problem.Key).Where(key => key.StartsWith(prefix, StringComparison.Ordinal) && !keys.Contains(key)).ToList();
         foreach (var key in stale) Clear(key);

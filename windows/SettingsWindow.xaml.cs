@@ -497,6 +497,7 @@ internal partial class SettingsWindow : Window
         try
         {
             var problems = await StoragePaths.ApplyAsync(after.Blobs, after.Archive, command);
+            App.Problems.Cleanup(problems);
             Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
         }
         finally

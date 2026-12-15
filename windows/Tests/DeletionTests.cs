@@ -29,6 +29,9 @@ internal static class DeletionTests
         first.SetException(new IOException("storage offline"));
         await quitting;
         Require(!queue.Hidden("a") && problems.Current.Count == 2, "Cleanup and write failures remain visible");
+        problems.ReportGroup("maintain", []);
+        Require(problems.Current.Single().Key == "deletion-failed",
+            "A successful maintenance pass clears pending cleanup without dismissing failed mutations");
         queue.Stage(new("c", "delete"));
         await queue.DrainAsync();
         Require(!queue.Hidden("c") && queue.Undo() == null, "Shutdown commits an outstanding Undo");

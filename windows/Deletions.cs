@@ -49,10 +49,7 @@ internal sealed class Deletions(Func<Removal, Task<List<(string Code, string Mes
             {
                 try
                 {
-                    var issues = await apply(item).ConfigureAwait(false);
-                    foreach (var issue in issues)
-                        problems.Tally("deletion-cleanup-" + issue.Code, issue.Code, count =>
-                            $"Cleanup after {count} deletion(s) needs attention. " + issue.Message);
+                    problems.Cleanup(await apply(item).ConfigureAwait(false));
                     return true;
                 }
                 catch (Exception ex)

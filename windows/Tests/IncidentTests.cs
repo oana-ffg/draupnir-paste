@@ -48,6 +48,12 @@ internal static class IncidentTests
             Require(incident.Message == "2", "Prior tally restored");
             await log.RunAsync(incident);
             Require(Restart().Current.All(p => p.Key != "delete"), "Dismissal is durable");
+            log.Tally("failed", CoreCode.Error, n => n.ToString());
+            log.Tally("failed", CoreCode.StorageUnavailable, n => n.ToString());
+            Require(log.Current.Single(p => p.Key == "failed").Message == "1", "Changing a counted failure code starts a new incident");
+            log = Restart();
+            log.Tally("failed", CoreCode.StorageUnavailable, n => n.ToString());
+            Require(log.Current.Single(p => p.Key == "failed").Message == "2", "The first tally for the changed code survives restart");
             bool ran = false;
             log.Report("sync", CoreCode.Unauthorized, "revoked", new("Forget", () => { ran = true; return Task.CompletedTask; }));
             await log.RunAsync(log.Current.Single(p => p.Key == "sync"));
