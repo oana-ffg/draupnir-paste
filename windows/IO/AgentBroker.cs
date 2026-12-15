@@ -15,6 +15,8 @@ internal interface IAgentDesktop
     string? ForegroundTarget();
     long ForegroundGeneration { get; }
     uint ClipboardSequence { get; }
+    Task AuditAsync(Guid id, string outcome, string? code);
+    void AuditFailed(Exception error);
     // Paste text into the foreground window, which must still be target. Every agent paste is
     // offered as sensitive content. Throws PasteRefusedException, or OperationCanceledException
     // when the deadline passes or the agent hangs up first.
@@ -68,32 +70,58 @@ internal static class AgentBroker
         var left = deadline - clock.GetUtcNow();
         if (left <= TimeSpan.Zero) return Failure(CoreCode.Expired, "The request deadline passed.");
         string reply;
-        try { reply = await core(request).WaitAsync(left, clock, token); }
+        // An approval carries the only audit token. Even after disconnect, consume its reply
+        // and record a refusal. AgentConnection bounds the pipe wait independently.
+        try
+        {
+            var pending = core(request);
+            reply = op == "paste-once" ? await pending : await pending.WaitAsync(left, clock, token);
+        }
         catch (TimeoutException) { return Failure(CoreCode.Expired, "The request timed out. Check Activity before retrying."); }
-        token.ThrowIfCancellationRequested();
         using var output = JsonDocument.Parse(reply);
         var result = output.RootElement;
         if (!result.TryGetProperty("inject", out var inject))
         {
+            if (result.TryGetProperty("auditId", out _) || (op == "paste-once" && result.Flag("ok")))
+                return Failure(CoreCode.Error, "Invalid paste approval.");
             if (result.Flag("ok") && Changing.Contains(op)) changed();
             return op == "config" && result.Flag("ok") ? WithShellState(reply, desktop) : reply;
         }
         if (op != "paste-once" || !result.Flag("ok") || inject.ValueKind != JsonValueKind.True)
             return Aborted(CoreCode.Refused, "The paste was refused.", cleanupFailed: false);
+        if (!Guid.TryParseExact(result.Text("auditId"), "D", out Guid auditId))
+            return Aborted(CoreCode.Error, "Missing paste approval.", false);
+        string delivery = "refused";
+        string? code = CoreCode.Error;
         try
         {
-            if (deadline <= clock.GetUtcNow()) return Aborted(CoreCode.Expired, "The request deadline passed before the paste.", false);
+            token.ThrowIfCancellationRequested();
+            if (deadline <= clock.GetUtcNow())
+                throw new PasteRefusedException(PasteRefusal.Expired, "The request expired during approval.");
             if (generation != desktop.ForegroundGeneration)
                 throw new PasteRefusedException(PasteRefusal.TargetChanged, "The foreground changed during approval.");
             var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, sequence, deadline, token);
-            return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery = outcome.Delivery });
+            delivery = outcome.Delivery;
+            code = null;
+            return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery });
         }
-        catch (PasteRefusedException ex) { return Aborted(ex.Code, ex.AgentMessage, ex.CleanupFailed); }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (PasteRefusedException ex)
         {
-            return Aborted(CoreCode.Expired, "The request deadline passed before the paste.", cleanupFailed: false);
+            code = ex.Code;
+            return Aborted(code, ex.AgentMessage, ex.CleanupFailed);
         }
-        finally { changed(); }
+        catch (OperationCanceledException)
+        {
+            code = token.IsCancellationRequested ? CoreCode.Refused : CoreCode.Expired;
+            if (token.IsCancellationRequested) throw;
+            return Aborted(code, "The request deadline passed before the paste.", cleanupFailed: false);
+        }
+        finally
+        {
+            try { await desktop.AuditAsync(auditId, delivery, code); }
+            catch (Exception ex) { desktop.AuditFailed(ex); }
+            changed();
+        }
     }
 
     // Why the common fields of a request are malformed, or null. They are checked before anything

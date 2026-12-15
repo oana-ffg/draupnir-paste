@@ -117,6 +117,13 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         });
     }
 
+    public Task AuditAsync(Guid id, string outcome, string? code) =>
+        Core.CallAsync(new { op = "auditOutcome", auditId = id, outcome, code });
+
+    public void AuditFailed(Exception error) =>
+        App.Problems.Tally("paste-audit", error is CoreException core ? core.Code : CoreCode.Error,
+            count => $"The outcome of {count} agent paste request(s) could not be recorded. Check the destination before retrying.");
+
     public uint ClipboardSequence => clipboard.Sequence;
     public long ForegroundGeneration => foreground?.Generation ?? 0;
 

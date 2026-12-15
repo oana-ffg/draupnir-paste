@@ -75,6 +75,16 @@ internal static class PasteTests
 
     private sealed class Desktop : IAgentDesktop
     {
+        internal readonly List<(Guid Id, string Outcome, string? Code)> Reports = [];
+        internal bool FailAudit, Reported;
+        internal bool Requested = true;
+        internal int Attempts;
+        public Task AuditAsync(Guid id, string outcome, string? code)
+        {
+            Reports.Add((id, outcome, code));
+            return FailAudit ? Task.FromException(new IOException("audit unavailable")) : Task.CompletedTask;
+        }
+        public void AuditFailed(Exception error) => Reported = error is IOException;
         public uint ClipboardSequence => 1;
         public long ForegroundGeneration { get; set; }
         internal string? Foreground { get; init; } = "notepad.exe#1234";
@@ -86,13 +96,15 @@ internal static class PasteTests
 
         public Task<PasteOutcome> PasteAsync(string target, string text, long generation, uint sequence, DateTimeOffset deadline, CancellationToken token)
         {
+            Attempts++;
             Pasted = (target, text);
-            return Failure != null ? Task.FromException<PasteOutcome>(Failure) : Task.FromResult(new PasteOutcome("restored", true));
+            return Failure != null ? Task.FromException<PasteOutcome>(Failure) : Task.FromResult(new PasteOutcome("restored", Requested));
         }
     }
 
     private const string Secret = "hunter2-correct-horse";
-    private static readonly string Inject = JsonSerializer.Serialize(new { ok = true, inject = true, text = Secret, target = "notepad.exe#1234", concealed = false });
+    private static readonly Guid Audit = Guid.NewGuid();
+    private static readonly string Inject = JsonSerializer.Serialize(new { ok = true, inject = true, auditId = Audit, text = Secret, target = "notepad.exe#1234", concealed = false });
 
     private static async Task<(JsonElement Reply, string Raw, int Changed, int CoreCalls)> AskAsync(string request, string coreReply, Desktop desktop,
         CancellationToken token = default)
@@ -111,7 +123,7 @@ internal static class PasteTests
     private static void Private(string raw, string description)
     {
         var reply = JsonSerializer.Deserialize<JsonElement>(raw);
-        Check(!reply.TryGetProperty("inject", out _) && !reply.TryGetProperty("text", out _) && !reply.TryGetProperty("target", out _) &&
+        Check(!reply.TryGetProperty("auditId", out _) && !raw.Contains(Audit.ToString()) && !reply.TryGetProperty("inject", out _) && !reply.TryGetProperty("text", out _) && !reply.TryGetProperty("target", out _) &&
             !raw.Contains(Secret, StringComparison.Ordinal), description + ": the reply never carries the injection envelope");
     }
 
@@ -176,6 +188,27 @@ internal static class PasteTests
             "a paste reports its status and delivery");
         Check(desktop.Pasted == ("notepad.exe#1234", Secret), "the desktop receives only target and text");
         Private(raw, "paste");
+        Check(desktop.Reports.SequenceEqual([(Audit, "refused", "target_mismatch"), (Audit, "delivered", (string?)null)]),
+            "approval is separate from shell delivery and refusal");
+        var auditFailure = new Desktop { FailAudit = true, Requested = false };
+        (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject, auditFailure);
+        Check(reply.Flag("ok") && auditFailure.Reported && auditFailure.Attempts == 1 &&
+            auditFailure.Reports.Single() == (Audit, "not_requested", (string?)null), "an audit failure never repeats or misreports input");
+        Private(raw, "audit failure");
+        using var lost = new CancellationTokenSource();
+        var disconnectedDesktop = new Desktop();
+        await Reject<OperationCanceledException>(() => AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        {
+            lost.Cancel();
+            return Task.FromResult(Inject);
+        }, disconnectedDesktop, () => { }, TimeProvider.System, lost.Token));
+        Check(disconnectedDesktop.Attempts == 0 && disconnectedDesktop.Reports.Single() == (Audit, "refused", "refused"),
+            "an approval arriving after disconnect is audited without input");
+        var missing = new Desktop();
+        (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject.Replace(Audit.ToString(), "bad"), missing);
+        Check(!reply.Flag("ok") && missing.Attempts == 0, "missing or corrupt audit tokens fail closed");
+        (reply, raw, _, _) = await AskAsync(Request("config"), JsonSerializer.Serialize(new { ok = true, auditId = Audit }), missing);
+        Private(raw, "misplaced audit token");
 
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new PasteRefusedException(PasteRefusal.Elevated, "The target window runs as administrator.") });
