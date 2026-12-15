@@ -62,6 +62,8 @@ struct VaultSlots: Equatable {
 struct VaultKeys: Equatable {
     let slot: VaultSlot
     let publicKey: String
+    /// The hardware-bound representation is opaque but stable in its slot.
+    var enclaveTag: String?
 
     /// Stored with the private key's Keychain item, so launch can tell that it
     /// belongs to this public key without reading it or asking the user.
@@ -69,8 +71,17 @@ struct VaultKeys: Equatable {
 
     var tag: String { Self.tag(publicKey) }
 
+    /// Reuse exactly the representation checked against this slot's tag.
+    func hardwareKey(_ store: KeyStore) throws -> String? {
+        guard let enclaveTag else { return nil }
+        guard let value = try store.read(slot.enclave), KeyItem.tag(of: value) == enclaveTag else {
+            throw VaultKeyDamage(.enclave, tag: tag)
+        }
+        return value
+    }
+
     /// The private key, read with an authentication the user gave. It must
-    /// be there and be the pair of `publicKey`, or the vault is damaged.
+    /// be there and be the pair of the enrolled public key.
     func privateKey(_ store: KeyStore, context: LAContext) throws -> Data {
         guard let encoded = try store.readData(slot.privateKey, context) else { throw VaultKeyDamage(.missing, tag: tag) }
         guard let raw = Data(base64Encoded: encoded),
@@ -84,7 +95,7 @@ struct VaultKeys: Equatable {
 /// The vault's private key is missing, or is not the pair of the public key
 /// history is bound to. Until a reset, nothing in the vault can be opened.
 struct VaultKeyDamage: LocalizedError, Equatable {
-    enum Kind { case missing, mismatched }
+    enum Kind { case missing, mismatched, enclave }
     let kind: Kind
     /// The tag of the public key whose private key is damaged.
     let tag: String
@@ -96,6 +107,7 @@ struct VaultKeyDamage: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch kind {
+        case .enclave: "The Sensitive Vault’s Secure Enclave key is missing or has changed."
         case .missing: "The Sensitive Vault's private key is missing from the Keychain."
         case .mismatched: "The Sensitive Vault's private key in the Keychain does not belong to this vault."
         }

@@ -85,6 +85,7 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     try files.createDirectory(at: root, withIntermediateDirectories: true)
     try run("missingPrivateKey", in: "missing")
     try run("damagedWhileRunning", in: "runtime")
+    if #available(macOS 26, *) { try run("runtimeEnclave", in: "hybrid") }
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
@@ -128,6 +129,19 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(error is VaultKeyDamage)
         try expect(try secretClass() == "private")
         try expect(failure { try Core.call(["op": "generate"]) }?.coreCode == .vaultUnavailable)
+    case "runtimeEnclave":
+        guard #available(macOS 26, *), let first = try open().vault else { throw Failure("Vault unavailable") }
+        let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: testRecipient, active: first)
+        let account = reset.keys.slot.enclave
+        keychain.unreadable = [account]
+        let failureReading = failure { try Core.vault("vault", keys: keychain.store, vault: reset.keys, context: LAContext()) }
+        try expect(failureReading != nil && !(failureReading is VaultKeyDamage))
+        keychain.unreadable = []
+        try expect(try secretClass() == "secret")
+        keychain.items[account] = nil
+        let error = failure { try Core.vault("vault", keys: keychain.store, vault: reset.keys, context: LAContext()) }
+        try expect(error is VaultKeyDamage)
+        try expect(try secretClass() == "private")
     case "seed":
         let opened = try open()
         guard let keys = opened.vault else { throw Failure("Vault unavailable on first run") }
@@ -145,7 +159,7 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(keys.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
         try usable(keys)
     case "unfinishedReset":
-        // Complete new keys the core never switched to: the reset did not finish, and running it again does.
+        // Complete new keys the core never switched to: the old binding still proves the original keys.
         let pair = try Core.call(["op": "keypair"])
         let publicKey = try pair.required("publicKey")
         keychain.items[.vaultSlots] = "a>b"
@@ -153,13 +167,10 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         keychain.items[.vaultPublicB] = publicKey
         keychain.tags[.vaultPrivateB] = VaultKeys.tag(publicKey)
         let opened = try open()
-        try expect(opened.vault == nil && opened.vaultReason?.hasPrefix("Resetting the Sensitive Vault did not finish.") == true)
-        try expect(keychain.items[.vaultSlots] == "a>b" && keychain.items[.vaultPublic] != nil)
-        try expect(try secretClass() == "private")
-        let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: nil)
-        try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
-        try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPublicB] == reset.keys.publicKey)
-        try usable(reset.keys)
+        guard let old = opened.vault else { throw Failure("Lost the original vault before a reset committed") }
+        try expect(old.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPublicB] == nil)
+        try usable(old)
+        try expect(try secretClass() == "secret")
     case "committedReset":
         // The core switched, then selecting the new slot failed: the record still says a reset is running.
         guard let old = try open().vault else { throw Failure("Vault unavailable") }

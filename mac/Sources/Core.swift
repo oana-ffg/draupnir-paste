@@ -121,7 +121,9 @@ enum Core {
     static func vault(_ operation: String, id: String = "", keys: KeyStore, vault: VaultKeys?, context: LAContext) throws -> JSON {
         guard let vault else { throw CoreError(.vaultUnavailable, "The Sensitive Vault is unavailable.") }
         var encoded: Data
+        let hardware: String?
         do {
+            hardware = try vault.hardwareKey(keys)
             encoded = try vault.privateKey(keys, context: context)
         } catch let damage as VaultKeyDamage {
             // Disable deposits on this queue, even if the drawer has gone away.
@@ -144,7 +146,7 @@ enum Core {
             guard #available(macOS 26, *), let bytes = Data(base64Encoded: challenge) else {
                 throw Failure("Cannot open this device-bound vault entry.")
             }
-            entry = try VaultEnclave.restore(keys, vault.slot.enclave, context: context).decapsulate(bytes)
+            entry = try VaultEnclave.restore(hardware, context: context).decapsulate(bytes)
         }
         return try unlock(operation, id: id, encoded: encoded, entry: entry)
     }

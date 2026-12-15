@@ -20,8 +20,10 @@ enum Startup {
     }
 
     /// Prepares the slot's enclave key at launch (creating it after the
-    /// enrollment check when missing) and returns its public key. Nil without a Secure Enclave.
-    typealias Prepare = (_ keys: KeyStore, _ account: Keychain.Account, _ checkEnrollment: () throws -> Void) throws -> Data
+    /// enrollment check when missing), returns its public key and tags the
+    /// exact stored representation. Nil without a Secure Enclave.
+    typealias Prepare = (_ keys: KeyStore, _ account: Keychain.Account, _ checkEnrollment: () throws -> Void)
+        throws -> (publicKey: Data, tag: String)
 
     static var enclave: Prepare? {
         guard #available(macOS 26, *), SecureEnclave.isAvailable else { return nil }
@@ -77,12 +79,31 @@ enum Startup {
             guard !databaseExists else { throw Failure("The Sensitive Vault key is missing from the Keychain.") }
             return .ready(try createVaultKeys(slot, store: store))
         }
+        return .ready(try existing(slot, publicKey: publicKey, store: store, damaged: damaged))
+    }
+
+    private static func existing(_ slot: VaultSlot, publicKey: String, store: KeyStore, damaged: Set<String>) throws -> VaultKeys {
         let keys = VaultKeys(slot: slot, publicKey: publicKey)
         guard let found = try store.find(slot.privateKey) else { throw VaultKeyDamage(.missing, tag: keys.tag) }
         if (found.tag != nil && found.tag != keys.tag) || damaged.contains(keys.tag) {
             throw VaultKeyDamage(.mismatched, tag: keys.tag)
         }
-        return .ready(keys)
+        return keys
+    }
+
+    /// Between recording an intent and committing a reset, the previous
+    /// classical pin can prove exactly which key is still live. The enrollment
+    /// check alone also accepts an unbound database, so require both checks.
+    private static func originalIfBound(_ slot: VaultSlot, db: URL, history: String,
+                                        store: KeyStore, damaged: Set<String>) throws -> VaultKeys? {
+        let binding = try Core.call(["op": "vaultBinding", "db": db.path, "key": history])
+        guard binding.string("binding") == "classical", let original = try store.read(slot.publicKey) else { return nil }
+        do {
+            try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": original])
+        } catch where error.coreCode == .vaultUnavailable {
+            return nil // A committed reset: only the candidate can now match.
+        }
+        return try existing(slot, publicKey: original, store: store, damaged: damaged)
     }
 
     /// First run: a new key pair, or the public half of a private key an
@@ -121,22 +142,30 @@ enum Startup {
         let db = database(in: directory)
         let fresh = try resumeMove(profile)
         let exists = FileManager.default.fileExists(atPath: db.path)
-        let (history, vault) = try keys(databaseExists: exists, store: profile.keys,
-                                        damaged: Set(preferences.strings(.vaultDamaged)))
+        let damaged = Set(preferences.strings(.vaultDamaged))
+        let (history, vault) = try keys(databaseExists: exists, store: profile.keys, damaged: damaged)
         var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": fresh?.blobs ?? preferences.blobs(in: directory),
                              "archive": fresh?.archive ?? preferences.archive, "device": preferences.device]
         var reason: String?, chosen: VaultKeys?
         switch vault {
         case .unavailable(let why): reason = why
-        case .ready(let keys), .resuming(let keys):
+        case .ready(let candidate), .resuming(let candidate):
             do {
+                var keys = candidate
+                if case .resuming = vault, exists,
+                   let original = try originalIfBound(candidate.slot.other, db: db, history: history,
+                                                       store: profile.keys, damaged: damaged) {
+                    keys = original
+                }
                 // The vault opens with both keys or not at all, never weaker than it was bound.
                 if let enclave {
-                    request["vaultMLKEM768"] = try enclave(profile.keys, keys.slot.enclave) {
+                    let hardware = try enclave(profile.keys, keys.slot.enclave) {
                         if exists {
                             try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": keys.publicKey])
                         }
-                    }.base64EncodedString()
+                    }
+                    request["vaultMLKEM768"] = hardware.publicKey.base64EncodedString()
+                    keys.enclaveTag = hardware.tag
                 }
                 request["publicKey"] = keys.publicKey
                 chosen = keys
@@ -290,7 +319,8 @@ enum Startup {
             request["vaultMLKEM768"] = key.publicKey.base64EncodedString()
         }
         let pair = try Core.call(["op": "keypair"])
-        let keys = VaultKeys(slot: next, publicKey: try pair.required("publicKey"))
+        let keys = VaultKeys(slot: next, publicKey: try pair.required("publicKey"),
+                             enclaveTag: recipient.map { KeyItem.tag(of: $0.representation.base64EncodedString()) })
         try store.add(next.privateKey, pair.required("privateKey"), keys.tag)
         try store.add(next.publicKey, keys.publicKey, nil)
         let challenge = try Core.call(request)
@@ -301,12 +331,13 @@ enum Startup {
             entry = try recipient.decapsulate(ciphertext)
         }
         // Prove possession of the saved private key with the same authenticated context.
+        _ = try keys.hardwareKey(store)
         var encoded = try keys.privateKey(store, context: context)
         defer { encoded.resetBytes(in: encoded.indices) }
         try VaultSlots(current: slots.current, resetting: next).write(store)
         // On failure the record still names the new slot: the next launch
-        // opens with it if the core switched after all, and otherwise says
-        // the reset did not finish.
+        // opens with it if the core switched, or recovers the original
+        // classical key if its binding can still be proven.
         _ = try Core.unlock("vaultReset", id: challenge.required("id"), encoded: encoded, entry: entry)
         do {
             try VaultSlots.finish(next, store)
