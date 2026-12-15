@@ -469,6 +469,10 @@ internal sealed class ClipboardHost : IDisposable
         // Revoke synchronously, even if posting fails or an older cleanup runs first.
         long atLock = Interlocked.Increment(ref session);
         try { await system.InvokeAsync(() => Revoke(atLock, open: false), stop.Token); }
+        catch (Exception ex) when (closing && ex is ClipboardStoppedException or OperationCanceledException)
+        {
+            // Dispose owns the final cleanup and reports any failure itself.
+        }
         catch (Win32Exception ex)
         {
             failed(ex);

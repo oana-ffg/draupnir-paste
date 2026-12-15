@@ -380,6 +380,16 @@ internal static class TransactionTests
             var contents = await interrupted.Snapshot();
             Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
         }
+        using (var closing = new Fixture())
+        {
+            closing.Board.Stopped = true;
+            await Reject<ClipboardStoppedException>(() => closing.Host.RevokeAsync());
+            closing.Board.Stopped = false;
+            closing.Host.Dispose();
+            closing.Board.Stopped = true;
+            await closing.Host.RevokeAsync();
+            Check(closing.Failures == 0, "a late lock callback after shutdown does not report a stopped pump");
+        }
         using var revoked = new Fixture();
         var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true);
         try

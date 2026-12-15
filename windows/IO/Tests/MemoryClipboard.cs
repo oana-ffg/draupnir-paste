@@ -15,7 +15,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal readonly Dictionary<uint, byte[]?> Data = [];
     internal readonly List<uint> Reads = [];
     internal readonly List<(int Opening, uint Format)> Writes = [];
-    internal bool Busy, Excluded;
+    internal bool Busy, Excluded, Stopped;
     internal int Empties, FailedPosts;
     internal Func<int, uint, bool>? Fail;
     internal Action? AfterPublish, Closed;
@@ -37,6 +37,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
 
     public Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token)
     {
+        if (Stopped) throw new ClipboardStoppedException("pump stopped");
         token.ThrowIfCancellationRequested();
         if (FailedPosts > 0) { FailedPosts--; throw new Win32Exception(1816); }
         var result = body();

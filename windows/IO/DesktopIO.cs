@@ -52,10 +52,6 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     {
         Interlocked.Exchange(ref session, new CancellationTokenSource()).Cancel();
         try { await clipboard.RevokeAsync(); }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
-        {
-            // Shutdown is making the last cleanup attempt.
-        }
         catch (Exception ex) { Failed(ex); }
     }
 
