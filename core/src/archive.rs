@@ -37,6 +37,24 @@ pub(super) fn storage_problem(waiting: i64) -> Value {
     )
 }
 
+pub(super) fn attachment_problem(waiting: i64) -> Value {
+    problem(
+        sync::STORAGE,
+        format!(
+            "{waiting} items are waiting for storage. Reconnect the drive or restore the missing files. If the original content can be matched, copying it again also repairs the attachment."
+        ),
+    )
+}
+
+fn deletion_reply(pending: i64) -> Value {
+    let problems = if pending > 0 {
+        vec![storage_problem(pending)]
+    } else {
+        Vec::new()
+    };
+    json!({"problems":problems})
+}
+
 /// Preserve database and busy failures, but classify file I/O uniformly.
 pub(super) fn write_error(error: anyhow::Error) -> anyhow::Error {
     if error.downcast_ref::<std::io::Error>().is_some() && code_of(&error) == "error" {
@@ -1107,16 +1125,17 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
                 .into_iter()
                 .filter(|p| p["code"] == "archive_unreadable"),
         );
-        let spooled: i64 =
-            store
-                .db
-                .query_row("SELECT count(*) FROM clips WHERE spooled>0", [], |r| {
-                    r.get(0)
-                })?;
-        let waiting =
-            work.waiting + pending_removals(&store.db)? + store.waiting_for_storage()? + spooled;
+        let waiting = work.waiting + pending_removals(&store.db)? + store.waiting_for_storage()?;
         if waiting > 0 {
-            problems.push(storage_problem(waiting));
+            let masked = store
+                .db
+                .prepare("SELECT 1 FROM clips WHERE checked<0")?
+                .exists([])?;
+            problems.push(if masked {
+                attachment_problem(waiting)
+            } else {
+                storage_problem(waiting)
+            });
         }
         Ok(json!({"problems":problems,"more":work.more}))
     })
@@ -1656,17 +1675,37 @@ impl Store {
         Ok(())
     }
 
-    /// Manual deletion, the primitive behind deleting from history and from
-    /// the archive. It queues the signed deletion for every device. Files
-    /// that cannot be removed yet stay journalled and are reported.
+    /// A history action needs a live row. In particular a retry after
+    /// discarding an unchecked local copy must never become archiveDelete.
     pub fn delete(&mut self, id: &str, manual: bool) -> Result<Value> {
-        let pending = self.delete_now(id, manual, manual)?;
-        let problems = if pending > 0 {
-            vec![storage_problem(pending)]
-        } else {
-            Vec::new()
+        let masked = self
+            .db
+            .query_row("SELECT checked<0 FROM clips WHERE id=?", [id], |r| {
+                r.get::<_, bool>(0)
+            })
+            .optional()?;
+        let pending = match masked {
+            None => 0,
+            Some(false) => self.delete_now(id, manual, manual)?,
+            Some(true) => {
+                // Storage loss is local. Discard only this row and its
+                // unsent edits, leaving the archive and peers untouched.
+                let tx = self.db.transaction()?;
+                tx.execute("DELETE FROM pending WHERE id=? AND op='put'", [id])?;
+                tx.execute("DELETE FROM parked WHERE id=? AND op='put'", [id])?;
+                // A deferred expiry can now run without the attachment.
+                tx.execute(
+                    "UPDATE unapplied SET retry_at=0 WHERE id=? AND reason=?",
+                    params![id, sync::STORAGE],
+                )?;
+                let paths =
+                    remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+                tx.commit()?;
+                self.grants.remove(id);
+                remove_now(&self.db, &paths)?
+            }
         };
-        Ok(json!({"problems":problems}))
+        Ok(deletion_reply(pending))
     }
 
     pub(super) fn blobs_ready(&self) -> bool {
@@ -2048,7 +2087,7 @@ impl Store {
     /// Delete an archived item here and, by signed deletion, on every device.
     pub fn archive_delete(&mut self, id: &str) -> Result<Value> {
         self.archive_digest(id)?;
-        self.delete(id, true)
+        Ok(deletion_reply(self.delete_now(id, true, true)?))
     }
 }
 

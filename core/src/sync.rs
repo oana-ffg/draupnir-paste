@@ -1769,35 +1769,25 @@ impl Store {
     }
 
     pub(super) fn waiting_for_storage(&self) -> Result<i64> {
-        let mut waiting: i64 = self.db.query_row(
-            "SELECT count(*) FROM unapplied WHERE reason=?",
-            [STORAGE],
-            |r| r.get(0),
-        )?;
-        waiting += self
-            .db
-            .query_row("SELECT count(*) FROM clips WHERE checked<0", [], |r| {
-                r.get::<_, i64>(0)
-            })?;
-        if !self.blobs_ready() {
-            // Attachment uploads, including withdrawn clips to republish.
-            waiting += self.db.query_row(
-                "SELECT count(*) FROM clips c WHERE blob AND spooled=0 AND syncable
+        // A deferred expiry, a masked source and an upload can all
+        // refer to the same attachment. Count IDs, not reasons.
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM (
+               SELECT id FROM unapplied WHERE reason=?1
+               UNION SELECT id FROM clips WHERE checked<0 OR spooled>0
+               UNION SELECT id FROM clips c WHERE ?2 AND blob AND syncable
                  AND (EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=c.id)
                       OR (EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
-                          AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)))",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-        if self.archive.is_some() && !self.archive_ready() {
-            waiting += self.db.query_row(
-                "SELECT count(*) FROM versions JOIN archives USING(id) WHERE received=0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-        Ok(waiting)
+                          AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)))
+               UNION SELECT id FROM versions JOIN archives USING(id) WHERE ?3 AND received=0
+             )",
+            params![
+                STORAGE,
+                !self.blobs_ready(),
+                self.archive.is_some() && !self.archive_ready()
+            ],
+            |r| r.get(0),
+        )?)
     }
 }
 

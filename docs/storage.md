@@ -2,7 +2,7 @@
 
 Keep the SQLCipher database on internal storage. Its encrypted tables hold searchable history, the archive manifest, the cleanup queue and desktop storage paths. Use dedicated local folders for blobs and the optional archive. The app only opens individual files during an operation. Disconnecting an external drive leaves text history available. Operations needing absent files report an error or a `storage_unavailable` problem.
 
-After a detector upgrade, a missing or damaged HTML or RTF source keeps the clip private locally. Maintenance retries the masked rows when storage returns, up to 16 files and 2 MiB per pass or one larger file. Missing files keep their own mask without blocking later files. Only a positive detector finding withdraws synced copies.
+After a detector upgrade, a missing or damaged HTML or RTF source keeps the clip private locally. Maintenance retries the masked rows when storage returns, up to 16 files and 2 MiB per pass or one larger file. Missing files keep their own mask without blocking later files. Only a positive detector finding withdraws synced copies. Restore the original encrypted attachment at its previous location, or copy exactly the same content again with the drive connected. A repeat can repair a matching stored digest. If an upgrade has never read the file, the original must be restored to verify that row.
 
 ## Offline attachment spool
 
@@ -28,7 +28,9 @@ With an archive configured, maintenance mirrors expirable clips into it well bef
 
 Maintenance and storage moves never hold the history lock during file work: they read what to do under the lock, read, write, verify or remove files without it, and commit after checking again under the lock. The lock is held for database work only. Operations on single items still touch their own files under the lock: a capture writes its attachment (up to 25 MiB), reading a clip reads it, an agent archive restore and a sync preservation receipt read or write one archive file, and a manual deletion removes up to two files. One maintenance call or storage move runs at a time; another `maintain` meanwhile fails with `busy`.
 
-Manual deletion removes active and archived entries in one transaction and queues a signed cloud deletion, also for items only in the archive. It returns `{problems}` and succeeds while storage is offline; physical cleanup retries after reconnection. Remote manual deletions also purge the archive, even after the clip expired from history here. Automatic expiry keeps preserved copies.
+Deleting a masked, unverified history item discards just that local copy and its unsent edits. An intact archive remains available to restore, and a peer can send a new version later. Repeating the history deletion after the row is gone has no effect. Use `archiveDelete` for an explicit deletion from the archive.
+
+For ordinary history, manual deletion removes active and archived entries in one transaction and queues a signed cloud deletion, also for items only in the archive. It returns `{problems}` and succeeds while storage is offline; physical cleanup retries after reconnection. Remote manual deletions also purge the archive, even after the clip expired from history here. Automatic expiry keeps preserved copies.
 
 The Sensitive Vault has a 30-day retention period. A reported clock discrepancy over an hour pauses destructive local expiry, including vault expiry, until a trusted time check or sync account removal. Maintenance removes expired records and unreferenced daily epoch keys independently of ordinary retention. Logical deletion cannot erase prior filesystem snapshots or backups.
 

@@ -588,8 +588,18 @@ impl Store {
         store
             .db
             .execute("DELETE FROM receipts WHERE op LIKE 'slot.%'", [])?;
-        problems.extend(store.fill_digests()?);
+        store.fill_digests()?;
         store.reclassify()?;
+        // A detector upgrade can mask a clip that already has a digest.
+        // Count each unavailable attachment once, after both passes.
+        let unavailable = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE digest IS NULL OR checked<0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if unavailable > 0 {
+            problems.push(archive::attachment_problem(unavailable));
+        }
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});
         if let Some(reason) = reason {
             opened["vaultReason"] = json!(reason);

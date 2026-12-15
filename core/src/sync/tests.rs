@@ -3324,6 +3324,87 @@ fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> R
 }
 
 #[test]
+fn masked_markup_is_reported_at_open_and_repaired_by_a_matching_repeat() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blobs = dir.path().join("blobs");
+    let opts =
+        json!({"db":dir.path().join("history"),"blobs":blobs,"device":"Desk","key":b64([7;32])});
+    let (mut store, _) = Store::open(&opts)?;
+    let html = json!({"kind":"html","text":"note","source":"app","data":b64(b"<b>note</b>")});
+    let id = req(&store.native("capture", &html)?, "id")?.to_owned();
+    store
+        .db
+        .execute("UPDATE clips SET checked=0 WHERE digest IS NOT NULL", [])?;
+    drop(store);
+    std::fs::rename(blobs.join(&id), dir.path().join("missing"))?;
+    let (mut store, opened) = Store::open(&opts)?;
+    assert_eq!(opened["problems"][0]["code"], STORAGE);
+    assert_eq!(codes(&opened), [STORAGE]);
+    assert_eq!(store.privacy(&id)?["private"], true);
+    assert_eq!(store.native("capture", &html)?["id"], id);
+    let maintained = store.maintain(&json!({"syncEnabled":true}))?;
+    assert!(codes(&maintained).is_empty());
+    assert_eq!(store.privacy(&id)?["private"], false);
+    assert_eq!(store.full(&id)?["data"], html["data"]);
+    Ok(())
+}
+
+#[test]
+fn deleting_masked_markup_is_local_even_on_retry_and_after_relay_expiry() -> Result<()> {
+    for expired in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        for node in [&a, &b] {
+            node.store(|s| {
+                s.paths(&json!({"blobs":s.blobs,"archive":node.dir.path().join("archive")}))
+            })?;
+        }
+        let html = json!({"kind":"html","text":"note","source":"editor","created":now()-35*DAY,"data":b64(b"<b>note</b>")});
+        let id = a.capture(html.clone());
+        a.sync()?;
+        b.sync()?;
+        for node in [&a, &b] {
+            node.store(|s| s.archive_one(&id))?;
+        }
+        std::fs::rename(
+            a.store.borrow().blobs.join(&id),
+            a.dir.path().join("missing"),
+        )?;
+        a.execute_sql("UPDATE clips SET checked=0", []);
+        a.store(Store::reclassify)?;
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        if expired {
+            relay_advance_and_sweep(&relay);
+            a.sync()?;
+            assert_eq!(
+                a.query::<i64>("SELECT count(*) FROM unapplied WHERE reason='storage_unavailable'"),
+                1
+            );
+        }
+        assert_eq!(a.store.borrow().waiting_for_storage()?, 1);
+        for _ in 0..2 {
+            a.native("delete", json!({"id":id}))?;
+            assert!(!a.has(&id));
+            assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+            assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+        }
+        a.sync()?;
+        b.sync()?;
+        assert_eq!(a.store.borrow().waiting_for_storage()?, 0);
+        assert!(relay.row(&id).unwrap().proof.is_none());
+        assert_eq!(b.store.borrow().full(&id)?["data"], html["data"]);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+        let restored = a.store(|s| s.archive_restore(&id, archive::Reader::Owner))?;
+        assert_eq!(
+            a.store.borrow().full(req(&restored, "id")?)?["data"],
+            html["data"]
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unreadable_markup_blocks_local_sharing_but_readable_secrets_still_withdraw() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");

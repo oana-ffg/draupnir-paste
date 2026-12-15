@@ -269,7 +269,7 @@ impl Store {
     /// here, at each open until none is missing. A row whose attachment cannot
     /// be read yet (an unplugged drive) is left out of duplicate matching and
     /// reported until it can be read.
-    pub(crate) fn fill_digests(&mut self) -> Result<Vec<Value>> {
+    pub(crate) fn fill_digests(&mut self) -> Result<()> {
         let rows = self
             .db
             .prepare("SELECT id,kind,text,blob FROM clips WHERE digest IS NULL")?
@@ -283,18 +283,15 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut unreadable = 0;
         let tx = self.db.transaction()?;
         for (id, kind, text, blob) in rows {
             let data = if blob {
                 match store::read_attachment(&tx, &self.blobs, &self.key, &id) {
                     Ok(data) => data,
-                    Err(_) => {
-                        unreadable += 1;
-                        continue;
-                    }
+                    Err(error) if code_of(&error) == sync::STORAGE => continue,
+                    Err(error) => return Err(error),
                 }
             } else {
                 Vec::new()
@@ -305,16 +302,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(if unreadable == 0 {
-            Vec::new()
-        } else {
-            vec![problem(
-                "storage_unavailable",
-                format!(
-                    "{unreadable} clips have attachments that cannot be read. Reconnect the drive that holds them."
-                ),
-            )]
-        })
+        Ok(())
     }
 }
 
@@ -1015,6 +1003,7 @@ mod tests {
         fs::rename(&blobs, &parked)?;
         let (store, opened) = Store::open(&legacy.options)?;
         assert_eq!(opened["problems"][0]["code"], "storage_unavailable");
+        assert_eq!(opened["problems"].as_array().unwrap().len(), 1);
         let missing: i64 =
             store
                 .db
