@@ -741,7 +741,7 @@ struct IOTests {
             throw Check(line: #line)
         } catch is OCR.Failed { /* Malformed image. */ }
 
-        // Stored formats: PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
+        // Stored formats: single-frame PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
         try check(try Images.prepare(png, kind: "png") == ("png", png))
         try check(try Images.prepare(webp, kind: "webp") == ("webp", webp))
         let tiff = try Images.convert(png, to: "public.tiff")
@@ -752,6 +752,24 @@ struct IOTests {
         try check(fromHEIC.kind == "jpeg" && fromHEIC.data.starts(with: [0xFF, 0xD8]))
         let jpeg = try Images.convert(png, to: "public.jpeg")
         try check(try Images.prepare(jpeg, kind: "jpeg") == ("jpeg", jpeg))
+
+        // Checks see the primary frame alone, so an animation is never kept as
+        // it is: only the still that was checked is stored.
+        let frames = NSMutableData()
+        let writer = CGImageDestinationCreateWithData(frames, "public.png" as CFString, 2, nil)!
+        for words in ["HELLO", "SECRET"] {
+            let frame = NSBitmapImageRep(data: picture(words: words))!.cgImage!
+            CGImageDestinationAddImage(writer, frame, [kCGImagePropertyPNGDictionary: [
+                kCGImagePropertyAPNGDelayTime: 0.5]] as CFDictionary)
+        }
+        try check(CGImageDestinationFinalize(writer))
+        let animation = frames as Data
+        try check(CGImageSourceGetCount(try Images.source(animation).0) == 2)
+        let still = try Images.prepare(animation, kind: "png")
+        try check(still.kind == "png" && still.data != animation)
+        let (stillSource, stillWidth, _) = try Images.source(still.data)
+        try check(CGImageSourceGetCount(stillSource) == 1 && stillWidth == 256)
+        try check(try OCR.text(in: still.data).uppercased().contains("HELLO"))
 
         // Above 24 MP: downscaled to fit.
         let stored = try Images.prepare(picture(width: 6000, height: 4100, words: ""), kind: "png")

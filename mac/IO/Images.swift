@@ -75,14 +75,19 @@ enum Images {
         return try encode(render(source, side: max(width, height)), as: type)
     }
 
-    /// The image as it is stored: PNG, WebP and JPEG as they are when they fit;
-    /// HEIC as JPEG; TIFF as PNG; anything above 24 MP downscaled. The size
-    /// limit applies to the result. `kind` is `png`, `webp`, `jpeg`, `heic` or `tiff`.
+    /// The image as it is stored: a single-frame PNG, WebP or JPEG as it is
+    /// when it fits; HEIC as JPEG; TIFF as PNG; anything above 24 MP
+    /// downscaled. The size limit applies to the result. Text recognition and
+    /// the preview see only the primary frame, so an image with more frames
+    /// (an animation, a JPEG with embedded pictures) is stored as that frame
+    /// alone, re-encoded like TIFF or HEIC: what is kept is what was checked.
+    /// `kind` is `png`, `webp`, `jpeg`, `heic` or `tiff`.
     static func prepare(_ data: Data, kind: String) throws -> (kind: String, data: Data) {
         guard data.count <= maxInputBytes else { throw Failure.tooLarge }
         let (source, width, height) = try source(data, maxPixels: maxInputPixels)
         let pixels = width * height
-        if ["png", "webp", "jpeg"].contains(kind), pixels <= maxPixels, data.count <= maxBytes {
+        let still = CGImageSourceGetCount(source) == 1
+        if ["png", "webp", "jpeg"].contains(kind), still, pixels <= maxPixels, data.count <= maxBytes {
             return (kind, data)
         }
         let photo = ["jpeg", "heic"].contains(kind)
