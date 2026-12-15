@@ -1681,34 +1681,30 @@ impl Store {
     /// A history action needs a live row. In particular a retry after
     /// discarding an unchecked local copy must never become archiveDelete.
     pub fn delete(&mut self, id: &str, manual: bool) -> Result<Value> {
-        let masked = self
-            .db
-            .query_row("SELECT checked<0 FROM clips WHERE id=?", [id], |r| {
-                r.get::<_, bool>(0)
-            })
-            .optional()?;
-        let pending = match masked {
-            None => 0,
-            Some(false) => self.delete_now(id, manual, manual)?,
-            Some(true) => {
-                // Storage loss is local. Discard only this row and its
-                // unsent edits, leaving the archive and peers untouched.
-                let tx = self.db.transaction()?;
-                tx.execute("DELETE FROM pending WHERE id=? AND op='put'", [id])?;
-                tx.execute("DELETE FROM parked WHERE id=? AND op='put'", [id])?;
-                // A deferred expiry can now run without the attachment.
-                tx.execute(
-                    "UPDATE unapplied SET retry_at=0 WHERE id=? AND reason=?",
-                    params![id, sync::STORAGE],
-                )?;
-                let paths =
-                    remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
-                tx.commit()?;
-                self.grants.remove(id);
-                remove_now(&self.db, &paths)?
-            }
-        };
-        Ok(deletion_reply(pending))
+        let masked = store::found(
+            self.db
+                .query_row("SELECT checked<0 FROM clips WHERE id=?", [id], |r| {
+                    r.get::<_, bool>(0)
+                }),
+            "history clip",
+        )?;
+        if !masked {
+            return Ok(deletion_reply(self.delete_now(id, manual, manual)?));
+        }
+        // Storage loss is local. Discard only this row and its
+        // unsent edits, leaving the archive and peers untouched.
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM pending WHERE id=? AND op='put'", [id])?;
+        tx.execute("DELETE FROM parked WHERE id=? AND op='put'", [id])?;
+        // A deferred expiry can now run without the attachment.
+        tx.execute(
+            "UPDATE unapplied SET retry_at=0 WHERE id=? AND reason=?",
+            params![id, sync::STORAGE],
+        )?;
+        let paths = remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        tx.commit()?;
+        self.grants.remove(id);
+        Ok(deletion_reply(remove_now(&self.db, &paths)?))
     }
 
     pub(super) fn blobs_ready(&self) -> bool {
@@ -2284,6 +2280,23 @@ mod tests {
             .map(|p| p["code"].as_str().unwrap())
             .collect()
     }
+    #[test]
+    fn history_delete_requires_an_active_clip_even_when_archived() -> Result<()> {
+        let (_root, mut store, id) = archived_store()?;
+        store.maintain(&unsynced())?;
+        let path = archive_path(store.archive.as_ref().unwrap(), &id);
+        for missing in [&id, &uuid::Uuid::new_v4().to_string()] {
+            let error = store.native("delete", &json!({"id":missing})).unwrap_err();
+            assert_eq!(code_of(&error), "not_found");
+        }
+        assert!(path.is_file());
+        assert_eq!(count(&store, "pending")?, 0);
+        store.native("archiveDelete", &json!({"id":id}))?;
+        assert!(!path.exists());
+        assert_eq!(count(&store, "pending")?, 1);
+        Ok(())
+    }
+
     #[test]
     fn encrypted_roundtrip_and_manual_delete() -> Result<()> {
         let (_root, mut store, id) = archived_store()?;

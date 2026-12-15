@@ -3383,12 +3383,14 @@ fn deleting_masked_markup_is_local_even_on_retry_and_after_relay_expiry() -> Res
             );
         }
         assert_eq!(a.store.borrow().waiting_for_storage()?, 1);
-        for _ in 0..2 {
-            a.native("delete", json!({"id":id}))?;
-            assert!(!a.has(&id));
-            assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
-            assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
-        }
+        a.native("delete", json!({"id":id}))?;
+        assert!(!a.has(&id));
+        assert_eq!(
+            code_of(a.native("delete", json!({"id":id})).unwrap_err()),
+            "not_found"
+        );
+        assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+        assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
         a.sync()?;
         b.sync()?;
         assert_eq!(a.store.borrow().waiting_for_storage()?, 0);
