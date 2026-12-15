@@ -84,6 +84,9 @@ internal static class AccountTests
     private static async Task TransitionsAsync(ProfileStore profile, Preferences paired)
     {
         var clock = new Clock();
+        var schedule = new SyncSchedule(clock);
+        Require(schedule.Start() && schedule.Failed("rate_limited") == TimeSpan.Zero && schedule.Failures == 0,
+            "Queued throttle uses the account floor alone, without failure backoff");
         var wake = new SyncWake(clock);
         Require(wake.Request(TimeSpan.FromSeconds(2), default) == TimeSpan.FromSeconds(2), "Schedule a local change");
         clock.Now += TimeSpan.FromMilliseconds(1500);
@@ -112,6 +115,16 @@ internal static class AccountTests
         Require(await FailureCode(() => restarted.RequestAsync("sync", restarted.Generation)) == "rate_limited" && dispatched == 1,
             "Retry-After survives stale completion, off and restart");
         clock.Now += TimeSpan.FromMinutes(5);
+        var rollback = new AccountCoordinator(profile, _ =>
+        {
+            clock.Now -= TimeSpan.FromMinutes(3);
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { retryAfter = 10 }));
+        }, clock);
+        var previous = rollback.NotBefore;
+        await rollback.RequestAsync("sync", rollback.Generation);
+        Require(new AccountCoordinator(profile, Send, clock).NotBefore == previous,
+            "Clock rollback during a request cannot shorten a recorded floor");
+        clock.Now += TimeSpan.FromMinutes(3);
         await restarted.RequestAsync("sync", restarted.Generation);
         Require(dispatched == 2, "Floor released");
         var failing = new AccountCoordinator(profile, _ => throw new IOException("Synthetic interruption"), clock);

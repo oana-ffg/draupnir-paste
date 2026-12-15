@@ -812,7 +812,8 @@ internal sealed class App : Application
             if (Superseded(generation)) return;
             string code = ex is CoreException core ? core.Code : CoreCode.Error;
             var next = sync.Failed(code);
-            if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
+            if (code == "rate_limited") SyncStatus = $"Waiting until {Account.NotBefore.LocalDateTime:g} at the relay’s request.";
+            else if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
             else
             {
                 SyncStatus = $"Sync failed. Retrying in {next?.TotalSeconds:0} s.";

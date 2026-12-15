@@ -200,8 +200,12 @@ internal sealed class AccountCoordinator
             // Even a superseded request can carry a server restriction for this account.
             if (SyncReport.RetryAfter(reply) is { } wait)
             {
-                ledger.Retry[root] = clock.GetUtcNow() + wait;
-                Record(ledger);
+                var deadline = clock.GetUtcNow() + wait;
+                if (deadline > ledger.Retry.GetValueOrDefault(root))
+                {
+                    ledger.Retry[root] = deadline;
+                    Record(ledger);
+                }
             }
             if (generation != Generation || !Active) throw Refused();
             return reply;
