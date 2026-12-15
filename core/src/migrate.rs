@@ -176,7 +176,8 @@ fn copy_aside(db: &Connection, partial: &Path, key: &[u8; 32], version: i64) -> 
         let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "the backup is damaged");
     }
-    fs::File::open(partial)?.sync_all()?;
+    // Windows refuses to flush a handle opened only for reading.
+    fs::File::options().write(true).open(partial)?.sync_all()?;
     Ok(())
 }
 
