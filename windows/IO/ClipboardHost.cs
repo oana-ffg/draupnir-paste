@@ -387,58 +387,76 @@ internal sealed class ClipboardHost : IDisposable
     internal static PasteRefusedException CopyExpired() =>
         new(PasteRefusal.Expired, "The copy expired before it could be placed on the clipboard.");
 
-    // An explicit copy: a real copy, or a concealed one that stays out of clipboard history and
-    // clears itself after 60 seconds or at an earlier expiry. With expected, the copy is
-    // made only if the clipboard has not changed since that sequence number, so it never replaces
-    // a newer copy.
+    // Explicit Copy replaces the clipboard without asking its owner to render anything.
+    // Only the automatic fallback (expected supplied) requires a restorable snapshot.
     internal async Task CopyAsync(ClipboardData data, bool concealed, uint? expected, CancellationToken token, DateTimeOffset? expires = null)
     {
         try
         {
             await LockedAsync(() =>
             {
-                token.ThrowIfCancellationRequested();
-                if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                if (time.GetUtcNow() >= expires) throw CopyExpired();
-                if (expected is { } sequence && system.Sequence != sequence)
-                    throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
-                var prior = Snapshot();
-                if (expected != null && prior.Unrestorable != null) throw UnsafeFallback();
-                var transaction = Prepare(prior, new ClipboardData([]), concealed);
+                var clearAt = expires;
+                void Check()
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
+                    if (time.GetUtcNow() >= clearAt) throw CopyExpired();
+                }
+                Check();
+                Offer? fallback = null;
+                if (expected is { } sequence)
+                {
+                    if (system.Sequence != sequence)
+                        throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
+                    var prior = Snapshot();
+                    if (prior.Unrestorable != null) throw UnsafeFallback();
+                    fallback = Prepare(prior, new ClipboardData([]), concealed);
+                }
+
+                if (concealed)
+                {
+                    var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
+                    if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
+                }
+                var copy = new Copied(clearAt, Session);
                 try
                 {
-                    var clearAt = expires;
-                    if (concealed)
-                    {
-                        var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
-                        if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
-                    }
-                    void Check()
-                    {
-                        token.ThrowIfCancellationRequested();
-                        if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                        if (time.GetUtcNow() >= clearAt) throw CopyExpired();
-                    }
                     var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
-                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, transaction, Check);
-                    var copy = new Copied(clearAt, transaction.Session) { Generation = transaction.Generation };
-                    system.Owner = copy;
+                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, copy, Check);
                     if (clearAt is { } until) _ = ExpireAsync(copy, until);
                 }
                 catch (ClipboardWriteException ex)
                 {
-                    var cleanup = ex.Emptied ? RollBack(transaction) : SettleResult.Done;
+                    var cleanup = ex.Emptied ? UndoCopy(copy, fallback) : SettleResult.Done;
                     if (ex.InnerException is PasteRefusedException refused) throw refused.After(cleanup);
                     if (ex.InnerException is OperationCanceledException && cleanup == SettleResult.Done)
                         throw new OperationCanceledException("The copy was cancelled.", ex, token);
                     failed(ex);
                     throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not copy the clip.", cleanup);
                 }
-                finally { transaction.Release(); }
+                finally { fallback?.Release(); }
                 return true;
             }, CopyBudget, token);
         }
         catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
+    }
+
+    // Clipboard thread, still under the write open. The failed placement owns any partial data.
+    private SettleResult UndoCopy(Copied copy, Offer? fallback)
+    {
+        if (fallback != null)
+        {
+            fallback.Partial = copy;
+            return RollBack(fallback);
+        }
+
+        bool cleared = ClearIfOurs(copy);
+        if (!cleared) Defer(() => ClearIfOurs(copy));
+        problems.Report(RestoreProblem, CoreCode.Error, cleared
+            ? "Copy stopped after replacing the previous clipboard. The clipboard was cleared."
+            : "Copy stopped after replacing the previous clipboard. Check the clipboard before pasting.",
+            problems.Dismiss(RestoreProblem));
+        return cleared ? SettleResult.Done : SettleResult.Pending;
     }
 
     // Session lock/suspend: invalidate delayed requests immediately on the window thread.
@@ -505,7 +523,7 @@ internal sealed class ClipboardHost : IDisposable
         if (!Ours(copy))
         {
             if (Held(copy)) problems.Report(RestoreProblem, CoreCode.Error,
-                "The clipboard changed while it contained a protected copy. Check it before pasting again.", problems.Dismiss(RestoreProblem));
+                "The clipboard changed before Draupnir could clear its copy. Check it before pasting again.", problems.Dismiss(RestoreProblem));
             return true;
         }
         try

@@ -65,6 +65,7 @@ internal static class TransactionTests
     {
         await Generations();
         await Faults();
+        await ExplicitCopy();
         await CopyLifetime();
         await Protection();
         await Rendering();
@@ -110,14 +111,51 @@ internal static class TransactionTests
         unexpected.Target.VerifyAction = () => throw new InvalidOperationException("target failed");
         await Reject<InvalidOperationException>(() => unexpected.Run());
         Check(unexpected.Board.Text == 1, "an unexpected exception also restores");
-        using var copy = new Fixture();
-        copy.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
-        await Reject<PasteRefusedException>(() => copy.Flow.CopyAsync(PrepareCopy, true, default));
-        Check(copy.Board.Text == 1, "a failed explicit copy also rolls back");
+        using var fallback = new Fixture();
+        fallback.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
+        await Reject<PasteRefusedException>(() => fallback.Host.CopyAsync(Payload(), true, fallback.Board.Sequence, default));
+        Check(fallback.Board.Text == 1 && fallback.Board.Reads.Contains(13u) &&
+            fallback.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1,
+            "a failed elevated fallback restores the previous clipboard under the same open");
         using var failed = new Fixture();
         failed.Board.Fail = (attempt, format) => attempt >= 2 && format == 13;
         Check((await failed.Run()).Status == "restore_failed" && failed.Board.Data.Count == 0 && failed.Failures == 2,
             "failure on both restoration attempts clears the partial write");
+    }
+
+    private static async Task ExplicitCopy()
+    {
+        foreach (bool concealed in new[] { false, true })
+        {
+            using var f = new Fixture();
+            f.Board.Data[0xC456] = null;
+            await f.Flow.CopyAsync(PrepareCopy, concealed, default);
+            Check(f.Board.Reads.Count == 0 && f.Board.Text == 2, "explicit Copy never reads the previous owner's delayed formats");
+
+            using var failed = new Fixture();
+            failed.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
+            await Reject<PasteRefusedException>(() => failed.Flow.CopyAsync(PrepareCopy, concealed, default));
+            Check(failed.Board.Reads.Count == 0 && failed.Board.Data.Count == 0 && failed.Board.Empties == 2 &&
+                failed.Problems.Current.Any(p => p.Key == ClipboardHost.RestoreProblem),
+                "a failed explicit Copy clears partial data and reports the loss");
+        }
+
+        foreach (bool superseded in new[] { false, true })
+        {
+            using var busy = new Fixture();
+            busy.Board.Fail = (attempt, format) => attempt == 1 ? format == 0xC123 : format == 0;
+            try
+            {
+                await busy.Flow.CopyAsync(PrepareCopy, true, default);
+                throw new Exception("expected a failed copy");
+            }
+            catch (PasteRefusedException ex) { Check(ex.CleanupFailed, "a blocked clear remains visible"); }
+            busy.Board.Fail = null;
+            if (superseded) busy.Board.Foreign(7);
+            await busy.Snapshot();
+            Check(superseded ? busy.Board.Text == 7 : busy.Board.Data.Count == 0,
+                "a deferred clear only removes the partial copy it owns");
+        }
     }
 
     private static async Task CopyLifetime()
@@ -132,8 +170,10 @@ internal static class TransactionTests
                 return false;
             };
             await Reject<OperationCanceledException>(() => f.Flow.CopyAsync(PrepareCopy, concealed, cancellation.Token));
-            Check(f.Board.Text == 1 && f.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1,
-                "cancellation during the final format rolls back before close");
+            Check(f.Board.Data.Count == 0 && f.Board.Reads.Count == 0 &&
+                f.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1 &&
+                f.Problems.Current.Any(p => p.Key == ClipboardHost.RestoreProblem),
+                "cancellation during the final format clears the partial copy and reports the loss");
             int writes = f.Board.Empties;
             await Reject<OperationCanceledException>(() => f.Flow.CopyAsync(PrepareCopy, concealed, cancellation.Token));
             Check(f.Board.Empties == writes, "pre-cancelled copies never empty the clipboard");
@@ -168,8 +208,9 @@ internal static class TransactionTests
         }
         catch (PasteRefusedException ex)
         {
-            Check(ex is { Reason: PasteRefusal.Expired, Cleanup: SettleResult.Done } && prepared.Board.Text == 1,
-                "expiry during Set rolls back the partial publication");
+            Check(ex is { Reason: PasteRefusal.Expired, Cleanup: SettleResult.Done } && prepared.Board.Data.Count == 0 &&
+                prepared.Problems.Current.Any(p => p.Key == ClipboardHost.RestoreProblem),
+                "expiry during Set clears the partial publication and reports the loss");
         }
         foreach (int seconds in new[] { 5, 120 })
         {

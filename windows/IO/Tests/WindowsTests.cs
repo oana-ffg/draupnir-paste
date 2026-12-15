@@ -136,6 +136,34 @@ internal static class WindowsTests
         finally { if (!child.HasExited) child.Kill(); }
     }
 
+    private sealed class DelayedOwner : IClipboardOwner
+    {
+        internal int Renders;
+        public void Render(uint format)
+        {
+            Interlocked.Increment(ref Renders);
+            NativeClipboard.Set(format, Content.Utf16.GetBytes("previous delayed text\0"));
+        }
+        public void RenderAll() => Interlocked.Increment(ref Renders);
+        public void Destroyed() { }
+    }
+
+    private static async Task ReplaceDelayedAsync(ClipboardHost host, ConcurrentQueue<Exception> failures)
+    {
+        var window = new ClipboardWindow(failures.Enqueue);
+        using var previous = new ClipboardHost(window, new Problems(TimeProvider.System), TimeProvider.System, failures.Enqueue, () => false);
+        var owner = new DelayedOwner();
+        await previous.LockedAsync(() =>
+        {
+            NativeClipboard.Empty();
+            window.Owner = owner;
+            NativeClipboard.Set(NativeClipboard.Register("Draupnir.Tests.Delayed"), null);
+            return true;
+        }, Budget, default);
+        await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, null, default);
+        Check(Volatile.Read(ref owner.Renders) == 0, "explicit Copy never materializes the previous delayed text");
+    }
+
     private static async Task ClipboardAsync()
     {
         var failures = new ConcurrentQueue<Exception>();
@@ -151,7 +179,7 @@ internal static class WindowsTests
         }
         try
         {
-            await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, null, default);
+            await ReplaceDelayedAsync(host, failures);
             await Reject<PasteRefusedException>(() => host.CopyAsync(Text("expired"), true, null, default, DateTimeOffset.UtcNow));
             await Reject<OperationCanceledException>(() => host.CopyAsync(Text("cancelled"), false, null, new CancellationToken(true)));
             var prior = await host.SnapshotAsync(Budget, default);
