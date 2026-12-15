@@ -40,9 +40,13 @@ internal partial class Drawer : Window
     private readonly Shortcut shortcut;
     private readonly ForegroundTracker? foreground;
     private DesktopIO? io;
-    private int revision;
+    private readonly ShelfView view = new();
+    private int revision => view.Revision;
+    private object? cursor;
+    private int refresh;
+    private bool copying;
     private string? board;
-    private (string Id, uint Sequence)? confirmUnrestorable;
+    private (UnrestorableChoice Choice, string Warning)? confirmUnrestorable;
     private string query = "", archiveState = "";
     private Pane pane;
     private VaultKey? vaultKey;
@@ -54,7 +58,7 @@ internal partial class Drawer : Window
     private bool Paged => pane is not (Pane.Vault or Pane.Activity);
     // Panes whose cards paste and copy: Enter, Ctrl+1–9 and Ctrl+C.
     private bool Pastes => pane is not (Pane.Archive or Pane.Activity);
-    private bool Searchable => pane is not (Pane.Vault or Pane.Activity);
+    private bool Searchable => pane is not (Pane.Private or Pane.Vault or Pane.Activity);
 
     internal Drawer()
     {
@@ -292,7 +296,7 @@ internal partial class Drawer : Window
 
     internal void Dismiss()
     {
-        revision++;
+        view.Begin();
         CommitDelete();
         Hide();
         shelf.Clear();
@@ -365,33 +369,82 @@ internal partial class Drawer : Window
     {
         Hint.Visibility = Search.Text.Length == 0 ? Visibility.Visible : Visibility.Hidden;
         if (!IsVisible || Search.Text == query) return;
+        query = Search.Text;
+        int version = InvalidateCards(keepSelection: false);
         Run(async () =>
         {
-            int version = ++revision;
             await Task.Delay(100);
             if (version == revision) await LoadAsync();
         });
     }
 
-    // The history changed. An open shelf never reorders under the person; it offers the new clips.
-    // Activity loads again in place; the archive and the vault do not follow history changes.
+    // Hide stale authority immediately. Only a successfully rendered result may
+    // arm commands again. Keep the model privately when an explicit reload wants
+    // the old selection, but never keep the old visuals or context menus active.
+    private int InvalidateCards(bool keepSelection)
+    {
+        int version = view.Begin();
+        confirmUnrestorable = null;
+        revealed.Clear();
+        if (!keepSelection) shelf.Clear();
+        Shelf.Children.Clear();
+        Empty.Text = "Loading…";
+        Status.Text = "";
+        Newer.Visibility = Visibility.Collapsed;
+        return version;
+    }
+
+    private bool Current(ShelfItem item, int version) => view.Ready && version == revision && IsVisible &&
+        shelf.Items.Any(row => ReferenceEquals(row, item));
+
+    private IEnumerable<ShelfItem> VisibleItems(IEnumerable<ShelfItem> page) =>
+        page.Where(item => item.Id != pendingDelete?.Item.Id);
+
+    // Reconcile loaded cards without inserting new arrivals under the pointer.
     internal void Refresh()
     {
-        if (!IsVisible || App.Keys == null || pane is Pane.Archive or Pane.Vault) return;
+        if (!IsVisible || App.Keys == null || !view.Ready) return;
         Run(async () =>
         {
-            if (pane == Pane.Activity)
+            if (pane == Pane.Activity) { await LoadAsync(keepSelection: true); return; }
+            int version = revision, request = ++refresh;
+            try
             {
-                await LoadAsync(keepSelection: true);
-                return;
+                var raw = await ShelfPages.ReadAsync(FetchAsync, shelf.Items.Count, shelf.Items.LastOrDefault(), view.Token, Paged);
+                if (version != revision || request != refresh) return;
+                var fresh = VisibleItems(raw.Items).ToList();
+                int count = shelf.NewerCount(fresh);
+                if (count > 0)
+                {
+                    Newer.Content = count >= ShelfList.PageSize ? $"↑ {count}+ new  ·  F5" : $"↑ {count} new  ·  F5";
+                    Newer.Visibility = Visibility.Visible;
+                }
+                var byId = fresh.ToDictionary(item => item.Id);
+                if (shelf.Items.All(item => byId.TryGetValue(item.Id, out var changed) &&
+                    JsonElement.DeepEquals(item.Row, changed.Row)) && shelf.Items.Count != 0) return;
+                if (shelf.Items.Count == 0) shelf.Reset(fresh);
+                else shelf.Reconcile(fresh);
+                cursor = raw.Before;
+                exhausted = raw.Exhausted;
+                revealed.Clear();
+                confirmUnrestorable = null;
+                version = view.Begin();
+                Render();
+                view.Complete(version);
+                Empty.Text = shelf.Items.Count == 0 ? "No items here" : "";
+                Highlight(scroll: false);
+                await ThumbnailsAsync(version);
             }
-            int version = revision;
-            var fresh = await FetchAsync(null);
-            if (version != revision) return;
-            int count = shelf.NewerCount(fresh);
-            if (count == 0) return;
-            Newer.Content = count >= ShelfList.PageSize ? $"↑ {count}+ new  ·  F5" : $"↑ {count} new  ·  F5";
-            Newer.Visibility = Visibility.Visible;
+            catch (OperationCanceledException) when (version != revision) { return; }
+            catch
+            {
+                if (version == revision && request == refresh)
+                {
+                    InvalidateCards(keepSelection: false);
+                    Empty.Text = "Unable to refresh. Press F5 to retry.";
+                }
+                throw;
+            }
         });
     }
 
@@ -488,7 +541,7 @@ internal partial class Drawer : Window
 
     private async Task LoadAsync(bool keepSelection)
     {
-        int version = ++revision;
+        int version = InvalidateCards(keepSelection);
         query = Search.Text;
         Newer.Visibility = Visibility.Collapsed;
         confirmUnrestorable = null;
@@ -518,12 +571,13 @@ internal partial class Drawer : Window
             if (pane == Pane.Vault) Tabs.Children.Add(GenerateButton());
             if (pane == Pane.Activity) Tabs.Children.Add(PaneButton("Revoke agent access", RevokeAgentsAsync));
 
-            var page = await FetchAsync(null);
+            var page = await ShelfPages.ReadAsync(FetchAsync, shelf.Items.Count, shelf.Selected, view.Token, Paged);
             if (version != revision) return;
-            if (!keepSelection) shelf.Clear();
-            shelf.Reset(page);
-            exhausted = !Paged || page.Count < ShelfList.PageSize;
+            shelf.Reset(VisibleItems(page.Items));
+            exhausted = page.Exhausted;
+            cursor = shelf.Items.Count == page.Items.Count ? shelf.Before : page.Before;
             Render();
+            view.Complete(version);
             Empty.Text = shelf.Items.Count > 0 ? "" : pane == Pane.Archive && App.Preferences.Archive == null
                 ? "The archive is off. Choose an archive folder in Settings › Storage."
                 : query.Length > 0 ? "Nothing matches" : "No items here";
@@ -534,9 +588,14 @@ internal partial class Drawer : Window
             Highlight(scroll: keepSelection || pane == Pane.Vault);
             await ThumbnailsAsync(version);
         }
+        catch (OperationCanceledException) when (version != revision) { return; }
         catch
         {
-            if (version == revision) Empty.Text = "Unable to load this view.";
+            if (version == revision)
+            {
+                InvalidateCards(keepSelection: false);
+                Empty.Text = "Unable to load this view. Press F5 to retry.";
+            }
             throw;
         }
     }
@@ -645,36 +704,32 @@ internal partial class Drawer : Window
             };
             var reply = await Core.CallAsync(new { op = "list", board = name, label = pane == Pane.Board ? board : null, query = query.Length > 0 ? query : null,
                 limit = ShelfList.PageSize, before });
-            // A clip waiting for its undo period is already gone from the person's view.
-            return reply.GetProperty("items").EnumerateArray().Select(ShelfItem.From)
-                .Where(item => item.Id != pendingDelete?.Item.Id).ToList();
+            return reply.GetProperty("items").EnumerateArray().Select(ShelfItem.From).ToList();
         }
         if (pane == Pane.Vault)
         {
             var rows = await Core.VaultAsync("vault", "", vaultKey ?? throw new InvalidOperationException("The vault is locked."));
             return rows.GetProperty("items").EnumerateArray().Select(ShelfItem.From).ToList();
         }
-        // Slots and requests have no ID; their position identifies them in this view.
-        var slots = (await Core.CallAsync(new { op = "slots" })).GetProperty("items").EnumerateArray()
-            .Select((row, index) => new ShelfItem($"slot:{index}", row.Number("created"), row));
-        var audit = (await Core.CallAsync(new { op = "audit" })).GetProperty("items").EnumerateArray()
-            .Select((row, index) => new ShelfItem($"audit:{index}", row.Number("created"), row));
-        return [.. slots, .. audit];
+        var slots = (await Core.CallAsync(new { op = "slots" })).GetProperty("items").EnumerateArray();
+        var audit = (await Core.CallAsync(new { op = "audit" })).GetProperty("items").EnumerateArray();
+        return [.. ShelfItem.Activity(slots, true), .. ShelfItem.Activity(audit, false)];
     }
 
     private async Task LoadMoreAsync()
     {
-        if (!Paged || exhausted || loadingMore || shelf.Items.Count == 0) return;
+        if (!view.Ready || !Paged || exhausted || loadingMore || cursor == null) return;
         loadingMore = true;
         int version = revision;
         try
         {
-            var page = await FetchAsync(shelf.Before);
+            var page = await FetchAsync(cursor);
             if (version != revision) return;
             int start = shelf.Items.Count;
-            var added = shelf.Append(page);
-            // A page of clips already shown means the anchor was deleted; stop rather than loop.
-            exhausted = page.Count < ShelfList.PageSize || added.Count == 0;
+            var added = shelf.Append(VisibleItems(page));
+            object? next = ShelfPages.Cursor(page);
+            exhausted = page.Count < ShelfList.PageSize || Equals(cursor, next);
+            cursor = next;
             for (int i = 0; i < added.Count; i++) Shelf.Children.Add(Card(added[i], start + i));
             await ThumbnailsAsync(version);
         }
@@ -708,17 +763,19 @@ internal partial class Drawer : Window
         var card = new Border { Width = 222, Height = 158, Background = new SolidColorBrush(Color.FromRgb(32, 45, 67)),
             BorderThickness = new Thickness(2), Padding = new Thickness(12), Margin = new Thickness(0, 0, 10, 0),
             CornerRadius = new CornerRadius(12), Child = layout, Tag = item.Id };
+        int version = revision;
         card.MouseLeftButtonDown += (_, e) =>
         {
+            if (!Current(item, version)) return;
             SelectId(item.Id);
             if (e.ClickCount == 2 && Pastes) Run(() => PasteAsync(item));
         };
-        card.MouseRightButtonDown += (_, _) => SelectId(item.Id);
+        card.MouseRightButtonDown += (_, _) => { if (Current(item, version)) SelectId(item.Id); };
         // Built when opened, so a page does not allocate 40 menus and its labels are current.
         if (pane != Pane.Activity) card.ContextMenuOpening += (_, e) =>
         {
             e.Handled = true;
-            ShowActions(card, item, PlacementMode.MousePoint);
+            if (Current(item, version)) ShowActions(card, item, PlacementMode.MousePoint);
         };
         return card;
     }
@@ -827,13 +884,18 @@ internal partial class Drawer : Window
 
     private ContextMenu Actions(ShelfItem item)
     {
+        int version = revision;
         var menu = new ContextMenu();
         var row = item.Row;
         string id = item.Id;
         void Add(string title, Func<Task> command, string keys = "")
         {
             var entry = new MenuItem { Header = title, InputGestureText = keys };
-            entry.Click += (_, _) => Run(command);
+            entry.Click += (_, _) =>
+            {
+                if (!Current(item, version)) return;
+                Run(command);
+            };
             menu.Items.Add(entry);
         }
         if (pane == Pane.Archive)
@@ -845,14 +907,14 @@ internal partial class Drawer : Window
         Add("Paste here", () => PasteAsync(item), "Enter");
         if (pane == Pane.Vault)
         {
-            Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true), "Ctrl+C");
+            Add("Copy, clearing in 60 seconds", () => CopyAsync(item), "Ctrl+C");
             if (row.Text("kind") != "password") Add("Not a secret: move to history", () => RescueAsync(id));
             Add("Delete", () => DeleteAsync(item), "Del");
             return menu;
         }
         if (row.Flag("private"))
         {
-            Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true), "Ctrl+C");
+            Add("Copy, clearing in 60 seconds", () => CopyAsync(item), "Ctrl+C");
             Add(revealed.Contains(id) ? "Hide" : "Show", () => ToggleRevealAsync(item), "Ctrl+Y");
             Add("Not a secret…", () => DeclassifyAsync(id));
             Add("Move to Vault", () => MoveToVaultAsync(id));
@@ -861,7 +923,7 @@ internal partial class Drawer : Window
         }
         Add("Paste literal plain text", () => PasteAsync(item, "plain"));
         Add("Strip markup and paste", () => PasteAsync(item, "strip"));
-        Add("Copy", () => CopyAsync(item, concealed: false), "Ctrl+C");
+        Add("Copy", () => CopyAsync(item), "Ctrl+C");
         Add("Pin or label…", () => PinOrLabelAsync(item));
         if (row.Flag("grantable")) Add("Send to agent", () => SendToAgentAsync(id));
         Add("Delete", () => DeleteAsync(item), "Del");
@@ -891,6 +953,7 @@ internal partial class Drawer : Window
     // another delete makes it final at once.
     private Task DeleteAsync(ShelfItem item)
     {
+        confirmUnrestorable = null;
         CommitDelete();
         pendingDelete = (item, pane == Pane.Vault ? "forget" : "delete");
         shelf.Remove(item.Id);
@@ -1002,6 +1065,7 @@ internal partial class Drawer : Window
     // The clip's content and whether it must stay out of clipboard history and screen readers.
     private async Task<(Content Content, bool Concealed)> FetchContentAsync(ShelfItem item, string mode)
     {
+        if (!Current(item, revision)) throw new OperationCanceledException();
         if (pane == Pane.Vault)
         {
             if (!session.UseVault()) { LockVault(); throw new OperationCanceledException(); }
@@ -1009,26 +1073,35 @@ internal partial class Drawer : Window
             return (Draupnir.Content.FromItem((await Core.VaultAsync("reveal", item.Id, key)).GetProperty("item")), true);
         }
         var reply = await Core.CallAsync(new { op = "get", id = item.Id, mode });
-        return (Draupnir.Content.FromItem(reply.GetProperty("item")), item.Row.Flag("private"));
+        var current = reply.GetProperty("item");
+        if (current.Text("id") != item.Id) throw new InvalidDataException("This clip changed. Refresh the shelf.");
+        return (Draupnir.Content.FromItem(current), current.GetProperty("private").GetBoolean() || item.Row.Flag("private"));
     }
 
     internal DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
 
-    private async Task CopyAsync(ShelfItem item, bool concealed)
+    private async Task CopyAsync(ShelfItem item)
     {
-        int version = revision;
-        var token = Session;
-        var (content, _) = await FetchContentAsync(item, "original");
-        if (version != revision || token.IsCancellationRequested) return;
-        if (concealed) await Desktop.CopyConcealedAsync(content, token);
-        else await Desktop.CopyAsync(content, token);
-        Dismiss();
-        App.Notice(concealed ? "Copied. It clears from the clipboard in 60 seconds." : "Copied.");
+        if (copying || pasting || !Current(item, revision)) return;
+        copying = true;
+        confirmUnrestorable = null;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(Session, view.Token);
+        try
+        {
+            var (content, concealed) = await FetchContentAsync(item, "original");
+            request.Token.ThrowIfCancellationRequested();
+            if (concealed) await Desktop.CopyConcealedAsync(content, request.Token);
+            else await Desktop.CopyAsync(content, request.Token);
+            if (!request.IsCancellationRequested) Dismiss();
+            App.Notice(concealed ? "Copied. It clears from the clipboard in 60 seconds." : "Copied.");
+        }
+        finally { copying = false; }
     }
 
     private async Task PasteAsync(ShelfItem item, string mode = "original")
     {
-        if (pasting || !IsVisible || !Pastes) return;
+        if (pasting || copying || !Pastes || !Current(item, revision)) return;
+        SelectId(item.Id);
         pasting = true;
         try
         {
@@ -1038,24 +1111,26 @@ internal partial class Drawer : Window
             intent = intent with { Session = request.Token };
             var (content, concealed) = await FetchContentAsync(item, mode);
             if (version != revision || request.IsCancellationRequested) return;
-            uint? consent = confirmUnrestorable is { } confirmed && confirmed.Id == item.Id ? confirmed.Sequence : null;
+            var choice = new UnrestorableChoice(item.Id, mode, target?.Id ?? "", target?.Pid ?? 0,
+                target?.Started ?? 0, intent.Generation, intent.Sequence, concealed);
+            uint? consent = confirmUnrestorable is { } shown && Status.Text == shown.Warning ? choice.Consent(shown.Choice) : null;
             confirmUnrestorable = null;
             try
             {
                 await Desktop.PasteAsync(target, content, concealed, consent, intent, () =>
                 {
-                    if (version != revision || !IsVisible || !IsActive)
+                    if (!Current(item, version) || shelf.SelectedId != item.Id || !Modal.Foreground(this))
                         throw new PasteRefusedException(PasteRefusal.TargetChanged, "The shelf changed during paste preparation.");
                     Dismiss();
                 });
             }
             catch (PasteRefusedException ex) when (ex.Reason == PasteRefusal.Unrestorable && IsVisible)
             {
-                // Asked inline, never in a modal: Enter on the same card confirms.
-                confirmUnrestorable = (item.Id, ex.Sequence);
-                Status.Text = ex.Message + (concealed
-                    ? " Press Enter again to paste anyway; the clipboard is left empty afterwards."
-                    : " Press Enter again to paste and keep this clip on the clipboard.");
+                if (!Current(item, version) || request.IsCancellationRequested || shelf.SelectedId != item.Id) return;
+                string repeat = mode switch { "plain" => "Repeat Paste literal plain text", "strip" => "Repeat Strip markup and paste", _ => "Press Enter again" };
+                Status.Text = $"{ex.Message} {repeat} for this card in {target?.Name}. The previous clipboard will be lost." +
+                    (concealed ? " Protected content will be cleared." : " The pasted clip will stay on the clipboard.");
+                confirmUnrestorable = (choice with { Sequence = ex.Sequence }, Status.Text);
             }
             catch (PasteRefusedException ex)
             {
@@ -1076,6 +1151,7 @@ internal partial class Drawer : Window
 
     private void SelectId(string id)
     {
+        if (shelf.SelectedId != id) confirmUnrestorable = null;
         shelf.Select(shelf.Items.ToList().FindIndex(item => item.Id == id));
         Highlight(scroll: false);
     }
@@ -1089,7 +1165,8 @@ internal partial class Drawer : Window
 
     private void Step(int delta)
     {
-        if (shelf.Items.Count == 0) return;
+        if (!view.Ready || shelf.Items.Count == 0) return;
+        confirmUnrestorable = null;
         shelf.Select(shelf.SelectedIndex + delta);
         Highlight(scroll: true);
         if (shelf.SelectedIndex >= shelf.Items.Count - 3) Run(LoadMoreAsync);
@@ -1103,20 +1180,24 @@ internal partial class Drawer : Window
         bool control = modifiers == ModifierKeys.Control;
         // Keys the search box needs while it holds text or a selection.
         bool editing = Search.IsKeyboardFocusWithin && Search.Text.Length > 0;
-        var selected = shelf.Selected;
+        var selected = view.Ready ? shelf.Selected : null;
+        if (e.Key is Key.ImeProcessed or Key.DeadCharProcessed) return;
+        if (e.IsRepeat && (key == Key.Enter || (control && key is >= Key.D1 and <= Key.D9))) { e.Handled = true; return; }
+        if (key is Key.Delete && e.IsRepeat && !editing) { e.Handled = true; return; }
         if (key == Key.Escape) Dismiss();
         else if (key == Key.F5 || (key == Key.R && control)) Run(() => LoadAsync(keepSelection: true));
         else if (key is Key.PageUp or Key.PageDown && control) StepTab(key == Key.PageDown ? 1 : -1);
-        else if (key == Key.Z && control && pendingDelete != null) UndoDelete();
-        else if (e.OriginalSource is Button && key == Key.Enter) return;
-        else if (key is Key.Left or Key.Right && modifiers == ModifierKeys.None) Step(key == Key.Right ? 1 : -1);
+        else if (key == Key.Z && control && pendingDelete != null &&
+            ShelfView.HandlesUndo(Search.IsKeyboardFocusWithin, editing || Search.CanUndo)) UndoDelete();
+        else if (Keyboard.FocusedElement is ButtonBase && key == Key.Enter) return;
+        else if (key is Key.Left or Key.Right && !editing && modifiers == ModifierKeys.None) Step(key == Key.Right ? 1 : -1);
         else if (key == Key.Enter && Pastes && selected != null) Run(() => PasteAsync(selected));
         else if (key is >= Key.D1 and <= Key.D9 && control && Pastes && shelf.Shortcut(key - Key.D0) is { } quick) Run(() => PasteAsync(quick));
         else if (key == Key.C && control && Pastes && selected != null && !(Search.IsKeyboardFocusWithin && Search.SelectionLength > 0))
-            Run(() => CopyAsync(selected, concealed: pane == Pane.Vault || selected.Row.Flag("private")));
+            Run(() => CopyAsync(selected));
         else if (key == Key.Y && control && !editing && selected != null && selected.Row.Flag("private")) Run(() => ToggleRevealAsync(selected));
         else if (key == Key.N && control && pane is Pane.Pinned or Pane.Board) Run(NewPrefillAsync);
-        else if (key == Key.Delete && modifiers == ModifierKeys.None && !editing && pane != Pane.Activity && selected != null)
+        else if (key == Key.Delete && modifiers == ModifierKeys.None && ShelfView.HandlesDelete(editing, e.IsRepeat) && pane != Pane.Activity && selected != null)
             Run(() => pane == Pane.Archive ? DeleteArchivedAsync(selected) : DeleteAsync(selected));
         else if ((key == Key.Apps || (key == Key.F10 && modifiers == ModifierKeys.Shift)) && pane != Pane.Activity && selected != null &&
             Shelf.Children.Cast<Border>().FirstOrDefault(card => (string)card.Tag == selected.Id) is { } card)

@@ -7,6 +7,22 @@ namespace Draupnir;
 
 internal sealed record ShelfItem(string Id, long Created, JsonElement Row)
 {
+    // Stable across insertions and outcome updates. Identical audit requests
+    // have no distinct server ID, so use their occurrence within that group.
+    internal static IEnumerable<ShelfItem> Activity(IEnumerable<JsonElement> rows, bool slots)
+    {
+        var seen = new Dictionary<string, int>();
+        foreach (var row in rows)
+        {
+            long created = row.Number("created");
+            string identity = slots ? "slot:" + JsonSerializer.Serialize(new { agent = row.Text("agent"), name = row.Text("name") })
+                : "audit:" + JsonSerializer.Serialize(new { created, op = row.Text("op"), agent = row.Text("agent"),
+                    purpose = row.Text("purpose"), item = row.Text("item") });
+            int index = seen[identity] = seen.GetValueOrDefault(identity) + 1;
+            yield return new(identity + ":" + index, created, row);
+        }
+    }
+
     internal static ShelfItem From(JsonElement row) => new(row.Text("id"), row.Number("created"), row);
 }
 
@@ -41,6 +57,14 @@ internal sealed class ShelfList
         items.AddRange(added);
         SelectedId ??= items.FirstOrDefault()?.Id;
         return added;
+    }
+
+    // Apply removals and changed classifications without inserting or resorting
+    // captures under the user's pointer. F5 explicitly adopts the new ordering.
+    internal void Reconcile(IEnumerable<ShelfItem> fresh)
+    {
+        var current = fresh.ToDictionary(item => item.Id);
+        Reset(items.Where(item => current.ContainsKey(item.Id)).Select(item => current[item.Id]).ToList());
     }
 
     // Take a card away; the selection moves as it does when a reload no longer has the clip.
