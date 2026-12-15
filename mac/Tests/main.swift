@@ -156,15 +156,12 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
     } catch let error as CoreError where error.code == .unauthorized {}
     // Side files move with the database, under names SQLite pairs with the moved file.
     try Data("hot journal".utf8).write(to: URL(fileURLWithPath: db.path + "-journal"))
-    let moved = try Startup.moveAside(db, stamp: "test")
+    let moved = try Startup.moveAside(testProfile(directory, keychain: keychain), stamp: "test")
     let manager = FileManager.default
     try expect(moved.lastPathComponent == "history.db.moved-test" && (try Data(contentsOf: moved)) == damaged)
     try expect(try Data(contentsOf: URL(fileURLWithPath: moved.path + "-journal")) == Data("hot journal".utf8))
     try expect(!manager.fileExists(atPath: db.path) && !manager.fileExists(atPath: db.path + "-journal"))
-    do {
-        _ = try Startup.moveAside(db, stamp: "test")
-        throw Failure("Moved a database that does not exist")
-    } catch is CocoaError {}
+    try expect(failure { try Startup.moveAside(testProfile(directory, keychain: keychain), stamp: "test") } is Failure)
     try expect(manager.fileExists(atPath: moved.path + "-journal"))
 
     // A failing Secure Enclave leaves only the vault unavailable.
@@ -319,10 +316,11 @@ func verify(workspace: URL) throws {
     try verifyLock(workspace)
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
+    try verifyInterruptedMoves(workspace)
     try verifyStorage(workspace)
     try verifyArchiveCore()
     let locations = try StorageLocations.read()
-    try expect(locations.blobs == directory.appending(path: "Images").path && locations.archive.isEmpty)
+    try expect(locations.blobs.hasPrefix(directory.appending(path: "Images-").path) && locations.archive.isEmpty)
     for code in ["account_key_mismatch", "account_unverified", "update_required", "worker_outdated"] {
         let error = CoreError(reply: ["ok": false, "code": code, "error": "Generic failure"])
         try expect(error?.code.rawValue == code && error?.localizedDescription != "Generic failure")

@@ -119,11 +119,12 @@ enum Startup {
     static func open(_ profile: Profile) throws -> Opened {
         let directory = profile.directory, preferences = profile.preferences, enclave = profile.enclave
         let db = database(in: directory)
+        let fresh = try resumeMove(profile)
         let exists = FileManager.default.fileExists(atPath: db.path)
         let (history, vault) = try keys(databaseExists: exists, store: profile.keys,
                                         damaged: Set(preferences.strings(.vaultDamaged)))
-        var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": preferences.blobs(in: directory),
-                             "archive": preferences.archive, "device": preferences.device]
+        var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": fresh?.blobs ?? preferences.blobs(in: directory),
+                             "archive": fresh?.archive ?? preferences.archive, "device": preferences.device]
         var reason: String?, chosen: VaultKeys?
         switch vault {
         case .unavailable(let why): reason = why
@@ -167,26 +168,93 @@ enum Startup {
         return Opened(vault: ready ? chosen : nil, vaultReason: reason, problems: problems)
     }
 
-    /// Rename the database and its SQLite side files to `<name>.moved-<stamp>`
-    /// so a fresh history can start; nothing is deleted. Either everything
-    /// moves or nothing does. Returns the moved database.
-    static func moveAside(_ db: URL, stamp: String) throws -> URL {
-        let moved = db.deletingLastPathComponent().appending(path: "\(db.lastPathComponent).moved-\(stamp)")
-        let manager = FileManager.default
-        var done: [(from: URL, to: URL)] = []
-        do {
-            // Side files first: a journal left behind would be applied to the new database.
-            for suffix in ["-journal", "-wal", "-shm", ""] {
-                let from = URL(fileURLWithPath: db.path + suffix), to = URL(fileURLWithPath: moved.path + suffix)
-                guard suffix.isEmpty || manager.fileExists(atPath: from.path) else { continue }
-                try manager.moveItem(at: from, to: to)
-                done.append((from, to))
+    /// One durable plan for the exact SQLite family at confirmation time.
+    /// The completed record seeds the new database only. Once open, the core
+    /// uses its committed paths, including any subsequent storage moves.
+    private struct Move: Codable {
+        static let family = ["-journal", "-wal", "-shm", ""]
+        let stamp: String
+        let suffixes: [String]
+        let images: UUID
+        var done = false
+
+        static func manifest(_ profile: Profile) -> URL { profile.directory.appending(path: "history-move.json") }
+
+        static func exists(_ url: URL) throws -> Bool {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                if errno == ENOENT { return false }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-        } catch {
-            for (from, to) in done.reversed() { try manager.moveItem(at: to, to: from) }
-            throw error
+            guard info.st_mode & S_IFMT == S_IFREG else { throw Failure("Unexpected file type in the history set.") }
+            return true
         }
-        return moved
+
+        static func flush(_ url: URL) throws {
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+
+        func save(_ profile: Profile) throws {
+            let file = Self.manifest(profile)
+            try JSONEncoder().encode(self).write(to: file, options: .atomic)
+            try Self.flush(file)
+            try Self.flush(profile.directory)
+        }
+
+        func files(_ db: URL, _ suffix: String) throws -> (URL, URL) {
+            guard !stamp.isEmpty, stamp.utf8.count <= 64,
+                  stamp.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 })
+            else { throw Failure("Invalid recovery timestamp.") }
+            return (URL(fileURLWithPath: db.path + suffix), URL(fileURLWithPath: db.path + ".moved-" + stamp + suffix))
+        }
+    }
+
+    /// The caller holds the instance lock. After the first rename we only roll
+    /// forward, and a conflicting source or destination stops startup.
+    static func moveAside(_ profile: Profile, stamp: String, afterRename: () throws -> Void = {}) throws -> URL {
+        _ = try resumeMove(profile)
+        let db = database(in: profile.directory)
+        let suffixes = try Move.family.filter { try Move.exists(URL(fileURLWithPath: db.path + $0)) }
+        guard suffixes.contains("") else { throw Failure("The original history is missing.") }
+        let plan = Move(stamp: stamp, suffixes: suffixes, images: UUID())
+        for suffix in Move.family {
+            guard try !Move.exists(plan.files(db, suffix).1) else { throw Failure("A saved history already uses this name.") }
+        }
+        try plan.save(profile)
+        _ = try resumeMove(profile, afterRename: afterRename)
+        return try plan.files(db, "").1
+    }
+
+    static func resumeMove(_ profile: Profile, afterRename: () throws -> Void = {}) throws -> StorageLocations? {
+        let file = Move.manifest(profile)
+        guard try Move.exists(file) else { return nil }
+        var plan = try JSONDecoder().decode(Move.self, from: Data(contentsOf: file))
+        let seed = StorageLocations(blobs: profile.directory.appending(path: "Images-" + plan.images.uuidString).path, archive: "")
+        guard !plan.done else { return seed }
+        let db = database(in: profile.directory)
+        guard plan.suffixes.contains(""), plan.suffixes == Move.family.filter({ plan.suffixes.contains($0) }) else {
+            throw Failure("The history recovery record is inconsistent.")
+        }
+        try profile.keys.delete(.cloudEnabled)
+        for suffix in Move.family {
+            let (source, destination) = try plan.files(db, suffix)
+            let from = try Move.exists(source), to = try Move.exists(destination)
+            guard plan.suffixes.contains(suffix) ? from != to : !from && !to else {
+                throw Failure("The history files changed during recovery. No database was opened.")
+            }
+            guard from else { continue }
+            guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try afterRename()
+        }
+        try Move.flush(profile.directory)
+        plan.done = true
+        try plan.save(profile)
+        return seed
     }
 
     /// A finished reset: the keys the vault now uses, and why the keys they

@@ -268,14 +268,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if error is Startup.MissingHistoryKey || error.coreCode == .unauthorized {
             let fresh = confirm("Draupnir cannot open your clipboard history",
                                 "\(error.localizedDescription)\n\nIf this Mac’s Keychain was restored from a backup, quit and restore the "
-                                + "original Keychain. Otherwise Draupnir can rename the old history, keeping it, and start a new, empty one.",
+                                + "original Keychain. Otherwise Draupnir can keep the old history and start fresh in a separate image "
+                                + "folder. Archiving and sync will be off. The pairing stays saved until you choose what to do.",
                                 action: "Move Aside and Start Fresh", cancel: "Quit")
             guard fresh else { return NSApp.terminate(nil) }
             do {
                 let stamp = DateFormatter()
                 stamp.locale = Locale(identifier: "en_US_POSIX")
                 stamp.dateFormat = "yyyyMMdd-HHmmss"
-                let moved = try Startup.moveAside(Startup.database(in: profile.directory), stamp: stamp.string(from: .now))
+                let moved = try Startup.moveAside(profile, stamp: stamp.string(from: .now))
                 status("The old history was kept as \(moved.lastPathComponent) in the Draupnir folder.")
                 openHistory()
             } catch {

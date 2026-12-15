@@ -45,8 +45,7 @@ func verifyShortcutsAndLogin() throws {
     try expect(!LoginItem.state(.notFound).on && !LoginItem.state(.notFound).note.isEmpty)
 }
 
-/// The installer links into the first usable folder, replaces only its own
-/// kind of file (a symlink) and says when the folder is not on PATH.
+/// Installation never replaces a conflicting name, including a broken link.
 func verifyCommandLineTool(_ workspace: URL) throws {
     let files = FileManager.default
     let root = workspace.appending(path: "cli")
@@ -64,12 +63,14 @@ func verifyCommandLineTool(_ workspace: URL) throws {
     var installed = try CommandLineTool.install(helper, into: folders, path: ["/usr/bin"])
     try expect(installed == .init(link: link, onPath: false) && !files.fileExists(atPath: system.path))
     try expect(try files.destinationOfSymbolicLink(atPath: link.path) == helper.path)
-    try expect(CommandLineTool.message(installed).contains("not on the system PATH"))
-    // A link from an earlier install is replaced.
-    try files.removeItem(at: link)
-    try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/draupnir")
+    try expect(CommandLineTool.message(installed).contains(link.path))
     installed = try CommandLineTool.install(helper, into: folders, path: [home.path])
     try expect(installed.onPath && (try files.destinationOfSymbolicLink(atPath: link.path)) == helper.path)
+    // An unrelated link is preserved.
+    try files.removeItem(at: link)
+    try files.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/draupnir")
+    try expect(failure { try CommandLineTool.install(helper, into: folders, path: [home.path]) } is Failure)
+    try expect(try files.destinationOfSymbolicLink(atPath: link.path) == "/nonexistent/draupnir")
     // Another program's file is never replaced.
     try files.removeItem(at: link)
     try Data("other".utf8).write(to: link)

@@ -194,3 +194,41 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         throw Failure("Unknown startup scenario")
     }
 }
+
+func verifyInterruptedMoves(_ workspace: URL) throws {
+    let files = FileManager.default
+    let suffixes = ["-journal", "-wal", "-shm", ""]
+    for step in 0...suffixes.count {
+        let directory = workspace.appending(path: "move-\(step)")
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        let fake = FakeKeychain()
+        fake.items[.cloudEnabled] = "enabled"
+        let profile = testProfile(directory, keychain: fake)
+        let db = Startup.database(in: directory)
+        func file(_ suffix: String) -> URL { URL(fileURLWithPath: db.path + suffix) }
+        for suffix in suffixes { try Data(("original" + suffix).utf8).write(to: file(suffix)) }
+        if step == 0 {
+            try Data().write(to: file(".moved-check-shm"))
+            try expect(failure { try Startup.moveAside(profile, stamp: "check") } is Failure)
+            try expect(files.fileExists(atPath: file("-journal").path) && fake.items[.cloudEnabled] != nil)
+            continue
+        }
+        var moves = 0
+        try expect(failure {
+            try Startup.moveAside(profile, stamp: "check") {
+                moves += 1
+                if moves == step { throw Failure("Stop after rename") }
+            }
+        } is Failure)
+        try expect(moves == step)
+        let seed = try Startup.resumeMove(profile)
+        try expect(seed?.archive == "" && seed?.blobs != profile.preferences.blobs(in: directory))
+        try expect(fake.items[.cloudEnabled] == nil)
+        fake.items[.cloudEnabled] = "enabled"
+        try expect(try Startup.resumeMove(profile) == seed && fake.items[.cloudEnabled] != nil)
+        for suffix in suffixes {
+            try expect(!files.fileExists(atPath: file(suffix).path))
+            try expect(try Data(contentsOf: file(".moved-check" + suffix)) == Data(("original" + suffix).utf8))
+        }
+    }
+}
