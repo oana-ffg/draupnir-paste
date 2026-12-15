@@ -4,6 +4,10 @@
 -- concurrent remote version the others take the remote value. NULL for
 -- uploads queued before: they merge without dropping a pin or label.
 ALTER TABLE pending ADD COLUMN edits INTEGER;
+-- Only unpinned, unlabelled rows expire. A queued edit then needs just
+-- its dates to merge with the authenticated current version.
+ALTER TABLE pending ADD COLUMN expired_created INTEGER;
+ALTER TABLE pending ADD COLUMN expired_grace INTEGER;
 -- Version conflicts this upload met in a row: the second rescans, from the
 -- third it waits behind every other upload.
 ALTER TABLE pending ADD COLUMN conflicts INTEGER NOT NULL DEFAULT 0;
@@ -19,7 +23,7 @@ CREATE INDEX lineage_replaces ON lineage(replaces);
 CREATE TABLE detached(id TEXT PRIMARY KEY, account TEXT NOT NULL);
 CREATE TABLE parked(
  account TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, nonce TEXT NOT NULL,
- edits INTEGER, PRIMARY KEY(account, id));
+ edits INTEGER, expired_created INTEGER, expired_grace INTEGER, PRIMARY KEY(account, id));
 
 -- Clips withdrawn from the relay while this device keeps them (made private).
 -- nonce is that of the signed deletion this device sent: its own echo leaves

@@ -711,7 +711,9 @@ impl Store {
         match self.prepare_next(root, skip)? {
             Preparation::Ready(upload) => Ok(Some(upload)),
             Preparation::Idle => Ok(None),
-            Preparation::Deferred => anyhow::bail!("unexpected deferred upload"),
+            Preparation::Deferred | Preparation::Expired { .. } => {
+                anyhow::bail!("unexpected deferred upload")
+            }
         }
     }
 }
@@ -1092,6 +1094,7 @@ fn a_repeated_copy_of_an_item_the_relay_expired_is_republished() -> Result<()> {
     b.sync()?;
     relay.advance(GRACE + DAY);
     relay.sweep();
+    relay.state.borrow_mut().time = now();
     assert!(relay.row(&id).unwrap().expired);
     // Copied again before the desk heard of the expiry.
     a.native("capture", text("old news"))?;
@@ -1377,6 +1380,8 @@ fn snapshot_after_pruning_delivers_manual_deletes_and_expiries() -> Result<()> {
     relay.advance(GRACE + 2 * DAY);
     relay.sweep();
     relay.prune();
+    // Age the relay fixtures, not the clock reported to the device.
+    relay.state.borrow_mut().time = now();
     b.native("edit", json!({"id":kept,"pinned":true,"label":"Board"}))?;
     b.sync()?;
     assert!(!b.has(&kept) && !b.has(&old));
@@ -2282,6 +2287,7 @@ fn archive_receipts_and_a_manual_delete_after_relay_expiry() -> Result<()> {
     );
     relay.advance(32 * DAY);
     relay.sweep();
+    relay.state.borrow_mut().time = now();
     a.sync()?;
     a.store
         .borrow_mut()
@@ -2530,5 +2536,126 @@ fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
     assert!(!codes(&result).is_empty());
     assert!(relay.row(&due[1].0).unwrap().preserved);
     assert!(!relay.row(id).unwrap().preserved);
+    Ok(())
+}
+
+#[test]
+fn health_overdue_survives_throttled_and_incomplete_polls_until_confirmed_clear() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("late"));
+    a.sync()?;
+    relay.advance(35 * DAY);
+    let late = a.sync()?;
+    assert!(codes(&late).contains(&"archive_overdue".into()));
+    relay.state.borrow_mut().throttle = true;
+    let throttled = a.sync_once()?;
+    assert_eq!(throttled["overdueSince"], late["overdueSince"]);
+    assert!(codes(&throttled).contains(&"archive_overdue".into()));
+    relay
+        .state
+        .borrow_mut()
+        .history
+        .get_mut(&id)
+        .unwrap()
+        .preserved = true;
+    b.capture(text("another page"));
+    b.sync()?;
+    let partial = a.sync_once()?;
+    assert_eq!(partial["more"], true);
+    assert_eq!(partial["overdueSince"], late["overdueSince"]);
+    let complete = a.sync()?;
+    assert!(!codes(&complete).contains(&"archive_overdue".into()));
+    assert!(complete.get("overdueSince").is_none());
+    Ok(())
+}
+
+#[test]
+fn health_damage_survives_relay_expiry() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id = a.capture(json!({"kind":"text","text":"late","created":now()-48*DAY,"source":"app"}));
+    a.sync()?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id));
+    std::fs::rename(
+        archive.join(format!("{id}.clip")),
+        a.dir.path().join("missing"),
+    )?;
+    assert!(codes(&a.sync()?).contains(&"archive_corrupt".into()));
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(codes(&a.sync()?).contains(&"archive_corrupt".into()));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM archives WHERE damaged"),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn health_skew_pauses_both_maintenance_and_incoming_expiry_until_corrected() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-52*DAY,"source":"app"}));
+    let local=a.capture(json!({"kind":"text","text":"personal","private":true,"created":now()-52*DAY,"source":"app"}));
+    a.sync()?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(codes(&a.sync()?).contains(&"clock_skew".into()));
+    relay.state.borrow_mut().throttle = true;
+    assert!(codes(&a.sync_once()?).contains(&"clock_skew".into()));
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(a.has(&id) && a.has(&local));
+    relay.state.borrow_mut().time = now();
+    assert!(!codes(&a.sync()?).contains(&"clock_skew".into()));
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id) && !a.has(&local));
+    Ok(())
+}
+
+#[test]
+fn intent_offline_unpin_after_local_expiry_without_an_active_copy() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(
+        json!({"kind":"text","text":"old","source":"app","pinned":true,"created":now()-52*DAY}),
+    );
+    a.sync()?;
+    b.sync()?;
+    b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    b.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+    b.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(!b.has(&id));
+    b.sync()?;
+    a.sync()?;
+    assert!(!relay.row(&id).unwrap().keep);
+    assert!(!a.query::<bool>("SELECT pinned FROM clips"));
+    assert!(!b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    Ok(())
+}
+
+#[test]
+fn intent_fallback_counts_from_grace_and_rescan_restores_the_same_nonce() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(json!({"kind":"text","text":"old","source":"app","created":now()-52*DAY}));
+    a.sync()?;
+    a.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(a.has(&id));
+    a.execute_sql("UPDATE clips SET grace=?", [now() - 17 * DAY]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id));
+    a.native("retention", json!({"days":90}))?;
+    a.store(|s| s.rescan())?;
+    a.sync()?;
+    assert!(a.has(&id));
     Ok(())
 }

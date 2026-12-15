@@ -251,10 +251,31 @@ fn validate_clip(data: &Value, id: &str, retention: Retention) -> Result<()> {
     }
 }
 
+fn decode_clip(
+    root: &[u8; 32],
+    id: &str,
+    nonce: &str,
+    retention: Retention,
+    cipher: &[u8],
+) -> Result<Value> {
+    let raw = Zeroizing::new(
+        decrypt(root, cipher, &aad(id, nonce, retention))
+            .map_err(|_| set_aside("undecryptable"))?,
+    );
+    let data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
+    validate_clip(&data, id, retention)?;
+    Ok(data)
+}
+
 enum Preparation {
     Idle,
     Deferred,
     Ready(Upload),
+    Expired {
+        id: String,
+        nonce: String,
+        expected: String,
+    },
 }
 
 struct Upload {
@@ -287,9 +308,13 @@ impl Store {
         )?;
         Ok(())
     }
+    pub(super) fn clock_skewed(&self) -> Result<bool> {
+        Ok(self.setting("clockSkew")?.is_some())
+    }
     fn may_expire(&self, id: &str) -> Result<bool> {
         let days = self.days()?;
         Ok(days > 0
+            && !self.clock_skewed()?
             && self
                 .db
                 .prepare(
@@ -322,7 +347,8 @@ impl Store {
         Ok(self
             .db
             .prepare(
-                "SELECT 1 FROM versions v WHERE id=? AND nonce=? AND NOT EXISTS
+                "SELECT 1 FROM versions v WHERE id=? AND nonce=?
+                 AND (NOT stale OR EXISTS(SELECT 1 FROM clips WHERE id=v.id)) AND NOT EXISTS
                  (SELECT 1 FROM unapplied u WHERE u.id=v.id AND u.nonce=v.nonce)",
             )?
             .exists(params![id, nonce])?)
@@ -355,8 +381,8 @@ impl Store {
                     [&current],
                 )?;
                 tx.execute(
-                    "INSERT INTO pending(id,op,nonce,edits)
-                     SELECT id,op,nonce,edits FROM parked WHERE account IN (?1,?2)
+                    "INSERT INTO pending(id,op,nonce,edits,expired_created,expired_grace)
+                     SELECT id,op,nonce,edits,expired_created,expired_grace FROM parked WHERE account IN (?1,?2)
                      ON CONFLICT(id) DO UPDATE SET
                        op=CASE WHEN excluded.op='delete' THEN 'delete' ELSE op END,
                        edits=CASE WHEN excluded.op='delete' OR op='delete' THEN NULL
@@ -414,10 +440,11 @@ impl Store {
             // Operations wait for the account their clip belongs to. A
             // deletion supersedes an earlier edit and intents add up.
             tx.execute(
-                "INSERT INTO parked(account,id,op,nonce,edits)
-                 SELECT coalesce(d.account,?1),p.id,p.op,p.nonce,p.edits
+                "INSERT INTO parked(account,id,op,nonce,edits,expired_created,expired_grace)
+                 SELECT coalesce(d.account,?1),p.id,p.op,p.nonce,p.edits,p.expired_created,p.expired_grace
                  FROM pending p LEFT JOIN detached d USING(id) WHERE true
                  ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,
+                   expired_created=excluded.expired_created,expired_grace=excluded.expired_grace,
                    op=CASE WHEN excluded.op='delete' THEN 'delete' ELSE op END,
                    edits=CASE WHEN excluded.op='delete' OR op='delete' THEN NULL
                      ELSE edits|excluded.edits END",
@@ -427,7 +454,7 @@ impl Store {
         }
         tx.execute(
             "DELETE FROM settings WHERE k IN ('account','epoch','labelSent',
-             'restore','keyFor','policy','policyAt','policyDirty')",
+             'restore','keyFor','policy','policyAt','policyDirty','overdueSince','clockSkew')",
             [],
         )?;
         tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
@@ -917,11 +944,12 @@ impl Store {
         let row = self
             .db
             .query_row(
-                "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
+                "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL THEN v.nonce END
+                 FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
                  WHERE (p.op='delete' OR ?1 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR (c.syncable
+                 AND (p.op='delete' OR ((c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",
@@ -931,13 +959,21 @@ impl Store {
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, nonce, op)) = row else {
+        let Some((id, nonce, op, expected)) = row else {
             return Ok(Preparation::Idle);
         };
+        if let Some(expected) = expected {
+            return Ok(Preparation::Expired {
+                id,
+                nonce,
+                expected,
+            });
+        }
         match self.prepare_upload(root, &id, &nonce, &op) {
             Ok(upload) => Ok(Preparation::Ready(upload)),
             Err(error) if reason(&error).is_some() => {
@@ -952,8 +988,23 @@ impl Store {
         }
     }
 
+    // Maintenance has removed the active contents. The fields it can
+    // remove are known to be unpinned and unlabelled. A concurrent change
+    // to the other field still wins.
+    fn merge_expired(&self, id: &str, value: &mut Value) -> Result<()> {
+        if let Some((edits,created,grace))=self.db.query_row(
+            "SELECT edits,expired_created,expired_grace FROM pending WHERE id=? AND op='put' AND expired_created IS NOT NULL",
+            [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional()? {
+            if edits & store::EDIT_PIN!=0 {value["pinned"]=json!(false);}
+            if edits & store::EDIT_LABEL!=0 {value["label"]=json!("");}
+            value["created"]=json!(created.max(value["created"].as_i64().unwrap_or_default()));
+            value["grace"]=json!(grace.max(value["grace"].as_i64().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
     fn prepare_upload(&self, root: &[u8; 32], id: &str, nonce: &str, op: &str) -> Result<Upload> {
-        let mut retention = (false, 0, 0);
+        let retention = (false, 0, 0);
         let cipher = if op == "delete" {
             None
         } else {
@@ -975,21 +1026,33 @@ impl Store {
             if let Some(previous) = replaces {
                 value["replaces"] = json!(previous);
             }
-            let bound = retention_of(&value);
-            if let Retention::V2 {
-                keep,
-                anchor,
-                grace,
-            } = bound
-            {
-                retention = (keep, anchor, grace);
-            }
-            Some(encrypt(
-                root,
-                &serde_json::to_vec(&value)?,
-                &aad(id, nonce, bound),
-            )?)
+            return self.seal_upload(root, id, nonce, &value);
         };
+        Ok(Upload {
+            id: id.into(),
+            nonce: nonce.into(),
+            cipher,
+            retention,
+            expected: None,
+        })
+    }
+
+    fn seal_upload(&self, root: &[u8; 32], id: &str, nonce: &str, value: &Value) -> Result<Upload> {
+        let bound = retention_of(value);
+        let Retention::V2 {
+            keep,
+            anchor,
+            grace,
+        } = bound
+        else {
+            unreachable!()
+        };
+        let retention = (keep, anchor, grace);
+        let cipher = Some(encrypt(
+            root,
+            &serde_json::to_vec(&value)?,
+            &aad(id, nonce, bound),
+        )?);
         let expected = self
             .db
             .query_row("SELECT nonce FROM versions WHERE id=?", [id], |r| r.get(0))
@@ -1154,12 +1217,8 @@ impl Store {
         retention: Retention,
         cipher: &[u8],
     ) -> Result<()> {
-        let raw = Zeroizing::new(
-            decrypt(root, cipher, &aad(id, nonce, retention))
-                .map_err(|_| set_aside("undecryptable"))?,
-        );
-        let mut data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
-        drop(raw);
+        let mut data = decode_clip(root, id, nonce, retention, cipher)?;
+        self.merge_expired(id, &mut data)?;
         // A replacement names the capture it replaces, which only a device
         // of this account can do.
         let replaces = match data.as_object_mut().and_then(|o| o.remove("replaces")) {
@@ -1186,7 +1245,6 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        validate_clip(&data, id, retention)?;
         // A local deletion is on its way and wins.
         if pending.as_ref().is_some_and(|(op, _)| op == "delete") {
             return self.record_version(id, nonce);
@@ -1283,6 +1341,10 @@ impl Store {
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=?3,created=max(created,?4) WHERE id=?5",
             params![pinned, label, grace, remote_created, id],
+        )?;
+        tx.execute(
+            "UPDATE pending SET expired_created=NULL,expired_grace=NULL WHERE id=?",
+            [id],
         )?;
         // The relay holds a live version again, so an earlier expiry is void.
         tx.execute("DELETE FROM tombstones WHERE id=? AND NOT manual", [id])?;
@@ -1409,7 +1471,7 @@ impl Store {
         }
         let lost: i64 =
             self.db
-                .query_row("SELECT count(*) FROM versions WHERE received<0", [], |r| {
+                .query_row("SELECT count(*) FROM archives WHERE damaged AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=archives.id)", [], |r| {
                     r.get(0)
                 })?;
         if lost > 0 {
@@ -1645,16 +1707,23 @@ impl<'h, H: Host> Session<'h, H> {
                 None => return Err(error),
             },
         };
-        let quarantined = self
-            .host
-            .store(|db| db.sync_problems(&mut report.problems))?;
+        let (quarantined,overdue)=self.host.store(|db|{
+            if db.clock_skewed()? {
+                report.problems.push(problem("clock_skew","This device's clock differs from the relay's by more than an hour. Local expiry is paused until a sync confirms the time."));
+            }
+            let overdue=db.setting("overdueSince")?.map(|v|v.parse::<i64>()).transpose()?;
+            if overdue.is_some() {
+                report.problems.push(problem("archive_overdue","The relay last reported items more than two days overdue for archiving. It deletes unconfirmed items 14 days after they fall due."));
+            }
+            Ok((db.sync_problems(&mut report.problems)?,overdue))
+        })?;
         let mut out = json!({
             "more":more,"problems":report.problems,"quarantined":quarantined,
         });
         if let Some(time) = report.server_time {
             out["serverTime"] = json!(time);
         }
-        if let Some(since) = report.overdue_since {
+        if let Some(since) = overdue {
             out["overdueSince"] = json!(since);
         }
         if let Some(seconds) = report.retry_after {
@@ -1683,24 +1752,20 @@ impl<'h, H: Host> Session<'h, H> {
         self.host
             .store(|db| db.account(root, &self.config.url, true))?;
         report.server_time = Some(page.server_time);
-        if (page.server_time - now()).abs() > SKEW {
-            report.problems.push(problem(
-                "clock_skew",
-                "This device's clock differs from the relay's by more than an hour. \
-                 Set the correct time so items expire when they should.",
-            ));
-        }
-        if let Some(since) = page.overdue_since {
-            report.overdue_since = Some(since);
-            report.problems.push(problem(
-                "archive_overdue",
-                format!(
-                    "The archive has not confirmed synced items for {} days. \
-                     Unconfirmed items are deleted from the relay 14 days after they fall due.",
-                    (page.server_time - since).max(0) / DAY
-                ),
-            ));
-        }
+        // A positive signal matters immediately. An empty page at the
+        // end of a successful poll is required to clear an overdue warning.
+        self.host.store(|db| {
+            if page.server_time.abs_diff(now()) > SKEW as u64 {
+                db.put_setting("clockSkew", "1")?;
+            } else {
+                db.db
+                    .execute("DELETE FROM settings WHERE k='clockSkew'", [])?;
+            }
+            if let Some(since) = page.overdue_since {
+                db.put_setting("overdueSince", &since.to_string())?;
+            }
+            Ok(())
+        })?;
         let policy = self
             .host
             .store(|db| db.reconcile_policy(root, page.policy.as_ref()))?;
@@ -1747,7 +1812,15 @@ impl<'h, H: Host> Session<'h, H> {
                 Err(error) => return Err(error),
             }
         }
-        Ok(self.upload(report)? || more)
+        more |= self.upload(report)?;
+        if !more && page.overdue_since.is_none() {
+            self.host.store(|db| {
+                db.db
+                    .execute("DELETE FROM settings WHERE k='overdueSince'", [])?;
+                Ok(())
+            })?;
+        }
+        Ok(more)
     }
 
     fn download(&self, change: Change) -> Result<Change> {
@@ -1853,6 +1926,45 @@ impl<'h, H: Host> Session<'h, H> {
                 Preparation::Idle => return Ok(false),
                 Preparation::Deferred => continue,
                 Preparation::Ready(upload) => upload,
+                Preparation::Expired {
+                    id,
+                    nonce,
+                    expected,
+                } => {
+                    // Use the remote content only in memory. Never depend on
+                    // local disk space to forward an offline unpin.
+                    let Some(mut change) = self.client.record(&id, &expected)? else {
+                        self.host.store(|db| db.rescan())?;
+                        return Ok(true);
+                    };
+                    if let Payload::Blob(size) = change.payload {
+                        change.payload = self.client.blob(&id, &expected, size)?;
+                    }
+                    let upload = self.host.store(|db| {
+                        if !db
+                            .db
+                            .prepare("SELECT 1 FROM pending WHERE id=? AND nonce=?")?
+                            .exists(params![id, nonce])?
+                        {
+                            return Ok(None);
+                        }
+                        if let Payload::Data(cipher) = &change.payload
+                            && let Ok(mut data) =
+                                decode_clip(root, &id, &expected, change.retention, cipher)
+                        {
+                            db.merge_expired(&id, &mut data)?;
+                            return Ok(Some(db.seal_upload(root, &id, &nonce, &data)?));
+                        }
+                        // Let the same quarantine and retry path as a pull
+                        // handle unreadable versions.
+                        db.db
+                            .execute("UPDATE versions SET stale=1 WHERE id=?", [&id])?;
+                        db.receive(root, change)?;
+                        Ok(None)
+                    })?;
+                    let Some(upload) = upload else { continue };
+                    upload
+                }
             };
             let proof = upload
                 .cipher
@@ -1907,7 +2019,6 @@ impl<'h, H: Host> Session<'h, H> {
 struct Report {
     problems: Vec<Value>,
     server_time: Option<i64>,
-    overdue_since: Option<i64>,
     retry_after: Option<u64>,
 }
 

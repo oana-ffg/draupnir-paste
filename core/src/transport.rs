@@ -292,7 +292,7 @@ struct WirePage {
     epoch: String,
     #[serde(rename = "serverTime")]
     server_time: i64,
-    #[serde(rename = "overdueSince")]
+    #[serde(rename = "overdueSince", deserialize_with = "Option::deserialize")]
     overdue_since: Option<i64>,
     policy: Option<Policy>,
     keycheck: Option<String>,

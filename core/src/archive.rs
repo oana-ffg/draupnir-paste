@@ -464,8 +464,27 @@ pub(super) fn remove_clip(
         if blob {
             removed.push(blobs.join(id));
         }
+        if !purge && syncable {
+            // Do not keep content, or a new clip that was never published.
+            // Retain outstanding edits to a relay copy, even while unbound.
+            for table in ["pending", "parked"] {
+                db.execute(
+                    &format!(
+                        "UPDATE {table} SET (expired_created,expired_grace)=
+                     (SELECT created,grace FROM clips WHERE id=?1)
+                     WHERE id=?1 AND op='put' AND edits!=0 AND (
+                       EXISTS(SELECT 1 FROM versions WHERE id=?1) OR
+                       EXISTS(SELECT 1 FROM detached WHERE id=?1))"
+                    ),
+                    [id],
+                )?;
+            }
+        }
         db.execute("DELETE FROM clips WHERE id=?", [id])?;
-        db.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
+        db.execute(
+            "DELETE FROM pending WHERE id=? AND op!='delete' AND expired_created IS NULL",
+            [id],
+        )?;
         if publish && syncable {
             store::queue_delete(db, id)?;
         }
@@ -730,10 +749,13 @@ fn write_copy(
 /// Clips due for expiry: past retention and grace, unprotected and, while
 /// synced, confirmed by the relay's tombstone or long overdue without one
 /// unless their upload is still pending.
-const DUE: &str = "created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
+// Re-check skew even after a lock-free archive write. A concurrent sync
+// may have learned about the bad clock while maintenance was in progress.
+const DUE: &str = "NOT EXISTS(SELECT 1 FROM settings WHERE k='clockSkew')
+    AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
     AND (NOT syncable OR NOT :sync
       OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
-      OR (created<=:hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
+      OR (created<=:hold AND grace<=:grace_hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
 
 /// The expiry rule of one maintenance call.
 struct Due {
@@ -741,6 +763,7 @@ struct Due {
     now: i64,
     sync: bool,
     hold: i64,
+    grace_hold: i64,
 }
 
 impl Due {
@@ -750,6 +773,7 @@ impl Due {
             now,
             sync,
             hold: cutoff - sync::RELAY_HOLD,
+            grace_hold: now - sync::RELAY_HOLD,
         }
     }
 
@@ -759,6 +783,7 @@ impl Due {
             (":now", &self.now),
             (":sync", &self.sync),
             (":hold", &self.hold),
+            (":grace_hold", &self.grace_hold),
         ]
     }
 }
@@ -1369,9 +1394,14 @@ impl Store {
     fn housekeep(&mut self, time: i64) -> Result<()> {
         self.slots.prune(time);
         self.grants.retain(|_, expires| *expires > time);
-        self.prune_audit(time)?;
+        let trusted = !self.clock_skewed()?;
+        if trusted {
+            self.prune_audit(time)?;
+        }
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM vault WHERE created<=?", [time - 30 * DAY])?;
+        if trusted {
+            tx.execute("DELETE FROM vault WHERE created<=?", [time - 30 * DAY])?;
+        }
         tx.execute(
             "DELETE FROM epochs WHERE NOT EXISTS(
                 SELECT 1 FROM vault WHERE vault.epoch=epochs.epoch
