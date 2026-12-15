@@ -329,6 +329,26 @@ internal sealed class App : Application
             Problems.Report("settings", CoreCode.StorageUnavailable,
                 Account.RecoveryNote + " Capture, sync and maintenance are paused.", new("Review recovered settings…", ReviewAsync));
         else Problems.Clear("settings");
+        if (Account.StopCode is { } stop)
+        {
+            SyncStatus = stop switch
+            {
+                "not_enrolled" => "Enroll the device ID and fingerprint on the Worker, then enable sync again.",
+                "update_required" => "Update Draupnir before enabling sync again.",
+                "account_key_mismatch" => "The relay has a different account key. Verify the account, forget this pairing and pair again.",
+                "account_mismatch" => "This history belongs to a different account. Forget this pairing and pair with the original account.",
+                _ => "The sync request was invalid. Check the pairing and app version before enabling sync again."
+            };
+            ProblemAction review = new("Review sync…", () =>
+            {
+                SettingsWindow.Open(drawer, sync: true);
+                return Task.CompletedTask;
+            });
+            Problems.Report("sync-stopped", stop, "Sync stopped. " + SyncStatus, stop == "update_required" && UpdatesUnavailable == null
+                ? new("Check for updates", () => CheckUpdates(manual: true)) : review);
+            return;
+        }
+        Problems.Clear("sync-stopped");
         if (Account.Revoked)
         {
             SyncStatus = "This device was revoked.";

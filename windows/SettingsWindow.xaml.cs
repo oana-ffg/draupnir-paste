@@ -102,7 +102,7 @@ internal partial class SettingsWindow : Window
     }
 
     // Show the settings window, or bring the open one to the front.
-    internal static void Open(Drawer drawer, bool shortcut = false)
+    internal static void Open(Drawer drawer, bool shortcut = false, bool sync = false)
     {
         if (open == null)
         {
@@ -110,6 +110,7 @@ internal partial class SettingsWindow : Window
             open.Show();
         }
         if (!Modal.Activate(open)) Dialogs.Attention("Use Alt+Tab to switch to Draupnir Settings.");
+        if (sync) open.Sections.SelectedItem = open.SyncTab;
         if (shortcut)
         {
             open.Sections.SelectedIndex = 0;

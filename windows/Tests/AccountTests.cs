@@ -191,6 +191,30 @@ internal static class AccountTests
             Open().Revoked, "Only a previously accepted first-device credential is revoked");
     }
 
+    private static async Task StopsAsync(DirectoryInfo root)
+    {
+        foreach (var code in new[] { "account_key_mismatch", "account_mismatch", "update_required", CoreCode.Invalid, "worker_outdated" })
+        {
+            var profile = new ProfileStore(root.CreateSubdirectory(code).FullName, new Protector());
+            profile.SaveSettings(Paired());
+            int calls = 0;
+            AccountCoordinator Open() => new(profile, _ => { calls++; throw new CoreException(code, "Synthetic rejection"); }, TimeProvider.System);
+            var active = Open();
+            Require(await FailureCode(() => active.RequestAsync("sync", active.Generation)) == code, "Sync failure stays specific");
+            var restart = Open();
+            if (code == "worker_outdated")
+            {
+                Require(active.Active && restart.Active, "An older Worker is transient during cutover");
+                continue;
+            }
+            Require(!active.Active && !restart.Active && restart.PreservePending && restart.StopCode == code &&
+                await FailureCode(() => restart.RequestAsync("devices", restart.Generation)) == CoreCode.Refused && calls == 1,
+                "Terminal sync failure must stop subsequent traffic across restart and preserve pending history");
+            await restart.SetEnabledAsync(true, restart.Generation);
+            Require(Open().Active, "An explicit enable lifts the stop");
+        }
+    }
+
     internal static async Task RunAsync()
     {
         var root = Directory.CreateTempSubdirectory("Account-");
@@ -209,6 +233,7 @@ internal static class AccountTests
             await repair.ForgetAsync(repair.Generation);
             File.WriteAllText(Path.Combine(damaged.Root, "settings.dat"), "[");
             Require(ReadDamaged().Value.SyncConfig == null, "A backup cannot restore a pairing forgotten after ledger damage");
+            await StopsAsync(root);
             await EnrollmentAsync(root.CreateSubdirectory("enrollment").FullName);
             await FailedWritesAsync(root.CreateSubdirectory("write-faults").FullName);
             var profile = new ProfileStore(root.FullName, new Protector());

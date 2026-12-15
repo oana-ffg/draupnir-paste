@@ -16,6 +16,7 @@ internal sealed record AccountLedger
     public HashSet<string> Revoked { get; init; } = [];
     public Dictionary<string, DateTimeOffset> Retry { get; init; } = [];
     public string? Accepted { get; init; }
+    public string? StopCode { get; init; }
     public string? Disabled { get; init; }
     public string? Pending { get; init; }
 }
@@ -37,6 +38,7 @@ internal sealed class AccountCoordinator
     internal long Generation { get; private set; }
     internal bool Review => Value.ReviewRequired;
     internal bool Revoked => credential != null && ledger.Revoked.Contains(credential);
+    internal string? StopCode => credential != null && ledger.Disabled == credential ? ledger.StopCode : null;
     internal bool Enrolling => Value.EnrollmentDigest != null && credential != ledger.Accepted && !Revoked;
     internal bool Interrupted => ledger.Pending != null;
     internal bool DesktopStopped { get; private set; }
@@ -50,7 +52,7 @@ internal sealed class AccountCoordinator
 
     internal bool MaintenanceAllowed => !DesktopStopped && !Review && !Interrupted && !closing;
     internal bool Active => MaintenanceAllowed && !Revoked && Value.SyncEnabled && credential != null;
-    internal bool PreservePending => Value.SyncEnabled || Revoked;
+    internal bool PreservePending => Value.SyncEnabled || Revoked || StopCode != null;
     internal DateTimeOffset NotBefore => account == null ? default : ledger.Retry.GetValueOrDefault(account);
     internal string RecoveryNote { get; }
     internal event Action? Changed;
@@ -176,6 +178,15 @@ internal sealed class AccountCoordinator
         finally { queue.Release(); }
     }
 
+    private void StopSync(string token, string code)
+    {
+        Generation++;
+        Value = Value with { SyncEnabled = false };
+        Record(ledger with { Disabled = token, StopCode = code });
+        try { Value = store.SaveSettings(Value with { HasAccountLedger = true }); }
+        finally { Changed?.Invoke(); }
+    }
+
     internal Task<JsonElement> RequestAsync(string op, long generation, string? deviceId = null, CancellationToken session = default) =>
         SerializedAsync(async () =>
         {
@@ -185,15 +196,17 @@ internal sealed class AccountCoordinator
             string token = credential!, root = account!;
             JsonElement reply;
             try { reply = await call(new { op, config = Value.SyncConfig, deviceId }); }
+            catch (CoreException ex) when (op == "sync" &&
+                ex.Code is "account_key_mismatch" or "account_mismatch" or "update_required" or CoreCode.Invalid)
+            {
+                StopSync(token, ex.Code);
+                throw;
+            }
             catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
             {
                 if (Enrolling)
                 {
-                    Generation++;
-                    Value = Value with { SyncEnabled = false };
-                    Record(ledger with { Disabled = token });
-                    try { Value = store.SaveSettings(Value); }
-                    finally { Changed?.Invoke(); }
+                    StopSync(token, "not_enrolled");
                     throw new CoreException("not_enrolled", "Enroll the device ID and fingerprint on the Worker, then enable sync again.");
                 }
                 ledger.Revoked.Add(token);
@@ -229,9 +242,9 @@ internal sealed class AccountCoordinator
         {
             // Persist an opt-out immediately, even while the last admitted request drains.
             Value = Value with { SyncEnabled = false };
-            if (ledger.Disabled != credential) Record(ledger with { Disabled = credential });
+            if (ledger.Disabled != credential) Record(ledger with { Disabled = credential, StopCode = null });
             var saved = store.SaveSettings(Value with { SyncEnabled = enabled, HasAccountLedger = true });
-            if (enabled) Record(ledger with { Disabled = null });
+            if (enabled) Record(ledger with { Disabled = null, StopCode = null });
             Value = saved;
         }
         finally
