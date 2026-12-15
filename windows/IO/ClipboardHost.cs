@@ -24,9 +24,9 @@ internal sealed class ClipboardWriteException(bool emptied, Exception inner) : I
 // clipboard work runs on the clipboard thread, and each transaction (check, then write, then roll
 // back on failure) happens within one opening of the clipboard.
 //
-// What a placement of ours is: the clipboard holds it while our window owns the clipboard, nobody
-// emptied it, and the sequence number is still the one after our last write or render. Another
-// app adding a format without emptying the clipboard changes the sequence but not the owner.
+// Acting on a placement requires the exact generation. Cleanup requires the same live placement
+// and window: EmptyClipboard sends WM_DESTROYCLIPBOARD even when the next owner is the same HWND.
+// An unexpected conversion or a format added without emptying must not strand protected bytes.
 //
 // Cleanup that another app blocks (it holds the clipboard open) is not given up: it stays pending,
 // shown as a problem, and is retried until it is done or someone else replaced the clipboard.
@@ -116,7 +116,7 @@ internal sealed class ClipboardHost : IDisposable
         if (last == null) return;
         var (placement, formats) = last.Value;
         uint observed = system.Sequence;
-        if (observed != before && placement.Generation == before && Held(placement))
+        if (placement.Generation == before && Held(placement))
             ConfirmConversions(placement, formats, observed);
         Trace?.Invoke($"CloseClipboard before={before} after={observed}", placement);
     }
@@ -128,17 +128,38 @@ internal sealed class ClipboardHost : IDisposable
         // Another writer may even add a format without taking ownership.
         int supplied = formats.Count;
         ClipboardFormats.AddConversions(formats);
-        if (unchecked(observed - placement.Generation) != formats.Count - supplied) return;
         try
         {
-            if (formats.SetEquals(system.FormatIds()) && Held(placement) && system.Sequence == observed)
+            if (unchecked(observed - placement.Generation) == formats.Count - supplied &&
+                formats.SetEquals(system.FormatIds()) && Held(placement) && system.Sequence == observed)
+            {
                 placement.Generation = observed;
+                return;
+            }
+            if (Held(placement)) ReportChange(placement);
         }
-        catch (Win32Exception ex) { failed(ex); }
+        catch (Win32Exception ex)
+        {
+            // The format list can grow between CountClipboardFormats and
+            // GetUpdatedClipboardFormats. Warn only if our item was amended.
+            const int ErrorInsufficientBuffer = 122;
+            if (ex.NativeErrorCode == ErrorInsufficientBuffer && Held(placement)) ReportChange(placement);
+            else placement.Unverified = true;
+            if (ex.NativeErrorCode != ErrorInsufficientBuffer) failed(ex);
+        }
+    }
+
+    private void ReportChange(Placed placed)
+    {
+        if (placed.Unverified) return;
+        placed.Unverified = true;
+        problems.Report(RestoreProblem, CoreCode.Error,
+            "The clipboard changed while Draupnir still owned it. Check the clipboard before pasting again.",
+            problems.Dismiss(RestoreProblem));
     }
 
     // Clipboard thread. A placement still on the clipboard exactly as we left it.
-    private bool Ours(Placed placed) => Held(placed) && system.Sequence == placed.Generation;
+    private bool Ours(Placed placed) => Held(placed) && !placed.Unverified && system.Sequence == placed.Generation;
 
     // Clipboard thread. Our window still owns the placement, though another app may have added to it.
     private bool Held(Placed placed) => system.Owner == placed && !placed.Gone && system.Owned;
@@ -329,7 +350,7 @@ internal sealed class ClipboardHost : IDisposable
     // Any thread: whether the offer is still the clipboard, unchanged since our last write or render.
     internal bool Current(Offer offer)
     {
-        bool current = !offer.Invalidated && !offer.Gone && system.Owned && system.Sequence == offer.Generation;
+        bool current = !offer.Invalidated && !offer.Gone && !offer.Unverified && system.Owned && system.Sequence == offer.Generation;
         if (!current) Trace?.Invoke("Current rejected", offer);
         return current;
     }
@@ -376,11 +397,12 @@ internal sealed class ClipboardHost : IDisposable
         if (offer.Result is { } done) return done;
         offer.Invalidated = true;
         var placement = offer.Partial ?? offer;
-        if (Held(placement) && !Ours(placement) && offer.Sensitive)
-            problems.Report(RestoreProblem, CoreCode.Error,
-                "The clipboard changed while it contained protected data. Check it before pasting again.",
-                problems.Dismiss(RestoreProblem));
-        var result = Ours(placement) ? Replace(offer, settlement) : SettleResult.Superseded;
+        var result = SettleResult.Superseded;
+        if (Held(placement))
+        {
+            if (system.Sequence != placement.Generation) ReportChange(placement);
+            result = Replace(offer, settlement);
+        }
         if (result == SettleResult.Superseded) Trace?.Invoke("Settle superseded", placement);
         if (result != SettleResult.Pending) offer.Finish(result);
         return result;
@@ -500,8 +522,8 @@ internal sealed class ClipboardHost : IDisposable
             return RollBack(fallback);
         }
 
-        bool cleared = ClearIfOurs(copy);
-        if (!cleared) Defer(() => ClearIfOurs(copy));
+        bool cleared = ClearIfHeld(copy);
+        if (!cleared) Defer(() => ClearIfHeld(copy));
         problems.Report(RestoreProblem, CoreCode.Error, cleared
             ? "Copy stopped after replacing the previous clipboard. The clipboard was cleared."
             : "Copy stopped after replacing the previous clipboard. Check the clipboard before pasting.",
@@ -529,12 +551,12 @@ internal sealed class ClipboardHost : IDisposable
 
     private bool Revoke(long atLock, bool open)
     {
-        if (system.Owner is not Placed current || current.Session >= atLock || !Ours(current)) return true;
+        if (system.Owner is not Placed current || current.Session >= atLock || !Held(current)) return true;
         if (current is not (Offer or Copied { Expires: not null })) return true;
 
         bool Clear() => current is Offer active
             ? Settle(active, active.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear) != SettleResult.Pending
-            : ClearIfOurs((Copied)current);
+            : ClearIfHeld((Copied)current);
         if (open) return Clear();
         if (system.TryOpen())
         {
@@ -555,10 +577,10 @@ internal sealed class ClipboardHost : IDisposable
             var left = expires - time.GetUtcNow();
             if (left > TimeSpan.Zero) await Task.Delay(left, time, stop.Token);
             bool cleared;
-            try { cleared = await LockedAsync(() => ClearIfOurs(copy), CopyBudget, stop.Token); }
+            try { cleared = await LockedAsync(() => ClearIfHeld(copy), CopyBudget, stop.Token); }
             catch (ClipboardBusyException) { cleared = false; }
             catch (Win32Exception ex) { failed(ex); cleared = false; }
-            if (!cleared) Defer(() => ClearIfOurs(copy));
+            if (!cleared) Defer(() => ClearIfHeld(copy));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -572,14 +594,10 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // Clipboard thread, clipboard open. True once the copy is gone, by us or by anyone else.
-    private bool ClearIfOurs(Copied copy)
+    private bool ClearIfHeld(Copied copy)
     {
-        if (!Ours(copy))
-        {
-            if (Held(copy)) problems.Report(RestoreProblem, CoreCode.Error,
-                "The clipboard changed before Draupnir could clear its copy. Check it before pasting again.", problems.Dismiss(RestoreProblem));
-            return true;
-        }
+        if (!Held(copy)) return true;
+        if (system.Sequence != copy.Generation) ReportChange(copy);
         try
         {
             Write([], null);
@@ -670,8 +688,8 @@ internal sealed class ClipboardHost : IDisposable
         var last = Task.Run(() => LockedAsync(() =>
         {
             bool settled = ResolvePending();
-            if (system.Owner is Copied { Expires: not null } copy && !ClearIfOurs(copy)) return false;
-            if (system.Owner is Offer offer && Ours(offer))
+            if (system.Owner is Copied { Expires: not null } copy && !ClearIfHeld(copy)) return false;
+            if (system.Owner is Offer offer && Held(offer))
                 return RollBack(offer) != SettleResult.Pending;
             return settled;
         }, TimeSpan.FromSeconds(2), CancellationToken.None));
@@ -698,6 +716,9 @@ internal sealed class ClipboardHost : IDisposable
             set => generation = value;
         }
 
+        // An unexpected zero delta can leave Generation unchanged. Never adopt the
+        // placement or repeat a dismissed warning once verification failed.
+        internal volatile bool Unverified;
         internal bool Gone => gone;
         public virtual void Render(uint format) { }
         public virtual void RenderAll() { }
@@ -814,14 +835,11 @@ internal sealed class ClipboardHost : IDisposable
             if (!system.TryOpen()) throw new ClipboardBusyException();
             try
             {
-                if (!host.Ours(this)) return;
-                if (Sensitive || Invalidated) system.Empty();
+                if (!host.Held(this)) return;
+                if (Sensitive || Invalidated || !host.Ours(this)) host.RollBack(this);
                 else foreach (var (format, data) in Payload.Formats) system.Set(format, data);
             }
-            finally
-            {
-                if (!system.Close()) throw new Win32Exception("Windows did not release the clipboard.");
-            }
+            finally { host.Close(); }
         }
 
         // A failed post on the caller thread may coincide with revocation on the window
