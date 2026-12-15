@@ -214,6 +214,11 @@ internal static class WindowsTests
             var alternatives = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(alternatives is { Clip.Kind: "png", Clip.Data.Length: >= 64 and <= 1024, Failures: 1 },
                 "reserve GlobalSize before copying and try the other PNG encoding");
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[64]),
+                (NativeClipboard.MimePng, new byte[2048])]), false, null, default);
+            var primary = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 },
+                "an oversized optional alternative leaves the primary successful");
             await host.CopyAsync(new ClipboardData([(NativeClipboard.Html, "broken header"u8.ToArray()),
                 (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
             var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);

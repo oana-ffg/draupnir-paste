@@ -34,9 +34,10 @@ internal static class CapturePolicy
             foreach (var (format, kind) in formats)
             {
                 if (!available(format)) continue;
-                if (read(format).Data is not { Length: > 0 } bytes)
+                var result = read(format);
+                if (result.Data is not { Length: > 0 } bytes)
                 {
-                    failures++;
+                    if (first == null || result.Status != ReadStatus.TooLarge) failures++;
                     continue;
                 }
                 var item = new Content(kind, "", bytes);

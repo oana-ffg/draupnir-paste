@@ -13,7 +13,7 @@ internal sealed record Content(string Kind, string Text, byte[]? Data = null)
     internal const int MaxBlob = 25 * 1024 * 1024;
     internal const int MaxText = 1024 * 1024;
     // The largest clipboard bitmap read; larger images are stored downscaled.
-    internal const long MaxBitmapPixels = 64L * 1024 * 1024;
+    internal const long MaxBitmapPixels = (ImagePolicy.InputLimit - 128) / 4;
     internal static readonly UTF8Encoding Utf8 = new(false, true);
     internal static readonly UnicodeEncoding Utf16 = new(false, false, true);
 

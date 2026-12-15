@@ -20,7 +20,7 @@ namespace Draupnir;
 internal static class ImageWorker
 {
     private const byte Normalize = 1, Clipboard = 2, Preview = 3, Inspect = 4;
-    private const int ThumbSide = 512, ThumbLimit = 96 * 1024, InputLimit = 256 * 1024 * 1024 + 128;
+    private const int ThumbSide = 512, ThumbLimit = 96 * 1024;
     private static readonly TimeSpan ImageTime = TimeSpan.FromSeconds(15), OcrTime = TimeSpan.FromSeconds(20);
 
     // Send only the normalized primary frame to the parent. The parent stages it privately
@@ -121,7 +121,7 @@ internal static class ImageWorker
                     await Running.WaitForExitAsync(deadline!.Token);
                     throw new IOException(Running.ExitCode switch
                     {
-                        2 or 3 => "The image is too large.",
+                        3 => "The image is too large.",
                         4 => "The image data does not match its format.",
                         _ => $"The image could not be read (exit code {Running.ExitCode})."
                     });
@@ -175,9 +175,8 @@ internal static class ImageWorker
             using var input = Console.OpenStandardInput();
             int mode = input.ReadByte();
             string kind = ImagePolicy.InputKind(input.ReadByte());
-            byte[] data = await ReadBytesAsync(input, InputLimit, CancellationToken.None);
+            byte[] data = await ReadBytesAsync(input, kind == "dib" ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit, CancellationToken.None);
             if (kind == "dib") data = Content.WrapBitmap(data);
-            else if (data.Length > InputLimit - 128) return 2;
 
             using var stream = new MemoryStream(data).AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(stream);

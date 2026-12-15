@@ -113,6 +113,14 @@ internal static class CaptureTests
             format => format == 1 ? new(ReadStatus.Unreadable) : budget.Read(3, () => new byte[3]), budget);
         Check(result is { Clip.Kind: "jpeg", Alternate.Kind: "dib", Failures: 1 } && !budget.TryTake(1),
             "skip a failed advertised format and retain a bounded alternate for decode failure");
+        var limited = new ByteBudget(5);
+        var primary = CapturePolicy.Images([(1u, "png"), (2u, "dib")], _ => true,
+            _ => limited.Read(4, () => new byte[4]), limited);
+        Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 } && limited.TryTake(1),
+            "an optional alternate outside the remaining budget is not a read failure");
+        var maximum = new ByteBudget(128 * 1024 * 1024);
+        Check(maximum.TryTake(Content.MaxBitmapPixels * 4 + 128) && !maximum.TryTake(1),
+            "one maximum BGRA bitmap including its header fits an empty queue exactly");
         var unsupported = CapturePolicy.Images([(1u, "png")], _ => false, _ => throw new Exception(), budget);
         Check(unsupported.Skipped != null, "unsupported data is distinct from a deliberate exclusion");
     }

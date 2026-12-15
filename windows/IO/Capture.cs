@@ -11,7 +11,7 @@ internal sealed class Capture : IDisposable
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(1);
     private readonly ClipboardHost clipboard;
     private readonly CancellationTokenSource stopInspection = new();
-    private readonly ByteBudget imageBytes = new(128 * 1024 * 1024);
+    private readonly ByteBudget imageBytes = new(ImagePolicy.InputLimit);
     private readonly PendingImages pending = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private readonly CaptureQueue queue;
     private readonly Task recovery;
