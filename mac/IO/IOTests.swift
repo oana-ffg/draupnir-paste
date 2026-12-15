@@ -12,6 +12,10 @@ struct IOTests {
         let line: Int
         var description: String { "check failed at IOTests.swift:\(line)" }
     }
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
     private static func check(_ condition: Bool, line: Int = #line) throws {
         if !condition { throw Check(line: line) }
     }
@@ -610,8 +614,20 @@ struct IOTests {
 
     // MARK: IPC
 
-    private static func socketTests(_ root: URL) throws {
-        let directory = root.appendingPathComponent("io-\(getpid())/data")
+    /// The socket lives in `<root>/data`, and Darwin limits a socket path to
+    /// 104 bytes including the terminator: use the root that leaves the shortest path.
+    static func socketDirectory(among roots: [String]) throws -> URL {
+        let limit = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+        let candidates = roots.map { URL(fileURLWithPath: $0).appendingPathComponent("data") }
+        func bytes(_ url: URL) -> Int { url.appendingPathComponent("agent.sock").path.utf8.count + 1 }
+        guard let shortest = candidates.min(by: { bytes($0) < bytes($1) }), bytes(shortest) <= limit else {
+            throw Failure("Every fixture root makes the agent socket path longer than Darwin's \(limit)-byte limit "
+                          + "(shortest: \(candidates.map(bytes).min() ?? 0) bytes). Run from a shorter checkout or TMPDIR.")
+        }
+        return shortest
+    }
+
+    private static func socketTests(_ directory: URL) throws {
         let lock = try InstanceLock(directory: directory)
         do {
             _ = try InstanceLock(directory: directory)
@@ -687,7 +703,7 @@ struct IOTests {
             try targetTests()
             try imageTests()
             try watcherTests()
-            try socketTests(URL(fileURLWithPath: CommandLine.arguments[1]))
+            try socketTests(socketDirectory(among: Array(CommandLine.arguments.dropFirst())))
             print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper, capture and IPC passed.")
         } catch {
             print("IO test failed:", error)
