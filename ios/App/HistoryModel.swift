@@ -12,6 +12,7 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var labels: [String] = []
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var ready = false
+    @Published private(set) var unlockRevision = 0
     @Published private(set) var hasMore = false
     @Published private(set) var listVisible = false
     @Published private(set) var sync = SyncCoordinator.Status()
@@ -110,6 +111,13 @@ final class HistoryModel: ObservableObject {
     }
 
     func protectedDataLost() { endVisit() }
+
+    /// The scene can already be active when data protection lifts. Restart
+    /// its foreground task only if activation hasn't succeeded in the meantime.
+    func protectedDataBecameAvailable() {
+        guard !active, services.system.protectedDataAvailable else { return }
+        unlockRevision += 1
+    }
 
     /// iOS would not register or schedule background refresh.
     func refreshUnavailable() {

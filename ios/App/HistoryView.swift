@@ -24,7 +24,6 @@ struct Draupnir: App {
                     else if phase != .active { delegate.model.becameInactive() }
                 }
                 .task(id: phase) {
-                    if phase == .active { await delegate.model.run() }
                     if phase == .background {
                         await delegate.model.scheduleRefresh()
                     }
@@ -70,6 +69,7 @@ private struct HistorySearch: ViewModifier {
 }
 
 private struct HistoryView: View {
+    @Environment(\.scenePhase) private var phase
     @ObservedObject var model: HistoryModel
     @State private var settings = false
     @State private var editing: Clip?
@@ -132,6 +132,9 @@ private struct HistoryView: View {
             .navigationTitle("Draupnir")
             .navigationBarTitleDisplayMode(.inline)
             .modifier(HistorySearch(model: model))
+            .task(id: phase == .active ? model.unlockRevision : nil) {
+                if phase == .active { await model.run() }
+            }
             .onChange(of: model.listVisible) {
                 if !model.listVisible { editing = nil; deleting = nil }
             }

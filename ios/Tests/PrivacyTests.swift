@@ -159,3 +159,28 @@ extension Tests {
         expect(delivered == 1)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func unlockWhileActive(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        rig.phone.protectedDataAvailable = false
+        await model.run()
+        expect(!model.ready && rig.calls.operations.isEmpty)
+        let initial = model.unlockRevision
+        model.protectedDataBecameAvailable()
+        expect(model.unlockRevision == initial)
+        rig.phone.protectedDataAvailable = true
+        model.protectedDataBecameAvailable()
+        // The active view runs its task again only if the task ID changed.
+        if model.unlockRevision != initial { await model.activate() }
+        expect(model.ready && model.listVisible, "Active scene did not resume after protected data became available")
+        let resumed = model.unlockRevision
+        model.protectedDataBecameAvailable()
+        expect(model.unlockRevision == resumed)
+        model.protectedDataLost()
+        model.protectedDataBecameAvailable()
+        expect(model.unlockRevision != resumed && !model.listVisible)
+    }
+}
