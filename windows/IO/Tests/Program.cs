@@ -67,9 +67,12 @@ await Reject<EndOfStreamException>(() => Parse("{}"u8.ToArray()));
 Check(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>("""{"deadline":"soon"}""").Number("deadline") == 0,
     "a non-numeric field reads as absent");
 await Draupnir.Tests.PasteTests.RunAsync();
-if (OperatingSystem.IsWindows()) await Draupnir.Tests.WindowsTests.RunAsync();
+// The real-clipboard tests briefly replace this machine's clipboard before putting it back, so
+// they run only on CI runners (GitHub Actions sets CI=true), never on someone's desktop.
+bool realClipboard = Environment.GetEnvironmentVariable("CI") == "true";
+if (OperatingSystem.IsWindows() && realClipboard) await Draupnir.Tests.WindowsTests.RunAsync();
 Draupnir.Tests.ProblemsTests.Run();
 Draupnir.Tests.ProfileStoreTests.Run();
 Draupnir.Tests.ShelfTests.Run();
-Console.WriteLine((OperatingSystem.IsWindows() ? "The real clipboard and agent pipe, " : "") +
+Console.WriteLine((OperatingSystem.IsWindows() && realClipboard ? "The real clipboard and agent pipe, " : "") +
     "Windows clipboard formats, bitmaps, the image queue, paste sessions, agent replies, framing, problems, profile files, shelf, placement and shortcuts passed.");
