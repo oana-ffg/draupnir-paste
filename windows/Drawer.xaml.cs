@@ -556,7 +556,8 @@ internal partial class Drawer : Window
     private string Hints() => pane switch
     {
         Pane.Vault => "Local only  •  Expires after 30 days  •  Enter pastes  •  Ctrl+C copies, clearing in 60 seconds",
-        Pane.Private => "Possible secrets, kept on this computer only  •  Enter pastes  •  Shift+F10 shows, keeps or moves to the Vault",
+        Pane.Private => "Possible secrets, kept on this computer only  •  Enter pastes  •  Ctrl+Y shows  •  Shift+F10 keeps or moves to the Vault",
+        Pane.Pinned or Pane.Board => "Enter  Paste   Ctrl+1–9  Quick paste   Ctrl+C  Copy   Del  Delete   Ctrl+N  New prefill   Shift+F10  Actions",
         Pane.Archive => "Expired clips  •  Shift+F10 restores or deletes",
         Pane.Activity => "Agent slots, kept in memory only, and agent requests",
         _ => "← →  Select   Enter  Paste   Ctrl+1–9  Quick paste   Ctrl+C  Copy   Del  Delete   Ctrl+PgUp/PgDn  Tabs   Shift+F10  Actions"
@@ -788,8 +789,7 @@ internal partial class Drawer : Window
         if (row.Flag("private"))
         {
             Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true), "Ctrl+C");
-            if (revealed.Contains(id)) Add("Hide", () => HideAsync(item));
-            else Add("Show", () => RevealAsync(item));
+            Add(revealed.Contains(id) ? "Hide" : "Show", () => ToggleRevealAsync(item), "Ctrl+Y");
             Add("Not a secret…", () => DeclassifyAsync(id));
             Add("Move to Vault", () => MoveToVaultAsync(id));
             Add("Delete", () => DeleteAsync(item), "Del");
@@ -890,6 +890,8 @@ internal partial class Drawer : Window
         await LoadAsync(keepSelection: true);
         if (problems is [var problem, ..]) Status.Text = problem.Message;
     }
+
+    private Task ToggleRevealAsync(ShelfItem item) => revealed.Contains(item.Id) ? HideAsync(item) : RevealAsync(item);
 
     private async Task RevealAsync(ShelfItem item)
     {
@@ -1016,7 +1018,7 @@ internal partial class Drawer : Window
         bool editing = Search.IsKeyboardFocusWithin && Search.Text.Length > 0;
         var selected = shelf.Selected;
         if (key == Key.Escape) Dismiss();
-        else if (key == Key.F5) Run(() => LoadAsync(keepSelection: true));
+        else if (key == Key.F5 || (key == Key.R && control)) Run(() => LoadAsync(keepSelection: true));
         else if (key is Key.PageUp or Key.PageDown && control) StepTab(key == Key.PageDown ? 1 : -1);
         else if (key == Key.Z && control && pendingDelete != null) UndoDelete();
         else if (e.OriginalSource is Button && key == Key.Enter) return;
@@ -1025,6 +1027,8 @@ internal partial class Drawer : Window
         else if (key is >= Key.D1 and <= Key.D9 && control && Pastes && shelf.Shortcut(key - Key.D0) is { } quick) Run(() => PasteAsync(quick));
         else if (key == Key.C && control && Pastes && selected != null && !(Search.IsKeyboardFocusWithin && Search.SelectionLength > 0))
             Run(() => CopyAsync(selected, concealed: pane == Pane.Vault || selected.Row.Flag("private")));
+        else if (key == Key.Y && control && !editing && selected != null && selected.Row.Flag("private")) Run(() => ToggleRevealAsync(selected));
+        else if (key == Key.N && control && pane is Pane.Pinned or Pane.Board) Run(NewPrefillAsync);
         else if (key == Key.Delete && modifiers == ModifierKeys.None && !editing && pane != Pane.Activity && selected != null)
             Run(() => pane == Pane.Archive ? DeleteArchivedAsync(selected) : DeleteAsync(selected));
         else if ((key == Key.Apps || (key == Key.F10 && modifiers == ModifierKeys.Shift)) && pane != Pane.Activity && selected != null &&
