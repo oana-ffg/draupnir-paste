@@ -38,17 +38,15 @@ enum Storage {
 enum Secret: String {
     case history, outbox, pairing
 
-    private func attributes() throws -> [String: Any] {
+    func attributes(in info: [String: Any] = Bundle.main.infoDictionary ?? [:]) throws -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: rawValue,
             kSecAttrService as String: "com.firefungames.draupnir.ios.v1"
         ]
-        if self == .outbox {
-            guard let group = Bundle.main.object(forInfoDictionaryKey: "DraupnirKeychain") as? String
-            else { throw Problem("Missing Keychain access group.") }
-            query[kSecAttrAccessGroup as String] = group
-        }
+        let key = self == .outbox ? "DraupnirKeychain" : "DraupnirPrivateKeychain"
+        guard let group = info[key] as? String, !group.isEmpty else { throw Problem("Missing Keychain access group.") }
+        query[kSecAttrAccessGroup as String] = group
         return query
     }
 
