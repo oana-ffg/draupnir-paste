@@ -2311,10 +2311,17 @@ fn earlier_credentials_and_account_binding_still_work() -> Result<()> {
 }
 
 #[test]
-fn throttling_never_asks_a_shell_to_wait_longer_than_an_hour() -> Result<()> {
+fn throttling_waits_between_one_second_and_an_hour() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
-    for (delay, expected) in [(7, 7), (3600, 3600), (3601, 3600), (u64::MAX, 3600)] {
+    for (delay, expected) in [
+        (0, 1),
+        (1, 1),
+        (7, 7),
+        (3600, 3600),
+        (3601, 3600),
+        (u64::MAX, 3600),
+    ] {
         relay.state.borrow_mut().throttle = Some(delay);
         assert_eq!(a.sync_once()?["retryAfter"], expected);
     }

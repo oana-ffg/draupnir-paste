@@ -142,7 +142,10 @@ fn checked(reply: Reply) -> Result<Vec<u8>> {
         )),
         429 => Err(
             coded("rate_limited", "The sync relay asked to slow down.").context(Throttled(
-                reply.retry_after.unwrap_or(DEFAULT_RETRY).min(MAX_RETRY),
+                reply
+                    .retry_after
+                    .unwrap_or(DEFAULT_RETRY)
+                    .clamp(1, MAX_RETRY),
             )),
         ),
         500..=599 => Err(coded(
