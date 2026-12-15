@@ -52,7 +52,10 @@ final class App: NSObject, NSApplicationDelegate {
         let problems = Problems(saved: preferences.dictionary(.problems),
                                 save: { [preferences] in preferences.set($0, .problems) },
                                 notify: { [weak self] in self?.notify($0) })
-        problems.changed = { [weak self] in self?.refreshMenu() }
+        problems.changed = { [weak self] in
+            self?.refreshMenu()
+            self?.settingsWindow?.syncChanged()
+        }
         return problems
     }()
 
@@ -70,15 +73,27 @@ final class App: NSObject, NSApplicationDelegate {
         guard ready else { return }
         if drawer == nil { drawer = Drawer(self) }
         drawer?.toggle()
+        if drawer?.isVisible == true { cloud.syncNow() }
     }
 
     func releaseDrawer(_ sender: Drawer) {
         if sender === drawer { drawer = nil }
     }
 
-    lazy var settings = SettingsWindow(self)
+    /// Made the first time Settings opens.
+    private var settingsWindow: SettingsWindow?
+    var settings: SettingsWindow {
+        if let settingsWindow { return settingsWindow }
+        let window = SettingsWindow(self)
+        settingsWindow = window
+        return window
+    }
     lazy var thumbnails = Thumbnails()
-    lazy var cloud = Cloud(self)
+    lazy var cloud: Cloud = {
+        let cloud = Cloud(self)
+        cloud.changed = { [weak self] in self?.settingsWindow?.syncChanged() }
+        return cloud
+    }()
     var updater: SPUStandardUpdaterController?
     var paused: Bool { preferences.bool(.paused) }
     var denied: Set<String> { Set(preferences.strings(.denied)) }
@@ -290,21 +305,24 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     @objc private func lock() { drawer?.hide() }
-    @objc private func resume() { maintain(); cloud.schedule(0) }
+    @objc private func resume() { maintain(); cloud.syncNow() }
 
+    /// Hourly, and again at once while the core has more to do. Each call is
+    /// a bounded batch, and other core requests queued meanwhile go first.
+    /// Items that failed to archive are picked again first, so after a
+    /// failure the next attempt waits for the hourly run instead of spinning.
     private func maintain() {
         let syncEnabled = cloud.enabled
         Core.background({ try Core.call(["op": "maintain", "syncEnabled": syncEnabled]) }) { [weak self] result in
             guard let self else { return }
             do {
                 let reply = try result.get()
-                var found = Problems.parse(reply)
-                // Until this core build reports `problems` (docs/bridge.md), its warning stands in.
-                if let warning = reply["warning"] as? String { found.append(.init(code: "warning", message: warning)) }
-                problems.set(.maintenance, found)
-                if reply["more"] as? Bool == true {
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in self?.maintain() }
+                guard let more = reply["more"] as? Bool, reply["problems"] is [JSON] else {
+                    throw Failure("Invalid maintenance reply")
                 }
+                let found = Problems.parse(reply)
+                problems.set(.maintenance, found)
+                if more && !found.contains(where: { $0.code == "archive_failed" }) { maintain() }
             } catch {
                 problems.report(.maintenance, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
             }

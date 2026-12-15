@@ -6,6 +6,14 @@ func expect(_ condition: Bool, line: Int = #line) throws {
     guard condition else { throw Failure("Check failed at line \(line)") }
 }
 
+/// The error `body` throws, or nil when it succeeds.
+func failure<T>(_ body: () throws -> T) -> Error? {
+    do {
+        _ = try body()
+        return nil
+    } catch { return error }
+}
+
 /// A Keychain in memory whose reads of some accounts fail, as a damaged Keychain's do.
 final class FakeKeychain {
     private let memory = MemoryKeychain()
@@ -261,6 +269,7 @@ func verify(workspace: URL) throws {
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)
     try verifyThumbnails()
+    try verifySyncCore(workspace)
     try verifyDrawer(workspace)
 }
 
@@ -384,8 +393,11 @@ do {
     try verifyKeySetup()
     try verifyProblems()
     try verifyProbeProfile(URL(fileURLWithPath: CommandLine.arguments[1]))
+    try verifySyncReport()
+    try verifyDevices()
+    try verifyPairing()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
-    print("Synthetic startup, probe profile, problems, Pesty, SQLCipher, vault, IPC restrictions, thumbnails and drawer checks passed.")
+    print("Synthetic startup, probe profile, problems, sync replies and core calls, Pesty, SQLCipher, vault, IPC restrictions, thumbnails and drawer checks passed.")
 } catch {
     print(error.localizedDescription)
     exit(1)

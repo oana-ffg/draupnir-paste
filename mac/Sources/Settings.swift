@@ -17,9 +17,11 @@ final class SettingsWindow: NSWindow {
     private let progress = label("", 12, .secondaryLabelColor)
     private var importing = false
     private var initialDays = 30
+    private let sync: SyncSection
 
     init(_ app: App) {
         self.app = app
+        sync = SyncSection(app.cloud)
         super.init(contentRect: NSRect(x: 0, y: 0, width: 610, height: 610),
                    styleMask: [.titled, .closable], backing: .buffered, defer: false)
         title = "Draupnir Settings"
@@ -44,9 +46,6 @@ final class SettingsWindow: NSWindow {
             authenticate("Grant temporary archive search and restore access") { _ in app?.change(["op": "grantArchive"]) }
         }
         let migrate = ActionButton("Import Pesty…") { [weak self] in self?.migrate() }
-        func cloud(_ title: String, _ operation: String) -> ActionButton {
-            ActionButton(title) { [weak app] in app?.cloud.prompt(operation) }
-        }
         let stack = column([
             label("Capture", 16, .labelColor, .semibold),
             row([label("Shortcut"), shortcut, login, access]),
@@ -57,11 +56,7 @@ final class SettingsWindow: NSWindow {
             row([updates, check, apply]),
             label("Encrypted storage", 16, .labelColor, .semibold),
             row([images, storage]), row([hoard, archive]), row([migrate, grant]), progress,
-            label("Cloud Sync", 16, .labelColor, .semibold), app.cloud.status,
-            row([cloud("First device…", "bootstrap"), cloud("Join…", "join"),
-                 cloud("Enable…", "enable"), cloud("Disable…", "disable")]),
-            row([cloud("Pair device…", "pair"), cloud("Recovery…", "recovery"),
-                 cloud("Revoke…", "revoke"), cloud("Forget…", "forget")])
+            sync.view
         ], spacing: 10)
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView?.addSubview(stack)
@@ -70,7 +65,7 @@ final class SettingsWindow: NSWindow {
                                         stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 22)])
         }
         for view in [storage, archive] { view.widthAnchor.constraint(equalToConstant: 366).isActive = true }
-        for view in [progress, app.cloud.status] { view.widthAnchor.constraint(equalToConstant: 540).isActive = true }
+        progress.widthAnchor.constraint(equalToConstant: 540).isActive = true
         setContentSize(NSSize(width: 610, height: stack.fittingSize.height + 48))
     }
 
@@ -92,8 +87,12 @@ final class SettingsWindow: NSWindow {
                 self?.days.integerValue = value
             } catch { self?.app.alert(error.localizedDescription) }
         }
+        sync.refresh(devices: true)
         makeKeyAndOrderFront(nil)
     }
+
+    /// Sync's state or its problems changed.
+    func syncChanged() { sync.refresh(devices: false) }
 
     private func apply() {
         guard let value = Int(days.stringValue), (0...36500).contains(value),
