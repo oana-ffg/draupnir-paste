@@ -322,8 +322,14 @@ enum Startup {
             }
             let binding = try Core.call(query)
             if binding.string("binding") == "none" { return false }
-            if let matched = binding["classicalMatches"] as? Bool { return matched }
-            return try slot.exists(store) ? nil : false
+            guard let matched = binding["classicalMatches"] as? Bool else {
+                return try slot.exists(store) ? nil : false
+            }
+            // A nonmatching public item may itself have been replaced.
+            // Only a matching tag ties a surviving private key to that item.
+            if !matched, let item = try store.find(slot.privateKey),
+               item.tag != VaultKeys.tag(query.string("publicKey")) { return nil }
+            return matched
         }
         let first = try matches(current), second = try matches(current.other)
         // Each reset generates a fresh Curve25519 pair. One match identifies

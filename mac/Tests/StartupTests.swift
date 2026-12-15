@@ -106,6 +106,8 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     try run("committedReset", in: "committed")
     try files.copyItem(at: root.appending(path: "committed"), to: root.appending(path: "stale"))
     try run("staleReset", in: "stale")
+    try files.copyItem(at: root.appending(path: "committed"), to: root.appending(path: "mixed"))
+    try run("mixedReset", in: "mixed")
     try files.copyItem(at: root.appending(path: "committed"), to: root.appending(path: "damaged"))
     try run("damagedReset", in: "damaged")
     try run("resumeCommittedReset", in: "committed")
@@ -384,6 +386,15 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         keychain.items[.vaultSlots] = "b"
         keychain.items[.vaultPrivateB] = nil
         try expect(try open().vault == nil)
+        try recover(.b)
+    case "mixedReset":
+        // Only the public item was replaced. Its nonmatch cannot prove
+        // that the surviving private key is stale too.
+        keychain.items[.vaultPublicB] = try Core.call(["op": "keypair"]).required("publicKey")
+        try expect(try open().vault == nil)
+        try expect(try Startup.slotToKeep(.a, db: db, store: keychain.store) == .b)
+        keychain.tags[.vaultPrivateB] = nil
+        try expect(try Startup.slotToKeep(.a, db: db, store: keychain.store) == .b)
         try recover(.b)
     case "damagedReset":
         keychain.items[.vaultPrivateB] = nil
