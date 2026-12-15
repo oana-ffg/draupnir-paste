@@ -6,21 +6,39 @@ func expect(_ condition: Bool, line: Int = #line) throws {
     guard condition else { throw Failure("Check failed at line \(line)") }
 }
 
-/// A Keychain in memory.
+/// The error `body` throws, or nil when it succeeds.
+func failure<T>(_ body: () throws -> T) -> Error? {
+    do {
+        _ = try body()
+        return nil
+    } catch { return error }
+}
+
+/// A Keychain in memory whose reads of some accounts fail, as a damaged Keychain's do.
 final class FakeKeychain {
-    var items: [Keychain.Account: String] = [:]
-    /// Reads of these accounts fail, as a damaged Keychain does.
+    private let memory = MemoryKeychain()
+    var items: [Keychain.Account: String] {
+        get { memory.items }
+        set { memory.items = newValue }
+    }
     var unreadable: Set<Keychain.Account> = []
 
     var store: Startup.KeyStore {
-        Startup.KeyStore(read: { [self] account in
+        var store = memory.store
+        let read = store.read
+        store.read = { [self] account in
             if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
-            return items[account]
-        }, add: { [self] account, value in
-            try expect(items[account] == nil)
-            items[account] = value
-        }, replace: { [self] account, value in items[account] = value })
+            return try read(account)
+        }
+        return store
     }
+}
+
+/// A profile in `directory` with keys from `keychain`, as the probe's but with a given Secure Enclave.
+func testProfile(_ directory: URL, keychain: FakeKeychain = FakeKeychain(),
+                 enclave: Startup.Prepare? = nil) -> Profile {
+    Profile(directory: directory, preferences: .memory(), keys: keychain.store, enclave: enclave,
+            pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)), probe: false)
 }
 
 /// A blank PNG.
@@ -84,13 +102,13 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
     try damaged.write(to: db)
     let keychain = FakeKeychain()
     do {
-        _ = try Startup.open(directory: directory, store: keychain.store, enclave: nil)
+        _ = try Startup.open(testProfile(directory, keychain: keychain))
         throw Failure("Opened existing storage without its key")
     } catch is Startup.MissingHistoryKey {}
     try expect(keychain.items.isEmpty)
     keychain.items[.history] = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
     do {
-        _ = try Startup.open(directory: directory, store: keychain.store, enclave: nil)
+        _ = try Startup.open(testProfile(directory, keychain: keychain))
         throw Failure("Opened a database with the wrong key")
     } catch let error as CoreError where error.code == .unauthorized {}
     // Side files move with the database, under names SQLite pairs with the moved file.
@@ -107,8 +125,8 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
     try expect(manager.fileExists(atPath: moved.path + "-journal"))
 
     // A failing Secure Enclave leaves only the vault unavailable.
-    let opened = try Startup.open(directory: directory, store: keychain.store,
-                                  enclave: { _ in throw Failure("Simulated Secure Enclave failure") })
+    let opened = try Startup.open(testProfile(directory, keychain: keychain,
+                                              enclave: { _ in throw Failure("Simulated Secure Enclave failure") }))
     try expect(opened.vaultReason == "Simulated Secure Enclave failure")
     try Core.call(["op": "list"])
     do {
@@ -251,7 +269,12 @@ func verify(workspace: URL) throws {
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)
     try verifyThumbnails()
+    try verifySyncCore(workspace)
     try verifyDrawer(workspace)
+    try verifyDrawerKeys(workspace)
+    try verifyArchiveCore()
+    try verifyCommandLineTool(workspace)
+    try verifySettingsWindow(workspace)
 }
 
 /// Previews with the real core: a clip without a thumbnail (as from sync)
@@ -302,7 +325,7 @@ func verifyThumbnails() throws {
 /// counting what arrived above the loaded first page.
 func verifyDrawer(_ workspace: URL) throws {
     _ = NSApplication.shared
-    let app = App()
+    let app = App(profile: testProfile(workspace))
     let drawer = Drawer(app)
     func clip(_ id: String, created: Int, possibleSecret: Bool = false) -> JSON {
         ["id": id, "kind": "text", "text": "Clip \(id)", "created": created, "source": "Test", "private": possibleSecret]
@@ -373,8 +396,15 @@ func verifyDrawer(_ workspace: URL) throws {
 do {
     try verifyKeySetup()
     try verifyProblems()
+    try verifyProbeProfile(URL(fileURLWithPath: CommandLine.arguments[1]))
+    try verifySyncReport()
+    try verifyDevices()
+    try verifyPairing()
+    try verifyDrawerModel()
+    try verifyVaultSession()
+    try verifyShortcutsAndLogin()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
-    print("Synthetic startup, problems, Pesty, SQLCipher, vault, IPC restrictions, thumbnails and drawer checks passed.")
+    print("Synthetic startup, probe profile, problems, sync replies and core calls, Pesty, SQLCipher, vault, IPC restrictions, thumbnails, drawer, keyboard, vault session, archive, shortcut, login item, command line tool and Settings checks passed.")
 } catch {
     print(error.localizedDescription)
     exit(1)

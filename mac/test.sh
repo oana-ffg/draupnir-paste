@@ -17,7 +17,7 @@ for file in Sources/*.swift; do
 done
 swiftc -swift-version 5 -import-objc-header Bridging.h -F "$sparkle" -Xlinker -rpath -Xlinker "$sparkle" \
     -framework Security -framework SystemConfiguration "$RUST_DIR/libdraupnir_paste_core.a" \
-    "${sources[@]}" IO/*.swift Tests/main.swift -o "$work/check"
+    "${sources[@]}" IO/*.swift Tests/*.swift -o "$work/check"
 "$work/check" "$work"
 swiftc -swift-version 5 -D DRAUPNIR_IO_TESTS IO/*.swift -o "$work/io"
 "$work/io" "$work"

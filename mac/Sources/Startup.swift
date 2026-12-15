@@ -11,18 +11,21 @@ enum Startup {
         var errorDescription: String? { "The key to this Mac’s clipboard history is missing from the Keychain." }
     }
 
-    /// The Keychain items startup reads and writes. Tests replace it.
+    /// The Keychain items startup and sync read and write. The probe and tests
+    /// use `MemoryKeychain`.
     struct KeyStore {
         var read: (Keychain.Account) throws -> String?
         var add: (Keychain.Account, String) throws -> Void
         var replace: (Keychain.Account, String) throws -> Void
+        /// Removing an item that does not exist succeeds.
+        var delete: (Keychain.Account) throws -> Void
 
         static let system = KeyStore(read: { account in
             guard account == .vaultPrivate else { return try Keychain.read(account) }
             let context = LAContext()
             context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
             return try Keychain.read(account, context: context)
-        }, add: Keychain.add, replace: Keychain.replace)
+        }, add: Keychain.add, replace: Keychain.replace, delete: Keychain.delete)
     }
 
     /// The Mac's Secure Enclave vault key: its stored representation and its
@@ -95,13 +98,14 @@ enum Startup {
 
     static func database(in directory: URL) -> URL { directory.appending(path: "history.db") }
 
-    /// Open history in `directory`, which the instance lock already holds.
-    static func open(directory: URL, store: KeyStore = .system, enclave: Prepare? = enclave) throws -> Opened {
+    /// Open history in the profile's directory, which the instance lock already holds.
+    static func open(_ profile: Profile) throws -> Opened {
+        let directory = profile.directory, preferences = profile.preferences, enclave = profile.enclave
         let db = database(in: directory)
         let exists = FileManager.default.fileExists(atPath: db.path)
-        let (history, vault) = try keys(databaseExists: exists, store: store)
-        var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": Core.blobs(in: directory),
-                             "archive": Core.archive, "device": Core.device]
+        let (history, vault) = try keys(databaseExists: exists, store: profile.keys)
+        var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": preferences.blobs(in: directory),
+                             "archive": preferences.archive, "device": preferences.device]
         var reason: String?
         switch vault {
         case .unavailable(let why): reason = why

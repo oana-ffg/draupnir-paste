@@ -90,36 +90,47 @@ private struct FocusedWindow {
     }
 }
 
-/// The key that types "v" with Command held in the current keyboard layout,
-/// so ⌘V works on Dvorak, AZERTY and "⌘ QWERTY" layouts alike.
-enum PasteKey {
-    /// Call on the main thread: Text Input Sources require it.
-    static func current() -> CGKeyCode {
+/// Keys by the characters they type in the current keyboard layout, so ⌘V
+/// and the drawer shortcut work on Dvorak, AZERTY and "⌘ QWERTY" layouts alike.
+enum KeyLayout {
+    /// The key that types "v" with Command held. Call on the main thread:
+    /// Text Input Sources require it.
+    static func pasteKey() -> CGKeyCode { code(typing: "v", fallback: kVK_ANSI_V) }
+
+    /// The key that types `character` with Command held: in the current
+    /// layout, then the ASCII-capable one, then the ANSI position `fallback`.
+    static func code(typing character: String, fallback: Int) -> CGKeyCode {
         dispatchPrecondition(condition: .onQueue(.main))
         for copy in [TISCopyCurrentKeyboardLayoutInputSource, TISCopyCurrentASCIICapableKeyboardLayoutInputSource] {
-            if let source = copy()?.takeRetainedValue(), let code = keyCode(typing: "v", in: source) { return code }
+            if let source = copy()?.takeRetainedValue(), let code = keyCode(typing: character, in: source) { return code }
         }
-        return CGKeyCode(kVK_ANSI_V) // No layout data at all: the ANSI position.
+        return CGKeyCode(fallback) // No layout data at all.
     }
 
     static func keyCode(typing character: String, in source: TISInputSource) -> CGKeyCode? {
+        (0..<128).first { self.character(of: CGKeyCode($0), in: source, command: true) == character }.map { CGKeyCode($0) }
+    }
+
+    /// What `key` types in the current layout without modifiers, for showing a shortcut.
+    static func character(of key: CGKeyCode) -> String? {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else { return nil }
+        return character(of: key, in: source, command: false)
+    }
+
+    static func character(of key: CGKeyCode, in source: TISInputSource, command: Bool) -> String? {
         guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
         let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
-        return data.withUnsafeBytes { bytes -> CGKeyCode? in
+        return data.withUnsafeBytes { bytes -> String? in
             guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
-            let command = UInt32((cmdKey >> 8) & 0xFF)
-            for code in 0..<128 {
-                var state: UInt32 = 0
-                var length = 0
-                var characters = [UniChar](repeating: 0, count: 4)
-                let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), command,
-                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
-                                            &state, characters.count, &length, &characters)
-                if status == noErr, String(utf16CodeUnits: characters, count: length) == character {
-                    return CGKeyCode(code)
-                }
-            }
-            return nil
+            var state: UInt32 = 0
+            var length = 0
+            var characters = [UniChar](repeating: 0, count: 4)
+            let modifiers = command ? UInt32((cmdKey >> 8) & 0xFF) : 0
+            let status = UCKeyTranslate(layout, key, UInt16(kUCKeyActionDown), modifiers, UInt32(LMGetKbdType()),
+                                        OptionBits(kUCKeyTranslateNoDeadKeysMask), &state, characters.count, &length, &characters)
+            guard status == noErr, length > 0 else { return nil }
+            return String(utf16CodeUnits: characters, count: length)
         }
     }
 }
