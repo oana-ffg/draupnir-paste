@@ -38,6 +38,10 @@ An explicit Copy is a real copy: the clip's formats and the transaction ID only,
 - A copy that cannot be saved (too large, unreadable, an unsupported format, a full queue, or refused by history) is counted in the Problems list until dismissed. A copy kept as a possible secret or moved to the vault says so in the status line.
 - When Paste from Other Apps is set to Ask or Deny for Draupnir, nothing is read and a problem explains how to allow it. Before the first access alert, the next copy is read so macOS asks once and lists Draupnir in System Settings.
 
+## Pesty import (Mac)
+
+The export is only read. Pinboards are imported first, so a clip keeps its board label and pin; a board named like a built-in one ("Pinned", "Vault", …) becomes "name (Pesty)". Each clip keeps its original date and is classified like a copy. Images are saved as copies are: with a preview, downscaled above 24 MP, and kept as a possible secret when their text cannot be checked. The summary counts clips added, kept as possible secrets, moved to the vault, already imported, from excluded apps and failed.
+
 ## Startup (Mac)
 
 - The single-instance lock (an exclusive `flock` on the 0700 data directory) is taken before history opens; the agent socket lives in that locked directory.

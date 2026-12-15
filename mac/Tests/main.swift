@@ -23,6 +23,15 @@ final class FakeKeychain {
     }
 }
 
+/// A blank PNG.
+func png(width: Int, height: Int) throws -> Data {
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+          let data = bitmap.representation(using: .png, properties: [:]) else { throw Failure("Cannot draw a test image") }
+    return data
+}
+
 func verifyKeySetup() throws {
     let fresh = FakeKeychain()
     let created = try Startup.keys(databaseExists: false, store: fresh.store)
@@ -189,9 +198,13 @@ func verify(workspace: URL) throws {
     let record: JSON = ["type": "link", "text": "https://example.org", "id": "test-history", "createdAt": time]
     let blocked: JSON = ["type": "text", "text": "excluded", "sourceBundleID": "excluded", "id": "test-denied", "createdAt": time]
     let escape: JSON = ["type": "image", "imageFileName": "../store.json", "id": "test-image", "createdAt": time]
-    let source: JSON = ["history": [record, blocked, escape], "pinboards": [["name": "Sites", "items": [record]]]]
+    let picture: JSON = ["type": "image", "imageFileName": "picture.png", "id": "test-picture", "createdAt": time]
+    let source: JSON = ["history": [record, blocked, escape, picture], "pinboards": [["name": "Sites", "items": [record]]]]
     let original = try JSONSerialization.data(withJSONObject: source)
     try original.write(to: store)
+    let images = workspace.appending(path: "images")
+    try FileManager.default.createDirectory(at: images, withIntermediateDirectories: false)
+    try png(width: 640, height: 480).write(to: images.appending(path: "picture.png"))
     var recipient: Startup.EnclaveKey?
     var decapsulate: ((Data) throws -> SymmetricKey)?
     if #available(macOS 26, *) {
@@ -205,9 +218,13 @@ func verify(workspace: URL) throws {
     }
     let first = try migrate()
     try expect(first.saved == 1 && first.duplicates == 1 && first.excluded == 1 && first.failed == 1)
+    // An image whose text cannot be checked is kept as a possible secret, with its preview.
+    try expect(first.kept == 1)
     let second = try migrate()
-    try expect(second.saved == 0 && second.duplicates == 2 && second.excluded == 1 && second.failed == 1)
+    try expect(second.saved == 0 && second.kept == 0 && second.duplicates == 3 && second.excluded == 1 && second.failed == 1)
     try expect(Data(contentsOf: store) == original)
+    let imported = (try Core.call(["op": "list", "board": "private"])["items"] as? [JSON])?.first
+    try expect(imported?.string("kind") == "png" && imported?["thumb"] as? Bool == true)
     guard let items = try Core.call(["op": "list", "board": "Sites"])["items"] as? [JSON], let clip = items.first else {
         throw Failure("Missing import")
     }
@@ -241,13 +258,6 @@ func verify(workspace: URL) throws {
 /// gets one made once from its original; afterwards it is read back, and a
 /// kept or unusable preview is not fetched again.
 func verifyThumbnails() throws {
-    func png(width: Int, height: Int) throws -> Data {
-        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
-                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
-                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
-              let data = bitmap.representation(using: .png, properties: [:]) else { throw Failure("Cannot draw a test image") }
-        return data
-    }
     func capture(_ data: Data) throws -> String {
         try Core.call(["op": "capture", "kind": "png", "data": data.base64EncodedString(), "source": "Test"]).required("id")
     }

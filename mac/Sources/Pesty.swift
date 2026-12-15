@@ -78,11 +78,9 @@ enum Pesty {
         func save(_ clip: Clip, board: String?) {
             if let bundle = clip.sourceBundleID, denied.contains(bundle) { summary.excluded += 1; return }
             do {
-                var request: JSON = [
-                    "op": "capture", "created": Int(clip.createdAt.timeIntervalSince1970),
-                    "importId": "pesty:\(clip.id)", "source": clip.sourceAppName ?? clip.sourceBundleID ?? "Pesty",
-                    "kind": "text", "text": clip.text ?? "", "pinned": board != nil
-                ]
+                let source = clip.sourceAppName ?? clip.sourceBundleID ?? "Pesty"
+                let created = Int(clip.createdAt.timeIntervalSince1970)
+                var request: JSON = ["op": "capture", "created": created, "source": source, "kind": "text", "text": clip.text ?? ""]
                 switch clip.type {
                 case "image":
                     guard let name = clip.imageFileName, !name.contains("/"), ![".", "..", ""].contains(name)
@@ -94,9 +92,9 @@ enum Pesty {
                     guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
                         throw Failure("Unsupported Pesty image format")
                     }
-                    request["kind"] = "png"
-                    request["ocr"] = try ocr(data)
-                    request["data"] = data.base64EncodedString()
+                    // As a copy is saved: with a preview, and kept as private when its text cannot be checked.
+                    request = try Clipboard.Clip("png", clip.text ?? "", data: data)
+                        .request(source: source, remote: false, created: created, ocr: ocr)
                 case "link": request["kind"] = "url"
                 case "color": request["kind"] = "color"
                 case "richText":
@@ -110,6 +108,8 @@ enum Pesty {
                 case "text": break
                 default: throw Failure("Unsupported Pesty clip type")
                 }
+                request["importId"] = "pesty:\(clip.id)"
+                request["pinned"] = board != nil
                 try summary.count(submit(request, board: board))
             } catch {
                 summary.failed += 1
