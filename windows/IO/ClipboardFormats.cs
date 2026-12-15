@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 
 namespace Draupnir;
@@ -14,6 +15,12 @@ internal static class ClipboardFormats
     // that marks Draupnir's own paste offers.
     internal const string ExcludeName = "ExcludeClipboardContentFromMonitorProcessing", HistoryName = "CanIncludeInClipboardHistory",
         CloudName = "CanUploadToCloudClipboard", ViewerIgnoreName = "Clipboard Viewer Ignore", InjectedName = "agent-injected";
+
+    internal static void CheckDelayed(uint format, bool advertised, int error)
+    {
+        if (!advertised)
+            throw new Win32Exception(error, $"Windows did not list delayed clipboard format {format} (last error {error}).");
+    }
 
     // Whether a format can be copied now and put back later.
     internal static bool Restorable(uint format, string? name)
