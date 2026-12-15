@@ -83,6 +83,12 @@ struct OutboxStore: Sendable {
     }
 }
 
+struct KeychainReadError: Error {
+    let status: OSStatus
+    var cannotDecode: Bool { status == errSecDecode }
+    var message: String { "Cannot read the Draupnir Keychain item (\(status))." }
+}
+
 enum Secret: String {
     case history, outbox, pairing
 
@@ -103,9 +109,13 @@ enum Secret: String {
         query[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return try Self.readResult(status, item: item)
+    }
+
+    static func readResult(_ status: OSStatus, item: CFTypeRef?) throws -> Data? {
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = item as? Data
-        else { throw Problem("Cannot read the Draupnir Keychain item (\(status)).") }
+        guard status == errSecSuccess else { throw KeychainReadError(status: status) }
+        guard let bytes = item as? Data else { throw Problem("Unexpected Draupnir Keychain item format.") }
         return bytes
     }
 

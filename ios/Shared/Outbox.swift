@@ -222,7 +222,8 @@ struct Outbox: Sendable {
     /// A message for people. Only Draupnir's own messages are shown; system
     /// errors can name file paths.
     static func describe(_ error: Error) -> String {
-        (error as? Problem)?.message ?? "Could not write the encrypted share."
+        (error as? Problem)?.message ?? (error as? KeychainReadError)?.message
+            ?? "Could not write the encrypted share."
     }
 
     private func aad(_ id: String, _ index: Int) -> Data {

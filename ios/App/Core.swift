@@ -38,7 +38,8 @@ struct CoreError: LocalizedError, Equatable {
 }
 
 func readable(_ error: Error, otherwise fallback: String = "Something went wrong.") -> String {
-    (error as? CoreError)?.message ?? (error as? Problem)?.message ?? fallback
+    (error as? CoreError)?.message ?? (error as? Problem)?.message
+        ?? (error as? KeychainReadError)?.message ?? fallback
 }
 
 /// A degraded condition a reply reports. Shown until a later reply of the

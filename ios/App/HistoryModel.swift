@@ -551,7 +551,7 @@ final class HistoryModel: ObservableObject {
                 try await coordinator.revoke(device)
                 message = device.current ? "This device was revoked and its pairing forgotten" : "Device revoked"
             case .forget:
-                try await coordinator.forget()
+                try await coordinator.forget(expected: sync.access)
                 message = "Pairing forgotten on this device"
             }
         } catch { failure = SyncSchedule.message(for: error) }
