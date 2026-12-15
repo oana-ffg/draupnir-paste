@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import LocalAuthentication
 
 /// Tabs, prefills, agent sharing, archive replies and activity rows.
@@ -243,9 +244,10 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     editor.insertText("hi", replacementRange: NSRange(location: 0, length: 0))
     editor.breakUndoCoalescing()
     try expect(editor.undoManager?.canUndo == true)
-    try command("z", 6)
+    let undoKey = KeyLayout.code(typing: "z", fallback: kVK_ANSI_Z)
+    try command("z", undoKey)
     try expect(editor.string.isEmpty)
-    try command("Z", 6, shift: true)
+    try command("Z", undoKey, shift: true)
     try expect(editor.string == "hi")
     editor.insertText("", replacementRange: NSRange(location: 0, length: 2))
     editor.breakUndoCoalescing()
@@ -259,7 +261,25 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try expect(visible("Undo"))
     try expect(cards().first?.number == 1)
     // The more recent clip deletion can be undone without leaving the cleared field.
-    try command("z", 6)
+    try command("z", undoKey)
+    try expect(app.deletions.pending == nil && editor.string.isEmpty)
+    try command("\u{7f}", 51)
+    try expect(app.deletions.pending?.id == ids[0])
+    // On a Cyrillic layout the key for Command-Z can produce я. While
+    // typing, undo and redo must leave the pending clip deletion alone.
+    editor.undoManager?.removeAllActions()
+    editor.insertText("query", replacementRange: NSRange(location: 0, length: 0))
+    editor.breakUndoCoalescing()
+    try expect(drawer.firstResponder === editor && editor.string == "query" && editor.undoManager?.canUndo == true)
+    try command("я", undoKey)
+    guard editor.string.isEmpty, app.deletions.pending?.id == ids[0] else {
+        throw Failure("Cyrillic Undo cleared text: \(editor.string.isEmpty), kept deletion: \(app.deletions.pending != nil)")
+    }
+    try command("Я", undoKey, shift: true)
+    try expect(editor.string == "query" && app.deletions.pending?.id == ids[0])
+    try command("я", undoKey)
+    try expect(editor.string.isEmpty && app.deletions.pending?.id == ids[0])
+    try command("я", undoKey)
     try expect(app.deletions.pending == nil && editor.string.isEmpty)
     try expect(drawer.makeFirstResponder(nil))
     try expect(cards().count == 3 && selection() == ids[0] && !visible("Undo"))
