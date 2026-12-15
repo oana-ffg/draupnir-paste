@@ -300,7 +300,7 @@ impl Store {
                     }
                 }
                 tx.execute(
-                    "UPDATE clips SET checked=? WHERE id=?",
+                    "UPDATE clips SET checked=?,agent_blocked=0 WHERE id=?",
                     params![store::DETECTOR, id],
                 )?;
             }

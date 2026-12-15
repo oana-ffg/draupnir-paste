@@ -557,8 +557,9 @@ impl Store {
             ),
         };
         let (created, anchor) = before(q)?;
+        let read_fields = agent::read_fields();
         let sql = format!(
-            "SELECT {FIELDS},text,declassified FROM clips WHERE {board} AND {filter}
+            "SELECT {FIELDS},{read_fields} FROM clips WHERE {board} AND {filter}
              AND (created,ord) < (?4, coalesce((SELECT ord FROM clips WHERE id=?5), 9223372036854775807))
              ORDER BY created DESC,ord DESC LIMIT ?3"
         );
@@ -567,11 +568,10 @@ impl Store {
             .prepare(&sql)?
             .query_map(params![label, term, limit, created, anchor], |row| {
                 let mut value = item(row)?;
-                let text = row.get_ref(13)?.as_str()?;
                 value["grantable"] = json!(
                     agent::read_rule(
                         s(&value, "kind"),
-                        text,
+                        row.get(13)?,
                         value["private"] == true,
                         row.get(14)?
                     )
@@ -761,11 +761,16 @@ impl Store {
             days if days > 0 && !clip.import.is_empty() => now() + days * DAY,
             _ => 0,
         };
+        // Remote history keeps the sender's placement. Independently check
+        // the immutable text locally before making it available to agents.
+        let agent_blocked = origin == Origin::Remote
+            && READABLE.contains(&clip.kind)
+            && policy::classify(clip.text) != Class::Ordinary;
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,ord)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,agent_blocked,ord)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
             params![
                 id,
                 clip.kind,
@@ -789,7 +794,7 @@ impl Store {
                 origin == Origin::Rescue,
                 grace,
                 if visible { now() } else { 0 },
-                DETECTOR
+                DETECTOR,agent_blocked
             ],
         )?;
         if blob {
