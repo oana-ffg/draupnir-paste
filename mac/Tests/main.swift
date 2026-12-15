@@ -30,16 +30,28 @@ final class FakeKeychain {
 
     var store: KeyStore {
         var store = memory.store
-        let read = store.readData, find = store.find
+        let read = store.readData
         store.readData = { [self] account, context in
             if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
             return try read(account, context)
         }
-        store.find = { [self] account in
-            if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
-            return try find(account)
-        }
         return store
+    }
+
+    /// Kept in a file, for a startup that runs in another process.
+    func save(_ file: URL) throws {
+        let saved = ["items": Dictionary(uniqueKeysWithValues: items.map { ($0.key.rawValue, $0.value) }),
+                     "tags": Dictionary(uniqueKeysWithValues: tags.map { ($0.key.rawValue, $0.value) })]
+        try JSONSerialization.data(withJSONObject: saved).write(to: file)
+    }
+
+    static func load(_ file: URL) throws -> FakeKeychain {
+        guard let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: String]]
+        else { throw Failure("Invalid saved keychain") }
+        let keychain = FakeKeychain()
+        for (name, value) in saved["items"] ?? [:] { keychain.items[Keychain.Account(rawValue: name)!] = value }
+        for (name, value) in saved["tags"] ?? [:] { keychain.tags[Keychain.Account(rawValue: name)!] = value }
+        return keychain
     }
 }
 
@@ -63,7 +75,8 @@ func verifyKeySetup() throws {
     let fresh = FakeKeychain()
     let created = try Startup.keys(databaseExists: false, store: fresh.store)
     try expect(fresh.items.count == 3 && fresh.items[.history] == created.history)
-    try expect(created.vault == .key(fresh.items[.vaultPublic] ?? ""))
+    try expect(created.vault == .ready(VaultKeys(slot: .a, publicKey: fresh.items[.vaultPublic] ?? "")))
+    try expect(fresh.tags[.vaultPrivate] == VaultKeys.tag(fresh.items[.vaultPublic] ?? ""))
     try expect(Data(base64Encoded: created.history)?.count == 32)
     let pair = try Core.call(["op": "keypair"])
     let original = try pair.required("privateKey")
@@ -80,7 +93,7 @@ func verifyKeySetup() throws {
         try expect(keychain.items[.history] == nil && keychain.items.count == (interruptedAfter == .vaultPublic ? 2 : 1))
         // Interrupted first-run setup resumes with the same vault key.
         let first = try Startup.keys(databaseExists: false, store: keychain.store)
-        try expect(first.vault == .key(expected) && keychain.items[.vaultPrivate] == original)
+        try expect(first.vault == .ready(VaultKeys(slot: .a, publicKey: expected)) && keychain.items[.vaultPrivate] == original)
         keychain.unreadable = [.vaultPrivate]
         let next = try Startup.keys(databaseExists: true, store: keychain.store)
         try expect(first == next)
@@ -95,6 +108,7 @@ func verifyKeySetup() throws {
     let missing = try Startup.keys(databaseExists: true, store: damaged.store)
     guard case .unavailable = missing.vault else { throw Failure("Created vault keys for existing storage") }
     try expect(damaged.items.count == 1)
+    try verifyVaultKeyChecks(pair)
 }
 
 /// Startup in a private directory: refusals that offer a way out, moving a
@@ -135,7 +149,7 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
 
     // A failing Secure Enclave leaves only the vault unavailable.
     let opened = try Startup.open(testProfile(directory, keychain: keychain,
-                                              enclave: { _, _ in throw Failure("Simulated Secure Enclave failure") }))
+                                              enclave: { _, _, _ in throw Failure("Simulated Secure Enclave failure") }))
     try expect(opened.vaultReason == "Simulated Secure Enclave failure")
     try Core.call(["op": "list"])
     do {
@@ -143,8 +157,11 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
         throw Failure("Used an unavailable vault")
     } catch let error as CoreError where error.code == .vaultUnavailable {}
     let previous = keychain.items[.vaultPublic]
-    try Startup.resetVault(store: keychain.store, enclave: recipient)
-    try expect(keychain.items[.vaultPublic] != previous && (keychain.items[.vaultEnclave] != nil) == (recipient != nil))
+    let reset = try Startup.resetVault(store: keychain.store, enclave: recipient)
+    try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
+    try expect(keychain.items[.vaultPublicB] == reset.keys.publicKey && reset.keys.publicKey != previous)
+    try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPrivate] == nil)
+    try expect((keychain.items[.vaultEnclaveB] != nil) == (recipient != nil))
     withExtendedLifetime(lock) {}
     return keychain
 }
@@ -258,7 +275,7 @@ func verify(workspace: URL) throws {
     try expect(items.count == 1 && clip.string("kind") == "url" && clip["pinned"] as? Bool == true)
     try expect(!Data(contentsOf: database).starts(with: "SQLite format".utf8))
     let generated = try Core.call(["op": "generate", "length": 24])
-    guard let privateKey = keychain.items[.vaultPrivate] else { throw Failure("Missing vault key") }
+    guard let privateKey = keychain.items[.vaultPrivateB] else { throw Failure("Missing vault key") }
     let encoded = Data(privateKey.utf8)
     let id = try generated.required("id")
     let vault = try Core.unlock("vault", id: "", encoded: encoded, entry: nil)
@@ -277,6 +294,7 @@ func verify(workspace: URL) throws {
     try expect((vault["items"] as? [JSON])?.first?.string("id") == generated.string("id"))
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)
+    try verifyIsolatedStartups(workspace)
     try verifyThumbnails()
     try verifySyncCore(workspace)
     try verifyDrawer(workspace)
@@ -400,6 +418,17 @@ func verifyDrawer(_ workspace: URL) throws {
     drawer.hide()
     try expect(cards().isEmpty)
     try expect(app.settings.frame.height < 760)
+}
+
+if CommandLine.arguments.count == 3 {
+    // One startup scenario in a process of its own (see verifyIsolatedStartups).
+    do {
+        try runStartupScenario(CommandLine.arguments[2], URL(fileURLWithPath: CommandLine.arguments[1]))
+        exit(0)
+    } catch {
+        print("Startup scenario \(CommandLine.arguments[2]): \(error.localizedDescription)")
+        exit(1)
+    }
 }
 
 do {

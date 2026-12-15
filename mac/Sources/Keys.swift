@@ -63,10 +63,14 @@ struct KeyStore {
 /// The data protection Keychain, under one service.
 struct Keychain {
     enum Account: String, CaseIterable {
-        case history, cloud, cloudEnabled, vaultPrivate, vaultPublic, vaultEnclave
+        case history, cloud, cloudEnabled
+        /// The vault keys of slot A (the names used before slots existed) and slot B (`VaultSlot`).
+        case vaultPrivate, vaultPublic, vaultEnclave, vaultPrivateB, vaultPublicB, vaultEnclaveB
+        /// Which vault slot is in use, and which one a reset is filling (`VaultSlots`).
+        case vaultSlots
 
         /// Readable only with user presence.
-        var protected: Bool { self == .vaultPrivate }
+        var protected: Bool { self == .vaultPrivate || self == .vaultPrivateB }
     }
 
     let service: String

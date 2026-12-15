@@ -41,6 +41,8 @@ final class Preferences {
     enum Key: String {
         /// `shortcut` is the preset number earlier versions saved; `hotkey` replaces it.
         case shortcut, hotkey, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems
+        /// Tags of vault public keys whose private key was found missing or wrong (`VaultKeyDamage`).
+        case vaultDamaged
     }
 
     private let read: (String) -> Any?

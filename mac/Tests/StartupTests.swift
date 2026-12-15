@@ -1,0 +1,174 @@
+import AppKit
+import LocalAuthentication
+
+/// Synthetic text the core classifies as a secret.
+private let syntheticSecret = "AKIA" + String(repeating: "Q", count: 16)
+
+/// Which vault keys launch accepts, without opening history: a private key
+/// that is missing, tagged for another public key or found wrong in use
+/// leaves the vault unavailable; a reset's slot is resumed or discarded.
+func verifyVaultKeyChecks(_ pair: JSON) throws {
+    let publicKey = try pair.required("publicKey"), privateKey = try pair.required("privateKey")
+    func keychain(_ setup: (FakeKeychain) -> Void) -> FakeKeychain {
+        let keychain = FakeKeychain()
+        keychain.items[.history] = Data(repeating: 7, count: 32).base64EncodedString()
+        keychain.items[.vaultPublic] = publicKey
+        keychain.items[.vaultPrivate] = privateKey
+        setup(keychain)
+        return keychain
+    }
+    func vault(_ keychain: FakeKeychain, damaged: Set<String> = []) throws -> Startup.VaultKey {
+        try Startup.keys(databaseExists: true, store: keychain.store, damaged: damaged).vault
+    }
+    func unavailable(_ vault: Startup.VaultKey) -> String? {
+        if case .unavailable(let reason) = vault { return reason }
+        return nil
+    }
+    let ready = Startup.VaultKey.ready(VaultKeys(slot: .a, publicKey: publicKey))
+    // Keys from before tags existed are accepted; they are checked when used.
+    try expect(try vault(keychain { _ in }) == ready)
+    try expect(try vault(keychain { $0.tags[.vaultPrivate] = VaultKeys.tag(publicKey) }) == ready)
+    let missing = try vault(keychain { $0.items[.vaultPrivate] = nil })
+    try expect(unavailable(missing) == VaultKeyDamage(.missing, tag: "").localizedDescription)
+    let mismatched = VaultKeyDamage(.mismatched, tag: "").localizedDescription
+    try expect(unavailable(try vault(keychain { $0.tags[.vaultPrivate] = VaultKeys.tag("another key") })) == mismatched)
+    try expect(unavailable(try vault(keychain { _ in }, damaged: [VaultKeys.tag(publicKey)])) == mismatched)
+    try expect(unavailable(try vault(keychain { $0.items[.vaultSlots] = "a>a" })) != nil)
+
+    // A reset that stopped before its keys were complete is forgotten.
+    let incomplete = keychain {
+        $0.items[.vaultSlots] = "a>b"
+        $0.items[.vaultPrivateB] = privateKey
+        $0.tags[.vaultPrivateB] = VaultKeys.tag(publicKey)
+    }
+    try expect(try vault(incomplete) == ready && incomplete.items[.vaultSlots] == "a" && incomplete.items[.vaultPrivateB] == nil)
+    // A complete one may already be in use by the core: launch tries it first.
+    let complete = keychain {
+        $0.items[.vaultSlots] = "a>b"
+        $0.items[.vaultPrivateB] = privateKey
+        $0.items[.vaultPublicB] = publicKey
+        $0.tags[.vaultPrivateB] = VaultKeys.tag(publicKey)
+    }
+    try expect(try vault(complete) == .resuming(VaultKeys(slot: .b, publicKey: publicKey)) && complete.items[.vaultSlots] == "a>b")
+
+    // A vault protected by the Secure Enclave is not reset without it.
+    let hybrid = keychain { $0.items[.vaultEnclave] = "enclave representation" }
+    try expect(failure { try Startup.resetVault(store: hybrid.store, enclave: nil) } is Failure)
+    try expect(hybrid.items[.vaultSlots] == nil && hybrid.items[.vaultPublicB] == nil && hybrid.items[.vaultPublic] == publicKey)
+
+    // In use, the private key must be there and belong to the public key.
+    let keys = VaultKeys(slot: .a, publicKey: publicKey)
+    try expect(try keys.privateKey(keychain { _ in }.store, context: LAContext()) == Data(privateKey.utf8))
+    let other = try Core.call(["op": "keypair"]).required("privateKey")
+    try expect(failure { try keys.privateKey(keychain { $0.items[.vaultPrivate] = other }.store, context: LAContext()) }
+               as? VaultKeyDamage == VaultKeyDamage(.mismatched, tag: keys.tag))
+    try expect(failure { try keys.privateKey(keychain { $0.items[.vaultPrivate] = nil }.store, context: LAContext()) }
+               as? VaultKeyDamage == VaultKeyDamage(.missing, tag: keys.tag))
+}
+
+/// Startups that need a core of their own. History opens once per process,
+/// so each scenario runs in a new process of this test program.
+func verifyIsolatedStartups(_ workspace: URL) throws {
+    let root = workspace.appending(path: "startups")
+    func run(_ scenario: String, in name: String) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        process.arguments = [root.appending(path: name).path, scenario]
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw Failure("Startup scenario \(scenario) failed") }
+    }
+    let files = FileManager.default
+    try files.createDirectory(at: root, withIntermediateDirectories: true)
+    try run("missingPrivateKey", in: "missing")
+    try run("seed", in: "seed")
+    for name in ["incomplete", "unfinished", "committed"] {
+        try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
+    }
+    try run("incompleteReset", in: "incomplete")
+    try run("unfinishedReset", in: "unfinished")
+    try run("committedReset", in: "committed")
+    try run("resumeCommittedReset", in: "committed")
+}
+
+func runStartupScenario(_ scenario: String, _ directory: URL) throws {
+    _ = NSApplication.shared
+    let saved = directory.appending(path: "keychain.json")
+    let keychain = FileManager.default.fileExists(atPath: saved.path) ? try FakeKeychain.load(saved) : FakeKeychain()
+    let lock = try InstanceLock(directory: directory)
+    defer { withExtendedLifetime(lock) {} }
+    func open() throws -> Startup.Opened { try Startup.open(testProfile(directory, keychain: keychain)) }
+    func secretClass() throws -> String {
+        try Core.call(["op": "capture", "kind": "text", "text": syntheticSecret, "source": "Test"]).string("class")
+    }
+    /// The vault works with the keys history opened with.
+    func usable(_ keys: VaultKeys) throws {
+        let id = try Core.call(["op": "generate", "length": 16]).required("id")
+        let encoded = try keys.privateKey(keychain.store, context: LAContext())
+        try expect(try Core.unlock("reveal", id: id, encoded: encoded, entry: nil).item().string("text").count == 16)
+    }
+    switch scenario {
+    case "missingPrivateKey":
+        // A public key without its private key: secrets are kept as Private, never deposited.
+        keychain.items[.vaultPublic] = try Core.call(["op": "keypair"]).required("publicKey")
+        let opened = try open()
+        try expect(opened.vault == nil && opened.vaultReason == VaultKeyDamage(.missing, tag: "").localizedDescription)
+        try expect(failure { try Core.call(["op": "generate", "length": 24]) }?.coreCode == .vaultUnavailable)
+        try expect(try secretClass() == "private")
+    case "seed":
+        let opened = try open()
+        guard let keys = opened.vault else { throw Failure("Vault unavailable on first run") }
+        try expect(keys.slot == .a && opened.vaultReason == nil)
+        try usable(keys)
+        try keychain.save(saved)
+    case "incompleteReset":
+        // Stopped after writing the new private key: the old keys stay in use.
+        let pair = try Core.call(["op": "keypair"])
+        keychain.items[.vaultSlots] = "a>b"
+        keychain.items[.vaultPrivateB] = try pair.required("privateKey")
+        keychain.tags[.vaultPrivateB] = VaultKeys.tag(try pair.required("publicKey"))
+        let opened = try open()
+        guard let keys = opened.vault else { throw Failure("Lost the vault after an incomplete reset") }
+        try expect(keys.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
+        try usable(keys)
+    case "unfinishedReset":
+        // Complete new keys the core never switched to: the reset did not finish, and running it again does.
+        let pair = try Core.call(["op": "keypair"])
+        let publicKey = try pair.required("publicKey")
+        keychain.items[.vaultSlots] = "a>b"
+        keychain.items[.vaultPrivateB] = try pair.required("privateKey")
+        keychain.items[.vaultPublicB] = publicKey
+        keychain.tags[.vaultPrivateB] = VaultKeys.tag(publicKey)
+        let opened = try open()
+        try expect(opened.vault == nil && opened.vaultReason?.hasPrefix("Resetting the Sensitive Vault did not finish.") == true)
+        try expect(keychain.items[.vaultSlots] == "a>b" && keychain.items[.vaultPublic] != nil)
+        try expect(try secretClass() == "private")
+        let reset = try Startup.resetVault(store: keychain.store, enclave: nil)
+        try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
+        try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPublicB] == reset.keys.publicKey)
+        try usable(reset.keys)
+    case "committedReset":
+        // The core switched, then selecting the new slot failed: the record still says a reset is running.
+        guard let old = try open().vault else { throw Failure("Vault unavailable") }
+        var store = keychain.store
+        let set = store.set
+        store.set = { account, value in
+            if account == .vaultSlots && value == "b" { throw Failure("Keychain • simulated failure") }
+            try set(account, value)
+        }
+        let reset = try Startup.resetVault(store: store, enclave: nil)
+        try expect(reset.unfinished != nil && keychain.items[.vaultSlots] == "a>b" && keychain.items[.vaultPublic] == old.publicKey)
+        try usable(reset.keys)
+        try keychain.save(saved)
+    case "resumeCommittedReset":
+        let publicKey = keychain.items[.vaultPublicB]
+        let opened = try open()
+        guard let keys = opened.vault else { throw Failure("Did not resume a committed reset: \(opened.vaultReason ?? "")") }
+        try expect(keys.slot == .b && keys.publicKey == publicKey && opened.problems.isEmpty)
+        try expect(keychain.items[.vaultSlots] == "b" && keychain.items[.vaultPublic] == nil && keychain.items[.vaultPrivate] == nil)
+        try usable(keys)
+        try expect(try secretClass() == "secret")
+    default:
+        throw Failure("Unknown startup scenario")
+    }
+}

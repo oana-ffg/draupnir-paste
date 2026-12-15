@@ -104,10 +104,11 @@ enum Core {
         return response
     }
 
-    static func vault(_ operation: String, id: String = "", keys: KeyStore, context: LAContext) throws -> JSON {
-        guard var encoded = try keys.readData(.vaultPrivate, context) else {
-            throw Failure("Vault key unavailable. Restore the original Keychain.")
-        }
+    /// A vault operation with the keys history opened with (nil when the
+    /// vault is unavailable), after the user authenticated with `context`.
+    static func vault(_ operation: String, id: String = "", keys: KeyStore, vault: VaultKeys?, context: LAContext) throws -> JSON {
+        guard let vault else { throw CoreError(.vaultUnavailable, "The Sensitive Vault is unavailable.") }
+        var encoded = try vault.privateKey(keys, context: context)
         defer { encoded.resetBytes(in: encoded.indices) }
         var entry: SymmetricKey?
         if operation != "vault",
@@ -115,7 +116,7 @@ enum Core {
             guard #available(macOS 26, *), let bytes = Data(base64Encoded: challenge) else {
                 throw Failure("Cannot open this device-bound vault entry.")
             }
-            entry = try VaultEnclave.restore(keys, context: context).decapsulate(bytes)
+            entry = try VaultEnclave.restore(keys, vault.slot.enclave, context: context).decapsulate(bytes)
         }
         return try unlock(operation, id: id, encoded: encoded, entry: entry)
     }

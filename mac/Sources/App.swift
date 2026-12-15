@@ -262,6 +262,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func started(_ opened: Startup.Opened) {
         problems.set(.history, opened.problems)
+        vaultKeys = opened.vault
         vaultChanged(reason: opened.vaultReason)
         cloud.restore()
         seedExcludedApps()
@@ -343,11 +344,33 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// The keys the vault is bound to; nil while it is unavailable.
+    private(set) var vaultKeys: VaultKeys?
+
     /// The Sensitive Vault became unavailable (with the reason) or ready (nil).
     private func vaultChanged(reason: String?) {
         guard let reason else { return problems.clear(.vault) }
         problems.report(.vault, code: CoreError.Code.vaultUnavailable.rawValue, "The Sensitive Vault is unavailable. \(reason)",
                         action: .init(title: "Reset Sensitive Vault…") { [weak self] in self?.resetVault() })
+    }
+
+    /// A vault operation found the private key missing or wrong. The vault
+    /// stays unavailable from now on, also after a restart, until it is reset.
+    /// The core keeps accepting new entries until Draupnir restarts, because
+    /// it has no way to stop that while history is open.
+    func vaultDamaged(_ damage: VaultKeyDamage) {
+        vault.end()
+        vaultKeys = nil
+        preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
+        vaultChanged(reason: "\(damage.localizedDescription) Quit and reopen Draupnir so that new possible secrets are kept "
+                     + "as Private, or reset the vault.")
+    }
+
+    /// A vault operation failed. Keychain and Secure Enclave failures end the
+    /// session, so the next use asks again; a missing or wrong key is damage.
+    func vaultFailed(_ error: Error) {
+        if let damage = error as? VaultKeyDamage { return vaultDamaged(damage) }
+        if error.coreCode == nil { vault.end() }
     }
 
     /// Discard the vault's entries and give it new keys, after saying what is lost and authenticating.
@@ -375,13 +398,17 @@ final class App: NSObject, NSApplicationDelegate {
                             return .init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation)
                         }
                     }
-                    try Startup.resetVault(store: keys, enclave: enclave)
+                    return try Startup.resetVault(store: keys, enclave: enclave)
                 }) { [weak self] result in
+                    guard let self else { return }
                     do {
-                        try result.get()
-                        self?.vaultChanged(reason: nil)
-                        self?.status("The Sensitive Vault was reset.")
-                    } catch { self?.alert(error.localizedDescription) }
+                        let reset = try result.get()
+                        self.vaultKeys = reset.keys
+                        self.preferences.set(nil, .vaultDamaged)
+                        self.vaultChanged(reason: nil)
+                        if let unfinished = reset.unfinished { self.problems.report(.vault, code: "error", unfinished) }
+                        self.status("The Sensitive Vault was reset.")
+                    } catch { self.alert(error.localizedDescription) }
                 }
             }
         }
