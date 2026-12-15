@@ -28,7 +28,12 @@ final class SettingsWindow: NSWindow {
     private let archive = note()
     private let progress = note()
     private var importing = false
-    private var retention = 30
+    private lazy var apply = ActionButton("Apply") { [weak self] in self?.applyRetention() }
+    private lazy var images = ActionButton("Image Location…") { [weak self] in self?.chooseLocation(cold: false) }
+    private lazy var hoard = ActionButton("Archive Location…") { [weak self] in self?.chooseLocation(cold: true) }
+    private lazy var disableArchive = ActionButton("Disable Archive…") { [weak self] in self?.chooseLocation(cold: true, disable: true) }
+    private var retention: Int?
+    private var storageBusy = false { didSet { updateStorageControls() } }
     private var locations: StorageLocations?
     let sync: SyncSection
     /// The tabs' contents, which decide the tabs' height.
@@ -82,16 +87,13 @@ final class SettingsWindow: NSWindow {
             row([updates, check]), updateNote
         ], spacing: 10)
 
-        let apply = ActionButton("Apply") { [weak self] in self?.applyRetention() }
-        let images = ActionButton("Image Location…") { [weak self] in self?.chooseLocation(cold: false) }
-        let hoard = ActionButton("Archive Location…") { [weak self] in self?.chooseLocation(cold: true) }
         let grant = ActionButton("Allow CLI Archive Access for 15 Minutes") { [weak app] in
             authenticate("Grant temporary archive search and restore access") { _ in app?.change(["op": "grantArchive"]) }
         }
         let migrate = ActionButton("Import Pesty…") { [weak self] in self?.migrate() }
         let encrypted = column([
             row([label("Retention in days"), days, apply, label("0 keeps regular history forever", 12, .secondaryLabelColor)]),
-            images, storage, hoard, archive, row([migrate, grant]), progress
+            images, storage, row([hoard, disableArchive]), archive, row([migrate, grant]), progress
         ], spacing: 10)
 
         let tabs = NSTabView()
@@ -130,21 +132,7 @@ final class SettingsWindow: NSWindow {
         updates.state = app.updater?.updater.automaticallyChecksForUpdates == true ? .on : .off
         denied.stringValue = app.denied.sorted().joined(separator: ", ")
         device.stringValue = preferences.device
-        locations = nil
-        storage.stringValue = "Reading storage…"
-        archive.stringValue = ""
-        Core.background(StorageLocations.read) { [weak self] result in
-            do { self?.showLocations(try result.get()) }
-            catch { self?.storage.stringValue = error.localizedDescription }
-        }
-        days.stringValue = ""
-        Core.background({ try Core.call(["op": "retention"]) }) { [weak self] result in
-            do {
-                guard let value = try result.get()["days"] as? Int else { throw Failure("Unknown retention policy") }
-                self?.retention = value
-                self?.days.integerValue = value
-            } catch { self?.app.alert(error.localizedDescription) }
-        }
+        loadStorage()
         sync.refresh(devices: true)
         problemsChanged()
         makeKeyAndOrderFront(nil)
@@ -281,18 +269,60 @@ final class SettingsWindow: NSWindow {
 
     // MARK: Storage
 
-    /// Shortening retention can expire history at once, so it asks first.
+    private func updateStorageControls() {
+        days.isEnabled = !storageBusy && retention != nil
+        apply.isEnabled = days.isEnabled
+        images.isEnabled = !storageBusy && locations != nil
+        hoard.isEnabled = images.isEnabled
+        disableArchive.isEnabled = images.isEnabled && locations?.archive.isEmpty == false
+    }
+
+    private func loadStorage() {
+        guard !storageBusy else { return }
+        locations = nil
+        retention = nil
+        storageBusy = true
+        storage.stringValue = "Reading storage…"
+        archive.stringValue = ""
+        days.stringValue = ""
+        Core.background({ (try StorageLocations.read(), try Retention.read()) }) { [weak self] result in
+            guard let self else { return }
+            defer { self.storageBusy = false }
+            do {
+                let (folders, policy) = try result.get()
+                self.showLocations(folders)
+                self.retention = policy
+                self.days.integerValue = policy
+            } catch { self.storage.stringValue = error.localizedDescription }
+        }
+    }
+
     private func applyRetention() {
+        guard !storageBusy, let retention else { return }
         guard let value = Int(days.stringValue), (0...36500).contains(value) else {
             return app.alert("Enter a retention period of 0–36500 days.")
         }
-        let shorter = value != 0 && (retention == 0 || value < retention)
-        guard value != retention,
-              !shorter || confirm("Keep regular history for \(value) days?", "Older history expires now, including on "
-                                  + "connected devices.", action: "Apply") else { return }
-        Core.background({ try Core.call(["op": "retention", "days": value]) }) { [weak self] result in
-            if case .success = result { self?.retention = value }
-            self?.app.changed(result)
+        guard value != retention else { return }
+        storageBusy = true
+        if Retention.shortens(retention, to: value),
+           !confirm("Keep regular history for \(value) days?", "This shortens retention from \(Retention.description(retention)). "
+                    + "Older history can expire here and on connected devices.", action: "Apply") {
+            storageBusy = false
+            return
+        }
+        Core.background({ try Retention.apply(value, replacing: retention) }) { [weak self] result in
+            guard let self else { return }
+            defer { self.storageBusy = false }
+            do {
+                try result.get()
+                self.retention = value
+                self.app.cloud.modified()
+            } catch let error as CoreError where error.code == .stale {
+                self.retention = error.days
+                self.days.stringValue = error.days.map(String.init) ?? ""
+                self.app.alert("Retention changed to " + (error.days.map(Retention.description) ?? "an unknown value")
+                               + ". Review it and apply your choice again.")
+            } catch { self.app.alert(error.localizedDescription) }
         }
     }
 
@@ -311,21 +341,33 @@ final class SettingsWindow: NSWindow {
         archive.stringValue = "Archive: " + (current.archive.isEmpty ? "off" : current.archive)
     }
 
-    private func chooseLocation(cold: Bool) {
-        guard let locations else { return }
-        guard let url = chooseDirectory("Choose a dedicated storage folder"),
-              confirm("Move encrypted storage?", url.path, action: "Move") else { return }
-        authenticate("Change encrypted storage locations") { [weak self] _ in
+    private func chooseLocation(cold: Bool, disable: Bool = false) {
+        guard !storageBusy, let locations else { return }
+        storageBusy = true
+        var next = locations
+        if disable { next.archive = "" }
+        else if let url = chooseDirectory("Choose a dedicated storage folder") {
+            if cold { next.archive = url.path } else { next.blobs = url.path }
+        }
+        let from = cold ? locations.archive : locations.blobs
+        let to = cold ? next.archive : next.blobs
+        guard next != locations,
+              confirm(disable ? "Disable the empty archive?" : cold ? "Move the archive?" : "Move encrypted images?",
+                      "From \(from.isEmpty ? "off" : from)\nTo \(to.isEmpty ? "off" : to)",
+                      action: disable ? "Disable" : "Move") else { storageBusy = false; return }
+        let locks = app.locks
+        authenticate("Change encrypted storage locations", cancelled: { [weak self] in self?.storageBusy = false }) { [weak self] _ in
             guard let self else { return }
-            let blobs = cold ? locations.blobs : url.path
-            let archive = cold ? url.path : locations.archive
+            guard self.app.locks == locks else { self.storageBusy = false; return }
             self.progress.stringValue = "Changing storage…"
-            Core.background({ try StorageLocations.move(blobs: blobs, archive: archive) }) { result in
+            Core.background({ try next.apply(replacing: locations) }) { result in
+                self.storageBusy = false
                 do {
                     let problems = try result.get()
-                    self.showLocations(StorageLocations(blobs: blobs, archive: archive))
+                    self.app.problems.set(.paths, problems)
                     self.progress.stringValue = (["Storage updated."] + problems.map(\.message)).joined(separator: " ")
                 } catch { self.progress.stringValue = error.localizedDescription }
+                self.loadStorage()
             }
         }
     }
@@ -351,16 +393,31 @@ final class SettingsWindow: NSWindow {
     }
 }
 
+enum Retention {
+    static func description(_ days: Int) -> String { days == 0 ? "forever" : "\(days) days" }
+    static func shortens(_ days: Int, to value: Int) -> Bool { value != 0 && (days == 0 || value < days) }
+
+    static func read() throws -> Int {
+        guard let days = try Core.call(["op": "retention"])["days"] as? Int else { throw Failure("Unknown retention policy") }
+        return days
+    }
+
+    static func apply(_ value: Int, replacing previous: Int) throws {
+        try Core.call(["op": "retention", "days": value, "expectedDays": previous])
+    }
+}
+
 struct StorageLocations: Equatable {
-    let blobs: String
-    let archive: String
+    var blobs: String
+    var archive: String
 
     static func read() throws -> Self {
         let reply = try Core.call(["op": "storage"])
         return Self(blobs: try reply.required("blobs"), archive: reply.string("archive"))
     }
 
-    static func move(blobs: String, archive: String) throws -> [Problems.Problem] {
+    func apply(replacing previous: Self) throws -> [Problems.Problem] {
+        guard try Self.read() == previous else { throw CoreError(.stale, "The folders changed. Review them and try again.") }
         let reply = try Core.call(["op": "paths", "blobs": blobs, "archive": archive])
         guard reply["problems"] is [JSON] else { throw Failure("Invalid storage reply") }
         return Problems.parse(reply)

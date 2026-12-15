@@ -519,7 +519,7 @@ struct IOTests {
 
     private static func concealedCopyTests() throws {
         let board = board()
-        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) },
+        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in fatalError("Unexpected audit") },
                        concealedLifetime: 0.3)
         func copy(_ text: String) throws {
             var result: Result<Void, Error>?
@@ -547,7 +547,7 @@ struct IOTests {
 
         // Quitting never waits without limit on pasteboard work that needs the
         // main thread (here: a snapshot of this process's own provider).
-        let other = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) })
+        let other = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in fatalError("Unexpected audit") })
         let slow = Provider("main thread content", needsMain: true)
         try lazy(board, slow)
         var preflighted: ClipboardSnapshot?
@@ -1138,11 +1138,35 @@ struct IOTests {
         try check(aborted.wait(timeout: .now() + 5) == .success)
     }
 
+    private static func auditTests() throws {
+        let board = board()
+        var reports = [[String: Any]](), problems = [String](), attempts = 0
+        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { problems.append($0) },
+                       audit: { reports.append($0); if reports.count == 2 { throw Check(line: #line) } })
+        let id = UUID().uuidString
+        for read in [true, false] {
+            let client = try io.attempt(auditID: id) {
+                attempts += 1
+                return Paste.Outcome(status: .restored, delivered: read)
+            }
+            try check(client["auditId"] == nil && reports.last?["auditId"] as? String == id)
+            try check(reports.last?["outcome"] as? String == (read ? "delivered" : "not_requested"))
+        }
+        let refused = try io.attempt(auditID: id) { throw Paste.Abort(.targetMismatch, "not for audit") }
+        try check(refused["status"] as? String == "aborted" && reports.last?["code"] as? String == "target_mismatch")
+        do {
+            _ = try io.attempt(auditID: id) { throw Paste.Abort(.disconnected, "disconnected") }
+            throw Check(line: #line)
+        } catch AgentSocket.Failure.connection {}
+        try check(attempts == 2 && problems.count == 1 && reports.count == 4 && reports.last?.count == 4)
+    }
+
     static func main() {
         OCR.runHelperIfNeeded()
         readerIfNeeded()
         defer { boards.forEach { $0.releaseGlobally() } }
         do {
+            try auditTests()
             try snapshotTests()
             try pasteTests()
             try concealedCopyTests()

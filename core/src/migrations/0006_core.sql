@@ -40,3 +40,10 @@ CREATE TABLE receipts(
   PRIMARY KEY(agent, request)
 ) WITHOUT ROWID;
 CREATE INDEX receipts_by_created ON receipts(created);
+
+-- Only the native shell receives the correlation ID of an approved paste.
+-- Its report is independent of the approval and can be set exactly once.
+ALTER TABLE audit ADD COLUMN paste_id TEXT;
+ALTER TABLE audit ADD COLUMN delivery TEXT;
+ALTER TABLE audit ADD COLUMN refusal TEXT;
+CREATE UNIQUE INDEX audit_by_paste ON audit(paste_id) WHERE paste_id IS NOT NULL;

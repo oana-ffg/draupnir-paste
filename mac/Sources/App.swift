@@ -90,7 +90,6 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         settingsWindow = window
         return window
     }
-    lazy var thumbnails = Thumbnails()
     lazy var vault = VaultSession { context, reason, done in evaluate(context, reason, done: done) }
     lazy var cloud: Cloud = {
         let cloud = Cloud(self)
@@ -135,6 +134,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in self?.captured(result) }
     }, agentProblem: { [weak self] message in
         DispatchQueue.main.async { [weak self] in self?.problems.report(.agents, code: "error", message) }
+    }, audit: { [weak self] request in
+        try Core.call(request)
+        DispatchQueue.main.async { [weak self] in self?.drawer?.changed() }
     })
 
     /// Copies not saved since the user last dismissed them, by reason.
@@ -373,14 +375,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A vault operation found the private key missing or wrong. The vault
     /// stays unavailable from now on, also after a restart, until it is reset.
-    /// The core keeps accepting new entries until Draupnir restarts, because
-    /// it has no way to stop that while history is open.
     func vaultDamaged(_ damage: VaultKeyDamage) {
         vault.end()
         vaultKeys = nil
         preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
-        vaultChanged(reason: "\(damage.localizedDescription) Quit and reopen Draupnir so that new possible secrets are kept "
-                     + "as Private, or reset the vault.")
+        vaultChanged(reason: damage.localizedDescription + " New possible secrets stay Private.")
     }
 
     /// A vault operation failed. Keychain and Secure Enclave failures end the

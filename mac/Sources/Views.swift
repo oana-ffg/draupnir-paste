@@ -241,6 +241,10 @@ final class Card: NSView {
     private func update() {
         let hidden = masked && !revealed
         let picture = preview != nil && !hidden
+        if hidden {
+            preview?.image = nil
+            requested = false
+        }
         preview?.isHidden = !picture
         text.isHidden = picture
         text.stringValue = hidden ? mask : detail
@@ -253,12 +257,13 @@ final class Card: NSView {
     func loadPreview() {
         guard let preview, !preview.isHidden, !requested, !visibleRect.isEmpty else { return }
         requested = true
-        thumbnails.preview(of: clip) { [weak self] result in
+        thumbnails.preview(of: clip, revealing: revealed) { [weak self, weak preview] result in
+            guard let self, let preview, !preview.isHidden else { return }
             do {
                 preview.image = NSImage(cgImage: try Images.preview(result.get(), side: Card.previewSide), size: .zero)
             } catch {
                 preview.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Preview unavailable")
-                self?.toolTip = error.localizedDescription
+                self.toolTip = error.localizedDescription
             }
         }
     }

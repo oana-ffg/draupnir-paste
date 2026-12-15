@@ -14,7 +14,7 @@ struct Failure: LocalizedError {
 /// is treated as unclassified.
 struct CoreError: LocalizedError {
     enum Code: String {
-        case error, invalid, refused, expired, busy, offline, unauthorized
+        case error, invalid, stale, refused, expired, busy, offline, unauthorized
         case tooLarge = "too_large", notFound = "not_found", rateLimited = "rate_limited"
         case accountMismatch = "account_mismatch", invalidPairing = "invalid_pairing"
         case storageUnavailable = "storage_unavailable", vaultUnavailable = "vault_unavailable"
@@ -22,6 +22,7 @@ struct CoreError: LocalizedError {
         case updateRequired = "update_required", workerOutdated = "worker_outdated"
         case accountKeyMismatch = "account_key_mismatch", accountUnverified = "account_unverified"
     }
+    let days: Int?
     let code: Code
     let message: String
     var errorDescription: String? {
@@ -34,7 +35,8 @@ struct CoreError: LocalizedError {
         }
     }
 
-    init(_ code: Code, _ message: String) {
+    init(_ code: Code, _ message: String, days: Int? = nil) {
+        self.days = days
         self.code = code
         self.message = message
     }
@@ -43,7 +45,7 @@ struct CoreError: LocalizedError {
     init?(reply: JSON) {
         guard reply["ok"] as? Bool != true else { return nil }
         self.init(Code(rawValue: reply.string("code")) ?? .error,
-                  reply["error"] as? String ?? "Core request failed")
+                  reply["error"] as? String ?? "Core request failed", days: reply["days"] as? Int)
     }
 }
 
@@ -126,7 +128,14 @@ enum Core {
     /// vault is unavailable), after the user authenticated with `context`.
     static func vault(_ operation: String, id: String = "", keys: KeyStore, vault: VaultKeys?, context: LAContext) throws -> JSON {
         guard let vault else { throw CoreError(.vaultUnavailable, "The Sensitive Vault is unavailable.") }
-        var encoded = try vault.privateKey(keys, context: context)
+        var encoded: Data
+        do {
+            encoded = try vault.privateKey(keys, context: context)
+        } catch let damage as VaultKeyDamage {
+            // Disable deposits on this queue, even if the drawer has gone away.
+            try call(["op": "vaultDisable"])
+            throw damage
+        }
         defer { encoded.resetBytes(in: encoded.indices) }
         var entry: SymmetricKey?
         if operation != "vault",

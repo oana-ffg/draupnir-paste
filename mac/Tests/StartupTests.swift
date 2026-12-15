@@ -81,6 +81,7 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     let files = FileManager.default
     try files.createDirectory(at: root, withIntermediateDirectories: true)
     try run("missingPrivateKey", in: "missing")
+    try run("damagedWhileRunning", in: "runtime")
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
@@ -115,6 +116,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(opened.vault == nil && opened.vaultReason == VaultKeyDamage(.missing, tag: "").localizedDescription)
         try expect(failure { try Core.call(["op": "generate", "length": 24]) }?.coreCode == .vaultUnavailable)
         try expect(try secretClass() == "private")
+    case "damagedWhileRunning":
+        guard let keys = try open().vault else { throw Failure("Vault unavailable") }
+        keychain.items[.vaultPrivate] = nil
+        let error = failure { try Core.vault("vault", keys: keychain.store, vault: keys, context: LAContext()) }
+        try expect(error is VaultKeyDamage)
+        try expect(try secretClass() == "private")
+        try expect(failure { try Core.call(["op": "generate"]) }?.coreCode == .vaultUnavailable)
     case "seed":
         let opened = try open()
         guard let keys = opened.vault else { throw Failure("Vault unavailable on first run") }

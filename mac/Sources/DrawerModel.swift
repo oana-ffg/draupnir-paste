@@ -58,12 +58,7 @@ enum DrawerTab: Hashable {
 
 /// What the drawer may do with a clip.
 enum ClipRules {
-    /// Kinds the core shares with agents (`grant`); never private clips.
-    private static let shareable: Set<String> = ["text", "url", "color", "html", "rtf"]
-
-    static func canSend(_ clip: JSON) -> Bool {
-        clip["private"] as? Bool != true && shareable.contains(clip.string("kind"))
-    }
+    static func canSend(_ clip: JSON) -> Bool { clip["grantable"] as? Bool == true }
 
     /// New Prefill…: text the user types, kept as a clip with an optional
     /// board label and pinned unless they say otherwise.
@@ -132,10 +127,21 @@ enum ActivityRows {
 
     static func audit(_ entry: JSON, now: Date) -> [String] {
         let outcome = entry.string("outcome")
+        let status: String
+        if entry.string("op") == "paste-once", outcome == "ok" {
+            switch entry.string("delivery") {
+            case "delivered": status = "Read observed"
+            case "not_requested": status = "No read observed"
+            case "refused": status = "Refused • " + entry.string("code")
+            default: status = "Approved • no report"
+            }
+        } else {
+            status = outcome.isEmpty ? "Running" : outcome == "ok" ? "OK" : outcome
+        }
         return [time(entry["created"], now: now),
                 entry.string("agent").isEmpty ? "Draupnir" : entry.string("agent"),
                 entry.string("op"), entry.string("purpose"), entry.string("item"),
-                outcome.isEmpty ? "Running" : outcome == "ok" ? "OK" : outcome]
+                status]
     }
 
     static func slot(_ entry: JSON, now: Date) -> [String] {

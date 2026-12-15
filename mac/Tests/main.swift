@@ -306,6 +306,7 @@ func verify(workspace: URL) throws {
     try verifyLock(workspace)
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
+    try verifyStorage(workspace)
     try verifyArchiveCore()
     let locations = try StorageLocations.read()
     try expect(locations.blobs == directory.appending(path: "Images").path && locations.archive.isEmpty)
@@ -348,10 +349,23 @@ func verifyThumbnails() throws {
     try expect(try listed(synced)["thumb"] as? Bool == false)
     let first = Thumbnails(call: counting)
     let made = try preview(first, synced).get()
-    try expect(calls == ["get", "setThumbnail"] && (try listed(synced))["thumb"] as? Bool == true)
+    try expect(calls == ["get", "setThumbnail", "privacy"] && (try listed(synced))["thumb"] as? Bool == true)
     try expect(try Images.preview(made, side: Card.previewSide).width == Card.previewSide)
-    try expect(try preview(first, synced).get() == made && calls.count == 2)
+    try expect(try preview(first, synced).get() == made && calls.last == "privacy" && calls.count == 4)
     try expect(try preview(Thumbnails(call: counting), synced).get() == made && calls.last == "thumbnail")
+    let snapshot = try listed(synced)
+    var isPrivate = false, delivered = false
+    let scoped = Thumbnails { request in
+        if request.string("op") == "privacy" { return ["private": isPrivate] }
+        return try counting(request)
+    }
+    try expect(try preview(scoped, synced).get() == made)
+    isPrivate = true
+    try expect(failure { try preview(scoped, synced).get() }?.coreCode == .refused)
+    // Purge before a queued completion can reach the main thread.
+    scoped.preview(of: snapshot) { _ in delivered = true }
+    scoped.purge()
+    try expect(try preview(scoped, synced).get() == made && !delivered && calls.last == "thumbnail")
     let damaged = try capture(Data([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]))
     let before = calls.count
     for _ in 0..<2 {

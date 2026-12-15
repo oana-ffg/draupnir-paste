@@ -3,6 +3,7 @@ import LocalAuthentication
 
 final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private unowned let app: App
+    private let thumbnails = Thumbnails()
     private let search = NSSearchField()
     private let editor = SearchEditor()
     private let strip = row([])
@@ -179,6 +180,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         arrivalCheck?.cancel()
         loadedTop = nil
         showArrivals(0)
+        thumbnails.purge()
         app.vault.drawerHidden()
         modal = true
         orderOut(nil)
@@ -399,7 +401,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let style: Card.Style = selectedTab == .vault ? .vault : selectedTab == .archive ? .archive : .history
         for (index, item) in items.enumerated() {
             let number = style != .archive && !item.string("id").isEmpty && index < 9 ? index + 1 : nil
-            let card = Card(item, number: number, style: style, thumbnails: app.thumbnails) { [weak self] in
+            let card = Card(item, number: number, style: style, thumbnails: thumbnails) { [weak self] in
                 self?.select(index)
                 self?.activateSelection()
             }
@@ -742,7 +744,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         Core.background({ try Core.call(["op": "grant", "id": id]) }) { [weak self] result in
             do {
                 _ = try result.get()
-                self?.footer.stringValue = "Sent. Agents can read this clip for 15 minutes."
+                self?.footer.stringValue = "Any agent under this login can read this clip for 15 minutes."
             } catch { self?.footer.stringValue = error.localizedDescription }
         }
     }
@@ -752,7 +754,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         Core.background({ try Core.call(["op": "revokeGrants"]) }) { [weak self] result in
             do {
                 _ = try result.get()
-                self?.app.status("Agents can no longer read what you sent them or search the archive.")
+                self?.app.status("Temporary clip and archive grants revoked. Ordinary recent history access is unchanged.")
                 self?.reload()
             } catch { self?.footer.stringValue = error.localizedDescription }
         }
@@ -785,7 +787,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     /// A deletion started, was undone, or was sent.
-    func deletionsChanged() { render() }
+    func deletionsChanged() { thumbnails.purge(); render() }
 
     // MARK: Archive
 

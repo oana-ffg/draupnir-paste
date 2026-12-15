@@ -22,13 +22,14 @@ func verifyDrawerModel() throws {
     try expect(tabs.filter(\.prefill.offered) == [.pinned, .board("Sites"), .board("Work")])
     try expect(DrawerTab.board("Work").prefill.label == "Work")
 
-    try expect(ClipRules.canSend(["kind": "text", "private": false]) && ClipRules.canSend(["kind": "rtf"]))
+    try expect(ClipRules.canSend(["grantable": true]) && !ClipRules.canSend(["kind": "text", "grantable": false]))
     try expect(!ClipRules.canSend(["kind": "text", "private": true]) && !ClipRules.canSend(["kind": "png"])
                && !ClipRules.canSend(["kind": "file"]))
     try expect(failure { try ClipRules.prefill(text: " \n", label: "", pinned: true) } is Failure)
     let prefill = try ClipRules.prefill(text: "Dear team,\n", label: " Sites ", pinned: true)
     try expect(NSDictionary(dictionary: prefill) == NSDictionary(dictionary: [
         "op": "capture", "kind": "text", "text": "Dear team,\n", "source": "Draupnir", "pinned": true, "label": "Sites"]))
+    try expect(!ClipRules.canSend(["kind": "text"]))
     try expect(try ClipRules.prefill(text: "x", label: "", pinned: false)["label"] == nil)
 
     let page = try ArchiveIndex.page(["items": [["id": "a"], ["id": "b"], ["id": "c"]],
@@ -160,6 +161,7 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     }
     let reply = try Core.call(ClipRules.prefill(text: "Prefilled greeting", label: "Replies", pinned: true))
     let listed = try Core.call(["op": "list", "label": "Replies"])["items"] as? [JSON] ?? []
+    try expect(listed.first.map(ClipRules.canSend) == true)
     try expect(reply.string("class") == "ordinary" && listed.first?.string("id") == reply.string("id")
                && listed.first?["pinned"] as? Bool == true)
 

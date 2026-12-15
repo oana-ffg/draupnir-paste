@@ -7,6 +7,7 @@ final class MacIO {
     /// The general pasteboard, except in the footprint probe.
     private let board: NSPasteboard
     private let agent: (Data) -> Data
+    private let audit: ([String: Any]) throws -> Void
     private let agentProblem: (String) -> Void
     private var server: AgentSocket?
     private var timer: DispatchSourceTimer?
@@ -32,7 +33,9 @@ final class MacIO {
     /// `capture` receives capture requests on a background queue, in copy
     /// order, and skips and access changes on the pasteboard queue.
     init(board: NSPasteboard, agent: @escaping (Data) -> Data, capture: @escaping (ClipboardWatcher.Event) -> Void,
-         agentProblem: @escaping (String) -> Void, concealedLifetime: TimeInterval = 60) {
+         agentProblem: @escaping (String) -> Void, audit: @escaping ([String: Any]) throws -> Void,
+         concealedLifetime: TimeInterval = 60) {
+        self.audit = audit
         self.board = board
         self.agent = agent
         self.capture = capture
@@ -256,8 +259,11 @@ final class MacIO {
         guard let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any]
         else { throw AgentSocket.Failure.connection }
         guard reply["inject"] != nil else { return response }
-        let result: [String: Any]
-        do {
+        guard let id = reply["auditId"] as? String, UUID(uuidString: id) != nil else {
+            agentProblem("Agent paste stopped because its approval had no audit identifier.")
+            return try JSONSerialization.data(withJSONObject: Paste.Abort(.invalid, "Invalid paste approval.").refusal)
+        }
+        let result = try attempt(auditID: id) {
             guard reply["ok"] as? Bool == true, reply["inject"] as? Bool == true,
                   let target = reply["target"] as? String, let text = reply["text"] as? String
             else { throw Paste.Abort(.invalid, "Invalid paste request.") }
@@ -267,24 +273,37 @@ final class MacIO {
             }
             // Text Input Sources answer only on the main thread, which never waits on this queue.
             let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }
-            let outcome = try boardQueue.sync {
+            return try boardQueue.sync {
                 try inject(PasteContent(["kind": "text", "text": text]), target: target,
                            protection: reply["concealed"] as? Bool == true ? .secret : .concealed, prepared: nil,
                            allowUnrestorable: false,
                            key: key, deadline: min(deadline, requested ?? deadline), valid: valid, connected: connected)
             }
-            result = ["ok": true, "status": outcome.status.rawValue,
-                      "delivery": outcome.delivered == true ? "delivered" : "not_requested"]
-        } catch let abort as Paste.Abort {
-            if abort.code == .disconnected {
-                // Nobody is left to tell: the user must learn that the clipboard changed.
-                if abort.previousLost {
-                    agentProblem("An agent paste was cancelled, and the previous clipboard could not be put back.")
-                }
-                throw AgentSocket.Failure.connection
-            }
-            result = abort.refusal
         }
         return try JSONSerialization.data(withJSONObject: result)
+    }
+
+    /// The private approval ID never crosses the socket. Reporting is separate
+    /// from execution, even if the client disconnected or the report fails.
+    func attempt(auditID: String, paste: () throws -> Paste.Outcome) throws -> [String: Any] {
+        func report(_ outcome: String, code: String? = nil) {
+            var fields: [String: Any] = ["op": "auditOutcome", "auditId": auditID, "outcome": outcome]
+            fields["code"] = code
+            do { try audit(fields) }
+            catch { agentProblem("Could not record an agent paste outcome. Check Activity before trying again.") }
+        }
+        do {
+            let outcome = try paste()
+            let delivery = outcome.delivered == true ? "delivered" : "not_requested"
+            report(delivery)
+            if outcome.status == .restoreFailed { agentProblem("An agent paste could not restore the previous clipboard.") }
+            return ["ok": true, "status": outcome.status.rawValue, "delivery": delivery]
+        } catch {
+            let abort = error as? Paste.Abort ?? Paste.Abort(.error, "The agent paste failed.")
+            report("refused", code: abort.code.rawValue)
+            if abort.previousLost { agentProblem("An agent paste stopped and could not restore the previous clipboard.") }
+            if abort.code == .disconnected { throw AgentSocket.Failure.connection }
+            return abort.refusal
+        }
     }
 }

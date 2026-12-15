@@ -114,7 +114,50 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         .as_mut()
         .ok_or_else(|| coded("invalid", "open history first"))?)
 }
+/// The value observed under the store lock when the comparison failed.
+#[derive(Debug)]
+struct CurrentDays(i64);
+impl std::fmt::Display for CurrentDays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Retention changed to {} days. Review it and try again.",
+            self.0
+        )
+    }
+}
+
 impl Store {
+    fn retention(&mut self, q: &Value) -> Result<Value> {
+        let days = |value: &Value| {
+            value
+                .as_i64()
+                .filter(|n| (0..=36500).contains(n))
+                .ok_or_else(|| coded("invalid", "invalid days"))
+        };
+        let current = self.days()?;
+        let Some(value) = q.get("days") else {
+            check(
+                q.get("expectedDays").is_none(),
+                "invalid",
+                "expectedDays requires days",
+            )?;
+            return Ok(json!({"days":current}));
+        };
+        let requested = days(value)?;
+        if let Some(expected) = q.get("expectedDays")
+            && days(expected)? != current
+        {
+            return Err(coded(
+                "stale",
+                "Retention changed. Review the current value and try again.",
+            )
+            .context(CurrentDays(current)));
+        }
+        self.set_days(requested, true)?;
+        Ok(json!({"days":requested}))
+    }
+
     fn native(&mut self, op: &str, q: &Value) -> Result<Value> {
         match op {
             "capture" => self.capture(q, Origin::Native),
@@ -134,13 +177,15 @@ impl Store {
             "archiveSearch" => self.archive_search(q, archive::Reader::Owner),
             "archiveDelete" => self.archive_delete(req(q, "id")?),
             "revokeGrants" => self.revoke_grants(),
-            "retention" => {
-                if let Some(days) = q["days"].as_i64() {
-                    check((0..=36500).contains(&days), "invalid", "invalid days")?;
-                    self.set_days(days, true)?;
-                }
-                Ok(json!({"days":self.days()?}))
+            "retention" => self.retention(q),
+            "vaultDisable" => {
+                self.public = None;
+                self.kem = None;
+                self.reset = None;
+                Ok(json!({}))
             }
+            "privacy" => self.privacy(req(q, "id")?),
+            "auditOutcome" => self.audit_outcome(q),
             "generate" => self.generate(q),
             "vaultChallenge" => self.vault_challenge(req(q, "id")?),
             "vault" | "reveal" | "rescue" | "vaultReset" => self.vault(op, q),
@@ -159,6 +204,7 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
     }
     match op {
         "keypair" => Ok(pair()),
+        "vaultBinding" => vault::binding(q),
         "checkVaultEnrollment" => vault::check_enrollment(q),
         "open" => {
             let mut guard = STORE
@@ -231,7 +277,13 @@ fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_c
             value["ok"] = json!(true);
             value
         }
-        Ok(Err(e)) => json!({"ok":false,"error":e.to_string(),"code":code_of(&e)}),
+        Ok(Err(e)) => {
+            let mut failed = json!({"ok":false,"error":e.to_string(),"code":code_of(&e)});
+            if let Some(CurrentDays(days)) = e.downcast_ref() {
+                failed["days"] = json!(days);
+            }
+            failed
+        }
         Err(_) => json!({"ok":false,"error":"core failure, restart required","code":"error"}),
     };
     let mut encoded = encode_exact(&out, 1);
@@ -313,6 +365,17 @@ mod tests {
         let value = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes()).unwrap();
         unsafe { draupnir_free(raw) };
         value
+    }
+
+    #[test]
+    fn contract_stale_reply_includes_current_days() {
+        let result = decoded(reply(|| {
+            let (_dir, mut db) = test_store();
+            db.native("retention", &json!({"days":2,"expectedDays":4}))
+        }));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["code"], "stale");
+        assert_eq!(result["days"], 30);
     }
 
     #[test]

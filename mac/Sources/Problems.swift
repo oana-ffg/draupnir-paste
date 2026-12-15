@@ -9,7 +9,7 @@ final class Problems {
     /// Where a problem comes from, in menu order. `sync` is a sync request
     /// that failed; `syncReport` holds the conditions the last sync reported.
     enum Source: String, CaseIterable {
-        case history, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
+        case history, paths, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
     }
 
     struct Action {

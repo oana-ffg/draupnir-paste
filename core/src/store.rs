@@ -561,14 +561,27 @@ impl Store {
         };
         let (created, anchor) = before(q)?;
         let sql = format!(
-            "SELECT {FIELDS} FROM clips WHERE {board} AND {filter}
+            "SELECT {FIELDS},text,declassified FROM clips WHERE {board} AND {filter}
              AND (created,ord) < (?4, coalesce((SELECT ord FROM clips WHERE id=?5), 9223372036854775807))
              ORDER BY created DESC,ord DESC LIMIT ?3"
         );
         let items = self
             .db
             .prepare(&sql)?
-            .query_map(params![label, term, limit, created, anchor], item)?
+            .query_map(params![label, term, limit, created, anchor], |row| {
+                let mut value = item(row)?;
+                let text = row.get_ref(13)?.as_str()?;
+                value["grantable"] = json!(
+                    agent::read_rule(
+                        s(&value, "kind"),
+                        text,
+                        value["private"] == true,
+                        row.get(14)?
+                    )
+                    .is_ok()
+                );
+                Ok(value)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"items":items}))
     }
@@ -938,12 +951,24 @@ impl Store {
     }
 
     pub fn thumbnail(&self, id: &str) -> Result<Value> {
-        let data: Vec<u8> = found(
-            self.db
-                .query_row("SELECT data FROM thumbs WHERE id=?", [id], |r| r.get(0)),
+        let (data, private): (Vec<u8>, bool) = found(
+            self.db.query_row(
+                "SELECT data,private FROM thumbs JOIN clips USING(id) WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ),
             "thumbnail",
         )?;
-        Ok(json!({"data":b64(data)}))
+        Ok(json!({"data":b64(data),"private":private}))
+    }
+
+    pub fn privacy(&self, id: &str) -> Result<Value> {
+        let private: bool = found(
+            self.db
+                .query_row("SELECT private FROM clips WHERE id=?", [id], |r| r.get(0)),
+            "clip",
+        )?;
+        Ok(json!({"private":private}))
     }
 
     pub fn set_thumbnail(&mut self, id: &str, encoded: &str) -> Result<Value> {
@@ -1987,6 +2012,96 @@ mod tests {
         options["publicKey"] = old["publicKey"].clone();
         let (_, opened) = Store::open(&options)?;
         assert_eq!(opened["vault"], "unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn contract_vault_disable_preserves_binding_and_stops_deposits_until_reset() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let entry = db.native("generate", &json!({}))?;
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        db.native("vaultDisable", &json!({}))?;
+        db.native("vaultDisable", &json!({}))?;
+        assert_eq!(
+            failure(db.native("vaultChallenge", &entry)),
+            "vault_unavailable"
+        );
+        assert_eq!(
+            failure(db.native("generate", &json!({}))),
+            "vault_unavailable"
+        );
+        let keys = pair();
+        assert_eq!(failure(db.native("vault", &keys)), "vault_unavailable");
+        let captured = db.native(
+            "capture",
+            &json!({"kind":"text","text":TEST_SECRET,"source":"app"}),
+        )?;
+        assert_eq!(captured["class"], "private");
+        assert_eq!(db.vault_summary()?["count"], 1);
+        assert_eq!(db.count("SELECT count(*) FROM pending")?, 0);
+        let reset = |id: &Value| json!({"id":id,"privateKey":keys["privateKey"]});
+        assert_eq!(
+            failure(db.native("vaultReset", &reset(&challenge["id"]))),
+            "invalid"
+        );
+        let new = db.native("vaultResetChallenge", &json!({}))?;
+        db.native("vaultReset", &reset(&new["id"]))?;
+        db.native("generate", &json!({}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn contract_retention_precondition_rejects_stale_values_without_dirtying_policy() -> Result<()>
+    {
+        let (_dir, mut db) = test_store();
+        let stale = json!({"days":10,"expectedDays":30});
+        db.set_days(7, false)?;
+        let error = db.native("retention", &stale).unwrap_err();
+        assert_eq!(code_of(&error), "stale");
+        assert_eq!(db.days()?, 7);
+        assert_eq!(
+            db.count("SELECT count(*) FROM settings WHERE k='policyDirty'")?,
+            0
+        );
+        for bad in [
+            json!({"expectedDays":7}),
+            json!({"days":0,"expectedDays":"7"}),
+            json!({"days":null}),
+        ] {
+            assert_eq!(failure(db.native("retention", &bad)), "invalid");
+        }
+        assert_eq!(
+            db.native("retention", &json!({"days":0,"expectedDays":7}))?,
+            json!({"days":0})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn contract_thumbnail_and_privacy_follow_demotion_at_the_same_id() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let mut q =
+            json!({"kind":"png","source":"app","data":b64(b"image"),"thumb":b64(png(12,13))});
+        let id = db.native("capture", &q)?["id"].clone();
+        for private in [false, true] {
+            if private {
+                q["private"] = json!(true);
+                assert_eq!(db.native("capture", &q)?["id"], id);
+            }
+            assert_eq!(
+                db.native("thumbnail", &json!({"id":id}))?,
+                json!({"data":q["thumb"],"private":private})
+            );
+            assert_eq!(
+                db.native("privacy", &json!({"id":id}))?,
+                json!({"private":private})
+            );
+        }
+        db.native("delete", &json!({"id":id}))?;
+        assert_eq!(
+            failure(db.native("privacy", &json!({"id":id}))),
+            "not_found"
+        );
         Ok(())
     }
 

@@ -134,3 +134,23 @@ func verifySettingsSizing(_ workspace: URL) throws {
     }
     try usable()
 }
+
+func verifyStorage(_ workspace: URL) throws {
+    let before = try StorageLocations.read()
+    let archive = workspace.appending(path: "archive").path
+    let enabled = StorageLocations(blobs: before.blobs, archive: archive)
+    _ = try enabled.apply(replacing: before)
+    try expect(try StorageLocations.read() == enabled)
+    let obsolete = StorageLocations(blobs: workspace.appending(path: "stale").path, archive: "")
+    try expect(failure { try obsolete.apply(replacing: before) }?.coreCode == .stale)
+    try expect(try StorageLocations.read() == enabled)
+    _ = try before.apply(replacing: enabled)
+    try expect(try StorageLocations.read() == before)
+    let shown = try Retention.read()
+    try Retention.apply(0, replacing: shown)
+    let rejected = failure { try Retention.apply(90, replacing: 30) } as? CoreError
+    try expect(rejected?.code == .stale && rejected?.days == 0)
+    try expect(try Retention.read() == 0)
+    try Retention.apply(shown, replacing: 0)
+    try expect(Retention.shortens(0, to: 36500) && !Retention.shortens(30, to: 0))
+}
