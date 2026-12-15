@@ -92,9 +92,7 @@ final class App: NSObject, NSApplicationDelegate {
         return window
     }
     lazy var thumbnails = Thumbnails()
-    lazy var vault = VaultSession { reason, cancelled, unlocked in
-        authenticate(reason, cancelled: cancelled, completion: unlocked)
-    }
+    lazy var vault = VaultSession { context, reason, done in evaluate(context, reason, done: done) }
     lazy var cloud: Cloud = {
         let cloud = Cloud(self)
         cloud.changed = { [weak self] in self?.settingsWindow?.syncChanged() }
@@ -316,7 +314,12 @@ final class App: NSObject, NSApplicationDelegate {
         return true
     }
 
+    /// Counts locks, sleeps and session resignations, so work started
+    /// before one (a pairing code on its way, say) is not shown after it.
+    private(set) var locks = 0
+
     @objc private func lock() {
+        locks += 1
         drawer?.hide()
         vault.end()
     }

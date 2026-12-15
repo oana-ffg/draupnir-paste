@@ -154,7 +154,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let width = min(bounds.width * 0.94, 1320)
         setFrame(NSRect(x: bounds.midX - width/2, y: bounds.minY + 14, width: width, height: 324), display: false)
         makeKeyAndOrderFront(nil)
-        app.vault.drawerShown()
         selectTab(.all)
         makeFirstResponder(search)
     }

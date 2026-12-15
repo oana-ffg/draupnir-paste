@@ -82,14 +82,19 @@ func confirm(_ title: String, _ body: String, action: String? = nil, cancel: Str
 /// does not authenticate, after any failure was shown.
 func authenticate(_ reason: String, cancelled: @escaping () -> Void = {}, completion: @escaping (LAContext) -> Void) {
     let context = LAContext()
+    evaluate(context, reason) { $0 ? completion(context) : cancelled() }
+}
+
+/// Authenticate `context` for `reason`; `done` runs on the main thread. A
+/// failure other than a cancellation (including the app's own) is shown first.
+func evaluate(_ context: LAContext, _ reason: String, done: @escaping (Bool) -> Void) {
     context.localizedReason = reason
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
         DispatchQueue.main.async {
-            if success { return completion(context) }
-            if ![LAError.userCancel, .systemCancel, .appCancel].contains((error as? LAError)?.code ?? .authenticationFailed) {
+            if !success, ![LAError.userCancel, .systemCancel, .appCancel].contains((error as? LAError)?.code ?? .authenticationFailed) {
                 confirm("Authentication failed", error?.localizedDescription ?? "Access denied.")
             }
-            cancelled()
+            done(success)
         }
     }
 }

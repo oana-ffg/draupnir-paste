@@ -8,11 +8,14 @@ final class PairingPanel {
     typealias Copy = (String, @escaping (Result<Void, Error>) -> Void) -> Void
     private let code: String
     private let expires: Date
+    /// False once the code must leave the screen (the screen locked).
+    private let showing: () -> Bool
     private let copy: Copy
 
-    init(code: String, expires: Date, copy: @escaping Copy) {
+    init(code: String, expires: Date, showing: @escaping () -> Bool, copy: @escaping Copy) {
         self.code = code
         self.expires = expires
+        self.showing = showing
         self.copy = copy
     }
 
@@ -51,7 +54,13 @@ final class PairingPanel {
         }
         let panel = column([image, remaining, copyAction, note], spacing: 8)
         panel.setFrameSize(NSSize(width: 320, height: 390))
+        let showing = showing
         func tick() -> Bool {
+            guard showing() else {
+                image.image = nil
+                NSApp.abortModal()
+                return false
+            }
             let left = expires.timeIntervalSinceNow
             guard left > 0 else {
                 image.image = nil

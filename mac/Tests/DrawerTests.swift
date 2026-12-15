@@ -43,31 +43,75 @@ func verifyDrawerModel() throws {
     try expect(ActivityRows.slot(["concealed": false], now: now)[5] == "Text")
 }
 
-/// One unlock per session; it ends after the grace period once the drawer hides.
+/// One unlock per session. Only using the vault renews it; it ends after the
+/// grace period once the drawer hides, after its lifetime, or when ended, and
+/// a late reply to a prompt never opens it again.
 func verifyVaultSession() throws {
-    var unlocks = 0, cancels = 0, allow = true
-    let session = VaultSession(grace: 0.05) { _, cancelled, unlocked in
-        unlocks += 1
-        if allow { unlocked(LAContext()) } else { cancelled() }
+    var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    var replies: [(Bool) -> Void] = [], contexts: [LAContext] = []
+    let session = VaultSession(grace: 60, lifetime: 600, now: { clock }) { context, _, done in
+        contexts.append(context)
+        replies.append(done)
     }
-    var used = 0
-    session.open("Test") { _ in used += 1 }
-    session.open("Test") { _ in used += 1 }
-    try expect(unlocks == 1 && used == 2 && session.context != nil)
+    var used = 0, cancels = 0
+    func open() { session.open("Test", cancelled: { cancels += 1 }) { _ in used += 1 } }
+    func answer(_ success: Bool) { replies.removeFirst()(success) }
+
+    open()
+    try expect(replies.count == 1 && session.context == nil && used == 0)
+    answer(true)
+    try expect(used == 1 && session.context === contexts[0])
+    open()
+    try expect(replies.isEmpty && used == 2)
+
+    // Reopening the drawer does not renew the session; using the vault does.
     session.drawerHidden()
-    session.drawerShown()
-    RunLoop.main.run(until: .now + 0.2)
+    clock += 50
     try expect(session.context != nil)
+    open()
+    clock += 50
+    try expect(session.context != nil && used == 3)
     session.drawerHidden()
-    RunLoop.main.run(until: .now + 0.2)
+    clock += 61
     try expect(session.context == nil)
-    allow = false
-    session.open("Test", cancelled: { cancels += 1 }) { _ in used += 1 }
-    try expect(unlocks == 2 && cancels == 1 && used == 2 && session.context == nil)
-    allow = true
-    session.open("Test") { _ in used += 1 }
+
+    // The lifetime bounds a session that is used all the time.
+    open()
+    answer(true)
+    for _ in 0..<10 {
+        clock += 59
+        open()
+    }
+    try expect(used == 14 && replies.isEmpty)
+    clock += 11
+    try expect(session.context == nil)
+    open()
+    try expect(replies.count == 1)
+    answer(true)
+    try expect(used == 15 && session.context === contexts.last)
+
+    // A reply that arrives after the session ended, or after the drawer hid, is discarded.
     session.end()
-    try expect(unlocks == 3 && session.context == nil)
+    open()
+    session.end()
+    answer(true)
+    try expect(session.context == nil && used == 15)
+    open()
+    session.drawerHidden()
+    answer(true)
+    try expect(session.context == nil && used == 15)
+    // Only the latest prompt counts.
+    open()
+    open()
+    answer(true)
+    try expect(session.context == nil && used == 15)
+    answer(false)
+    try expect(cancels == 1 && session.context == nil)
+    open()
+    answer(true)
+    try expect(session.context === contexts.last && used == 16)
+    session.end()
+    try expect(session.context == nil)
 }
 
 /// Shortcuts through the drawer's key equivalents; delete with undo against the real core.

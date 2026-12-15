@@ -261,18 +261,24 @@ final class Cloud {
         } catch { app.alert(error.localizedDescription) }
     }
 
-    /// Make a one-time pairing code and show it as a QR code.
+    /// Make a one-time pairing code and show it as a QR code. Nothing is
+    /// shown when the screen locked or the Mac slept meanwhile, and the code
+    /// is withdrawn from the screen when that happens while it shows.
     func pair() {
         guard state == .on || state == .off else { return }
         let endpoint: String
         do { endpoint = try self.endpoint() } catch { return app.alert(error.localizedDescription) }
+        let locks = app.locks
+        let current = { [weak app] in app?.locks == locks }
         authenticate("Make a pairing code") { [weak self] _ in
-            guard confirm("Pair another device?", "Draupnir makes a one-time pairing code for \(endpoint). It works once, "
-                          + "within 10 minutes. Anyone who has it can join your history.", action: "Make Code") else { return }
+            guard current(), confirm("Pair another device?", "Draupnir makes a one-time pairing code for \(endpoint). It works once, "
+                                     + "within 10 minutes. Anyone who has it can join your history.", action: "Make Code") else { return }
             self?.request("pair") { result in
+                guard current() else { return }
                 self?.finished(result) { reply in
                     guard let expires = reply["expires"] as? NSNumber else { throw Failure("Invalid pairing reply") }
-                    PairingPanel(code: try reply.required("code"), expires: Date(timeIntervalSince1970: expires.doubleValue)) { code, done in
+                    PairingPanel(code: try reply.required("code"), expires: Date(timeIntervalSince1970: expires.doubleValue),
+                                 showing: current) { code, done in
                         self?.app.io.copy(item: ["kind": "text", "text": code], concealed: true, completion: done)
                     }.present()
                 }
