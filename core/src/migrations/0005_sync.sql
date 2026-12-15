@@ -1,5 +1,9 @@
 -- Sync review fixes. Version 5.
 
+-- Authenticated reference to the immutable envelope. NULL for records
+-- acquired by older software, until the first verified rescan or upload.
+ALTER TABLE versions ADD COLUMN content TEXT;
+
 -- Fields a queued upload changes (1 date, 2 pin, 4 label). In a merge with a
 -- concurrent remote version the others take the remote value. NULL for
 -- uploads queued before: they merge without dropping a pin or label.
@@ -25,10 +29,9 @@ CREATE TABLE parked(
  account TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, nonce TEXT NOT NULL,
  edits INTEGER, expired_created INTEGER, expired_grace INTEGER, PRIMARY KEY(account, id));
 
--- Clips withdrawn from the relay while this device keeps them (made private).
--- nonce is that of the signed deletion this device sent: its own echo leaves
--- the local copy alone, any other deletion of the ID still removes it.
-CREATE TABLE withdrawals(id TEXT PRIMARY KEY, nonce TEXT NOT NULL);
+-- Once withdrawn, this ID never syncs again. Explicitly declassified
+-- copies get a new ID even when the withdrawal is still in flight.
+CREATE TABLE withdrawals(id TEXT PRIMARY KEY);
 
 -- Retry only the failed operation or version. Keep attempts across restarts.
 ALTER TABLE pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;

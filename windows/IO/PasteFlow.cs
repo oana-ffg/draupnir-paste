@@ -31,11 +31,19 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
             {
                 if (target == null) throw new PasteRefusedException(PasteRefusal.NoTarget, "There is no window to paste into.");
                 prior = await SnapshotAsync(expected, stop);
-                if (prior.Unrestorable is { } reason && consent != prior.Sequence)
-                    throw new PasteRefusedException(PasteRefusal.Unrestorable, reason) { Sequence = prior.Sequence };
-                await dismiss();
-                if (target.Elevated())
+                bool elevated = target.Elevated();
+                if (prior.Unrestorable is { } reason)
                 {
+                    // A destructive paste can be single-use. It never authorizes a fallback copy.
+                    if (elevated) throw ClipboardHost.UnsafeFallback();
+                    if (consent != prior.Sequence)
+                        throw new PasteRefusedException(PasteRefusal.Unrestorable, reason) { Sequence = prior.Sequence };
+                }
+                await dismiss();
+                if (elevated)
+                {
+                    if (!target.Elevated())
+                        throw new PasteRefusedException(PasteRefusal.TargetChanged, "The target window changed during paste preparation.");
                     await clipboard.CopyAsync(payload, sensitive, prior.Sequence, stop);
                     return null;
                 }

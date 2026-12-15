@@ -106,19 +106,19 @@ internal static class NativeClipboard
         if (!EmptyClipboard()) throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    // Put one format on the clipboard. Also answers WM_RENDERFORMAT, where the requesting app
-    // already has the clipboard open. A null data is offered with delayed rendering:
-    // A null return is ambiguous with a null input handle. Check the captured last error
-    // and require Windows to advertise the requested format before treating it as published.
+    // A null input handle makes the return value ambiguous. Even a successful Win32 call
+    // can leave an error code. Verify the advertised format while the same open still holds.
+    // Our offers never mix implicitly convertible formats (for example TEXT and UNICODETEXT).
+    internal static void VerifyDelayed(uint format, int lastError) =>
+        ClipboardFormats.CheckDelayed(format, IsClipboardFormatAvailable(format), lastError);
+
+    // Also answers WM_RENDERFORMAT while the requester holds the open.
     internal static void Set(uint format, byte[]? data)
     {
         if (data == null)
         {
-            Marshal.SetLastPInvokeError(0);
-            nint result = SetClipboardData(format, 0);
-            int error = Marshal.GetLastPInvokeError();
-            if (result == 0 && error != 0) throw new Win32Exception(error);
-            if (!IsClipboardFormatAvailable(format)) throw new Win32Exception($"Windows did not list delayed clipboard format {format}.");
+            _ = SetClipboardData(format, 0);
+            VerifyDelayed(format, Marshal.GetLastPInvokeError());
             return;
         }
         if (format == ClipboardFormats.EnhancedMetafile)

@@ -1,11 +1,11 @@
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Linq;
 
 namespace Draupnir;
 
-// How a paste treats each format on the clipboard it has to put back afterwards (appendix B of the
-// review): copy every memory format verbatim, including other apps' markers, and skip formats that
-// Windows synthesizes or that cannot outlive their owner. Restorability, not a list of known names.
+// Choose formats whose bytes can outlive their owner. ClipboardHost checks protection before
+// reading any of them and installs its own exclusion markers on restore.
 internal static class ClipboardFormats
 {
     internal const uint Dib = 8, Unicode = 13, EnhancedMetafile = 14, Files = 15, DibV5 = 17;
@@ -14,6 +14,12 @@ internal static class ClipboardFormats
     // that marks Draupnir's own paste offers.
     internal const string ExcludeName = "ExcludeClipboardContentFromMonitorProcessing", HistoryName = "CanIncludeInClipboardHistory",
         CloudName = "CanUploadToCloudClipboard", ViewerIgnoreName = "Clipboard Viewer Ignore", InjectedName = "agent-injected";
+
+    internal static void CheckDelayed(uint format, bool advertised, int error)
+    {
+        if (!advertised)
+            throw new Win32Exception(error, $"Windows did not list delayed clipboard format {format} (last error {error}).");
+    }
 
     // Whether a format can be copied now and put back later.
     internal static bool Restorable(uint format, string? name)

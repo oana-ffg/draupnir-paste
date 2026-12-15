@@ -254,9 +254,8 @@ impl Store {
     /// anything uploads or archives it. A newly private or secret clip
     /// becomes private: it never enters the vault here, and the user can move
     /// it there. One this device captured is withdrawn from sync and the
-    /// archive. A copy from another device is only made private here: the
-    /// device that captured it owns its relay copy, and a withdrawal from
-    /// both would delete the clip everywhere. A markup clip whose source
+    /// archive, as is a copy from a peer. Concurrent withdrawals never
+    /// remove private history. A markup clip whose source
     /// cannot be read stays private for the user to review. Clips the user
     /// declared not a secret keep that verdict.
     pub(crate) fn reclassify(&mut self) -> Result<()> {
@@ -264,7 +263,7 @@ impl Store {
             let rows = self
                 .db
                 .prepare(
-                    "SELECT id,kind,text,ocr,blob,remote FROM clips
+                    "SELECT id,kind,text,ocr,blob FROM clips
                      WHERE checked<?1 AND NOT private AND NOT declassified LIMIT ?2",
                 )?
                 .query_map(params![store::DETECTOR, RECLASSIFY_BATCH as i64], |r| {
@@ -274,12 +273,11 @@ impl Store {
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
                         r.get::<_, bool>(4)?,
-                        r.get::<_, bool>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let tx = self.db.transaction()?;
-            for (id, kind, text, ocr, blob, remote) in &rows {
+            for (id, kind, text, ocr, blob) in &rows {
                 let markup = *blob && (kind == "html" || kind == "rtf");
                 let class = if markup {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
@@ -294,11 +292,7 @@ impl Store {
                         "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
                         [id],
                     )?;
-                    if *remote {
-                        Store::keep_local(&tx, self.archive.as_deref(), id)?;
-                    } else {
-                        Store::withdraw(&tx, self.archive.as_deref(), id)?;
-                    }
+                    Store::withdraw(&tx, self.archive.as_deref(), id)?;
                 }
                 tx.execute(
                     "UPDATE clips SET checked=?,agent_blocked=0 WHERE id=?",
@@ -810,10 +804,9 @@ mod tests {
         // signed deletion of the relay copy.
         assert_eq!(flags(&store, &own)?, (true, false, false, false));
         assert_eq!(ops(&store, &own)?, ["delete"]);
-        // Another device's copy: private here, its relay copy left to the
-        // device that captured it.
+        // A peer copy is withdrawn too. Its private copy survives.
         assert_eq!(flags(&store, &peer)?, (true, false, false, false));
-        assert!(ops(&store, &peer)?.is_empty());
+        assert_eq!(ops(&store, &peer)?, ["delete"]);
         // Markup is read, a secret never enters the vault here, and a source
         // that cannot be read stays private for review.
         for id in [&markup, &key_text, &unread] {

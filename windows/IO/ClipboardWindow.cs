@@ -169,7 +169,7 @@ internal sealed class ClipboardWindow : IClipboardSystem
         nint parent, nint menu, nint instance, nint parameter);
     [DllImport("user32", SetLastError = true)] private static extern bool DestroyWindow(nint window);
     [DllImport("user32")] private static extern nint DefWindowProcW(nint window, uint message, nint wParam, nint lParam);
-    [DllImport("user32")] private static extern int GetMessageW(out Message message, nint window, uint min, uint max);
+    [DllImport("user32", SetLastError = true)] private static extern int GetMessageW(out Message message, nint window, uint min, uint max);
     [DllImport("user32")] private static extern bool TranslateMessage(ref Message message);
     [DllImport("user32")] private static extern nint DispatchMessageW(ref Message message);
     [DllImport("user32", SetLastError = true)] private static extern bool PostMessageW(nint window, uint message, nint wParam, nint lParam);

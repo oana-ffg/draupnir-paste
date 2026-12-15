@@ -15,12 +15,14 @@ internal sealed class ManualClock : TimeProvider
     public override long GetTimestamp() => Now.UtcTicks;
 
     private readonly List<Alarm> timers = [];
+    internal Action<TimeSpan>? Scheduled;
 
     public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
     {
         var alarm = new Alarm(this, () => callback(state));
         alarm.Change(dueTime, period);
         timers.Add(alarm);
+        Scheduled?.Invoke(dueTime);
         return alarm;
     }
 
