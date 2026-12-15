@@ -94,14 +94,12 @@ struct Outbox: Sendable {
             try file.synchronize()
             try file.close()
             try FileManager.default.moveItem(at: temporary, to: final)
-        } catch {
+        } catch let failure {
             // Report the original failure. A partial file that cannot be
             // removed now is removed by the app later (removeStalePartials).
             do { try FileManager.default.removeItem(at: temporary) }
-            catch {
-                throw Problem(Self.describe(error) + " The incomplete copy is removed the next time Draupnir opens.")
-            }
-            throw error
+            catch { throw Problem(Self.describe(failure) + " Draupnir removes the incomplete copy later.") }
+            throw failure
         }
     }
 

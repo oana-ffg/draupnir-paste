@@ -296,7 +296,14 @@ actor Core {
         struct Joined: Decodable { let config: String; let deviceId: String }
         guard try connection() == nil else { throw Problem("Forget the current pairing on this device first.") }
         let joined = try await Self.network { try Bridge.call("join", ["config": pairing.config], as: Joined.self) }
-        try Secret.pairing.create(JSONEncoder().encode(Connection(config: joined.config, deviceID: joined.deviceId)))
+        do {
+            try Secret.pairing.create(JSONEncoder().encode(Connection(config: joined.config, deviceID: joined.deviceId)))
+        } catch {
+            // Without its credential this device cannot use the account the
+            // core just bound, so unbind it again; pairing can be retried.
+            try Bridge.call("forgetAccount")
+            throw error
+        }
         setEnabled(true)
     }
 

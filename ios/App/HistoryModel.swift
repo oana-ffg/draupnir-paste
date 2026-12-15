@@ -344,6 +344,7 @@ final class HistoryModel: ObservableObject {
         defer { configuring = false }
         nextSync = .distantFuture
         await finishSync()
+        var unpairable: Problems.Entry?
         do {
             switch change {
             case .join(let pairing):
@@ -363,9 +364,17 @@ final class HistoryModel: ObservableObject {
             syncState = ""
             problems.set(.sync, [Problems.Entry]())
         } catch {
-            failure = SyncSchedule.message(for: error) ?? "Sync is still running. Try again in a moment."
+            let text = SyncSchedule.message(for: error) ?? "Sync is still running. Try again in a moment."
+            failure = text
+            if case .join = change, SyncSchedule.code(of: error) == .accountMismatch {
+                // History is still bound to an account this device holds no
+                // pairing for; Forget is the only way to pair again.
+                unpairable = Problems.Entry(code: CoreError.Code.accountMismatch.rawValue, message: text,
+                                            actions: [.forgetPairing])
+            }
         }
         await loadAccount()
+        if let unpairable { problems.set(.pairing, [unpairable]) }
         devices = nil
         if account != nil { await loadDevices() }
         scheduleSync(in: 0)
