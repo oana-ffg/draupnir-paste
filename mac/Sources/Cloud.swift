@@ -286,9 +286,10 @@ final class Cloud {
             do {
                 if let config = try keys.read(.cloud) {
                     try keys.set(.cloudState, CloudRecord(.revoked, tag: KeyItem.tag(of: config)).stored)
+                    app.problems.clear(.syncKeychain)
                 }
             } catch {
-                app.problems.report(.history, code: "error", "Draupnir could not record that this Mac was revoked, so it "
+                app.problems.report(.syncKeychain, code: "error", "Draupnir could not record that this Mac was revoked, so it "
                                     + "tries to sync again after a restart. \(error.localizedDescription)")
             }
         }
@@ -301,8 +302,11 @@ final class Cloud {
     /// The relay answered this Mac's credential, so it is enrolled.
     private func enrolled() {
         enrolling = false
-        do { try keys.delete(.cloudState) } catch {
-            app.problems.report(.history, code: "error", "Draupnir could not record that this Mac is enrolled on the relay. "
+        do {
+            try keys.delete(.cloudState)
+            app.problems.clear(.syncKeychain)
+        } catch {
+            app.problems.report(.syncKeychain, code: "error", "Draupnir could not record that this Mac is enrolled on the relay. "
                                 + error.localizedDescription)
         }
     }
@@ -504,6 +508,7 @@ final class Cloud {
     }
 
     private func paired(enrolling: Bool) {
+        app.problems.clear(.syncKeychain)
         unstored = nil
         notBefore = nil
         lastSynced = nil
@@ -713,6 +718,7 @@ final class Cloud {
 
     private func forgotten() {
         stop()
+        app.problems.clear(.syncKeychain)
         unstored = nil
         enrolling = false
         notBefore = nil

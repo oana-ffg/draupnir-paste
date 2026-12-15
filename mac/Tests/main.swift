@@ -79,7 +79,7 @@ func testProfile(_ directory: URL, keychain: FakeKeychain = FakeKeychain(),
                  enclave: Startup.Prepare? = nil, notify: @escaping (String) -> Void = { _ in }) -> Profile {
     Profile(directory: directory, preferences: .memory(), keys: keychain.store, enclave: enclave,
             pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)),
-            notify: { message, _ in notify(message) }, probe: false)
+            notify: { message, completed in notify(message); completed(nil) }, probe: false)
 }
 
 /// A blank PNG.
@@ -252,6 +252,11 @@ func verifyProblems() throws {
     problems.checkDeadlines()
     problems.checkDeadlines()
     try expect(notified.count == 6 && notified.last == "Never store this text")
+    problems.report(.notifications, code: "error", "Synthetic failure")
+    let fresh = problems.entries[.notifications]?.first?.action
+    problems = make()
+    problems.entries[.notifications]?.first?.action?.perform()
+    try expect(fresh != nil && problems.entries[.notifications] == nil)
     try expect(Problems.parse(["problems": [["code": "storage_unavailable", "message": "m"]]]).map(\.code) == ["storage_unavailable"])
 }
 

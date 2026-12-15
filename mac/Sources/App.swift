@@ -600,6 +600,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func notify(_ message: String) {
         profile.notify(message) { [weak self] error in
             DispatchQueue.main.async {
+                guard let error else { self?.problems.clear(.notifications); return }
                 self?.problems.report(.notifications, code: "error", "Draupnir could not show a notification. \(error.localizedDescription)")
             }
         }
@@ -633,6 +634,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !found.isEmpty { problems.set(.deletion, found) }
         status(cloud.enabled ? "Deleted here. Sync pending." : "Deleted here.")
         cloud.modified()
+    }
+
+    func archiveApproval() -> (LAContext) -> Void {
+        let started = locks
+        return { [weak self] _ in
+            guard let self, self.locks == started else { return }
+            self.change(["op": "grantArchive"])
+        }
     }
 
     func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }

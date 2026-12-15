@@ -6,13 +6,13 @@ import UserNotifications
 /// general pasteboard; the release footprint probe (`--idle-probe`) runs the
 /// same startup with throwaway ones, so it never touches the user's.
 struct Profile {
-    typealias Notify = (_ message: String, _ failed: @escaping (Error) -> Void) -> Void
+    typealias Notify = (_ message: String, _ completed: @escaping (Error?) -> Void) -> Void
     let directory: URL
     let preferences: Preferences
     let keys: KeyStore
     let enclave: Startup.Prepare?
     let pasteboard: NSPasteboard
-    /// Shows a system notification; calls `failed` (on any thread) when it cannot.
+    /// Shows a system notification; reports the result of a delivery attempt on any thread.
     let notify: Notify
     /// The footprint probe: opens and closes the drawer once, prints `ready`
     /// and never starts the updater.
@@ -40,17 +40,17 @@ struct Profile {
                        notify: systemNotification, probe: true)
     }
 
-    static func systemNotification(_ message: String, failed: @escaping (Error) -> Void) {
+    static func systemNotification(_ message: String, completed: @escaping (Error?) -> Void) {
         let center = UNUserNotificationCenter.current()
         center.requestAuthorization(options: [.alert]) { granted, error in
-            if let error { return failed(error) }
+            if let error { return completed(error) }
             // Declined: the problem still shows in the menu.
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = "Draupnir"
             content.body = message
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
-                if let error { failed(error) }
+                completed(error)
             }
         }
     }

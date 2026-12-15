@@ -309,8 +309,23 @@ func verifyLock(_ workspace: URL) throws {
     try waitFor { result != nil }
     try result?.get()
     try expect(board.types?.contains(.concealed) == true)
+    func archiveSearch(after approve: (LAContext) -> Void) throws -> JSON {
+        approve(LAContext())
+        var finished = false
+        Core.background({ () }, then: { _ in finished = true })
+        try waitFor { finished }
+        let query: JSON = ["op": "archive.search", "agent": "test", "query": "synthetic",
+                           "requestId": UUID().uuidString, "deadline": Int((Date.now.timeIntervalSince1970 + 5) * 1000)]
+        let data = Core.agent(try JSONSerialization.data(withJSONObject: query))
+        guard let reply = try JSONSerialization.jsonObject(with: data) as? JSON else { throw Failure("Invalid agent reply") }
+        return reply
+    }
+    let pending = app.archiveApproval()
     app.lock()
     try expect(board.pasteboardItems?.isEmpty == true)
+    try expect(try archiveSearch(after: pending).string("code") == "refused")
+    try expect(try archiveSearch(after: app.archiveApproval())["ok"] as? Bool == true)
+    try Core.call(["op": "revokeGrants"])
     result = nil
     app.io.copy(item: ["kind": "text", "text": "expired"], concealed: true, expires: .distantPast) { result = $0 }
     try waitFor { result != nil }

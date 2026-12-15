@@ -9,7 +9,7 @@ final class Problems {
     /// Where a problem comes from, in menu order. `sync` is a sync request
     /// that failed; `syncReport` holds the conditions the last sync reported.
     enum Source: String, CaseIterable {
-        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
+        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, capture, sync, syncReport, syncKeychain, maintenance, notifications
     }
 
     struct Action {
@@ -65,7 +65,7 @@ final class Problems {
             let code = String(parts[1])
             let summary = code == "storage_unavailable" ? "Reconnect storage to finish pending work."
                 : "An earlier \(source.rawValue) problem needs attention (\(code))."
-            entries[source, default: []].append(.init(code: code, message: summary))
+            entries[source, default: []].append(withDismiss(.init(code: code, message: summary), source))
         }
         schedule()
     }
@@ -74,8 +74,15 @@ final class Problems {
 
     var all: [Problem] { Source.allCases.flatMap { entries[$0] ?? [] } }
 
+    private func withDismiss(_ problem: Problem, _ source: Source) -> Problem {
+        guard source == .notifications || source == .syncKeychain else { return problem }
+        var result = problem
+        result.action = .init(title: "Dismiss") { [weak self] in self?.clear(source) }
+        return result
+    }
+
     func set(_ source: Source, _ problems: [Problem]) {
-        entries[source] = problems.isEmpty ? nil : problems
+        entries[source] = problems.isEmpty ? nil : problems.map { withDismiss($0, source) }
         let prefix = source.rawValue + ":"
         let previous = records.filter { $0.key.hasPrefix(prefix) }
         records = records.filter { !$0.key.hasPrefix(prefix) }

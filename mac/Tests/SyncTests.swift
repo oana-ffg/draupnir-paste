@@ -140,6 +140,7 @@ func verifySyncCore(_ workspace: URL) throws {
     app.cloud.devices { listed = $0 }
     while listed == nil && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
     guard case .failure(let error) = listed, error.coreCode == .offline else { throw Failure("Listed devices without a relay") }
+    try verifySyncKeychain(workspace, config: config)
     try verifyTerminalFailures(workspace, config: config)
     try verifySyncTransitions(app, keychain, config: config)
     try verifyReenable(app, keychain, config: config)
@@ -466,4 +467,30 @@ private func verifyTerminalFailures(_ workspace: URL, config: String) throws {
     cloud.modified()
     try expect(cloud.nextSync == now + 900)
     cloud.disable()
+}
+
+private func verifySyncKeychain(_ workspace: URL, config: String) throws {
+    let keychain = FakeKeychain()
+    let app = App(profile: testProfile(workspace, keychain: keychain))
+    let tag = KeyItem.tag(of: config)
+    keychain.items[.cloud] = config
+    keychain.items[.cloudEnabled] = tag
+    let cloud = Cloud(app, now: { .distantFuture }, call: { _ in throw Failure("Unexpected automatic sync") })
+    // Failed enrollment and revocation writes must never replace a history warning.
+    app.problems.report(.history, code: "historyWarning", "Synthetic warning")
+    keychain.items[.cloudState] = CloudRecord(.enrolling, tag: tag, fingerprint: "ZmluZ2VycHJpbnQ=").stored
+    keychain.unwritable = [.cloudState]
+    cloud.restore()
+    cloud.synced(.success(["more": false, "problems": [], "quarantined": 0]))
+    let afterEnrollment = app.problems.entries[.history]?.first?.code
+    try expect(app.problems.entries[.syncKeychain]?.first?.action != nil)
+    app.problems.report(.notifications, code: "error", "Earlier failure")
+    cloud.synced(.failure(CoreError(.unauthorized, "Unauthorized")))
+    try waitFor { app.problems.entries[.notifications] == nil }
+    try expect(app.problems.entries[.syncKeychain] != nil)
+    try expect(afterEnrollment == "historyWarning" && app.problems.entries[.history]?.first?.code == "historyWarning")
+    keychain.unwritable = []
+    cloud.restore()
+    cloud.synced(.success(["more": false, "problems": [], "quarantined": 0]))
+    try expect(app.problems.entries[.syncKeychain] == nil)
 }

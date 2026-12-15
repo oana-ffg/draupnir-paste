@@ -89,7 +89,8 @@ final class SettingsWindow: NSWindow {
         ], spacing: 10)
 
         let grant = ActionButton("Allow CLI Archive Access for 15 Minutes") { [weak app] in
-            authenticate("Grant temporary archive search and restore access") { _ in app?.change(["op": "grantArchive"]) }
+            guard let app else { return }
+            authenticate("Grant temporary archive search and restore access", completion: app.archiveApproval())
         }
         let migrate = ActionButton("Import Pesty…") { [weak self] in self?.migrate() }
         let encrypted = column([
