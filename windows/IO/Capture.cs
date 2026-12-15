@@ -10,22 +10,25 @@ namespace Draupnir;
 
 // Saves new copies made in other apps to the history (SHELLS §2). Copies made in Draupnir's own
 // windows and copies from excluded apps are skipped quietly; every other skipped copy is counted
-// in the problems list with its reason.
+// in the problems list with its reason. Text is saved at once. Images wait in a queue limited by
+// their total size, and are stored with their preview and OCR text, or as private clips when the
+// text cannot be read, so an image is never lost to OCR.
 internal sealed class Capture : IDisposable
 {
-    internal const string SkippedProblem = "capture-skipped", FullscreenProblem = "fullscreen-check";
+    internal const string SkippedProblem = "capture-skipped", FullscreenProblem = "fullscreen-check", OcrProblem = "ocr";
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(1);
     private readonly ClipboardHost clipboard;
     private readonly Action<Exception> failed;
     private readonly CancellationTokenSource stop = new();
     private readonly Channel<uint> changes = Channel.CreateBounded<uint>(
         new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
-    private readonly Channel<(Content Image, string Source)> images =
-        Channel.CreateBounded<(Content, string)>(new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = true });
+    private readonly Channel<Copy> images = Channel.CreateUnbounded<Copy>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
+    private readonly ByteBudget queued = new(128 * 1024 * 1024);
     private readonly Task reading, recognizing;
     private uint lastRead;
 
-    private sealed record Copy(ClipboardRead Read, string Source);
+    // Created is when the copy was read, in Unix seconds, so a slow image keeps its place.
+    private sealed record Copy(Content Clip, string Source, long Created);
 
     internal Capture(ClipboardHost clipboard, Action<Exception> failed)
     {
@@ -55,17 +58,20 @@ internal sealed class Capture : IDisposable
                 {
                     var preferences = App.Preferences;
                     if (preferences.Paused || sequence == lastRead || (preferences.PauseFullscreen && Fullscreen())) continue;
-                    var copy = await clipboard.LockedAsync(() => Read(sequence, preferences), ReadBudget, stop.Token);
-                    if (copy == null) continue;
+                    var read = await clipboard.LockedAsync(() => Read(sequence, preferences), ReadBudget, stop.Token);
+                    if (read == null) continue;
                     lastRead = sequence;
-                    if (copy.Read.Skipped is { } reason) Skipped($"A copy from {copy.Source} was not saved: {reason}.");
-                    else if (copy.Read.Clip is not { } clip) continue;
-                    else if (clip.Kind is "png" or "webp" or "dib")
+                    var (result, source) = read.Value;
+                    if (result.Skipped is { } reason) Skipped($"A copy from {source} was not saved: {reason}.");
+                    else if (result.Clip is not { } clip) continue;
+                    else if (clip.Kind is "png" or "webp" or "jpeg" or "dib")
                     {
-                        if (!images.Writer.TryWrite((clip, copy.Source)))
-                            Skipped($"An image from {copy.Source} was not saved because the previous image was still being read.");
+                        if (!queued.TryTake(clip.Data!.Length))
+                            Skipped($"An image from {source} was not saved because the images copied before it are still being read.");
+                        else if (!images.Writer.TryWrite(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+                            throw new InvalidOperationException("The image queue is closed.");
                     }
-                    else await StoreAsync(clip, copy.Source, null);
+                    else await StoreAsync(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
                 catch (ClipboardBusyException) { Skipped("A copy was not saved because another app kept the clipboard open."); }
@@ -80,7 +86,7 @@ internal sealed class Capture : IDisposable
 
     // Clipboard thread, clipboard open. Null: nothing to do (a newer change follows, or the copy
     // came from Draupnir itself or from an excluded app).
-    private static Copy? Read(uint sequence, Preferences preferences)
+    private static (ClipboardRead Read, string Source)? Read(uint sequence, Preferences preferences)
     {
         if (NativeClipboard.Sequence != sequence) return null;
         nint owner = NativeClipboard.Owner;
@@ -90,7 +96,7 @@ internal sealed class Capture : IDisposable
         string source = (process == 0 ? null : WindowTarget.ProcessName(process)) ?? "Unknown";
         if (preferences.Denylist.Any(entry => entry.Equals(source, StringComparison.OrdinalIgnoreCase) ||
             entry.Equals(Path.GetFileNameWithoutExtension(source), StringComparison.OrdinalIgnoreCase))) return null;
-        return new(NativeClipboard.Capture(), source);
+        return (NativeClipboard.Capture(), source);
     }
 
     // Only a full-screen state Windows itself reports counts. If Windows cannot say, copies are saved.
@@ -114,15 +120,28 @@ internal sealed class Capture : IDisposable
     {
         try
         {
-            await foreach (var (clip, source) in images.Reader.ReadAllAsync(stop.Token))
+            await foreach (var copy in images.Reader.ReadAllAsync(stop.Token))
             {
                 try
                 {
-                    var (image, text) = await OcrWorker.ScanAsync(clip, failed, stop.Token);
-                    await StoreAsync(image, source, text);
+                    var image = await ImageWorker.CaptureAsync(copy.Clip, DesktopIO.WorkerFailed, stop.Token);
+                    if (image.OcrFailure is { } failure)
+                    {
+                        App.Problems.Report(OcrProblem, CoreCode.Error,
+                            $"Text in a copied image could not be read ({failure}). Such images are kept on this computer only, masked, until you choose Not a secret.",
+                            App.Problems.Dismiss(OcrProblem));
+                        await StoreAsync(copy with { Clip = image.Image }, image.Thumb, null,
+                            "An image was kept on this computer only, masked, because its text could not be checked.");
+                    }
+                    else
+                    {
+                        App.Problems.Clear(OcrProblem);
+                        await StoreAsync(copy with { Clip = image.Image }, image.Thumb, image.Ocr);
+                    }
                 }
                 catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-                catch (Exception ex) { Skipped($"An image from {source} was not saved. Check OCR support and image limits. " + ex.Message); }
+                catch (Exception ex) { Skipped($"An image from {copy.Source} was not saved. " + ex.Message); }
+                finally { queued.Return(copy.Clip.Data!.Length); }
             }
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
@@ -131,13 +150,20 @@ internal sealed class Capture : IDisposable
         }
     }
 
-    private async Task StoreAsync(Content clip, string source, string? ocr)
+    // privately: why the clip must be stored as at least private, said to the person instead of
+    // the usual notice.
+    private async Task StoreAsync(Copy copy, byte[]? thumb = null, string? ocr = null, string? privately = null)
     {
         if (stop.IsCancellationRequested) return;
-        var reply = await Core.CallAsync(new { op = "capture", kind = clip.Kind, text = clip.Text, data = clip.Data, source, ocr });
+        var clip = copy.Clip;
+        var reply = await Core.CallAsync(new
+        {
+            op = "capture", kind = clip.Kind, text = clip.Text, data = clip.Data, source = copy.Source, created = copy.Created, ocr, thumb,
+            @private = privately != null
+        });
         switch (reply.Text("class"))
         {
-            case "private": App.Notice("Kept on this computer only, masked, as a possible secret."); break;
+            case "private": App.Notice(privately ?? "Kept on this computer only, masked, as a possible secret."); break;
             case "secret": App.Notice("Moved to the Sensitive Vault."); break;
         }
         App.Refresh();

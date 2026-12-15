@@ -5,6 +5,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -24,6 +25,7 @@ internal partial class Drawer : Window
     private static readonly Brush[] Dots = [Brushes.SkyBlue, Brushes.MediumAquamarine, Brushes.Plum, Brushes.SandyBrown, Brushes.LightPink];
     private readonly ShelfList shelf = new();
     private readonly Dictionary<string, BitmapSource> thumbnails = [];
+    private readonly HashSet<string> previewFailures = [];
     private readonly DispatcherTimer lockTimer = new() { Interval = TimeSpan.FromSeconds(60) };
     private readonly nint handle;
     private readonly Shortcut shortcut;
@@ -557,28 +559,42 @@ internal partial class Drawer : Window
         }
     }
 
-    // Load stored previews of image clips once per opening.
+    // Load stored previews of image clips once per opening. An image that arrived without one (from
+    // another device) gets one made and stored once; one that fails is not retried until restart.
     private async Task ThumbnailsAsync(int version)
     {
         if (!Paged) return;
         foreach (var item in shelf.Items.ToList())
         {
-            if (!IsImage(item.Row.Text("kind")) || item.Row.Flag("private") || !item.Row.Flag("thumb") || thumbnails.ContainsKey(item.Id))
+            if (!IsImage(item.Row.Text("kind")) || item.Row.Flag("private") || thumbnails.ContainsKey(item.Id) || previewFailures.Contains(item.Id))
                 continue;
             try
             {
-                var reply = await Core.CallAsync(new { op = "thumbnail", id = item.Id });
+                var data = item.Row.Flag("thumb")
+                    ? (await Core.CallAsync(new { op = "thumbnail", id = item.Id })).GetProperty("data").GetBytesFromBase64()
+                    : await CreatePreviewAsync(item.Id);
                 if (version != revision) return;
-                var image = Decode(reply.GetProperty("data").GetBytesFromBase64());
+                if (data == null) continue;
+                var image = Decode(data);
                 thumbnails[item.Id] = image;
                 SetBody(item.Id, new Image { Source = image, Stretch = Stretch.Uniform });
             }
-            catch (Exception ex) when (ex is CoreException or InvalidDataException or NotSupportedException or FileFormatException)
+            catch (Exception ex) when (ex is CoreException or IOException or InvalidDataException or NotSupportedException or FileFormatException)
             {
+                previewFailures.Add(item.Id);
                 if (version != revision) return;
                 Status.Text = "A preview could not be shown. " + ex.Message;
             }
         }
+    }
+
+    // Null when no preview fits the 96 KiB limit.
+    private static async Task<byte[]?> CreatePreviewAsync(string id)
+    {
+        var clip = Draupnir.Content.FromItem((await Core.CallAsync(new { op = "get", id })).GetProperty("item"));
+        var preview = await ImageWorker.PreviewAsync(clip, DesktopIO.WorkerFailed, CancellationToken.None);
+        if (preview != null) await Core.CallAsync(new { op = "setThumbnail", id, data = preview });
+        return preview;
     }
 
     private static BitmapImage Decode(byte[] data)

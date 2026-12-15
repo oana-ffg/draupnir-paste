@@ -16,10 +16,12 @@ internal sealed record ClipboardRead(Content? Clip, string? Skipped);
 // clipboard open (ClipboardHost.LockedAsync). No OLE deserialization.
 internal static class NativeClipboard
 {
-    private const int SnapshotBudget = 64 * 1024 * 1024, ImageLimit = 64 * 1024 * 1024 + 128;
+    // Encoded images over 25 MiB and bitmaps up to 64 MP are read; the image worker stores them downscaled.
+    private const int SnapshotBudget = 64 * 1024 * 1024, EncodedLimit = 64 * 1024 * 1024, BitmapLimit = 256 * 1024 * 1024 + 128;
     private static readonly TimeSpan SnapshotTime = TimeSpan.FromSeconds(1);
     internal static readonly uint Html = Register("HTML Format"), Rtf = Register("Rich Text Format"),
         Png = Register("PNG"), MimePng = Register("image/png"), Webp = Register("image/webp"),
+        Jfif = Register("JFIF"), MimeJpeg = Register("image/jpeg"),
         Exclude = Register("ExcludeClipboardContentFromMonitorProcessing"),
         History = Register("CanIncludeInClipboardHistory"), Cloud = Register("CanUploadToCloudClipboard"),
         Injected = Register("agent-injected"), ViewerIgnore = Register("Clipboard Viewer Ignore");
@@ -255,10 +257,12 @@ internal static class NativeClipboard
                 return new(new(Content.Classify(text), text), null);
             }
         }
-        foreach (var (format, kind) in new[] { (Png, "png"), (MimePng, "png"), (Webp, "webp"), (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib") })
+        // The app's own encoding first: it is lossless or the original, and smaller than a bitmap.
+        foreach (var (format, kind) in new[] { (Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
+            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib") })
         {
             if (!IsClipboardFormatAvailable(format)) continue;
-            var bytes = Read(format, kind == "dib" ? ImageLimit : Content.MaxBlob);
+            var bytes = Read(format, kind == "dib" ? BitmapLimit : EncodedLimit);
             return bytes == null ? new(null, "an image over the size limit") : new(new(kind, "", bytes), null);
         }
         return new(null, null);

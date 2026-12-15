@@ -10,7 +10,7 @@ namespace Draupnir;
 internal sealed class DesktopIO : IAgentDesktop, IDisposable
 {
     private const string ClipboardProblem = "clipboard", RestoreProblem = "clipboard-restore", KeysProblem = "stuck-keys",
-        ShutdownProblem = "paste-shutdown";
+        ShutdownProblem = "paste-shutdown", WorkerProblem = "image-worker";
     private readonly ClipboardHost clipboard;
     private readonly Capture capture;
     private readonly AgentPipe agents;
@@ -31,6 +31,10 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
             ? "Clipboard access failed. " + ex.Message
             : $"Clipboard access failed {count} times. The last: {ex.Message}");
 
+    // An image worker that could not be killed may keep running.
+    internal static void WorkerFailed(Exception ex) =>
+        App.Problems.Report(WorkerProblem, CoreCode.Error, "An image worker could not be stopped. " + ex.Message, App.Problems.Dismiss(WorkerProblem));
+
     private static void Report(PasteProblem problem)
     {
         if (problem == PasteProblem.RestoreFailed)
@@ -47,7 +51,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     // The clipboard formats of a clip; images are converted to PNG and CF_DIBV5 in the worker.
     private async Task<ClipboardData> PayloadAsync(Content clip) =>
-        NativeClipboard.Formats(clip, clip.Kind is "png" or "webp" ? await OcrWorker.ConvertAsync(clip, Failed, stop.Token) : null);
+        NativeClipboard.Formats(clip, clip.Kind is "png" or "webp" or "jpeg" ? await ImageWorker.ConvertAsync(clip, WorkerFailed, stop.Token) : null);
 
     // A paste from the shelf. It never refuses: when the target cannot take a paste, the clip is
     // copied instead and the person is told to press Ctrl+V. Only an unrestorable clipboard is

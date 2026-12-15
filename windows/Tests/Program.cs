@@ -100,6 +100,12 @@ await Core.CallAsync(new { op = "setThumbnail", id = bare.Text("id"), data = png
 var images = (await Core.CallAsync(new { op = "list", query = "" })).GetProperty("items").EnumerateArray();
 Require(images.Where(row => row.Text("kind") == "png").All(row => row.Flag("thumb")), "Thumbnail flag");
 
+// An image whose text could not be read is kept private until the person says otherwise.
+var unread = await Core.CallAsync(new { op = "capture", kind = "png", data = png.Append((byte)1).ToArray(), thumb = png, source = "Synthetic", @private = true });
+Require(unread.Text("class") == "private", "Unread image not private");
+Require((await Core.CallAsync(new { op = "list", board = "private" })).GetProperty("items").EnumerateArray().Any(row => row.Text("id") == unread.Text("id")),
+    "Unread image missing from the private board");
+
 // Keyset paging returns every clip once.
 for (int i = 0; i < 45; i++)
     await Core.CallAsync(new { op = "capture", kind = "text", text = $"Synthetic page item {i}", source = "Synthetic", created = 1_700_000_000 + i });

@@ -39,8 +39,8 @@ internal sealed class App : Application
     [STAThread]
     public static int Main(string[] args)
     {
-        if (args is ["--ocr-worker"]) return OcrWorker.RunAsync().GetAwaiter().GetResult();
-        if (args is ["--test-ocr"]) return OcrWorker.TestAsync().GetAwaiter().GetResult();
+        if (args is ["--ocr-worker"]) return ImageWorker.RunAsync().GetAwaiter().GetResult();
+        if (args is ["--test-ocr"]) return ImageWorker.TestAsync().GetAwaiter().GetResult();
         VelopackApp.Build().OnBeforeUninstallFastCallback(_ => Identity.Remove()).Run();
         // One instance per user, decided before anything touches the history database.
         using var owner = WindowsIdentity.GetCurrent();

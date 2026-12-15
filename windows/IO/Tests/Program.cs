@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.IO;
 using System.Text;
 using System.Threading.Tasks;
@@ -29,6 +30,33 @@ await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(dib[
 dib[7] = 1;
 await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(dib)));
 
+// A one-pixel bitmap; the pixels start after the header, any bit masks and the colour table.
+static byte[] Bitmap(int bits, int compression, int colors, int length)
+{
+    var header = new byte[length];
+    header[0] = 40;
+    header[4] = header[8] = header[12] = 1;
+    header[14] = (byte)bits;
+    header[16] = (byte)compression;
+    BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(32), colors);
+    return header;
+}
+static int PixelStart(byte[] dib) => BinaryPrimitives.ReadInt32LittleEndian(Content.WrapBitmap(dib).AsSpan(10));
+Check(PixelStart(Bitmap(8, 0, 0, 40 + 1024 + 4)) == 14 + 40 + 1024, "a full 8-bit colour table");
+Check(PixelStart(Bitmap(1, 0, 2, 40 + 8 + 4)) == 14 + 40 + 8, "a 1-bit colour table");
+Check(PixelStart(Bitmap(16, 3, 0, 40 + 12 + 4)) == 14 + 40 + 12, "16-bit masks after a short header");
+await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 1, 0, 40 + 1024 + 4))));
+await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 0, 300, 40 + 1200 + 4))));
+await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 0, 0, 40 + 1024))));
+
+var budget = new ByteBudget(100);
+Check(budget.TryTake(150), "one image over the queue limit is admitted when nothing waits");
+Check(!budget.TryTake(1), "nothing more is admitted while over the limit");
+budget.Return(150);
+Check(budget.TryTake(60) && budget.TryTake(40) && !budget.TryTake(1), "images share the limit");
+budget.Return(40);
+Check(budget.TryTake(40), "returned bytes are admitted again");
+
 static Task<string> Parse(byte[] bytes) => Framing.ReadLineAsync(new MemoryStream(bytes), default);
 var maximum = new string('a', Framing.Limit - 1);
 Check(await Parse(Content.Utf8.GetBytes(maximum + "\n")) == maximum, "exact IPC boundary");
@@ -44,4 +72,4 @@ Draupnir.Tests.ProblemsTests.Run();
 Draupnir.Tests.ProfileStoreTests.Run();
 Draupnir.Tests.ShelfTests.Run();
 Console.WriteLine((OperatingSystem.IsWindows() ? "The real clipboard and agent pipe, " : "") +
-    "Windows clipboard formats, paste sessions, agent replies, framing, problems, profile files, shelf, placement and shortcuts passed.");
+    "Windows clipboard formats, bitmaps, the image queue, paste sessions, agent replies, framing, problems, profile files, shelf, placement and shortcuts passed.");
