@@ -606,6 +606,31 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_history_allows_inspection_but_stops_before_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        drop(version_one(&path)?);
+        let opts =
+            json!({"db":path,"blobs":dir.path().join("blobs"),"device":"test","key":b64(KEY)});
+        let permissions = fs::metadata(&path)?.permissions();
+        let mut protected = permissions.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&path, protected)?;
+        let writable = File::options().write(true).open(&path).is_ok();
+        let inspected = vault::binding(&opts);
+        let opened = Store::open(&opts);
+        fs::set_permissions(&path, permissions)?;
+        assert_eq!(inspected?["binding"], "none");
+        // Some privileged Unix test users can still write a 0444 file.
+        if !writable {
+            let error = opened.err().context("unexpected writable history")?;
+            assert!(backups(&path)?.is_empty());
+            assert_eq!(code_of(&error), "storage_unavailable");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn new_history_needs_no_backup() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");

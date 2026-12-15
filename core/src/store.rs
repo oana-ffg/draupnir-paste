@@ -541,6 +541,16 @@ impl Store {
             ),
             _ => e.into(),
         })?;
+        // SQLite can silently fall back to read-only when the Windows
+        // read-only attribute or Unix permissions block writes. Stop
+        // before backing up a history we cannot upgrade. Vault inspection
+        // explicitly opens read-only and needs no write access.
+        if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) && db.is_readonly("main")? {
+            return Err(coded(
+                sync::STORAGE,
+                "History is read-only. Check write access to the database and its folder.",
+            ));
+        }
         db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;")?;
         Ok((db, k))
     }
