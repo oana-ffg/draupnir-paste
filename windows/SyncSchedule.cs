@@ -135,3 +135,29 @@ internal static class SyncReport
     private static string Duration(TimeSpan span) => span.TotalMinutes >= 2 ? $"{(int)Math.Ceiling(span.TotalMinutes)} minutes"
         : span.TotalSeconds == 1 ? "1 second" : $"{(int)span.TotalSeconds} seconds";
 }
+
+// Keep the earliest requested wake, even if a stale timer tick or more local work arrives.
+// A server floor takes precedence over that wake, including one recovered after a restart.
+internal sealed class SyncWake(TimeProvider clock)
+{
+    private DateTimeOffset? due;
+    internal void Clear() => due = null;
+
+    internal TimeSpan Request(TimeSpan delay, DateTimeOffset floor)
+    {
+        var candidate = clock.GetUtcNow() + delay;
+        if (due == null || candidate < due) due = candidate;
+        return Remaining(floor);
+    }
+
+    internal TimeSpan Remaining(DateTimeOffset floor)
+    {
+        var wait = (due > floor ? due.Value : floor) - clock.GetUtcNow();
+        return wait > TimeSpan.Zero ? wait : TimeSpan.Zero;
+    }
+}
+
+internal static class Retention
+{
+    internal static bool Shorter(int current, int requested) => requested > 0 && (current == 0 || requested < current);
+}

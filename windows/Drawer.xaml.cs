@@ -288,6 +288,7 @@ internal partial class Drawer : Window
 
     internal void Pause() => Run(() =>
     {
+        if (App.Account.Review) return App.ReviewAsync();
         bool paused = !App.Preferences.Paused;
         App.Save(App.Preferences with { Paused = paused });
         Capture.Content = paused ? "Resume" : "Pause";

@@ -51,13 +51,13 @@
           </StackPanel>
         </ScrollViewer>
       </TabItem>
-      <TabItem Header="Storage">
+      <TabItem Header="Storage" Name="StorageTab">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
             <TextBlock Text="History retention in days (0 keeps everything)"/>
             <WrapPanel>
               <TextBox Name="Days" MaxLength="5" Width="90" VerticalAlignment="Center"/>
-              <Button Content="Apply" Click="Retention" Margin="8,0,0,0"/>
+              <Button Name="ApplyDays" Content="Apply" Click="Retention" Margin="8,0,0,0"/>
             </WrapPanel>
             <TextBlock Text="Pinning or labeling an item prevents automatic expiration. Vault items expire after 30 days regardless of these settings." Foreground="#A9B6CE"/>
             <TextBlock Text="Encrypted image folder"/>
@@ -75,7 +75,7 @@
           </StackPanel>
         </ScrollViewer>
       </TabItem>
-      <TabItem Header="Sync">
+      <TabItem Header="Sync" Name="SyncTab">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
             <TextBlock Text="Sync history between your devices (end-to-end encrypted). Copies from your other devices appear in this drawer. Sensitive Vault items, possible secrets, local files and agent slots never leave this device."/>
@@ -93,7 +93,7 @@
               <WrapPanel Name="PairedActions">
                 <Button Name="Enable" Click="ToggleSync"/>
                 <Button Name="Enrollment" Content="Enrollment fingerprint" Click="ShowEnrollment"/>
-                <Button Content="Pair another device" Click="Pair"/>
+                <Button Name="PairButton" Content="Pair another device" Click="Pair"/>
               </WrapPanel>
               <StackPanel Name="DeviceSection">
                 <DockPanel Margin="0,14,0,0">

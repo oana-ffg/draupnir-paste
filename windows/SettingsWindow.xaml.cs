@@ -27,6 +27,7 @@ internal partial class SettingsWindow : Window
     private readonly DesktopIO? io;
     private bool busy, recording, showingShortcut;
     private int? retention;
+    private long deviceRequest;
     private static Preferences Current => App.Preferences;
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
@@ -79,12 +80,7 @@ internal partial class SettingsWindow : Window
         Loaded += async (_, _) =>
         {
             timer.Start();
-            if (App.Keys != null) Run(async () =>
-            {
-                int days = (int)(await Core.CallAsync(new { op = "retention" })).Number("days");
-                retention = days;
-                Days.Text = days.ToString(CultureInfo.InvariantCulture);
-            });
+            if (App.Keys != null) await ReadDaysAsync();
             await LoadDevicesAsync();
         };
         ShowProblems();
@@ -130,8 +126,9 @@ internal partial class SettingsWindow : Window
 
     private async void Run(Func<Task> task)
     {
-        if (busy) return;
+        if (busy) { Status.Text = "Finish the current action first."; return; }
         busy = true;
+        RefreshSync();
         Status.Text = "Working…";
         try
         {
@@ -158,7 +155,7 @@ internal partial class SettingsWindow : Window
             App.Save(change(Current));
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or InvalidOperationException)
         {
             Status.Text = "The setting could not be saved. " + ex.Message;
             return false;
@@ -369,19 +366,41 @@ internal partial class SettingsWindow : Window
         Status.Text = App.VaultReady ? "The Sensitive Vault is ready." : "";
     });
 
-    // Shortening retention can expire history at once, so only that asks first.
+    internal static void HistoryChanged()
+    {
+        if (open is { } window) _ = window.ReadDaysAsync();
+    }
+
+    private async Task ReadDaysAsync()
+    {
+        try
+        {
+            int days = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").GetInt32();
+            if (retention == null || Days.Text == retention.Value.ToString(CultureInfo.InvariantCulture))
+                Days.Text = days.ToString(CultureInfo.InvariantCulture);
+            else if (retention != days) Status.Text = $"Retention changed on another device. The current setting is {days} days (0 means unlimited).";
+            retention = days;
+        }
+        catch (Exception ex) { Status.Text = "Could not read the retention setting. " + ex.Message; }
+    }
+
     private void Retention(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!int.TryParse(Days.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int days) || days > 36500)
             throw new FormatException("Choose 0 to 36,500 days.");
-        if (days == retention) return;
-        bool shorter = days != 0 && (retention is not { } current || current == 0 || days < current);
-        if (shorter && !Dialogs.Confirm(this, $"Keep regular history for {days} days? Older unpinned, unlabeled history expires now, on your other devices too."))
-            return;
-        await Core.CallAsync(new { op = "retention", days });
-        retention = days;
-        App.Refresh();
-        Status.Text = "Retention saved.";
+        await App.Account.SerializedAsync(async () =>
+        {
+            int current = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").GetInt32();
+            if (days == current) return false;
+            if (Draupnir.Retention.Shorter(current, days) && !Dialogs.Confirm(this,
+                $"Change retention from {(current == 0 ? "unlimited" : current + " days")} to {days} days? Maintenance can expire older unpinned, unlabeled history. The change reaches other devices on sync."))
+                return false;
+            await Core.CallAsync(new { op = "retention", days });
+            retention = days;
+            App.Refresh();
+            Status.Text = "Retention saved.";
+            return true;
+        });
     });
 
     // The committed folders read from the database at open and after a switch.
@@ -447,11 +466,19 @@ internal partial class SettingsWindow : Window
     private void RefreshSync()
     {
         bool paired = Current.SyncConfig != null;
+        SyncTab.IsEnabled = StorageTab.IsEnabled = App.Keys != null && !busy;
+        if (!App.SyncActive && Devices.Children.Count != 0)
+        {
+            deviceRequest++;
+            Devices.Children.Clear();
+        }
         NewSync.Visibility = paired ? Visibility.Collapsed : Visibility.Visible;
         Paired.Visibility = paired ? Visibility.Visible : Visibility.Collapsed;
         // A revoked device can only forget its pairing.
         var usable = App.SyncRevoked ? Visibility.Collapsed : Visibility.Visible;
-        PairedActions.Visibility = DeviceSection.Visibility = usable;
+        PairedActions.Visibility = usable;
+        DeviceSection.Visibility = PairButton.Visibility = App.SyncActive ? Visibility.Visible : Visibility.Collapsed;
+        NewSync.IsEnabled = PairedActions.IsEnabled = App.Keys != null && !App.Account.Review && !App.Account.Interrupted;
         Enrollment.Visibility = Current.EnrollmentDigest == null ? Visibility.Collapsed : Visibility.Visible;
         SyncStatus.Text = App.SyncRevoked ? "This device was revoked. Forget the pairing on this device to pair it again." : App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nThis device  {Current.DeviceId}" : "";
@@ -468,13 +495,12 @@ internal partial class SettingsWindow : Window
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        long generation = App.Account.Generation;
         string url = SyncAccount.ValidateOrigin(Worker.Text.Trim());
         if (!Dialogs.Confirm(this, $"Create a new encrypted history account for {url}?")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "bootstrap", url });
-        var id = result.Text("deviceId");
-        App.Save(Current with { DeviceId = id, EnrollmentDigest = result.Text("digest"), SyncConfig = result.Text("config"), SyncEnabled = false });
-        Dialogs.Enrollment(this, Desktop, id, result.Text("digest"));
+        await App.Account.EnrollAsync(url, join: false, generation);
+        Dialogs.Enrollment(this, Desktop, Current.DeviceId!, Current.EnrollmentDigest!);
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
@@ -489,32 +515,34 @@ internal partial class SettingsWindow : Window
     // creates this device's own credential and returns the configuration to keep.
     private void Join(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        long generation = App.Account.Generation;
         var code = Dialogs.Input(this, "Paste the pairing code from your other device", "", true)?.Trim();
         if (code == null || !Dialogs.Confirm(this, $"Join the synced history at {Origin(code)}? Sync stays off until you turn it on.")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "join", config = code });
-        App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = result.Text("config"), EnrollmentDigest = null, SyncEnabled = false });
+        await App.Account.EnrollAsync(code, join: true, generation);
         Status.Text = "Paired. Turn on sync when you are ready.";
-        await LoadDevicesAsync();
     });
 
     private void ToggleSync(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        long generation = App.Account.Generation;
         if (!Current.SyncEnabled)
         {
             if (!Dialogs.Confirm(this, $"Sync existing and future encrypted history with {Origin(Current.SyncConfig!)}?")) return;
             await AuthenticateAsync();
         }
-        App.Save(Current with { SyncEnabled = !Current.SyncEnabled });
-        Status.Text = Current.SyncEnabled ? "Sync enabled." : "Sync disabled. A request already running may finish.";
+        await App.Account.SetEnabledAsync(!Current.SyncEnabled, generation);
+        Status.Text = Current.SyncEnabled ? "Sync enabled." : "Sync disabled.";
+        if (App.SyncActive) await LoadDevicesAsync();
     });
 
     // A one-time pairing code, valid for ten minutes, shown as a QR code only.
     private void Pair(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        long generation = App.Account.Generation;
         if (!Dialogs.Confirm(this, "Create a one-time pairing code? The device that uses it gets access to your synced history.")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "pair", config = Current.SyncConfig });
+        var result = await App.Account.RequestAsync("pair", generation);
         Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")));
         await LoadDevicesAsync();
     });
@@ -525,18 +553,22 @@ internal partial class SettingsWindow : Window
     private async Task LoadDevicesAsync()
     {
         Devices.Children.Clear();
-        if (Current.SyncConfig is not { } config || App.SyncRevoked) return;
+        long request = ++deviceRequest;
+        if (!App.SyncActive) return;
+        long generation = App.Account.Generation;
+        bool Stale() => request != deviceRequest || !App.SyncActive || generation != App.Account.Generation || open != this;
         Devices.Children.Add(new TextBlock { Text = "Loading…", Foreground = Muted });
         try
         {
-            var items = (await Core.SyncAsync(new { op = "devices", config })).GetProperty("items").EnumerateArray().ToList();
-            if (config != Current.SyncConfig) return;
+            var items = (await App.Account.RequestAsync("devices", generation)).GetProperty("items").EnumerateArray().ToList();
+            if (Stale()) return;
             Devices.Children.Clear();
             foreach (var device in items.OrderByDescending(item => item.Flag("current") || IsThisDevice(item.Text("id"))))
                 Devices.Children.Add(DeviceRow(device));
         }
         catch (Exception ex)
         {
+            if (Stale()) return;
             // Shown in place of the list; nothing else depends on it.
             Devices.Children.Clear();
             Devices.Children.Add(new TextBlock { Text = "The devices could not be loaded. " + ex.Message, Foreground = Muted });
@@ -566,14 +598,14 @@ internal partial class SettingsWindow : Window
 
     private async Task RevokeAsync(string id, string name, bool self)
     {
+        long generation = App.Account.Generation;
         string question = self
-            ? "Revoke this device? It stops syncing and forgets its pairing. Its local history stays here."
+            ? "Revoke this device? It stops syncing and forgets its pairing. Its history stays here. Unsent changes wait for the same account."
             : $"Revoke {name}? It can no longer sync. The history already on it stays there.";
         if (!Dialogs.Confirm(this, question, "Revoke", "Cancel")) return;
         await AuthenticateAsync();
-        await Core.SyncAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
-        // Revoking this device also forgot the account in the core.
-        if (self) App.ForgetCredentials();
+        if (self) await App.Account.ForgetAsync(generation, id);
+        else await App.Account.RequestAsync("revoke", generation, id);
         Status.Text = self ? "This device was revoked and its pairing forgotten." : $"{name} was revoked.";
         await LoadDevicesAsync();
     }

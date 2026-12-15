@@ -1,0 +1,242 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace Draupnir;
+
+// Stored separately from settings backups. Each irreversible transition leaves a durable
+// fence before dispatch. Recovery is local and explicit, never a replay of a network request.
+internal sealed record AccountLedger
+{
+    public HashSet<string> Forgotten { get; init; } = [];
+    public HashSet<string> Revoked { get; init; } = [];
+    public Dictionary<string, DateTimeOffset> Retry { get; init; } = [];
+    public string? Pending { get; init; }
+}
+
+// The dispatcher owns state. Every operation checks its captured generation again after
+// acquiring the queue. Closing admission is synchronous, then the active core call drains.
+internal sealed class AccountCoordinator
+{
+    private readonly ProfileStore store;
+    private readonly DurableFile journal;
+    private readonly Func<object, Task<JsonElement>> call;
+    private readonly TimeProvider clock;
+    private readonly SemaphoreSlim queue = new(1, 1);
+    private AccountLedger ledger;
+    private bool closing;
+    private string? credential;
+    private string? account;
+    internal Preferences Value { get; private set; }
+    internal long Generation { get; private set; }
+    internal bool Review => Value.ReviewRequired;
+    internal bool Revoked => credential != null && ledger.Revoked.Contains(credential);
+    internal bool Interrupted => ledger.Pending != null;
+    internal bool MaintenanceAllowed => !Review && !Interrupted && !closing;
+    internal bool Active => MaintenanceAllowed && !Revoked && Value.SyncEnabled && credential != null;
+    internal bool PreservePending => Value.SyncEnabled || Revoked;
+    internal DateTimeOffset NotBefore => account == null ? default : ledger.Retry.GetValueOrDefault(account);
+    internal string RecoveryNote { get; }
+    internal event Action? Changed;
+
+    internal AccountCoordinator(ProfileStore store, Func<object, Task<JsonElement>> call, TimeProvider clock)
+    {
+        this.store = store;
+        this.call = call;
+        this.clock = clock;
+        journal = store.Accounts;
+        var load = store.LoadSettings();
+        var value = load.Value;
+        var notes = new List<string>(load.Notes);
+        if (load.Source != null && load.State == SettingsState.Recovered) notes.Add("Loaded " + load.Source + ".");
+        ledger = new();
+        if (journal.Copies().Count > 0 || value.HasAccountLedger)
+        {
+            var current = File.Exists(journal.Current) ? journal.Read(journal.Current, JsonSerializerFromBytes) : null;
+            if (current is { Forgotten: not null, Revoked: not null, Retry: not null }) ledger = current;
+            else
+            {
+                ledger = new() { Pending = "damaged account records" };
+                notes.Add("Account records are unreadable. Forget the local pairing before pairing again.");
+                value = value.WithoutAccount();
+            }
+        }
+        if (value.SyncConfig != null)
+        {
+            if (!SyncAccount.Valid(value))
+            {
+                notes.Add("The saved pairing was incomplete. Its credential will not be used.");
+                value = value.WithoutAccount();
+                ledger = ledger with { Pending = "invalid pairing" };
+            }
+            else if (ledger.Forgotten.Contains(SyncAccount.Digest(value.SyncConfig)))
+            {
+                notes.Add("This pairing was already forgotten. The old credential was ignored.");
+                value = value.WithoutAccount();
+            }
+        }
+        if (ledger.Pending != null) notes.Add("An account change did not finish (" + ledger.Pending + ").");
+        if (load.State == SettingsState.Recovered || notes.Count != 0)
+            value = value with { ReviewRequired = true, Paused = true, SyncEnabled = false, Updates = false };
+        if (load.State == SettingsState.New && !value.ReviewRequired) value = store.SaveSettings(value);
+        Value = value;
+        Identify();
+        RecoveryNote = string.Join(" ", notes);
+    }
+
+    private static AccountLedger JsonSerializerFromBytes(byte[] bytes) =>
+        JsonSerializer.Deserialize<AccountLedger>(bytes) ?? throw new InvalidDataException("Empty account records.");
+
+    private void Identify()
+    {
+        credential = Value.SyncConfig == null ? null : SyncAccount.Digest(Value.SyncConfig);
+        account = Value.SyncConfig == null ? null : SyncAccount.Digest(Value.SyncConfig, "root");
+    }
+
+    private void Record(AccountLedger next)
+    {
+        ledger = next;
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(ledger);
+        try { journal.Write(bytes, keepBackup: false); }
+        catch
+        {
+            ledger = next with { Pending = "account record write failed" };
+            Changed?.Invoke();
+            throw;
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    internal void SetStorage(StoragePaths paths) => Value = Value with { Blobs = paths.Blobs, Archive = paths.Archive };
+
+    internal void Save(Preferences value)
+    {
+        if (value.SyncConfig != Value.SyncConfig || value.SyncEnabled != Value.SyncEnabled ||
+            value.ReviewRequired != Review || (Review && !value.Paused))
+            throw new InvalidOperationException("Review recovered settings before resuming capture or changing the pairing.");
+        Value = store.SaveSettings(value);
+    }
+
+    internal void ConfirmReview()
+    {
+        if (Interrupted) throw new InvalidOperationException("Forget the interrupted pairing first.");
+        Value = store.SaveSettings(Value with { ReviewRequired = false, Paused = true, SyncEnabled = false });
+        Generation++;
+        Changed?.Invoke();
+    }
+
+    private static CoreException Refused() => new(CoreCode.Refused, "This account action is no longer available. Check the current sync settings.");
+
+    internal async Task<T> SerializedAsync<T>(Func<Task<T>> work)
+    {
+        await queue.WaitAsync();
+        try { return await work(); }
+        finally { queue.Release(); }
+    }
+
+    internal Task<JsonElement> RequestAsync(string op, long generation, string? deviceId = null) =>
+        SerializedAsync(async () =>
+        {
+            if (!Active || generation != Generation || op is not ("sync" or "devices" or "pair" or "revoke")) throw Refused();
+            if (clock.GetUtcNow() < NotBefore) throw new CoreException("rate_limited", $"The relay asked to wait until {NotBefore.LocalDateTime:g}.");
+            string token = credential!, root = account!;
+            JsonElement reply;
+            try { reply = await call(new { op, config = Value.SyncConfig, deviceId }); }
+            catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
+            {
+                ledger.Revoked.Add(token);
+                Generation++;
+                Record(ledger);
+                Changed?.Invoke();
+                throw;
+            }
+            // Even a superseded request can carry a server restriction for this account.
+            if (SyncReport.RetryAfter(reply) is { } wait)
+            {
+                ledger.Retry[root] = clock.GetUtcNow() + wait;
+                Record(ledger);
+            }
+            if (generation != Generation || !Active) throw Refused();
+            return reply;
+        });
+
+    internal async Task SetEnabledAsync(bool enabled, long generation)
+    {
+        if (closing || Review || Interrupted || Revoked || generation != Generation || credential == null) throw Refused();
+        closing = true;
+        Generation++;
+        try
+        {
+            // Persist an opt-out immediately, even while the last admitted request drains.
+            if (!enabled) Value = Value with { SyncEnabled = false };
+            Value = store.SaveSettings(Value with { SyncEnabled = enabled });
+            await queue.WaitAsync();
+            queue.Release();
+        }
+        finally { closing = false; Changed?.Invoke(); }
+    }
+
+    internal Task EnrollAsync(string input, bool join, long generation) => SerializedAsync(async () =>
+    {
+        if (closing || Review || Interrupted || credential != null || generation != Generation) throw Refused();
+        Record(ledger with { Pending = join ? "joining" : "enrollment" });
+        try
+        {
+            JsonElement reply;
+            try { reply = await call(join ? new { op = "join", config = input } : new { op = "bootstrap", url = input }); }
+            catch (CoreException ex) when (ex.Code is "invalid" or "invalid_pairing" or "account_mismatch" or "account_unverified" or "worker_outdated")
+            {
+                Record(ledger with { Pending = null });
+                throw;
+            }
+            var next = Value with { SyncConfig = reply.Text("config"), DeviceId = reply.Text("deviceId"),
+                EnrollmentDigest = join ? null : reply.Text("digest"), SyncEnabled = false, HasAccountLedger = true };
+            if (!SyncAccount.Valid(next)) throw new InvalidDataException("The new pairing is incomplete.");
+            string token = SyncAccount.Digest(next.SyncConfig!);
+            if (ledger.Revoked.Contains(token)) throw new InvalidOperationException("That device was revoked. Create a fresh pairing code.");
+            Value = store.SaveSettings(next);
+            Identify();
+            ledger.Forgotten.Remove(token);
+            Record(ledger with { Pending = null });
+            return true;
+        }
+        finally { Generation++; Changed?.Invoke(); }
+    });
+
+    internal async Task ForgetAsync(long generation, string? revokeSelf = null)
+    {
+        if (closing || generation != Generation || (revokeSelf != null && (!Active ||
+            !string.Equals(revokeSelf, Value.DeviceId, StringComparison.OrdinalIgnoreCase)))) throw Refused();
+        closing = true;
+        Generation++;
+        try
+        {
+            await SerializedAsync(async () =>
+            {
+                if (revokeSelf != null && (Revoked || Interrupted || clock.GetUtcNow() < NotBefore)) throw Refused();
+                if (credential != null) ledger.Forgotten.Add(credential);
+                Record(ledger with { Pending = revokeSelf == null ? "forgetting" : "revoking this device" });
+                if (revokeSelf == null) await call(new { op = "forgetAccount" });
+                else
+                {
+                    try { await call(new { op = "revoke", config = Value.SyncConfig, deviceId = revokeSelf }); }
+                    catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
+                    {
+                        ledger.Revoked.Add(credential!);
+                        Record(ledger);
+                        throw;
+                    }
+                }
+                Value = store.SaveSettings(Value.WithoutAccount() with { HasAccountLedger = true });
+                Identify();
+                Record(ledger with { Pending = null });
+                return true;
+            });
+        }
+        finally { closing = false; Changed?.Invoke(); }
+    }
+}

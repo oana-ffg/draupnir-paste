@@ -1,0 +1,141 @@
+using System;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Threading.Tasks;
+using static Draupnir.Bridge.Checks;
+
+namespace Draupnir.Bridge;
+
+internal static class AccountTests
+{
+    internal sealed class Protector : IDataProtector
+    {
+        public byte[] Protect(byte[] data) => [.. data];
+        public byte[] Unprotect(byte[] data) => [.. data];
+    }
+
+    private static Preferences Paired()
+    {
+        string deviceId = Guid.NewGuid().ToString();
+        return new()
+        {
+            DeviceId = deviceId, SyncEnabled = true, SyncConfig = JsonSerializer.Serialize(new
+            {
+                url = "https://relay.example", root = RandomNumberGenerator.GetBytes(32),
+                token = RandomNumberGenerator.GetBytes(32), deviceId
+            })
+        };
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        internal DateTimeOffset Now = DateTimeOffset.UnixEpoch;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    private static async Task TransitionsAsync(ProfileStore profile, Preferences paired)
+    {
+        var clock = new Clock();
+        var wake = new SyncWake(clock);
+        Require(wake.Request(TimeSpan.FromSeconds(2), default) == TimeSpan.FromSeconds(2), "Schedule a local change");
+        clock.Now += TimeSpan.FromMilliseconds(1500);
+        Require(wake.Request(TimeSpan.FromSeconds(2), default) == TimeSpan.FromMilliseconds(500), "Continuous changes cannot postpone sync");
+        var floor = clock.Now.AddMinutes(4);
+        Require(wake.Remaining(floor) == TimeSpan.FromMinutes(4), "Stale timer checks the floor before starting");
+        Require(!Retention.Shorter(30, 60) && Retention.Shorter(0, 60) && !Retention.Shorter(60, 0), "Retention uses the current committed value");
+        var active = Paired();
+        profile.SaveSettings(active);
+        var hold = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int dispatched = 0;
+        Task<JsonElement> Send(object request) { dispatched++; return hold.Task; }
+        var state = new AccountCoordinator(profile, Send, clock);
+        var stale = state.Generation;
+        var started = state.RequestAsync("sync", stale);
+        var devices = state.RequestAsync("devices", stale);
+        var off = state.SetEnabledAsync(false, stale);
+        Require(!state.Active && !off.IsCompleted && dispatched == 1, "Disable fences and drains");
+        hold.SetResult(JsonSerializer.SerializeToElement(new { retryAfter = 300 }));
+        await off;
+        Require(await FailureCode(() => started) == CoreCode.Refused && await FailureCode(() => devices) == CoreCode.Refused &&
+            dispatched == 1, "Queued traffic cancelled and obsolete reply discarded");
+        var restarted = new AccountCoordinator(profile, Send, clock);
+        Require(await FailureCode(() => restarted.RequestAsync("devices", restarted.Generation)) == CoreCode.Refused, "Off survives restart");
+        await restarted.SetEnabledAsync(true, restarted.Generation);
+        Require(await FailureCode(() => restarted.RequestAsync("sync", restarted.Generation)) == "rate_limited" && dispatched == 1,
+            "Retry-After survives stale completion, off and restart");
+        clock.Now += TimeSpan.FromMinutes(5);
+        await restarted.RequestAsync("sync", restarted.Generation);
+        Require(dispatched == 2, "Floor released");
+        var failing = new AccountCoordinator(profile, _ => throw new IOException("Synthetic interruption"), clock);
+        try { await failing.ForgetAsync(failing.Generation); throw new Exception("Forget unexpectedly succeeded"); }
+        catch (IOException ex) when (ex.Message == "Synthetic interruption") { Require(failing.Interrupted, "Failure was fenced"); }
+        var recovered = new AccountCoordinator(profile, Send, clock);
+        Require(!recovered.Active && recovered.Interrupted && !recovered.MaintenanceAllowed, "Interrupted forget remains fenced");
+        await recovered.ForgetAsync(recovered.Generation);
+        recovered.ConfirmReview();
+        Require(!recovered.Active && recovered.Value.SyncConfig == null, "Explicit local recovery");
+        var enrollment = new AccountCoordinator(profile, _ => Task.FromResult(JsonSerializer.SerializeToElement(new
+        {
+            config = paired.SyncConfig, deviceId = paired.DeviceId
+        })), clock);
+        await enrollment.EnrollAsync("synthetic", true, enrollment.Generation);
+        Require(enrollment.Value.SyncConfig == paired.SyncConfig && !enrollment.Active, "Join saves returned credential only, disabled");
+        await enrollment.SetEnabledAsync(true, enrollment.Generation);
+        var broken = new AccountCoordinator(profile, _ =>
+        {
+            // Reserve the settings destination after the remote operation succeeds.
+            File.Move(Path.Combine(profile.Root, "settings.dat"), Path.Combine(profile.Root, "old"));
+            Directory.CreateDirectory(Path.Combine(profile.Root, "settings.dat"));
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+        }, clock);
+        try { await broken.ForgetAsync(broken.Generation, paired.DeviceId); throw new Exception("Save unexpectedly succeeded"); }
+        catch (IOException) { Require(!broken.Active && broken.Interrupted, "Remote success and failed settings commit stays fenced"); }
+        var blocked = new AccountCoordinator(profile, Send, clock);
+        Require(blocked.Interrupted && !blocked.Active, "Failed self-revoke save cannot re-enable traffic after restart");
+    }
+
+    internal static async Task RunAsync()
+    {
+        var root = Directory.CreateTempSubdirectory("Account-");
+        try
+        {
+            var profile = new ProfileStore(root.FullName, new Protector());
+            var paired = profile.SaveSettings(Paired());
+            var saved = profile.SaveSettings(paired with { Paused = true, SyncEnabled = false });
+            string primary = Path.Combine(root.FullName, "settings.dat");
+            File.WriteAllText(primary, "damaged");
+            int calls = 0;
+            Task<JsonElement> Fake(object request)
+            {
+                calls++;
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }
+            AccountCoordinator Open() => new(profile, Fake, TimeProvider.System);
+            var account = Open();
+            Require(account.Review && account.Value.Paused && !account.Active && !account.MaintenanceAllowed,
+                "Backup cannot restore capture, sync or maintenance");
+            account.Save(account.Value with { Device = "Changed" });
+            account = Open();
+            Require(account.Review && !account.Active, "Saving an unrelated preference cannot bypass review");
+            Require(await FailureCode(() => account.RequestAsync("devices", account.Generation)) == CoreCode.Refused && calls == 0,
+                "No account request during recovery");
+            account.ConfirmReview();
+            Require(!account.Review && account.MaintenanceAllowed && account.Value.Paused && !account.Active,
+                "Confirmation keeps capture and relay off until explicitly resumed");
+            await account.ForgetAsync(account.Generation);
+            profile.SaveSettings(paired);
+            account = Open();
+            Require(!account.Active && account.Value.SyncConfig == null, "Old settings cannot resurrect a forgotten credential");
+            profile.SaveSettings(Paired());
+            var revoked = new AccountCoordinator(profile, _ => throw new CoreException(CoreCode.Unauthorized, "Revoked."), TimeProvider.System);
+            Require(await FailureCode(() => revoked.RequestAsync("devices", revoked.Generation)) == CoreCode.Unauthorized, "401 propagated");
+            account = Open();
+            Require(account.Revoked && !account.Active && account.PreservePending, "Revocation survives restart without sacrificing pending history");
+            await TransitionsAsync(profile, paired);
+            Require((saved with { Device = null!, Denylist = null!, Shortcut = null!, SyncConfig = "[]" })
+                .Validated(profile.Images).Problems.Count == 4, "Malformed fields isolated");
+        }
+        finally { root.Delete(true); }
+    }
+}

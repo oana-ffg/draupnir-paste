@@ -33,15 +33,19 @@ internal sealed class App : Application
     private static bool updating, servicesStarted;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
-    internal static Preferences Preferences { get; private set; } = new();
+    private static readonly Preferences defaults = new();
+    private static readonly SyncWake wake = new(TimeProvider.System);
+    private static AccountCoordinator? account;
+    internal static AccountCoordinator Account => account ?? throw new InvalidOperationException("Open the clipboard history first.");
+    internal static Preferences Preferences => account?.Value ?? defaults;
     // Set once the history is open; null while startup is blocked by a problem.
     internal static Keys? Keys { get; private set; }
     internal static VaultState Vault { get; private set; }
     internal static bool VaultReady => Vault == VaultState.Ready;
     internal static string SyncStatus { get; private set; } = "Off";
     // Sync is turned on, paired, and the relay has not rejected this device.
-    internal static bool SyncActive => Preferences.SyncEnabled && Preferences.SyncConfig != null && !sync.Revoked;
-    internal static bool SyncRevoked => sync.Revoked;
+    internal static bool SyncActive => Keys != null && account is { Active: true };
+    internal static bool SyncRevoked => account is { Revoked: true };
 
     [STAThread]
     public static int Main(string[] args)
@@ -108,7 +112,7 @@ internal sealed class App : Application
             Problems.Changed += () => Current.Dispatcher.InvokeAsync(() => tray?.Update());
             Problems.Announce += problem => Current.Dispatcher.InvokeAsync(() => tray?.Balloon(problem.Text, warning: true));
             bool migrated = Migrate();
-            Preferences = LoadPreferences();
+            LoadPreferences();
             CheckCliPath();
             var review = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             review.Tick += (_, _) => Problems.Review();
@@ -174,7 +178,7 @@ internal sealed class App : Application
                 new("Try again", async () =>
                 {
                     if (!Migrate()) return;
-                    Preferences = LoadPreferences();
+                    LoadPreferences();
                     await OpenHistoryAsync();
                 }));
             return false;
@@ -221,14 +225,54 @@ internal sealed class App : Application
     // Whether the folder is on the PATH now. Only for an installed copy.
     internal static bool CliPathListed => CliPath.Listed(InstallFolder);
 
-    private static Preferences LoadPreferences()
+    private static void LoadPreferences()
     {
-        var loaded = store.LoadSettings();
-        if (loaded.State == SettingsState.Recovered)
+        account = new(store, Core.SyncAsync, TimeProvider.System);
+        account.Changed += AccountChanged;
+        AccountChanged();
+    }
+
+    private static void AccountChanged()
+    {
+        syncTimer.Stop();
+        wake.Clear();
+        sync.Reset();
+        Problems.Clear(SyncProblem);
+        Problems.ReportGroup("sync", []);
+        SyncStatus = "Off";
+        if (Account.Interrupted)
+            Problems.Report("account", CoreCode.StorageUnavailable,
+                "A pairing change is unresolved. Sync and maintenance are stopped. A remote credential may still exist.",
+                new("Forget pairing…", () => ForgetPairingAsync(null)));
+        else Problems.Clear("account");
+        if (Account.Review)
             Problems.Report("settings", CoreCode.StorageUnavailable,
-                "Your settings could not be read as saved. " + string.Join(" ", loaded.Notes) + " Saving settings replaces them.",
-                Problems.Dismiss("settings"));
-        return loaded.Value;
+                Account.RecoveryNote + " Capture, sync and maintenance are paused.", new("Review recovered settings…", ReviewAsync));
+        else Problems.Clear("settings");
+        if (Account.Revoked)
+        {
+            SyncStatus = "This device was revoked.";
+            Problems.Report(SyncProblem, CoreCode.Unauthorized,
+                "This device was revoked. Forget the pairing on this device to pair it again.",
+                new("Forget pairing…", () => ForgetPairingAsync(null)));
+        }
+        else if (SyncActive) RequestSync(SyncTrigger.Now);
+    }
+
+    internal static async Task ReviewAsync()
+    {
+        if (Keys == null) throw new InvalidOperationException("Open the clipboard history first.");
+        if (Account.Interrupted) throw new InvalidOperationException("Resolve the interrupted pairing first.");
+        var value = Preferences;
+        var origin = value.SyncConfig == null ? "None" : SyncAccount.Origin(value.SyncConfig);
+        int days = (int)(await Core.CallAsync(new { op = "retention" })).Number("days");
+        if (!Dialogs.Confirm(null, $"Review recovered settings\n\n{Account.RecoveryNote}\n\n" +
+            $"Excluded apps\n{string.Join(", ", value.Denylist)}\n\nPairing\n{origin}\nImages\n{value.Blobs}\nArchive\n{value.Archive ?? "Off"}\n" +
+            $"Retention\n{(days == 0 ? "Unlimited" : days + " days")}\n\nResume maintenance, including expiry? Capture, sync and automatic updates stay off until you enable them.",
+            "Accept and resume maintenance", "Keep paused")) return;
+        if (Preferences != value) throw new InvalidOperationException("Settings changed. Review them again.");
+        Account.ConfirmReview();
+        await MaintainAsync();
     }
 
     // Open the history. Each phase fails on its own: choosing the key copy and opening the
@@ -299,6 +343,7 @@ internal sealed class App : Application
         try
         {
             await ReadStorageAsync();
+            AccountChanged();
             bool starting = !servicesStarted;
             StartServices();
             if (created && Vault == VaultState.NotSetUp && Problems.Current.FirstOrDefault(problem => problem.Key == VaultProblem) is { } offer &&
@@ -465,7 +510,7 @@ internal sealed class App : Application
     internal static async Task ReadStorageAsync()
     {
         var paths = await StoragePaths.ReadAsync();
-        Preferences = Preferences with { Blobs = paths.Blobs, Archive = paths.Archive };
+        Account.SetStorage(paths);
     }
 
     private static void StartServices()
@@ -501,23 +546,7 @@ internal sealed class App : Application
         base.OnExit(e);
     }
 
-    internal static void Save(Preferences value)
-    {
-        var settings = store.SaveSettings(value);
-        bool changed = Preferences.SyncEnabled != settings.SyncEnabled || Preferences.SyncConfig != settings.SyncConfig;
-        Preferences = settings;
-        Problems.Clear("settings");
-        if (!changed) return;
-        sync.Reset();
-        Problems.Clear(SyncProblem);
-        if (SyncActive) RequestSync(SyncTrigger.Now);
-        else
-        {
-            syncTimer.Stop();
-            SyncStatus = "Off";
-            Problems.ReportGroup("sync", []);
-        }
-    }
+    internal static void Save(Preferences value) => Account.Save(value);
 
     // The history changed on this device.
     public static void Refresh() => Current.Dispatcher.InvokeAsync(() =>
@@ -543,11 +572,12 @@ internal sealed class App : Application
     // next batch follows a second later, otherwise in an hour.
     private static async Task MaintainAsync()
     {
+        if (!Account.MaintenanceAllowed) return;
         maintenanceTimer.Stop();
         var next = TimeSpan.FromHours(1);
         try
         {
-            var reply = await Core.FileWorkAsync(new { op = "maintain", syncEnabled = SyncActive });
+            var reply = await Core.FileWorkAsync(new { op = "maintain", syncEnabled = Account.PreservePending });
             var found = reply.Problems();
             Problems.Clear(MaintainProblem);
             Problems.ReportGroup("maintain", found);
@@ -578,38 +608,37 @@ internal sealed class App : Application
     {
         if (delay is not { } wait) return;
         syncTimer.Stop();
-        syncTimer.Interval = wait;
+        syncTimer.Interval = wake.Request(wait, Account.NotBefore);
         syncTimer.Start();
     }
 
     private static async Task SyncAsync()
     {
         syncTimer.Stop();
-        if (!SyncActive || Preferences.SyncConfig is not { } config || !sync.Start()) return;
+        if (!SyncActive) return;
+        var remaining = wake.Remaining(Account.NotBefore);
+        if (remaining > TimeSpan.Zero) { Arm(remaining); return; }
+        wake.Clear();
+        if (!sync.Start()) return;
+        long generation = Account.Generation;
         SyncStatus = "Syncing…";
         try
         {
-            var reply = await Core.SyncAsync(new { op = "sync", config });
-            if (Superseded(config)) return;
+            var reply = await Account.RequestAsync("sync", generation);
+            if (Superseded(generation)) return;
             Problems.Clear(SyncProblem);
             Problems.ReportGroup("sync", SyncReport.Problems(reply, DateTimeOffset.UtcNow));
             SyncStatus = $"Last synced at {DateTime.Now:t}";
             drawer.Refresh();
+            SettingsWindow.HistoryChanged();
             Arm(sync.Succeeded(reply.Flag("more"), SyncReport.RetryAfter(reply)));
         }
         catch (Exception ex)
         {
-            if (Superseded(config)) return;
+            if (Superseded(generation)) return;
             string code = ex is CoreException core ? core.Code : CoreCode.Error;
             var next = sync.Failed(code);
-            if (sync.Revoked)
-            {
-                SyncStatus = "This device was revoked.";
-                Problems.Report(SyncProblem, CoreCode.Unauthorized,
-                    "This device was revoked, so it no longer syncs. Forget the pairing on this device to pair it again.",
-                    new("Forget pairing…", () => ForgetPairingAsync(null)));
-            }
-            else if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
+            if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
             else
             {
                 SyncStatus = $"Sync failed. Retrying in {next?.TotalSeconds:0} s.";
@@ -620,9 +649,9 @@ internal sealed class App : Application
     }
 
     // The sync settings changed while this sync ran: its result belongs to the old settings.
-    private static bool Superseded(string config)
+    private static bool Superseded(long generation)
     {
-        if (Preferences.SyncEnabled && config == Preferences.SyncConfig) return false;
+        if (SyncActive && Account.Generation == generation) return false;
         var next = sync.Superseded();
         if (SyncActive) Arm(next);
         return true;
@@ -632,15 +661,11 @@ internal sealed class App : Application
     // the relay until another device revokes it.
     internal static async Task ForgetPairingAsync(Window? owner)
     {
-        if (!Dialogs.Confirm(owner, "Forget the pairing on this device? It stops syncing and can be paired again. Its local history stays. " +
-            "Its credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
-        await Core.SyncAsync(new { op = "forgetAccount" });
-        ForgetCredentials();
+        long generation = Account.Generation;
+        if (!Dialogs.Confirm(owner, "Forget pairing on this device? Its history stays here. Unsent changes wait for the same account. " +
+            "Any remaining credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
+        await Account.ForgetAsync(generation);
     }
-
-    // The account is no longer bound here (forgotten, or this device revoked itself).
-    internal static void ForgetCredentials() =>
-        Save(Preferences with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
 
     // Why this copy cannot update itself, or null when it can.
     internal static string? UpdatesUnavailable =>

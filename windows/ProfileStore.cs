@@ -14,6 +14,8 @@ internal sealed record Preferences
     // carry no exclusion marker. New profiles start with these; migration adds them once.
     internal static readonly string[] PasswordManagers = ["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"];
 
+    public bool HasAccountLedger { get; init; }
+    public bool ReviewRequired { get; init; }
     public bool Paused { get; init; }
     public bool PauseFullscreen { get; init; }
     public string[] Denylist { get; init; } = PasswordManagers;
@@ -40,12 +42,17 @@ internal sealed record Preferences
     {
         var problems = new List<string>();
         var value = this;
-        if (Device.Trim().Length == 0 || Encoding.UTF8.GetByteCount(Device) > 80)
+        if (string.IsNullOrWhiteSpace(Device) || Encoding.UTF8.GetByteCount(Device) > 80)
         {
             problems.Add("The device label was not valid and was reset.");
             value = value with { Device = new Preferences().Device };
         }
-        if (Denylist == null || Denylist.Any(string.IsNullOrWhiteSpace))
+        if (string.IsNullOrEmpty(Shortcut) || Shortcut.Length > 80 || !Draupnir.Shortcut.IsValid(Shortcut))
+        {
+            problems.Add("The drawer shortcut was invalid. The default shortcut is in use.");
+            value = value with { Shortcut = new Preferences().Shortcut };
+        }
+        if (Denylist == null || Denylist.Length > 512 || Denylist.Any(name => string.IsNullOrWhiteSpace(name) || name.Length > 260))
         {
             problems.Add("The excluded apps were not valid and were reset to the password managers.");
             value = value with { Denylist = PasswordManagers };
@@ -60,7 +67,8 @@ internal sealed record Preferences
             problems.Add("The archive folder was not valid, so the archive is off.");
             value = value with { Archive = null };
         }
-        if (SyncConfig != null && SyncAccount.Origin(SyncConfig) == null)
+        if ((SyncConfig != null && SyncAccount.Origin(SyncConfig) == null) ||
+            (SyncConfig == null && (DeviceId != null || EnrollmentDigest != null || SyncEnabled)))
         {
             problems.Add("The sync account could not be read, so this device is no longer paired.");
             value = value.WithoutAccount();
@@ -107,6 +115,7 @@ internal sealed class ProfileStore
         Keys = new(Path.Combine(root, "keys.dat"), protector, [Legacy + ".migrated"], LegacyKeys);
     }
 
+    internal DurableFile Accounts => new(Path.Combine(root, "accounts.dat"), protector);
     internal KeyStore Keys { get; }
     internal string Root => root;
     internal string Database => Path.Combine(root, "history.sqlite");
@@ -143,10 +152,11 @@ internal sealed class ProfileStore
         var (value, problems) = chosen.Value.Validated(Images);
         notes.AddRange(problems);
         bool current = chosen.Path == settings.Current;
+        if (value.ReviewRequired) notes.Add("Review of the recovered settings is still pending.");
         if (!current)
             notes.Add(File.Exists(settings.Current) ? "The settings file is damaged or older than another copy, so a copy was used."
                 : "The settings file is missing, so a copy was used.");
-        return new(value, current && problems.Count == 0 ? SettingsState.Current : SettingsState.Recovered,
+        return new(value, current && notes.Count == 0 ? SettingsState.Current : SettingsState.Recovered,
             chosen.Name, scan.Damaged, notes);
     }
 
@@ -154,7 +164,7 @@ internal sealed class ProfileStore
     internal Preferences SaveSettings(Preferences value)
     {
         long newest = settings.Scan(ParseSettings).Intact.Select(copy => copy.Value.Generation).DefaultIfEmpty(0).Max();
-        var saved = value with { Generation = Math.Max(newest, value.Generation) + 1 };
+        var saved = value with { Generation = checked(Math.Max(newest, value.Generation) + 1) };
         byte[] content = JsonSerializer.SerializeToUtf8Bytes(saved);
         try { settings.Write(content, keepBackup: true); }
         finally { CryptographicOperations.ZeroMemory(content); }

@@ -46,6 +46,12 @@ internal sealed class Shortcut(nint window)
         return (Check(modifiers, key), key);
     }
 
+    internal static bool IsValid(string value)
+    {
+        try { Parse(value); return true; }
+        catch (FormatException) { return false; }
+    }
+
     // A recorded key press as a shortcut name: modifiers as ModifierKeys flags, key as a virtual-key code.
     internal static string Name(int modifiers, int key) => Format(Check(modifiers, key), key);
 

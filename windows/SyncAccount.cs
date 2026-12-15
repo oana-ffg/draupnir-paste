@@ -26,7 +26,30 @@ internal static class SyncAccount
         return url.GetLeftPart(UriPartial.Authority);
     }
 
-    // Names one credential without holding it: what the account ledger keeps for forgotten,
-    // revoked and rate-limited accounts.
-    internal static string Digest(string config) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(config)));
+    // Pairing tickets are valid inputs to join, never saved credentials. Match the core's
+    // stored configuration and hash the credential independently of JSON formatting.
+    internal static bool Valid(Preferences value)
+    {
+        if (value.SyncConfig is not { Length: <= 8192 } config || Origin(config) == null) return false;
+        using var doc = JsonDocument.Parse(config);
+        var obj = doc.RootElement;
+        return Guid.TryParse(obj.Text("deviceId"), out var device) && Guid.TryParse(value.DeviceId, out var saved) &&
+            device == saved && Key(obj.Text("root")) && Key(obj.Text("token")) &&
+            (value.EnrollmentDigest == null || Key(value.EnrollmentDigest));
+    }
+
+    private static bool Key(string input)
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        try { return input.Length == 44 && Convert.TryFromBase64String(input, bytes, out int count) && count == 32; }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
+
+    internal static string Digest(string config, string field = "token")
+    {
+        using var doc = JsonDocument.Parse(config);
+        byte[] bytes = Encoding.UTF8.GetBytes(doc.RootElement.Text(field));
+        try { return Convert.ToHexString(SHA256.HashData(bytes)); }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
+    }
 }
