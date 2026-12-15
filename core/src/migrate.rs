@@ -285,6 +285,9 @@ mod tests {
             (false, "", true),
         )?;
         clip("file", "/tmp/report.pdf", "", b"", (false, "", false))?;
+        // Deleted before the upgrade, while the search index kept deleted terms.
+        let gone = clip("text", "zqxjkvbw deleted", "", b"", (false, "", false))?;
+        db.execute("DELETE FROM clips WHERE id=?", [&gone])?;
         // A vault entry exactly as version 1 deposited it.
         let vault = uuid::Uuid::new_v4().to_string();
         let epoch_key = [3u8; 32];
@@ -364,8 +367,11 @@ mod tests {
     #[test]
     fn version_one_history_upgrades_without_losing_a_row() -> Result<()> {
         let legacy = legacy()?;
+        // The trigram index stores three-character terms.
+        let trace = "SELECT count(*) FROM search_data WHERE instr(block, CAST('zqx' AS BLOB))>0";
         let before = {
             let (db, _) = Store::connect(&legacy.options, rusqlite::OpenFlags::default())?;
+            assert!(db.query_row(trace, [], |r| r.get::<_, i64>(0))? > 0);
             snapshot(&db)?
         };
         let (mut store, opened) = Store::open(&legacy.options)?;
@@ -427,6 +433,7 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(secure, 1);
+        assert_eq!(store.db.query_row(trace, [], |r| r.get::<_, i64>(0))?, 0);
         // Copying the old text again finds the migrated clip.
         let copy = store.capture(
             &json!({"kind":"text","text":"alpha release note","source":"Editor"}),

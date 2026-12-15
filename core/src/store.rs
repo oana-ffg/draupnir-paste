@@ -747,21 +747,23 @@ impl Store {
     /// The user's "Move to Vault" for a private clip. The vault's 30 days start now.
     pub fn vault_move(&mut self, id: &str) -> Result<Value> {
         self.vault_ready()?;
-        let (mut clip, _) = self.metadata(id)?;
-        check(
-            clip["private"] == true,
-            "invalid",
-            "only private clips move to the vault",
-        )?;
-        let mut item = json!({"kind":clip["kind"],"text":clip["text"],"ocr":clip["ocr"],"source":clip["source"]});
-        if let Some(data) = self.full(id)?.get_mut("data") {
-            item["data"] = data.take();
+        let mut clip = self.full(id)?;
+        let mut item = json!({});
+        for field in ["kind", "text", "ocr", "source", "data"] {
+            if let Some(value) = clip.get_mut(field) {
+                item[field] = value.take();
+            }
         }
-        let vault = uuid::Uuid::new_v4().to_string();
-        let stored = self.deposit(&vault, now(), s(&clip, "source"), s(&clip, "kind"), &item);
+        let stored = if clip["private"] == true {
+            let vault = uuid::Uuid::new_v4().to_string();
+            self.deposit(&vault, now(), s(&item, "source"), s(&item, "kind"), &item)
+                .map(|()| vault)
+        } else {
+            Err(coded("invalid", "only private clips move to the vault"))
+        };
         wipe(&mut item);
         wipe(&mut clip);
-        stored?;
+        let vault = stored?;
         self.delete(id, false)?;
         Ok(json!({"id":vault}))
     }
