@@ -18,12 +18,10 @@ final class PrivacyGate {
 
     var current: UUID? { active ? visit : nil }
 
-    func becameActive() -> Bool {
-        let new = visit == nil
-        if new { visit = UUID() }
+    func becameActive() {
+        if visit == nil { visit = UUID() }
         active = true
         resume()
-        return new
     }
 
     func becameInactive() { active = false }

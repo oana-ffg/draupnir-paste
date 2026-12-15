@@ -94,10 +94,14 @@ private struct HistoryView: View {
                     }
                 }
                 switch model.phase {
-                case .unavailable, .visible: history
+                case .closed: Color.midnight
+                case .visible: history
+                case .openFailed:
+                    Button("Try again") { Task { await model.refresh(userInitiated: true) } }
+                        .frame(maxHeight: .infinity)
                 case .loadFailed:
                     Button("Retry history") { Task { await model.load() } }.frame(maxHeight: .infinity)
-                case .loading: ProgressView().frame(maxHeight: .infinity)
+                case .opening, .loading: ProgressView().frame(maxHeight: .infinity)
                 }
                 HStack {
                     Label(model.syncState, systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")
@@ -201,15 +205,11 @@ private struct HistoryView: View {
     private var history: some View {
         ScrollView {
             LazyVStack(spacing: 12) {
-                if !model.ready {
-                    if model.problems.all.isEmpty { ProgressView() }
-                    else { Button("Try again") { Task { await model.refresh(userInitiated: true) } } }
-                }
-                if model.ready && model.board == .private {
+                if model.board == .private {
                     Text("Private clips are masked and kept on this device only. There is no search here.")
                         .font(.footnote).foregroundStyle(Color.muted)
                 }
-                if model.ready && model.clips.isEmpty {
+                if model.clips.isEmpty {
                     ContentUnavailableView(
                         model.query.isEmpty ? "No clips yet" : "No results",
                         systemImage: "doc.on.clipboard",

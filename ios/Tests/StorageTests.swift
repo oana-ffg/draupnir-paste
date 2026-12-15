@@ -156,3 +156,46 @@ extension Tests {
         expect(try second.entries().isEmpty && model.waiting.held.isEmpty && model.ready)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func interruptedOpenRetry(_ root: URL) async throws {
+        var resumed: [Bool] = []
+        for moveAside in [false, true] {
+            let rig = try ModelRig(root)
+            let model: HistoryModel
+            if moveAside {
+                let parent = rig.outbox.directory
+                let history = try Storage.folder(parent, name: "Draupnir")
+                try Data([1]).write(to: history.appending(path: "history.db"))
+                model = rig.model(storage: HistoryStore(directory: { try Storage.folder(parent, name: "Draupnir") },
+                                                       read: { nil }, create: { Data(count: 32) }))
+            } else {
+                rig.calls.fail("open", .storageUnavailable)
+                model = rig.model()
+            }
+            await model.activate()
+            expect(model.phase == .openFailed && !model.problems.all.isEmpty)
+            try rig.outbox.enqueue(InputStream(data: Data("queued".utf8)), kind: .text, source: .share)
+            try rig.calls.reply("capture", ["id": "queued", "class": "ordinary"])
+            let read = rig.pairing.holdRead()
+            let retry = Task {
+                if moveAside { await model.setHistoryAside() }
+                else { await model.refresh(userInitiated: true) }
+            }
+            await read.entered()
+            expect(model.phase == .opening && model.problems.all.isEmpty)
+            model.becameInactive()
+            read.release()
+            await retry.value
+            expect(model.phase == .openFailed)
+            await model.activate()
+            resumed.append(model.listVisible && rig.calls.capturedTexts == ["queued"])
+            let calls = rig.calls.operations
+            model.becameInactive()
+            await model.activate()
+            expect(rig.calls.operations == calls)
+        }
+        expect(resumed == [true, true], "Resume after Try again and Move history aside: \(resumed)")
+    }
+}

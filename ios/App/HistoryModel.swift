@@ -11,9 +11,16 @@ final class HistoryModel: ObservableObject {
     }
     @Published private(set) var labels: [String] = []
     @Published private(set) var clips: [Clip] = []
-    enum Phase { case unavailable, loading, loadFailed, visible }
-    @Published private(set) var phase: Phase = .unavailable
-    var ready: Bool { phase != .unavailable }
+    /// A visit is complete only once its first page has been published.
+    /// Once the store and sync state are ready, retries need only the page.
+    enum Phase { case closed, opening, openFailed, loading, loadFailed, visible }
+    @Published private(set) var phase: Phase = .closed
+    var ready: Bool {
+        switch phase {
+        case .closed, .opening, .openFailed: false
+        case .loading, .loadFailed, .visible: true
+        }
+    }
     var listVisible: Bool { phase == .visible }
     @Published private(set) var unlockRevision = 0
     @Published private(set) var hasMore = false
@@ -49,7 +56,6 @@ final class HistoryModel: ObservableObject {
     private var deletionRevision = 0
     private var nextMaintenance = Date.distantPast
     private var active = false
-    private var startupComplete = false
     private var copying = false
     private var inspecting = false
     private let gate: PrivacyGate
@@ -67,14 +73,9 @@ final class HistoryModel: ObservableObject {
     func activate() async {
         guard services.system.protectedDataAvailable else { endVisit(); return }
         active = true
-        let newVisit = gate.becameActive()
-        if !newVisit && ready {
-            if !listVisible { await load() }
-        } else if newVisit || !startupComplete {
-            startupComplete = false
-            await refresh(userInitiated: true)
-            if active && !Task.isCancelled { startupComplete = true }
-        }
+        gate.becameActive()
+        if !ready { await refresh(userInitiated: true) }
+        else if !listVisible { await load() }
     }
 
     func run() async {
@@ -105,7 +106,7 @@ final class HistoryModel: ObservableObject {
         // Discard both the displayed page and the pager's copy. Invalidate
         // a read suspended over lock, even if its query hasn't changed.
         generation += 1
-        phase = .unavailable
+        phase = .closed
         clips = []
         labels = []
         pager = Pager()
@@ -194,12 +195,26 @@ final class HistoryModel: ObservableObject {
     /// Open history, import shares, reload and sync. When the user asks
     /// (pull to refresh, returning to Draupnir), reset transient backoff only.
     func refresh(userInitiated: Bool = false) async {
-        guard let visit = gate.current, await openHistory(background: false) else { return }
-        show(await coordinator.load())
-        guard valid(visit) else { return }
+        guard let visit = gate.current else { return }
+        // An interrupted manual retry can outlive reactivation. Only the
+        // latest opening attempt may start import or publish a first page.
+        let opening = !ready
+        if opening {
+            generation += 1
+            phase = .opening
+        }
+        let attempt = generation
+        func current() -> Bool { valid(visit) && (!opening || attempt == generation) }
+        defer {
+            if attempt == generation && phase == .opening { phase = .openFailed }
+        }
+        guard await openHistory(background: false), current() else { return }
+        let status = await coordinator.load()
+        guard current() else { return }
+        show(status)
         await importShares()
-        guard valid(visit) else { return }
-        if !ready { phase = .loading }
+        guard current() else { return }
+        if opening { phase = .loading }
         await load()
         if userInitiated { await coordinator.resume() }
         show(await coordinator.current())
