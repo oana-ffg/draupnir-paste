@@ -33,10 +33,11 @@
             <TextBlock Text="Device label (applies after restart)"/><TextBox Name="Device" MaxLength="64"/>
             <TextBlock Text="Ignore copies from these apps (comma-separated executable names)"/><TextBox Name="Denylist"/>
             <CheckBox Name="Fullscreen" Content="Suspend capture in full-screen apps and games"/>
-            <CheckBox Name="Updates" Content="Check GitHub Releases daily for updates"/>
+            <CheckBox Name="Updates" Content="Check GitHub Releases daily for signed updates"/>
+            <TextBlock Name="UpdateNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
             <WrapPanel>
               <Button Content="Save preferences" Click="SaveGeneral"/>
-              <Button Content="Check updates now" Click="Update"/>
+              <Button Name="CheckNow" Content="Check updates now" Click="Update"/>
             </WrapPanel>
             <TextBlock Name="Packaging" Foreground="#A9B6CE"/>
           </StackPanel>

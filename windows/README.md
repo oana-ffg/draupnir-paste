@@ -63,6 +63,10 @@ Settings › Sync creates the first device's enrollment for a self-hosted Worker
 
 Sync runs when the shelf opens, about two seconds after a clip changes here, on resume and every 60 seconds, never two at once; a request that arrives during a sync runs right after it. Failures retry after 30 seconds, doubling to 15 minutes, and a relay's Retry-After is honoured. Maintenance (`maintain`) runs at startup and hourly, and again a second later while it reports more work. The problems of each sync and maintenance reply stay listed until a later reply no longer reports them; an overdue archive says how many days remain before the relay deletes unconfirmed items, and is announced once.
 
+## Updates
+
+Update checks use the Ed25519 key that the build embeds as the `UpdatePublicKey` assembly metadata ([update trust](../docs/releases.md#update-trust)). A build without a valid key, or a copy not installed by Velopack's setup, never checks; Settings disables the update controls and says why. The app fetches `releases.win.json` and its `.sig` from the latest GitHub release and verifies the signature over the raw bytes before parsing. It offers only the newest `Draupnir.Paste` full package above the installed version, and the feed entry must have a release version, a bare `.nupkg` file name, a SHA-256 and a size of at most 512 MiB. A malformed entry rejects the whole feed. The package and its `.sig` come from that version's release. Before Velopack moves or opens the package, the app checks its size, SHA-256 and signature. Any failed check deletes the download, keeps the installed version and lists a problem naming the check, with **Check again**. Velopack never applies a downloaded package at startup; an existing copy of the package is downloaded again rather than trusted. Ed25519 comes from BouncyCastle, as .NET 10 has none.
+
 ## Problems
 
 Failures that need attention are listed in the tray menu, above the commands, and at the top of Settings, each with its action. The tray icon shows a badge while any exist. Each new problem raises one notification, sync failures only after six hours and storage problems after a day.

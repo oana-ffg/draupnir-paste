@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
@@ -12,7 +13,7 @@ using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Velopack;
-using Velopack.Sources;
+using Velopack.Locators;
 
 namespace Draupnir;
 
@@ -27,6 +28,7 @@ internal sealed class App : Application
     private static TrayIcon? tray;
     private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
     private static readonly SyncSchedule sync = new(TimeProvider.System);
+    private static readonly HttpClient web = new();
     private static bool updating, servicesStarted;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
@@ -44,7 +46,11 @@ internal sealed class App : Application
     {
         if (args is ["--ocr-worker"]) return ImageWorker.RunAsync().GetAwaiter().GetResult();
         if (args is ["--test-ocr"]) return ImageWorker.TestAsync().GetAwaiter().GetResult();
-        VelopackApp.Build().OnBeforeUninstallFastCallback(_ => Identity.Remove()).Run();
+        VelopackApp.Build()
+            // A package is applied only through CheckUpdates, after SignedUpdateSource verified it.
+            .SetAutoApplyOnStartup(false)
+            .OnBeforeUninstallFastCallback(_ => Identity.Remove())
+            .Run();
         // One instance per user, decided before anything touches the history database.
         using var owner = WindowsIdentity.GetCurrent();
         using var mutex = new Mutex(true, @"Local\Draupnir.Paste." + owner.User!.Value, out var first);
@@ -457,18 +463,25 @@ internal sealed class App : Application
     internal static void ForgetCredentials() =>
         Save(Preferences with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
 
+    // Why this copy cannot update itself, or null when it can.
+    internal static string? UpdatesUnavailable =>
+        UpdateTrust.Unavailable(UpdateTrust.EmbeddedKey, VelopackLocator.Current.CurrentlyInstalledVersion);
+
+    // Check the signed GitHub feed and, after the person agrees, install a verified package. Any
+    // failed check leaves the installed version and a problem that names the check.
     internal static async Task CheckUpdates(bool manual = false)
     {
         if (updating || (!manual && !Preferences.Updates)) return;
+        if (UpdatesUnavailable is { } reason)
+        {
+            if (manual) Notice(reason);
+            return;
+        }
+        var locator = VelopackLocator.Current;
         updating = true;
         try
         {
-            var manager = new UpdateManager(new GithubSource("https://github.com/oana-ffg/draupnir-paste", null, false));
-            if (!manager.IsInstalled)
-            {
-                if (manual) Notice("Updates require a Velopack installation.");
-                return;
-            }
+            var manager = new UpdateManager(new SignedUpdateSource(UpdateTrust.EmbeddedKey!, locator.CurrentlyInstalledVersion!, web));
             var update = await manager.CheckForUpdatesAsync();
             Problems.Clear(UpdateProblem);
             if (update == null)
@@ -477,6 +490,10 @@ internal sealed class App : Application
                 return;
             }
             if (!Dialogs.Confirm(null, $"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
+            // Velopack applies a package already in its folder without downloading it, and so
+            // without the checks in SignedUpdateSource.
+            string packages = locator.PackagesDir ?? throw new InvalidOperationException("Velopack has no packages folder.");
+            File.Delete(Path.Combine(packages, update.TargetFullRelease.FileName));
             await manager.DownloadUpdatesAsync(update);
             StopDesktop();
             try { manager.ApplyUpdatesAndRestart(update); }
@@ -487,6 +504,11 @@ internal sealed class App : Application
                 if (servicesStarted) drawer.Start();
                 throw;
             }
+        }
+        catch (UpdateRejectedException ex)
+        {
+            Problems.Report(UpdateProblem, CoreCode.Error, "Update refused. " + ex.Message + " The installed version stays.",
+                new("Check again", () => CheckUpdates(manual: true)));
         }
         catch (Exception ex)
         {

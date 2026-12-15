@@ -30,6 +30,12 @@ internal partial class SettingsWindow : Window
         Denylist.Text = string.Join(", ", Current.Denylist);
         Fullscreen.IsChecked = Current.PauseFullscreen;
         Updates.IsChecked = Current.Updates;
+        if (App.UpdatesUnavailable is { } reason)
+        {
+            Updates.IsEnabled = CheckNow.IsEnabled = false;
+            UpdateNote.Text = reason;
+            UpdateNote.Visibility = Visibility.Visible;
+        }
         Archive.Text = Current.Archive ?? "";
         Blobs.Text = Current.Blobs;
         Packaging.Text = Identity.Available ? "OCR identity package included." :
