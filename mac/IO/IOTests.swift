@@ -57,10 +57,19 @@ struct IOTests {
     /// An app's lazy provider: supplies its data, or never does (the app quit).
     private final class Provider: NSObject, NSPasteboardItemDataProvider {
         let value: String?
+        let delay: TimeInterval
+        /// Answers only through the main thread, as AppKit serves other processes' requests.
+        let needsMain: Bool
         private(set) var requests = 0
-        init(_ value: String?) { self.value = value }
+        init(_ value: String?, delay: TimeInterval = 0, needsMain: Bool = false) {
+            self.value = value
+            self.delay = delay
+            self.needsMain = needsMain
+        }
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
             requests += 1
+            if needsMain && !Thread.isMainThread { DispatchQueue.main.sync {} }
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             if let value { item.setString(value, forType: type) }
         }
     }
@@ -118,7 +127,7 @@ struct IOTests {
         ]
         for fixture in fixtures {
             try write(board, fixture)
-            let snapshot = ClipboardSnapshot.take(board, access: .allowed)
+            let snapshot = try snapshot(board, access: .allowed)
             try check(snapshot.unrestorable == nil && snapshot.changeCount == board.changeCount)
             let copy = try restored(snapshot)
             try check(copy.count == fixture.count)
@@ -134,7 +143,7 @@ struct IOTests {
         let types = Set(board.types ?? [])
         try check(types.contains(.transaction) && !types.contains(.transient) && !types.contains(.injected)
                   && !types.contains(.concealed))
-        try check(try restored(ClipboardSnapshot.take(board, access: .allowed))[0]["public.utf8-plain-text"] == text("explicit copy"))
+        try check(try restored(try snapshot(board, access: .allowed))[0]["public.utf8-plain-text"] == text("explicit copy"))
         _ = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
         try check(board.types?.contains(.concealed) == true)
         let concealed = board.changeCount
@@ -151,38 +160,55 @@ struct IOTests {
             try check(item.setDataProvider(provider, forTypes: [.string]) && item.setData(Data(), forType: .init(marker)))
             board.clearContents()
             try check(board.writeObjects([item]))
-            try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .protected && provider.requests == 0)
+            try check(try snapshot(board, access: .allowed).unrestorable == .protected && provider.requests == 0)
         }
         try notSavedConcealed(board)
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .protected)
+        try check(try snapshot(board, access: .allowed).unrestorable == .protected)
 
         // Draupnir's own concealed copy is restorable while it is current and tracked.
         let secret = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
         let own = ConcealedCopy(transaction: secret.transaction, generation: secret.generation, expires: .now + 60)
-        let ownSnapshot = ClipboardSnapshot.take(board, access: .allowed, own: own)
+        let ownSnapshot = try snapshot(board, access: .allowed, own: own)
         try check(ownSnapshot.unrestorable == nil && ownSnapshot.concealedCopy == own)
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .protected)
+        try check(try snapshot(board, access: .allowed).unrestorable == .protected)
         let stale = ConcealedCopy(transaction: UUID().uuidString, generation: secret.generation, expires: .now + 60)
-        try check(ClipboardSnapshot.take(board, access: .allowed, own: stale).unrestorable == .protected)
+        try check(try snapshot(board, access: .allowed, own: stale).unrestorable == .protected)
 
         // An app's lazy provider counts only by whether it still answers.
         let answering = Provider("lazy text")
         try lazy(board, answering)
-        try check(try restored(ClipboardSnapshot.take(board, access: .allowed))[0]["public.utf8-plain-text"] == text("lazy text"))
+        try check(try restored(try snapshot(board, access: .allowed))[0]["public.utf8-plain-text"] == text("lazy text"))
         let gone = Provider(nil)
         try lazy(board, gone)
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .providerGone)
+        try check(try snapshot(board, access: .allowed).unrestorable == .providerGone)
+
+        // A provider that stalls is cut off after the time budget, not when it finally answers.
+        let stalled = Provider("slow", delay: 1.25)
+        try lazy(board, stalled)
+        let timed = try offMain { () -> (ClipboardSnapshot.Unrestorable?, TimeInterval) in
+            let started = Date.now
+            let reason = ClipboardSnapshot.take(board, access: .allowed, timeBudget: 0.2).unrestorable
+            return (reason, Date.now.timeIntervalSince(started))
+        }
+        try check(timed.0 == .tooSlow && timed.1 < 0.8)
+        // Until the stalled read returns, later snapshots are too slow at once; then they work again.
+        let settled = Date.now + 5
+        try write(board, [[("public.utf8-plain-text", text("after the stall"))]])
+        while try snapshot(board, access: .allowed).unrestorable == .tooSlow, Date.now < settled {
+            RunLoop.main.run(until: .now + 0.05)
+        }
+        try check(try snapshot(board, access: .allowed).unrestorable == nil)
 
         let promise = Promise()
         board.clearContents()
         try check(board.writeObjects([NSFilePromiseProvider(fileType: "public.plain-text", delegate: promise)]))
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .promise)
+        try check(try snapshot(board, access: .allowed).unrestorable == .promise)
 
         try write(board, [[("public.utf8-plain-text", Data(count: 4096))]])
-        try check(ClipboardSnapshot.take(board, access: .allowed, byteBudget: 1024).unrestorable == .tooLarge)
-        try check(ClipboardSnapshot.take(board, access: .ask).unrestorable == .noAccess)
-        try check(ClipboardSnapshot.take(board, access: .denied).unrestorable == .noAccess)
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == nil)
+        try check(try snapshot(board, access: .allowed, byteBudget: 1024).unrestorable == .tooLarge)
+        try check(try snapshot(board, access: .ask).unrestorable == .noAccess)
+        try check(try snapshot(board, access: .denied).unrestorable == .noAccess)
+        try check(try snapshot(board, access: .allowed).unrestorable == nil)
     }
 
     // MARK: Paste transactions
@@ -202,6 +228,17 @@ struct IOTests {
         while result == nil { RunLoop.main.run(mode: .default, before: .now + 0.01) }
         guard let result else { throw Check(line: #line) }
         return try result.get()
+    }
+
+    /// A snapshot taken off the main thread, as the pasteboard queue takes it.
+    /// AppKit answers this process's own providers on the reading thread (and
+    /// warns that it does), so the main run loop is kept free for the rest.
+    private static func snapshot(_ board: NSPasteboard, access: ClipboardAccess? = nil, own: ConcealedCopy? = nil,
+                                 byteBudget: Int = ClipboardSnapshot.byteBudget,
+                                 timeBudget: TimeInterval = ClipboardSnapshot.timeBudget) throws -> ClipboardSnapshot {
+        try offMain {
+            ClipboardSnapshot.take(board, access: access, own: own, byteBudget: byteBudget, timeBudget: timeBudget)
+        }
     }
 
     /// Another process reading the board, as a paste target does on ⌘V.
@@ -388,7 +425,7 @@ struct IOTests {
         // thread, as the drawer's preflight does.
         let gone = Provider(nil)
         try lazy(board, gone)
-        var snapshot = ClipboardSnapshot.take(board, access: .allowed)
+        var snapshot = try IOTests.snapshot(board, access: .allowed)
         try check(snapshot.unrestorable == .providerGone)
         try expect(.unrestorable) { try transaction(board, prepared: snapshot) { fatalError("Sent over an unrestorable clipboard.") } }
         outcome = try transaction(board, prepared: snapshot, allowUnrestorable: true) {}
@@ -397,7 +434,7 @@ struct IOTests {
         // The confirmed fallback checks the target again after writing, and sees a copy made meanwhile.
         for (race, code) in [(false, Paste.Abort.Code.targetMismatch), (true, .clipboardChanged)] {
             try lazy(board, gone)
-            snapshot = ClipboardSnapshot.take(board, access: .allowed)
+            snapshot = try IOTests.snapshot(board, access: .allowed)
             checks = 0
             let refused = try abort {
                 try transaction(board, prepared: snapshot, allowUnrestorable: true, verify: {
@@ -409,14 +446,14 @@ struct IOTests {
             try check(refused.code == code && refused.previousLost == !race)
         }
         try lazy(board, gone)
-        snapshot = ClipboardSnapshot.take(board, access: .allowed)
+        snapshot = try IOTests.snapshot(board, access: .allowed)
         outcome = try transaction(board, protection: .secret, prepared: snapshot, allowUnrestorable: true, timing: read) {
             reader = try? Reader(board)
         }
         try check(outcome == Paste.Outcome(status: .cleared, delivered: true))
         try check(try reader?.text() == "pasted" && board.pasteboardItems?.isEmpty == true)
         try expect(.permissionRequired) {
-            try transaction(board, prepared: ClipboardSnapshot.take(board, access: .denied)) { fatalError("Sent without access.") }
+            try transaction(board, prepared: try IOTests.snapshot(board, access: .denied)) { fatalError("Sent without access.") }
         }
 
         // Concealed content whose marker cannot be recreated is never put back as plain text.
@@ -496,6 +533,19 @@ struct IOTests {
         try copy("quitting")
         io.stop()
         try check(board.pasteboardItems?.isEmpty == true)
+
+        // Quitting never waits without limit on pasteboard work that needs the
+        // main thread (here: a snapshot of this process's own provider).
+        let other = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) })
+        let slow = Provider("main thread content", needsMain: true)
+        try lazy(board, slow)
+        var preflighted: ClipboardSnapshot?
+        other.preflight { preflighted = $0 }
+        let started = Date.now
+        other.stop()
+        try check(Date.now.timeIntervalSince(started) < 4)
+        while preflighted == nil { RunLoop.main.run(until: .now + 0.01) }
+        try check(preflighted?.unrestorable == .tooSlow)
     }
 
     // MARK: Content, keys and targets
@@ -720,7 +770,9 @@ struct IOTests {
             if lock.withLock({ holdOCR }) { ocrGate.wait() }
             if ocrFails { throw OCR.Failed() }
             return "recognised"
-        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150)) { event in lock.withLock { events.append(event) } }
+        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150), remoteTimeout: .milliseconds(400)) { event in
+            lock.withLock { events.append(event) }
+        }
         queue.sync {
             watcher.options = .init(paused: false, ignoreRemote: false, denied: ["com.example.vault"], suspendFullscreen: false)
             watcher.poll()
@@ -818,6 +870,23 @@ struct IOTests {
         try check(remote["text"] as? String == "phone two" && remote["remote"] as? Bool == true
                   && remote["source"] as? String == "Universal Clipboard")
 
+        // A transfer that stalls (here: a provider waiting for the main thread,
+        // which this test keeps busy) is given up after a hard limit and
+        // reported. Local copies are kept meanwhile; the late result is dropped.
+        let phone = Provider("phone, late", needsMain: true), remoteItem = NSPasteboardItem()
+        try check(remoteItem.setDataProvider(phone, forTypes: [.string]) && remoteItem.setData(Data(), forType: .remote))
+        board.clearContents()
+        try check(board.writeObjects([remoteItem]))
+        queue.sync { watcher.poll() }
+        guard case .skipped(.remoteTimeout) = try take(1)[0] else { throw Check(line: #line) }
+        RunLoop.main.run(until: .now + 0.5) // The stalled read now gets its answer, too late.
+        _ = try take(0)
+        try check(phone.requests > 0)
+        try copy(text("local meanwhile"))
+        try check(try requests(1)[0]["text"] as? String == "local meanwhile")
+        try copy(text("phone three", [("com.apple.is-remote-clipboard", Data())]))
+        try check(try requests(1)[0]["text"] as? String == "phone three")
+
         // Images: stored formats, a preview, OCR, and Private when OCR fails.
         for format in formats {
             try copy([[(format.type, format.data)]])
@@ -848,6 +917,15 @@ struct IOTests {
         try check(saved.map { $0["kind"] as? String } == [largest.kind, "text", "text"])
         try check(saved.map { $0["text"] as? String } == ["", "rich", "plain"])
 
+        // Text waiting to be saved counts against the budget too (it is never dropped).
+        lock.withLock { holdOCR = true }
+        try copy([[(largest.type, largest.data)]])
+        try copy(text(String(repeating: "t", count: 150)))
+        try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 50))]))
+        lock.withLock { holdOCR = false }
+        ocrGate.signal()
+        try check(try requests(3).map { $0["kind"] as? String } == [largest.kind, "text", "text"])
+
         // Rich text too large to keep is kept as its plain text.
         try copy(text("huge", [("public.html", Data(count: Images.maxBytes + 1))]))
         let huge = try requests(1)[0]
@@ -873,6 +951,24 @@ struct IOTests {
         queue.sync { watcher.options.paused = true }
         try copy(text("paused"))
         _ = try take(0)
+
+        // At quit, images still waiting skip OCR and are kept as private, and
+        // the queue is drained within a limit.
+        queue.sync { watcher.options.paused = false }
+        lock.withLock { holdOCR = true }
+        try copy([[("public.png", png)]])
+        try copy([[("public.png", picture(width: 16, height: 16, words: ""))]]) // Fits the small budget alongside.
+        var drained: Bool?
+        DispatchQueue.global().async {
+            let result = watcher.drain(within: .seconds(10))
+            lock.withLock { drained = result }
+        }
+        usleep(200_000)
+        lock.withLock { holdOCR = false }
+        ocrGate.signal()
+        let last = try requests(2)
+        try check(last[0]["ocr"] as? String == "recognised" && last[1]["private"] as? Bool == true && last[1]["ocr"] == nil)
+        try check(lock.withLock { drained } == true)
     }
 
     // MARK: IPC

@@ -52,21 +52,45 @@ final class MacIO {
         timer.resume()
     }
 
-    /// Stop capture and agents, and clear a concealed copy still on the clipboard.
+    /// At quit: stop capture and agents, clear a concealed copy still on the
+    /// clipboard and hand over the captures still being prepared (images
+    /// without OCR, as private). Waits a bounded time; what is left then is
+    /// logged, because the app is going away.
     func stop() {
         timer?.cancel()
         timer = nil
         server = nil
-        boardQueue.sync {
-            watcher.options.paused = true
-            clearConcealedCopy()
+        var drained = false
+        let finished = onBoard(within: .seconds(8)) {
+            self.watcher.options.paused = true
+            self.clearConcealedCopy()
+            drained = self.watcher.drain(within: .seconds(5))
+        }
+        if !finished || !drained {
+            NSLog("Draupnir quit before a paste or capture in progress finished; a concealed copy or a capture may remain.")
         }
     }
 
     /// Clear Draupnir's concealed copy now if it is still on the clipboard:
-    /// when the screen locks or the Mac sleeps. Returns once it is done.
-    func clearConcealed() {
-        boardQueue.sync { clearConcealedCopy() }
+    /// when the screen locks or the Mac sleeps. Returns false when a paste in
+    /// progress delayed it; it then happens as soon as that paste ends.
+    @discardableResult
+    func clearConcealed() -> Bool {
+        onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
+    }
+
+    /// Run `work` on the pasteboard queue and wait for it at most `limit`.
+    /// The main thread never waits there without a limit: a paste or snapshot
+    /// in progress may itself be waiting for the main thread, where AppKit
+    /// serves Draupnir's own clipboard content. `work` runs either way;
+    /// returns whether it finished in time.
+    private func onBoard(within limit: DispatchTimeInterval, _ work: @escaping () -> Void) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        boardQueue.async {
+            work()
+            done.signal()
+        }
+        return done.wait(timeout: .now() + limit) == .success
     }
 
     /// Call on the pasteboard queue.
