@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
-out="${1:-build/Sparkle}"
+# Without an argument, install into mac/build/Sparkle wherever this script is run from.
+out="${1:-$(cd "$(dirname "$0")" && pwd)/build/Sparkle}"
 if [[ $# -gt 0 ]]; then
     mkdir "$out"
 fi
