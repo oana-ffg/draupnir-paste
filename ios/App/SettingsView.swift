@@ -58,7 +58,7 @@ struct SettingsView: View {
                     .navigationTitle("Scan pairing code")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar { Button("Cancel") { scanning = false } }
-                }
+                }.obscuredWhenInactive()
             }
             .alert("Confirm sync change", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { change in
                 Button("Confirm") { Task { await model.configure(change) } }

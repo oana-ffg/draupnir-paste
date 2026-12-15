@@ -1,4 +1,5 @@
 import Combine
+import CoreGraphics
 import Foundation
 import UniformTypeIdentifiers
 
@@ -23,8 +24,14 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var problems = Problems()
     /// Shares still in the outbox that need a decision.
     @Published private(set) var waiting = ImportReport()
-    /// Private clips shown unmasked. Cleared whenever Draupnir leaves the screen.
-    @Published private(set) var revealed: Set<String> = []
+    struct Detail: Identifiable {
+        let id = UUID()
+        let item: Clip
+        let image: CGImage?
+        let markup: String?
+        fileprivate let visit: UUID
+    }
+    @Published private(set) var detail: Detail?
     /// A short confirmation.
     @Published var message: String?
     /// A failed action the user just took.
@@ -42,34 +49,48 @@ final class HistoryModel: ObservableObject {
     private var schedule = SyncSchedule()
     private var active = false
     private var copying = false
-    /// Device authentication for possible secrets lasts until Draupnir leaves the screen.
-    private var unlocked = false
+    private let gate: PrivacyGate
 
     init(services: Services) {
         self.services = services
+        gate = PrivacyGate(authenticator: services.authenticator)
         core = Core(bridge: services.bridge, preferences: services.preferences, pairing: services.pairing,
                     outbox: services.outbox,
                     history: services.history, recognize: services.recognize)
         thumbnails = Thumbnails(bridge: services.bridge)
     }
 
-    func run() async {
+    func activate() async {
+        guard services.system.protectedDataAvailable else { endVisit(); return }
         active = true
-        await refresh(userInitiated: true)
-        while !Task.isCancelled {
-            if ready && Date.now >= nextMaintenance { await maintain() }
-            if Date.now >= nextSync { await sync() }
+        if gate.becameActive() { await refresh(userInitiated: true) }
+    }
+
+    func run() async {
+        await activate()
+        while active && !Task.isCancelled {
+            if ready && services.clock.now >= nextMaintenance { await maintain() }
+            if services.clock.now >= nextSync { await sync() }
             do { try await Task.sleep(for: .seconds(1)) }
             catch is CancellationError { return }
             catch { failure = error.localizedDescription; return }
         }
     }
 
-    /// Draupnir left the screen: forget device authentication and reveals.
-    func pause() {
+    func becameInactive() {
         active = false
-        unlocked = false
-        revealed = []
+        gate.becameInactive()
+    }
+
+    func endVisit() {
+        active = false
+        gate.end()
+        detail = nil
+    }
+
+    func protectedDataLost() {
+        endVisit()
+        Task { await thumbnails.clear() }
     }
 
     /// iOS would not register or schedule background refresh.
@@ -102,7 +123,7 @@ final class HistoryModel: ObservableObject {
                     record(try await core.drain())
                 },
                 sync: {
-                    guard !syncing, !configuring, schedule.stopped == nil, Date.now >= nextSync || !schedule.backingOff
+                    guard !syncing, !configuring, schedule.stopped == nil, services.clock.now >= nextSync || !schedule.backingOff
                     else { return }
                     syncing = true
                     defer { syncing = false }
@@ -156,18 +177,18 @@ final class HistoryModel: ObservableObject {
             let reply = try await core.maintain()
             problems.set(.maintenance, reply.problems)
             if reply.more {
-                nextMaintenance = .now
+                nextMaintenance = services.clock.now
             } else {
-                nextMaintenance = .now.addingTimeInterval(3600)
+                nextMaintenance = services.clock.now.addingTimeInterval(3600)
                 await load()
             }
         } catch where SyncSchedule.code(of: error) == .busy {
             // Another maintenance call is still running; it ends soon.
-            nextMaintenance = .now.addingTimeInterval(SyncSchedule.busy)
+            nextMaintenance = services.clock.now.addingTimeInterval(SyncSchedule.busy)
         } catch {
             problems.set(.maintenance, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                  message: "Expiry and cleanup failed. " + Self.describe(error))])
-            nextMaintenance = .now.addingTimeInterval(60)
+            nextMaintenance = services.clock.now.addingTimeInterval(60)
         }
     }
 
@@ -302,14 +323,15 @@ final class HistoryModel: ObservableObject {
 
     // MARK: Possible secrets
 
-    /// Device authentication, once per visit to Draupnir.
-    private func unlock() async -> Bool {
-        if unlocked { return true }
+    private func valid(_ visit: UUID) -> Bool {
+        !Task.isCancelled && gate.current == visit && services.system.protectedDataAvailable
+    }
+
+    private func authorize(_ visit: UUID) async -> Bool {
         do throws(AuthenticationFailure) {
-            try await services.authenticator().authenticate(reason: "Show and use possible secrets kept on this device.")
-            unlocked = true
-            return true
+            return try await gate.authorize(visit) && valid(visit)
         } catch {
+            guard valid(visit) else { return false }
             switch error {
             case .cancelled: break
             case .passcodeNotSet: failure = "Set a device passcode to show possible secrets."
@@ -319,37 +341,58 @@ final class HistoryModel: ObservableObject {
         }
     }
 
-    func toggleReveal(_ clip: Clip) async {
-        if revealed.contains(clip.id) {
-            revealed.remove(clip.id)
-        } else if await unlock() {
-            revealed.insert(clip.id)
-        }
+    private func content(_ row: Clip, mode: String, visit: UUID) async throws -> Clip? {
+        guard valid(visit) else { return nil }
+        if row.isPrivate, !(await authorize(visit)) { return nil }
+        let item = try await core.item(row, mode: mode)
+        guard valid(visit) else { return nil }
+        if item.isPrivate && !row.isPrivate, !(await authorize(visit)) { return nil }
+        return item
     }
 
-    /// "Not a secret": the clip becomes ordinary history and syncs. It
-    /// reveals the clip, so it needs device authentication too.
-    func declassify(_ clip: Clip) async {
-        guard await unlock() else { return }
+    /// Do not offer release until the complete content can be inspected.
+    func inspect(_ clip: Clip) async {
+        guard let visit = gate.current, detail == nil else { return }
         do {
-            try await core.declassify(clip.id)
-            revealed.remove(clip.id)
-            message = "Moved to history. It syncs to your other devices."
+            guard let item = try await content(clip, mode: "original", visit: visit) else { return }
+            let image: CGImage?
+            var markup: String?
+            if item.isImage, let data = item.data {
+                image = try await Task.detached { try ImageCapture.display(data) }.value
+            } else {
+                image = nil
+                if let data = item.data {
+                    guard let text = String(data: data, encoding: .utf8) else {
+                        throw Problem("This attachment cannot be reviewed as text. It has not been released.")
+                    }
+                    markup = text
+                }
+            }
+            guard valid(visit), detail == nil else { return }
+            detail = Detail(item: item, image: image, markup: markup, visit: visit)
+        } catch { failure = Self.describe(error) }
+    }
+
+    func closeDetail() { detail = nil }
+
+    func declassify(_ opened: Detail) async {
+        guard opened.item.isPrivate, detail?.id == opened.id, valid(opened.visit) else { return }
+        detail = nil
+        do {
+            try await core.declassify(opened.item.id)
+            message = "Moved to ordinary history. Eligible items can sync with their account."
             scheduleSync(in: 2)
             await load()
         } catch { failure = Self.describe(error) }
     }
 
-    /// Copy to this device's pasteboard only. A possible secret needs device
-    /// authentication and expires from the pasteboard after a minute.
     func copy(_ clip: Clip, mode: String = "original") async {
-        guard !copying else { return }
+        guard !copying, let visit = gate.current else { return }
         copying = true
         defer { copying = false }
-        if clip.isPrivate { guard await unlock() else { return } }
         do {
-            let item = try await core.item(clip, mode: mode)
-            guard active else { throw Problem("Return to Draupnir to copy this item.") }
+            guard let item = try await content(clip, mode: mode, visit: visit) else { return }
+            let isPrivate = clip.isPrivate || item.isPrivate
             var representations: [String: Any] = [:]
             if !item.text.isEmpty { representations[UTType.utf8PlainText.identifier] = item.text }
             if item.kind == "url", let url = URL(string: item.text), !url.isFileURL {
@@ -360,8 +403,9 @@ final class HistoryModel: ObservableObject {
                 representations[type.identifier] = data
             }
             guard !representations.isEmpty else { throw Problem("No content in this format.") }
-            services.pasteboard.publish(representations, expires: clip.isPrivate ? .now.addingTimeInterval(60) : nil)
-            message = clip.isPrivate ? "Copied on this device for one minute" : "Copied on this device"
+            guard valid(visit) else { return }
+            services.pasteboard.publish(representations, expires: isPrivate ? services.clock.now.addingTimeInterval(60) : nil)
+            message = isPrivate ? "Copied on this device for one minute" : "Copied on this device"
         } catch { failure = Self.describe(error) }
     }
 
@@ -439,7 +483,7 @@ final class HistoryModel: ObservableObject {
     /// Sync soon, unless sync is off, stopped or backing off after a failure.
     private func scheduleSync(in seconds: TimeInterval) {
         guard account?.enabled == true, schedule.stopped == nil, !schedule.backingOff else { return }
-        nextSync = min(nextSync, .now.addingTimeInterval(seconds))
+        nextSync = min(nextSync, services.clock.now.addingTimeInterval(seconds))
     }
 
     /// "Sync now": try immediately, whatever the backoff.
@@ -470,8 +514,8 @@ final class HistoryModel: ObservableObject {
         stopped = nil
         problems.set(.sync, reply.problems)
         syncState = reply.more ? "Receiving more history…"
-            : "Synced at \(Date.now.formatted(date: .omitted, time: .shortened))"
-        nextSync = .now.addingTimeInterval(wait)
+            : "Synced at \(services.clock.now.formatted(date: .omitted, time: .shortened))"
+        nextSync = services.clock.now.addingTimeInterval(wait)
     }
 
     private func failed(_ error: Error) {
@@ -484,7 +528,7 @@ final class HistoryModel: ObservableObject {
             syncState = "Sync stopped"
             nextSync = .distantFuture
         case .after(let wait):
-            nextSync = .now.addingTimeInterval(wait)
+            nextSync = services.clock.now.addingTimeInterval(wait)
             if text != nil { syncState = "Retrying in \(Int(wait)) seconds" }
         }
         // `busy` resolves itself and keeps the problems already listed.

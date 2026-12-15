@@ -8,6 +8,8 @@ extension Tests {
             return try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
         }
         let app = try plist("App/Info.plist")
+        let scene = app["UIApplicationSceneManifest"] as? [String: Any]
+        expect(scene?["UIApplicationSupportsMultipleScenes"] as? Bool == false)
         let share = try plist("Share/Info.plist")
         let groups = try plist("Shared/Draupnir.entitlements")["keychain-access-groups"] as! [String]
         let group = kSecAttrAccessGroup as String

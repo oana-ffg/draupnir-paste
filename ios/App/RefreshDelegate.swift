@@ -33,6 +33,7 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
     }
 
     func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        model.protectedDataLost()
         expire()
     }
 

@@ -8,6 +8,7 @@ extension Services {
         bridge: .native,
         preferences: UserDefaults.standard,
         pairing: KeychainPairing(),
+        clock: SystemTime(),
         outbox: { try Storage.outbox(initialize: true) },
         history: {
             let directory = try Storage.folder(.applicationSupportDirectory, name: "Draupnir")
@@ -30,6 +31,8 @@ private struct KeychainPairing: PairingStore {
 @MainActor
 private final class DeviceOwner: Authenticator {
     private let context = LAContext()
+
+    func invalidate() { context.invalidate() }
 
     func authenticate(reason: String) async throws(AuthenticationFailure) {
         do {

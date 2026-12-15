@@ -225,6 +225,14 @@ enum ImageCapture {
         return try source.render(side: thumbnailSide)
     }
 
+    /// Detail uses the full stored raster. Validate remotely supplied size
+    /// before asking ImageIO to allocate it.
+    static func display(_ data: Data) throws -> CGImage {
+        guard data.count <= maxBytes else { throw tooLarge }
+        let source = try Source(data, maxPixels: maxPixels)
+        return try source.render(side: max(source.width, source.height))
+    }
+
     static func recognize(_ image: CGImage) throws -> String {
         let request = VNRecognizeTextRequest()
         request.usesLanguageCorrection = false

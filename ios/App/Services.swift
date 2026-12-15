@@ -7,6 +7,7 @@ struct Services {
     let bridge: Bridge
     let preferences: any Preferences
     let pairing: any PairingStore
+    let clock: any WallClock
     /// The shared outbox. The app initializes it; the extension never does.
     let outbox: @Sendable () throws -> Outbox
     /// The history folder and its key.
@@ -50,9 +51,18 @@ protocol PairingStore: Sendable {
     func forget() throws
 }
 
+protocol WallClock: Sendable {
+    var now: Date { get }
+}
+
+struct SystemTime: WallClock {
+    var now: Date { .now }
+}
+
 /// Device-owner authentication (Face ID, Touch ID or the passcode).
 @MainActor
 protocol Authenticator: AnyObject {
+    func invalidate()
     func authenticate(reason: String) async throws(AuthenticationFailure)
 }
 
