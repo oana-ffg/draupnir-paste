@@ -336,7 +336,8 @@ impl Store {
         }
         db.execute(
             "UPDATE clips SET checked=?, agent_blocked=0,
-             private=CASE WHEN checked<0 THEN 0 ELSE private END,
+             private=CASE WHEN checked<0 AND NOT EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=clips.id)
+                          THEN 0 ELSE private END,
              hoardable=CASE WHEN checked<0 THEN syncable ELSE hoardable END WHERE id=?",
             params![store::DETECTOR, id],
         )?;
@@ -352,7 +353,7 @@ impl Store {
             let rows = self
                 .db
                 .prepare(
-                    "SELECT rowid,id,kind,text,ocr,blob,checked<0 FROM clips
+                    "SELECT rowid,id,kind,text,ocr,blob FROM clips
                  WHERE checked<?1 AND (NOT private OR checked<0) AND NOT declassified
                  AND rowid>?2 ORDER BY rowid LIMIT ?3",
                 )?
@@ -366,13 +367,12 @@ impl Store {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, bool>(5)?,
-                            r.get::<_, bool>(6)?,
                         ))
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let tx = self.db.transaction()?;
-            for (row, id, kind, text, ocr, blob, waiting) in &rows {
+            for (row, id, kind, text, ocr, blob) in &rows {
                 after = *row;
                 let mut class = store::verdict(kind, text, ocr, &[]);
                 if class == policy::Class::Ordinary
@@ -382,9 +382,13 @@ impl Store {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
                         Ok(data) => class = store::verdict(kind, text, ocr, &Zeroizing::new(data)),
                         Err(error) if code_of(&error) == sync::STORAGE => {
-                            if !waiting {
-                                tx.execute("UPDATE clips SET checked=-1,private=1,hoardable=0,visible=0,seen=0 WHERE id=?", [id])?;
-                            }
+                            // Earlier rows in this batch may already have
+                            // withdrawn this entire lineage.
+                            tx.execute(
+                                "UPDATE clips SET checked=-1,private=1,hoardable=0,visible=0,seen=0
+                                 WHERE id=? AND NOT private AND checked>=0 AND checked<? AND NOT declassified",
+                                params![id,store::DETECTOR],
+                            )?;
                             continue;
                         }
                         Err(error) => return Err(error),

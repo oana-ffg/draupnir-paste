@@ -3217,6 +3217,51 @@ fn metadata_wrong_size_object_is_replaced_before_the_edit_is_acknowledged() -> R
 }
 
 #[test]
+fn a_batch_cannot_remask_or_unhide_a_withdrawn_replacement() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let prior = a.capture(text("first fallback"));
+    let replacement = a.capture(json!({"kind":"html","text":"other fallback",
+        "source":"app","data":b64(b"<b>ordinary</b>")}));
+    a.sync()?;
+    // Two members, loaded before the earlier row's OCR triggers a withdrawal.
+    a.execute_sql(
+        "INSERT INTO lineage VALUES(?,?)",
+        params![replacement, prior],
+    );
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.execute_sql(
+        "UPDATE clips SET ocr=? WHERE id=?",
+        params![TEST_SECRET, prior],
+    );
+    let path = a.store.borrow().blobs.join(&replacement);
+    let away = a.dir.path().join("away");
+    std::fs::rename(&path, &away)?;
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM withdrawals"), 2);
+    assert_eq!(
+        a.query::<i64>("SELECT min(checked) FROM clips"),
+        store::DETECTOR
+    );
+    // Reproduce a mask left by an interrupted older pass, then let an
+    // ordinary verdict arrive. The withdrawal must still win.
+    a.execute_sql("UPDATE clips SET checked=-1 WHERE id=?", [&replacement]);
+    std::fs::rename(&away, &path)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(
+        a.query::<i64>(
+            "SELECT count(*) FROM clips WHERE private AND NOT syncable AND NOT hoardable"
+        ),
+        2
+    );
+    assert_eq!(
+        a.query::<i64>("SELECT min(checked) FROM clips"),
+        store::DETECTOR
+    );
+    Ok(())
+}
+
+#[test]
 fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
