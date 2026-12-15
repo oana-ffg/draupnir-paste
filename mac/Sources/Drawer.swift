@@ -2,8 +2,6 @@ import AppKit
 import LocalAuthentication
 
 final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
-    /// How long a deleted clip can be brought back.
-    static let undoWindow: TimeInterval = 5
     private unowned let app: App
     private let search = NSSearchField()
     private let editor = SearchEditor()
@@ -21,9 +19,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var vaultCount = 0
     /// The Vault tab without an unlocked session: only the count shows.
     private var locked = false
-    /// The items as loaded. `shown` leaves out a deletion that can still be undone.
+    /// The items as loaded. `shown` leaves out the user's deletions until the core confirms them.
     private var clips: [JSON] = []
-    private var shown: [JSON] { clips.filter { $0.string("id") != pending?.id } }
+    private var shown: [JSON] {
+        let hidden = app.deletions.hidden
+        return clips.filter { !hidden.contains($0.string("id")) }
+    }
     private var cards: [Card] { strip.arrangedSubviews.compactMap { $0 as? Card } }
     /// The selection is the clip's ID; the index is where it was, for when
     /// that clip goes away.
@@ -39,8 +40,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var arrived = 0
     private var arrivalCheck: DispatchWorkItem?
     private lazy var arrivals = ActionButton("") { [weak self] in self?.loadArrivals() }
-    /// A deletion the user can still undo, and the timer that makes it final.
-    private var pending: (id: String, request: JSON, timer: Timer)?
     private lazy var undo = ActionButton("Undo") { [weak self] in self?.undoDeletion() }
     private lazy var prefill = ActionButton("New Prefill…") { [weak self] in self?.newPrefill() }
     private lazy var revoke = ActionButton("Revoke Agent Access") { [weak self] in self?.revokeAgents() }
@@ -167,7 +166,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     func hide() {
-        commitDeletion()
         generation += 1
         searchTask?.cancel()
         arrivalCheck?.cancel()
@@ -403,7 +401,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let kept = selectedID.flatMap { id in items.firstIndex { $0.string("id") == id } }
         select(kept ?? min(selected, items.count - 1))
         loadPreviews()
-        undo.isHidden = pending == nil
+        undo.isHidden = app.deletions.pending == nil
         footer.stringValue = (notes + [footerText()]).joined(separator: "     ")
     }
 
@@ -420,7 +418,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     ⌘[ ⌘]  Tabs     Right-click for actions" }
         }
         let paged = selectedTab.board != nil || selectedTab == .archive
-        return [pending == nil ? nil : "Deleted. ⌘Z  Undo", app.recentStatus, paged ? "Page \(anchors.count + 1)" : nil,
+        return [app.deletions.pending == nil ? nil : "Deleted. ⌘Z  Undo", app.recentStatus, paged ? "Page \(anchors.count + 1)" : nil,
                 hint, "esc  Close"].compactMap { $0 }.joined(separator: "     ")
     }
 
@@ -749,45 +747,28 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         if let current { delete(current) }
     }
 
-    /// Deleting takes effect after the undo window, when the drawer hides or
-    /// when Draupnir quits; until then ⌘Z brings the clip back.
+    /// Deleting takes effect after the undo window (`Deletions`); until
+    /// then ⌘Z brings the clip back, also after the drawer was closed.
     private func delete(_ item: JSON) {
         switch selectedTab {
         case .activity: return
         case .archive: return deleteArchived(item)
         default: break
         }
-        commitDeletion()
         let id = item.string("id")
-        let timer = Timer(timeInterval: Self.undoWindow, repeats: false) { [weak self] _ in self?.commitDeletion() }
-        RunLoop.main.add(timer, forMode: .common)
-        pending = (id, ["op": selectedTab == .vault ? "forget" : "delete", "id": id], timer)
+        app.deletions.delete(id: id, request: ["op": selectedTab == .vault ? "forget" : "delete", "id": id])
         render()
     }
 
     @objc private func undoDeletion() {
-        guard let pending else { return }
-        pending.timer.invalidate()
-        self.pending = nil
+        guard let pending = app.deletions.pending else { return }
         selectedID = pending.id
+        app.deletions.undo()
         render()
     }
 
-    private func commitDeletion() {
-        guard let pending else { return }
-        pending.timer.invalidate()
-        self.pending = nil
-        undo.isHidden = true
-        app.change(pending.request)
-    }
-
-    /// Draupnir is quitting: a deletion still in its undo window happens now.
-    func quitting() {
-        guard let pending else { return }
-        pending.timer.invalidate()
-        self.pending = nil
-        do { try Core.call(pending.request) } catch { app.alert("The item you deleted could not be deleted. \(error.localizedDescription)") }
-    }
+    /// A deletion started, was undone, or was sent.
+    func deletionsChanged() { render() }
 
     // MARK: Archive
 
@@ -835,7 +816,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         switch item.action {
         case #selector(copySelection): editorSelection != nil || (pastes && current != nil)
         case #selector(deleteSelection): current != nil && selectedTab != .activity && !locked
-        case #selector(undoDeletion): pending != nil
+        case #selector(undoDeletion): app.deletions.pending != nil
         case #selector(loadArrivals): arrived > 0
         case #selector(previousTab), #selector(nextTab): true
         case #selector(toggleReveal): cards.contains { $0.selected && $0.masked }

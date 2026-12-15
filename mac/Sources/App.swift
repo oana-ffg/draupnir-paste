@@ -307,7 +307,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        drawer?.quitting()
+        for error in deletions.finish() { alert(Deletions.failure(error)) }
         if ready { io.stop() }
     }
 
@@ -529,6 +529,24 @@ final class App: NSObject, NSApplicationDelegate {
         settings.present()
     }
 
+    /// The user's deletions, from the drawer and Delete Last.
+    lazy var deletions: Deletions = {
+        let deletions = Deletions()
+        deletions.changed = { [weak self] answer in self?.deletionsChanged(answer) }
+        return deletions
+    }()
+
+    private func deletionsChanged(_ answer: Result<JSON, Error>?) {
+        refreshMenu()
+        guard let answer else { return drawer?.deletionsChanged() ?? () }
+        do {
+            _ = try answer.get()
+            cloud.modified()
+        } catch { alert(Deletions.failure(error)) }
+        // Shows the item again when its deletion failed.
+        drawer?.reload()
+    }
+
     func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }
 
     /// The result of something the user changed: the drawer shows it at once.
@@ -562,19 +580,8 @@ final class App: NSObject, NSApplicationDelegate {
         if !found.isEmpty { menu.addItem(.separator()) }
         menu.addItem(ActionItem("Show Draupnir") { [weak self] in self?.toggleDrawer() })
         menu.addItem(ActionItem(paused ? "Resume capture" : "Pause capture") { [weak self] in self?.togglePause() })
-        menu.addItem(ActionItem("Delete last item…") { [weak self] in
-            Core.background({ try Core.call(["op": "list", "limit": 1]) }) { result in
-                do {
-                    let response = try result.get()
-                    guard let id = (response["items"] as? [JSON])?.first?.string("id") else {
-                        confirm("No items", "History is empty."); return
-                    }
-                    if confirm("Delete the latest regular item?", "This bypasses archival.", action: "Delete") {
-                        self?.change(["op": "delete", "id": id])
-                    }
-                } catch { self?.alert(error.localizedDescription) }
-            }
-        })
+        menu.addItem(ActionItem("Delete Last Item…") { [weak self] in self?.deleteLast() })
+        if deletions.pending != nil { menu.addItem(ActionItem("Undo Delete") { [weak self] in self?.deletions.undo() }) }
         menu.addItem(.separator())
         menu.addItem(withTitle: message, action: nil, keyEquivalent: "")
         menu.addItem(ActionItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
@@ -583,6 +590,26 @@ final class App: NSObject, NSApplicationDelegate {
         statusItem.button?.image = Self.icon(problems: found.count)
         statusItem.button?.toolTip = found.isEmpty ? message : "\(message)\n\(found.count) problem(s)"
         statusItem.button?.appearsDisabled = paused
+    }
+
+    /// Delete the newest item the drawer would show first, after naming it,
+    /// with the drawer's undo.
+    private func deleteLast() {
+        let hidden = deletions.hidden
+        Core.background({ try Core.call(["op": "list", "limit": hidden.count + 1]) }) { [weak self] result in
+            guard let self else { return }
+            do {
+                let items = (try result.get()["items"] as? [JSON] ?? []).filter { !hidden.contains($0.string("id")) }
+                guard let item = items.first else {
+                    confirm("No items", "History is empty.")
+                    return
+                }
+                guard confirm("Delete the latest item?", LatestItem.describe(item, now: .now) + " Deleted items are not "
+                              + "archived. You can undo for \(Int(self.deletions.undoWindow)) seconds.", action: "Delete")
+                else { return }
+                self.deletions.delete(id: item.string("id"), request: ["op": "delete", "id": item.string("id")])
+            } catch { self.alert(error.localizedDescription) }
+        }
     }
 
     /// The menu bar icon, badged while there are problems.

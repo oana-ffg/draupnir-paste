@@ -151,7 +151,7 @@ func verifyDrawerKeys(_ workspace: URL) throws {
                && listed.first?["pinned"] as? Bool == true)
 
     // ⌘⌫ removes the selected clip at once, ⌘Z brings it back, and the core
-    // deletes it only when the undo window ends or the drawer hides.
+    // deletes it when the undo window ends, also after the drawer hides.
     let ids = try (1...3).map { try Core.call(["op": "capture", "kind": "text", "text": "Undo check \($0)", "source": "Test"]).required("id") }
     drawer.show(ids.enumerated().map { ["id": $1, "kind": "text", "text": "Undo check", "created": 100 - $0, "source": "Test"] },
                 labels: [])
@@ -191,4 +191,40 @@ func verifyArchiveCore() throws {
     try expect(page.items.count <= 5)
     try expect(failure { try ArchiveIndex.restore("missing") }?.coreCode == .notFound)
     try expect(failure { try ArchiveIndex.delete("missing") }?.coreCode == .notFound)
+}
+
+/// Deletions stay hidden until the core answers, survive the drawer, come
+/// back when they fail, and are all done before Draupnir quits (AR-M12).
+func verifyDeletions() throws {
+    var queued: [(JSON, (Result<JSON, Error>) -> Void)] = []
+    var changes = 0
+    let deletions = Deletions(undoWindow: 3600, perform: { queued.append(($0, $1)) }, drain: {
+        for (request, done) in queued { done(request.string("id") == "b" ? .failure(Failure("Synthetic failure")) : .success([:])) }
+        queued = []
+    })
+    deletions.changed = { _ in changes += 1 }
+    deletions.delete(id: "a", request: ["op": "delete", "id": "a"])
+    try expect(deletions.hidden == ["a"] && deletions.pending?.id == "a" && queued.isEmpty)
+    deletions.undo()
+    try expect(deletions.hidden.isEmpty && deletions.pending == nil)
+    // A second deletion sends the first; both stay hidden until the core answers.
+    deletions.delete(id: "a", request: ["op": "delete", "id": "a"])
+    deletions.delete(id: "b", request: ["op": "delete", "id": "b"])
+    try expect(deletions.hidden == ["a", "b"] && queued.map { $0.0.string("id") } == ["a"])
+    // Quitting sends the one in its undo window, waits, and returns failures nobody saw.
+    let failures = deletions.finish()
+    try expect(failures.map(\.localizedDescription) == ["Synthetic failure"] && queued.isEmpty)
+    // The answers then reach the main thread: hidden no more, failure reported once.
+    var answers: [Result<JSON, Error>] = []
+    deletions.changed = { if let answer = $0 { answers.append(answer) } }
+    let deadline = Date.now + 5
+    while answers.count < 2 && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
+    try expect(answers.count == 2 && deletions.hidden.isEmpty && deletions.finish().isEmpty && changes >= 4)
+
+    // Delete Last names the item without its content.
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let secret = LatestItem.describe(["kind": "text", "source": "Terminal", "created": now.timeIntervalSince1970 - 120,
+                                      "private": true, "text": "AKIA" + String(repeating: "Q", count: 16)], now: now)
+    try expect(secret.hasPrefix("Text from Terminal, copied ") && secret.contains("possible secret") && !secret.contains("AKIA"))
+    try expect(LatestItem.describe(["kind": "png", "created": now.timeIntervalSince1970], now: now).hasPrefix("Image, copied "))
 }

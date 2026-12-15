@@ -462,6 +462,7 @@ do {
     try verifyPairing()
     try verifyDrawerModel()
     try verifyVaultSession()
+    try verifyDeletions()
     try verifyShortcutsAndLogin()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
     print("Synthetic startup, probe profile, problems, sync replies and core calls, Pesty, SQLCipher, vault, IPC restrictions, thumbnails, drawer, keyboard, vault session, archive, shortcut, login item, command line tool and Settings checks passed.")
