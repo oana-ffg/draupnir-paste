@@ -140,6 +140,7 @@ func verifySyncCore(_ workspace: URL) throws {
     app.cloud.devices { listed = $0 }
     while listed == nil && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
     guard case .failure(let error) = listed, error.coreCode == .offline else { throw Failure("Listed devices without a relay") }
+    try verifyTerminalFailures(workspace, config: config)
     try verifySyncTransitions(app, keychain, config: config)
     try verifyReenable(app, keychain, config: config)
     try verifyJoinAndRevocation(app, keychain, config: config)
@@ -433,4 +434,36 @@ private func verifyDeviceRefresh(_ app: App, _ keychain: FakeKeychain, config: S
     try waitFor { calls.withLock { total } == 3 && button("Refresh", in: section.view) != nil }
     cloud.disable()
     try expect(button("Show Devices", in: section.view) != nil)
+}
+
+private func verifyTerminalFailures(_ workspace: URL, config: String) throws {
+    let keys = FakeKeychain()
+    keys.items[.cloud] = config
+    keys.items[.cloudEnabled] = "enabled"
+    var notices = 0
+    let app = App(profile: testProfile(workspace, keychain: keys, notify: { _ in notices += 1 }))
+    let now = Date.now + 86400
+    let cloud = Cloud(app, now: { now }, call: { _ in throw Failure("Unexpected automatic sync") })
+    cloud.restore()
+    for code: CoreError.Code in [.accountKeyMismatch, .accountMismatch, .updateRequired, .invalid] {
+        let before = notices
+        cloud.synced(.failure(CoreError(code, "Synthetic refusal")))
+        cloud.syncNow()
+        cloud.modified()
+        try expect(cloud.nextSync == nil && cloud.maintenance == true)
+        try expect(notices == before + 1)
+        let problem = app.problems.entries[.sync]?.first
+        try expect(problem?.code == code.rawValue && problem?.action != nil)
+        if code != .updateRequired {
+            try expect(problem?.action?.title == "Forget Pairing…")
+        }
+        cloud.disable()
+        cloud.enable()
+        try expect(cloud.nextSync != nil)
+    }
+    cloud.synced(.failure(CoreError(.workerOutdated, "Cutover")))
+    cloud.syncNow()
+    cloud.modified()
+    try expect(cloud.nextSync == now + 900)
+    cloud.disable()
 }

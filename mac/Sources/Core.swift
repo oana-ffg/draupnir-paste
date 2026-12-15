@@ -21,6 +21,10 @@ struct CoreError: LocalizedError {
         case newerSchema = "newer_schema"
         case updateRequired = "update_required", workerOutdated = "worker_outdated"
         case accountKeyMismatch = "account_key_mismatch", accountUnverified = "account_unverified"
+
+        var stopsSync: Bool {
+            [.accountKeyMismatch, .accountMismatch, .updateRequired, .invalid].contains(self)
+        }
     }
     let days: Int?
     let code: Code

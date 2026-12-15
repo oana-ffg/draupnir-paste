@@ -54,6 +54,8 @@ final class Cloud {
     private let now: () -> Date
     private var timer: Timer?
     private var syncing = false
+    /// Keep sync retention rules while automatic relay requests are suspended.
+    private var halted = false
     /// The drawer opened or history changed while a sync ran.
     private var again = false
     /// The wait after a failed sync: 30 s, doubling to 15 minutes.
@@ -167,7 +169,7 @@ final class Cloud {
 
     /// Sync after `delay`, but not before `notBefore`.
     private func schedule(_ delay: TimeInterval) {
-        guard state == .on, !transitioning else { return }
+        guard state == .on, !transitioning, !halted else { return }
         if syncing {
             again = true
             return
@@ -186,7 +188,7 @@ final class Cloud {
     }
 
     private func sync() {
-        guard state == .on, !syncing, !transitioning else { return }
+        guard state == .on, !syncing, !transitioning, !halted else { return }
         syncing = true
         again = false
         changed()
@@ -236,7 +238,33 @@ final class Cloud {
         default:
             break
         }
-        backoff = min(max(30, backoff * 2), 900)
+        if let code = error.coreCode, code.stopsSync {
+            stop()
+            halted = true
+            let action: Problems.Action
+            let detail: String
+            if code == .updateRequired {
+                if let updater = app.updater {
+                    action = .init(title: "Check for Updates…") { [weak updater] in updater?.checkForUpdates(nil) }
+                } else {
+                    action = .init(title: "Update Instructions…") { [weak self] in
+                        self?.app.alert("This build cannot update itself. Install a newer signed release of Draupnir and reopen it to resume sync.")
+                    }
+                }
+                detail = error.localizedDescription
+            } else {
+                action = .init(title: "Forget Pairing…") { [weak self] in self?.forget() }
+                switch code {
+                case .accountMismatch: detail = "This history belongs to another account. Pair again with the original account."
+                case .invalid: detail = "The sync request was invalid. Check the relay and pairing before trying again."
+                default: detail = error.localizedDescription
+                }
+            }
+            app.problems.report(.sync, code: code.rawValue, "Automatic sync paused. " + detail, action: action)
+            return changed()
+        }
+        // A rolling relay upgrade can temporarily leave an older Worker in service.
+        backoff = error.coreCode == .workerOutdated ? 900 : min(max(30, backoff * 2), 900)
         notBefore = now().addingTimeInterval(backoff)
         if error.coreCode == .unauthorized {
             // Expected until the relay's owner enrolls this Mac, so not the urgent `unauthorized`.
@@ -289,6 +317,7 @@ final class Cloud {
 
     private func set(_ state: State) {
         self.state = state
+        if state != .on { halted = false }
         changed()
     }
 
