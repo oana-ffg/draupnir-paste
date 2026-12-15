@@ -11,6 +11,14 @@ final class PairingPanel {
     /// False once the code must leave the screen (the screen locked).
     private let showing: () -> Bool
     private let copy: Copy
+    private weak var picture: NSImageView?
+
+    func withdraw() {
+        picture?.image = nil
+        guard let window = picture?.window else { return }
+        window.orderOut(nil)
+        if NSApp.modalWindow === window { NSApp.abortModal() }
+    }
 
     init(code: String, expires: Date, showing: @escaping () -> Bool, copy: @escaping Copy) {
         self.code = code
@@ -39,15 +47,17 @@ final class PairingPanel {
             return
         }
         let image = NSImageView(image: picture)
+        self.picture = image
         image.imageScaling = .scaleNone
         image.widthAnchor.constraint(equalToConstant: 300).isActive = true
         image.heightAnchor.constraint(equalToConstant: 300).isActive = true
         let remaining = label("", 13, .labelColor, .medium)
         let note = label("", 12, .secondaryLabelColor)
-        let copyAction = ActionButton("Copy Pairing Code") { [code, copy] in
+        let copyAction = ActionButton("Copy Pairing Code") { [code, copy, showing, expires] in
+            guard showing(), expires > Date() else { return }
             copy(code) { result in
                 switch result {
-                case .success: note.stringValue = "Copied, concealed. The clipboard clears in a minute."
+                case .success: note.stringValue = "Copied, concealed. Clears within a minute or at expiry."
                 case .failure(let error): note.stringValue = error.localizedDescription
                 }
             }
@@ -57,8 +67,7 @@ final class PairingPanel {
         let showing = showing
         func tick() -> Bool {
             guard showing() else {
-                image.image = nil
-                NSApp.abortModal()
+                self.withdraw()
                 return false
             }
             let left = expires.timeIntervalSinceNow
@@ -71,7 +80,7 @@ final class PairingPanel {
             remaining.stringValue = "Expires in \(Pairing.countdown(left))"
             return true
         }
-        _ = tick()
+        guard tick() else { return }
         let timer = Timer(timeInterval: 1, repeats: true) { timer in if !tick() { timer.invalidate() } }
         // The dialog's modal run loop only fires timers in the common modes.
         RunLoop.main.add(timer, forMode: .common)

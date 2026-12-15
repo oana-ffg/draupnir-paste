@@ -3,6 +3,16 @@ import LocalAuthentication
 
 /// Tabs, prefills, agent sharing, archive replies and activity rows.
 func verifyDrawerModel() throws {
+    let action = PasteIntent(id: "other", mode: "strip", target: "Editor#1", concealed: true)
+    let warned = PasteWarning(intent: action, generation: 1, reason: .protected)
+    try expect(warned.accepts(action, ClipboardSnapshot(changeCount: 1, contents: .failure(.protected))))
+    try expect(!warned.accepts(action, ClipboardSnapshot(changeCount: 2, contents: .failure(.protected))))
+    try expect(!warned.accepts(action, ClipboardSnapshot(changeCount: 1, contents: .failure(.promise))))
+    for different in [PasteIntent(id: "other", mode: "plain", target: "Editor#1", concealed: true),
+                      PasteIntent(id: "other", mode: "strip", target: "Editor#2", concealed: true),
+                      PasteIntent(id: "current", mode: "strip", target: "Editor#1", concealed: true)] {
+        try expect(!warned.accepts(different, ClipboardSnapshot(changeCount: 1, contents: .failure(.protected))))
+    }
     let tabs = DrawerTab.tabs(labels: ["Sites", "Work"])
     try expect(tabs == [.all, .pinned, .board("Sites"), .board("Work"), .staged, .private, .vault, .archive, .activity])
     try expect(tabs.map(\.title) == ["All", "Pinned", "• Sites", "• Work", "Staged", "Private", "Vault", "Archive", "Activity"])
@@ -224,4 +234,22 @@ func verifyDeletions() throws {
                                       "private": true, "text": "AKIA" + String(repeating: "Q", count: 16)], now: now)
     try expect(secret.hasPrefix("Text from Terminal, copied ") && secret.contains("possible secret") && !secret.contains("AKIA"))
     try expect(LatestItem.describe(["kind": "png", "created": now.timeIntervalSince1970], now: now).hasPrefix("Image, copied "))
+}
+
+func verifyLock(_ workspace: URL) throws {
+    let app = App(profile: testProfile(workspace))
+    let board = app.profile.pasteboard
+    var result: Result<Void, Error>?
+    app.io.copy(item: ["kind": "text", "text": "synthetic"], concealed: true) { result = $0 }
+    try waitFor { result != nil }
+    try result?.get()
+    try expect(board.types?.contains(.concealed) == true)
+    app.lock()
+    try expect(board.pasteboardItems?.isEmpty == true)
+    result = nil
+    app.io.copy(item: ["kind": "text", "text": "expired"], concealed: true, expires: .distantPast) { result = $0 }
+    try waitFor { result != nil }
+    guard case .failure = result else { throw Failure("Copied an expired code") }
+    try expect(board.pasteboardItems?.isEmpty == true)
+    try expect(App.captureStatus(paused: false, secureInput: true) != App.captureStatus(paused: false, secureInput: false))
 }

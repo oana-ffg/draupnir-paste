@@ -303,6 +303,7 @@ func verify(workspace: URL) throws {
     try verifyIsolatedStartups(workspace)
     try verifyThumbnails()
     try verifySyncCore(workspace)
+    try verifyLock(workspace)
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
     try verifyArchiveCore()

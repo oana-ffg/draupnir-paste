@@ -70,6 +70,7 @@ final class Cloud {
     var changed: () -> Void = {}
     /// Called after this Mac joined or revoked a device, so a device list on screen loads again.
     var devicesChanged: () -> Void = {}
+    private(set) weak var pairingPanel: PairingPanel?
     var enabled: Bool { state == .on }
     /// Whether maintenance may treat sync as on; nil while that is unknown,
     /// so maintenance waits instead of expiring what sync may still need.
@@ -521,10 +522,12 @@ final class Cloud {
                 guard current() else { return }
                 self?.finished(result) { reply in
                     guard let expires = reply["expires"] as? NSNumber else { throw Failure("Invalid pairing reply") }
-                    PairingPanel(code: try reply.required("code"), expires: Date(timeIntervalSince1970: expires.doubleValue),
-                                 showing: current) { code, done in
-                        self?.app.io.copy(item: ["kind": "text", "text": code], concealed: true, completion: done)
-                    }.present()
+                    let deadline = Date(timeIntervalSince1970: expires.doubleValue)
+                    let panel = PairingPanel(code: try reply.required("code"), expires: deadline, showing: current) { code, done in
+                        self?.app.io.copy(item: ["kind": "text", "text": code], concealed: true, expires: deadline, completion: done)
+                    }
+                    self?.pairingPanel = panel
+                    panel.present()
                 }
             }
         }

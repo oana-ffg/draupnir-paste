@@ -152,3 +152,22 @@ enum ActivityRows {
         return formatter.localizedString(for: Date(timeIntervalSince1970: seconds.doubleValue), relativeTo: now)
     }
 }
+
+/// Return repeats the precise action that prompted the warning, even when
+/// a numbered shortcut or context menu chose a different card.
+struct PasteIntent: Equatable {
+    let id: String
+    let mode: String
+    let target: String
+    let concealed: Bool
+}
+
+struct PasteWarning {
+    let intent: PasteIntent
+    let generation: Int
+    let reason: ClipboardSnapshot.Unrestorable
+
+    func accepts(_ choice: PasteIntent, _ snapshot: ClipboardSnapshot) -> Bool {
+        intent == choice && generation == snapshot.changeCount && reason == snapshot.unrestorable
+    }
+}

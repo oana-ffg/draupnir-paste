@@ -45,7 +45,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private lazy var revoke = ActionButton("Revoke Agent Access") { [weak self] in self?.revokeAgents() }
     private var modal = false
     /// The clip the user was told cannot be pasted without losing the clipboard.
-    private var unrestorableConfirmed: String?
+    private var warning: PasteWarning?
+    private var pasteAttempt = 0
+
+    private func cancelPaste() {
+        pasteAttempt += 1
+        if warning != nil { footer.stringValue = footerText() }
+        warning = nil
+    }
     private var searchTask: DispatchWorkItem?
     private lazy var pause = ActionButton("Pause") { [weak self] in self?.app.togglePause() }
     override var canBecomeKey: Bool { true }
@@ -166,6 +173,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     func hide() {
+        cancelPaste()
         generation += 1
         searchTask?.cancel()
         arrivalCheck?.cancel()
@@ -209,6 +217,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// A new tab or search: its first page, with the newest item selected.
     private func startView() {
+        cancelPaste()
         anchors = []
         selectedID = nil
         selected = 0
@@ -274,6 +283,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// Load the current page again, after the user changed something. The
     /// selected clip stays selected; when it is gone, the one now in its place is.
     func reload() {
+        cancelPaste()
         guard isVisible else { return }
         generation += 1
         let version = generation, page = anchors.last, tab = selectedTab, query = search.stringValue, limit = pageSize
@@ -433,6 +443,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     @objc private func loadPreviews() { cards.forEach { $0.loadPreview() } }
 
     private func select(_ index: Int) {
+        cancelPaste()
         let items = shown
         guard items.indices.contains(index) else { return }
         selected = index
@@ -465,6 +476,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// ↩ or a click: paste, restore from the archive, or unlock the vault.
     @objc private func activateSelection() {
+        if let warning, let clip = shown.first(where: { $0.string("id") == warning.intent.id }) {
+            return paste(clip, mode: warning.intent.mode, confirming: warning)
+        }
         switch selectedTab {
         case .activity: return
         case .vault where locked: unlockVault()
@@ -537,9 +551,11 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     private func copy(_ clip: JSON) {
+        cancelPaste()
         guard !modal else { return }
         let concealed = concealed(clip)
         content(of: clip, mode: "original") { [weak self] item in
+            let concealed = concealed || item["private"] as? Bool == true
             self?.app.io.copy(item: item, concealed: concealed) { [weak self] copied in
                 switch copied {
                 case .success:
@@ -556,26 +572,28 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// something that cannot be put back, the drawer says so and a second ↩
     /// pastes anyway. Nothing in this path is modal, because a modal window
     /// would take the focus from the target.
-    private func paste(_ clip: JSON, mode: String = "original") {
+    private func paste(_ clip: JSON, mode: String = "original", confirming: PasteWarning? = nil) {
         guard pastes, !modal else { return }
         guard let destination = targetWindow else {
-            footer.stringValue = "No target window. Focus a text field and reopen Draupnir."
+            footer.stringValue = "Accessibility could not identify one focused window. Check access and reopen Draupnir, or use Copy."
             return
         }
         let id = clip.string("id"), version = generation, concealed = concealed(clip)
-        let confirmed = unrestorableConfirmed == id
+        cancelPaste()
+        let attempt = pasteAttempt
+        let intent = PasteIntent(id: id, mode: mode, target: destination, concealed: concealed)
         app.io.preflight { [weak self] snapshot in
-            guard let self, version == self.generation, self.isVisible else { return }
-            if let reason = snapshot.unrestorable, !confirmed {
-                self.unrestorableConfirmed = id
+            guard let self, version == self.generation, self.isVisible, self.pasteAttempt == attempt else { return }
+            if let reason = snapshot.unrestorable, confirming?.accepts(intent, snapshot) != true {
+                self.warning = PasteWarning(intent: intent, generation: snapshot.changeCount, reason: reason)
                 self.footer.stringValue = "The clipboard holds \(reason.explanation), which cannot be put back. "
                     + (concealed ? "Press ↩ again to paste; the clipboard is cleared afterwards."
                                  : "Press ↩ again to paste and keep this clip on the clipboard.")
                 return
             }
-            self.unrestorableConfirmed = nil
             self.content(of: clip, mode: mode) { [weak self] item in
-                guard let self else { return }
+                guard let self, self.pasteAttempt == attempt else { return }
+                guard concealed || item["private"] as? Bool != true else { return self.reload() }
                 self.hide()
                 self.app.io.paste(item: item, target: destination, concealed: concealed, prepared: snapshot,
                                   allowUnrestorable: snapshot.unrestorable != nil) { [weak app = self.app] result in

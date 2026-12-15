@@ -20,6 +20,14 @@ final class MacIO {
     private let concealedLifetime: TimeInterval
     /// Draupnir's concealed copy still waiting to be cleared. Only on `boardQueue`.
     private var concealedCopy: ConcealedCopy?
+    private let sessionLock = NSLock()
+    private var session = 0
+
+    /// A queued write or an in-progress preflight must not publish after a lock.
+    private func sessionCheck() -> () -> Bool {
+        let start = sessionLock.withLock { session }
+        return { self.sessionLock.withLock { self.session == start } }
+    }
 
     /// `capture` receives capture requests on a background queue, in copy
     /// order, and skips and access changes on the pasteboard queue.
@@ -57,6 +65,7 @@ final class MacIO {
     /// without OCR, as private). Waits a bounded time; what is left then is
     /// logged, because the app is going away.
     func stop() {
+        sessionLock.withLock { session += 1 }
         timer?.cancel()
         timer = nil
         server = nil
@@ -76,7 +85,14 @@ final class MacIO {
     /// progress delayed it; it then happens as soon as that paste ends.
     @discardableResult
     func clearConcealed() -> Bool {
-        onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
+        sessionLock.withLock { session += 1 }
+        return onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
+    }
+
+    func checkExpiry() {
+        boardQueue.async {
+            if let copy = self.concealedCopy, copy.expires <= Date() { self.clearConcealedCopy() }
+        }
     }
 
     /// Run `work` on the pasteboard queue and wait for it at most `limit`.
@@ -155,15 +171,20 @@ final class MacIO {
     /// An explicit copy from the drawer. Concealed content is cleared after
     /// `concealedLifetime` if it is still on the clipboard, also when a paste
     /// put it back meanwhile. The deadline is wall-clock time, so time asleep counts.
-    func copy(item: [String: Any], concealed: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
+    func copy(item: [String: Any], concealed: Bool, expires: Date = .distantFuture,
+              completion: @escaping (Result<Void, Error>) -> Void) {
+        let valid = sessionCheck()
         boardQueue.async {
             let result = Result {
-                let copied = try Paste.copy(PasteContent(item), concealed: concealed, to: self.board)
+                let content = try PasteContent(item)
+                let until = min(expires, Date() + self.concealedLifetime)
+                guard valid(), until > Date() else { throw Paste.Abort(.expired, "The copy expired.") }
+                let copied = try Paste.copy(content, concealed: concealed, to: self.board)
                 self.watcher.own(copied.generation)
                 guard concealed else { return }
                 self.concealedCopy = ConcealedCopy(transaction: copied.transaction, generation: copied.generation,
-                                                   expires: Date() + self.concealedLifetime)
-                self.boardQueue.asyncAfter(wallDeadline: .now() + self.concealedLifetime) {
+                                                   expires: until)
+                self.boardQueue.asyncAfter(wallDeadline: .now() + max(0, until.timeIntervalSinceNow)) {
                     guard self.concealedCopy?.transaction == copied.transaction else { return }
                     self.clearConcealedCopy()
                 }
@@ -178,11 +199,12 @@ final class MacIO {
                allowUnrestorable: Bool, completion: @escaping (Result<Paste.Outcome, Error>) -> Void) {
         let key = KeyLayout.pasteKey()
         let deadline = DispatchTime.now() + 5
+        let valid = sessionCheck()
         boardQueue.async {
             let result = Result {
                 try self.inject(PasteContent(item), target: target, protection: concealed ? .secret : .ordinary,
                                 prepared: prepared,
-                                allowUnrestorable: allowUnrestorable, key: key, deadline: deadline)
+                                allowUnrestorable: allowUnrestorable, key: key, deadline: deadline, valid: valid)
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -191,7 +213,7 @@ final class MacIO {
     /// Call on the pasteboard queue.
     private func inject(_ content: PasteContent, target: String, protection: Paste.Protection, prepared: ClipboardSnapshot?,
                         allowUnrestorable: Bool, key: CGKeyCode, deadline: DispatchTime,
-                        connected: () -> Bool = { true }) throws -> Paste.Outcome {
+                        valid: () -> Bool, connected: () -> Bool = { true }) throws -> Paste.Outcome {
         guard AXIsProcessTrusted() else {
             throw Paste.Abort(.permissionRequired, "Allow Accessibility access for Draupnir to paste.")
         }
@@ -208,7 +230,7 @@ final class MacIO {
                                   allowUnrestorable: allowUnrestorable, deadline: deadline,
                                   connected: connected, verify: {
                 guard let current = PasteTarget.current() else { return false }
-                return current.name == target && current.pid == before.pid
+                return current.name == target && current.pid == before.pid && valid()
             }, send: {
                 down.postToPid(before.pid)
                 up.postToPid(before.pid)
@@ -229,6 +251,7 @@ final class MacIO {
         if request["op"] as? String == "target" {
             return try JSONSerialization.data(withJSONObject: Self.answerTarget(request, query: target))
         }
+        let valid = sessionCheck()
         let response = agent(data)
         guard let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any]
         else { throw AgentSocket.Failure.connection }
@@ -248,7 +271,7 @@ final class MacIO {
                 try inject(PasteContent(["kind": "text", "text": text]), target: target,
                            protection: reply["concealed"] as? Bool == true ? .secret : .concealed, prepared: nil,
                            allowUnrestorable: false,
-                           key: key, deadline: min(deadline, requested ?? deadline), connected: connected)
+                           key: key, deadline: min(deadline, requested ?? deadline), valid: valid, connected: connected)
             }
             result = ["ok": true, "status": outcome.status.rawValue,
                       "delivery": outcome.delivered == true ? "delivered" : "not_requested"]
@@ -260,10 +283,7 @@ final class MacIO {
                 }
                 throw AgentSocket.Failure.connection
             }
-            var refusal: [String: Any] = ["ok": false, "status": "aborted", "code": abort.code.rawValue,
-                                          "error": abort.errorDescription ?? abort.message]
-            if abort.previousLost { refusal["clipboard"] = "not_restored" }
-            result = refusal
+            result = abort.refusal
         }
         return try JSONSerialization.data(withJSONObject: result)
     }

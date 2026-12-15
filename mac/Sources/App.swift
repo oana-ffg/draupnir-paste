@@ -40,7 +40,7 @@ final class HotKey {
     }
 }
 
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let profile: Profile
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var preferences: Preferences { profile.preferences }
@@ -322,13 +322,16 @@ final class App: NSObject, NSApplicationDelegate {
     /// before one (a pairing code on its way, say) is not shown after it.
     private(set) var locks = 0
 
-    @objc private func lock() {
+    @objc func lock() {
         locks += 1
+        cloud.pairingPanel?.withdraw()
+        if !io.clearConcealed() { status("Clearing the concealed copy as soon as the current clipboard operation ends.") }
         drawer?.hide()
         vault.end()
     }
     /// Launch, wake and unlock. Sync settings that could not be read are read again first.
     @objc func resume() {
+        io.checkExpiry()
         if cloud.state == .unknown { cloud.restore() }
         maintain()
         cloud.syncNow()
@@ -502,13 +505,13 @@ final class App: NSObject, NSApplicationDelegate {
             let outcome = try result.get()
             switch outcome.status {
             case .restored where outcome.delivered == false:
-                status("Pasted, but the app did not ask for the content. Check the destination.")
+                status("Paste requested. No clipboard read was observed. Check the destination.")
             case .superseded where outcome.delivered == false:
                 status("The clipboard changed during the paste. Check the destination.")
-            case .restored, .superseded: break
-            case .restoreFailed: status("Pasted, but the previous clipboard could not be put back.")
-            case .kept: status("Pasted. The clip stays on the clipboard.")
-            case .cleared: status("Pasted. The clipboard was cleared, because its previous content could not be put back.")
+            case .restored, .superseded: status("Paste requested. Check the destination.")
+            case .restoreFailed: status("Paste requested. The previous clipboard could not be put back. Check the destination.")
+            case .kept: status("Paste requested. Check the destination. The clip stays on the clipboard.")
+            case .cleared: status("Paste requested. Check the destination. The clipboard was cleared.")
             }
         } catch {
             status(error.localizedDescription)
@@ -567,6 +570,17 @@ final class App: NSObject, NSApplicationDelegate {
         cloud.modified()
     }
 
+    static func captureStatus(paused: Bool, secureInput: Bool) -> String {
+        if secureInput { return "Capture paused • Secure Keyboard Entry is active" }
+        return paused ? "Capture paused" : "Capture active"
+    }
+
+    private weak var captureItem: NSMenuItem?
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        captureItem?.title = Self.captureStatus(paused: paused, secureInput: io.secureInput)
+    }
+
     func refreshMenu() {
         let menu = NSMenu()
         let found = problems.all
@@ -581,6 +595,9 @@ final class App: NSObject, NSApplicationDelegate {
             }
         }
         if !found.isEmpty { menu.addItem(.separator()) }
+        menu.delegate = self
+        captureItem = menu.addItem(withTitle: Self.captureStatus(paused: paused, secureInput: io.secureInput),
+                                   action: nil, keyEquivalent: "")
         menu.addItem(ActionItem("Show Draupnir") { [weak self] in self?.toggleDrawer() })
         menu.addItem(ActionItem(paused ? "Resume capture" : "Pause capture") { [weak self] in self?.togglePause() })
         menu.addItem(ActionItem("Delete Last Item…") { [weak self] in self?.deleteLast() })

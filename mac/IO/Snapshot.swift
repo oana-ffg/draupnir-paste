@@ -253,6 +253,7 @@ struct ClipboardSnapshot {
         guard board.changeCount == owner else { return .superseded }
         let count = board.prepareForNewContents(with: [.currentHostOnly])
         produced(count)
+        guard board.changeCount == count else { return .superseded }
         let written = objects.isEmpty || board.writeObjects(objects)
         guard board.changeCount == count else { return .superseded }
         return written ? .written(count) : .failed(owner: count)

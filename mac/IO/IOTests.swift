@@ -460,7 +460,12 @@ struct IOTests {
         try notSavedConcealed(board)
         try expect(.unrestorable) { try transaction(board) { fatalError("Sent over another app's secret.") } }
         try check(board.string(forType: .string) == "hunter2" && board.types?.contains(.concealed) == true)
-        outcome = try transaction(board, allowUnrestorable: true) {}
+        let staleConsent = try IOTests.snapshot(board, access: .allowed)
+        try notSavedConcealed(board)
+        try expect(.clipboardChanged) {
+            try transaction(board, prepared: staleConsent, allowUnrestorable: true) { }
+        }
+        outcome = try transaction(board, prepared: try IOTests.snapshot(board, access: .allowed), allowUnrestorable: true) {}
         try check(outcome.status == .kept && board.string(forType: .string) == "pasted")
 
         // Draupnir's own concealed copy comes back concealed with its remaining
@@ -502,6 +507,12 @@ struct IOTests {
             }
         }
         try check(undone.code == .targetMismatch && undone.previousLost && board.pasteboardItems?.isEmpty == true)
+        try check(undone.refusal["clipboard"] as? String == "restore_failed")
+        // A writer can win even after the clear but before publication.
+        try expect(.clipboardChanged) {
+            try transaction(board, changed: { if case .own = $0 { copyElsewhere(board, "wins") } }) {}
+        }
+        try check(board.string(forType: .string) == "wins")
     }
 
     // MARK: Concealed copies
