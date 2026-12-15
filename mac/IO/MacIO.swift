@@ -89,7 +89,8 @@ final class MacIO {
         let deadline = DispatchTime.now() + 5
         boardQueue.async {
             let result = Result {
-                try self.inject(PasteContent(item), target: target, concealed: concealed, prepared: prepared,
+                try self.inject(PasteContent(item), target: target, protection: concealed ? .secret : .ordinary,
+                                prepared: prepared,
                                 allowUnrestorable: allowUnrestorable, key: key, deadline: deadline)
             }
             DispatchQueue.main.async { completion(result) }
@@ -97,7 +98,7 @@ final class MacIO {
     }
 
     /// Call on the pasteboard queue.
-    private func inject(_ content: PasteContent, target: String, concealed: Bool, prepared: ClipboardSnapshot?,
+    private func inject(_ content: PasteContent, target: String, protection: Paste.Protection, prepared: ClipboardSnapshot?,
                         allowUnrestorable: Bool, key: CGKeyCode, deadline: DispatchTime,
                         connected: () -> Bool = { true }) throws -> Paste.Outcome {
         guard AXIsProcessTrusted() else {
@@ -111,7 +112,7 @@ final class MacIO {
         else { throw Paste.Abort(.error, "Could not prepare the paste keystroke.") }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        return try Paste.transaction(board, content: content, concealed: concealed, prepared: prepared,
+        return try Paste.transaction(board, content: content, protection: protection, prepared: prepared,
                                      allowUnrestorable: allowUnrestorable, deadline: deadline,
                                      connected: connected, verify: {
             guard let current = PasteTarget.current() else { return false }
@@ -151,7 +152,8 @@ final class MacIO {
             let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }
             let outcome = try boardQueue.sync {
                 try inject(PasteContent(["kind": "text", "text": text]), target: target,
-                           concealed: reply["concealed"] as? Bool == true, prepared: nil, allowUnrestorable: false,
+                           protection: reply["concealed"] as? Bool == true ? .secret : .concealed, prepared: nil,
+                           allowUnrestorable: false,
                            key: key, deadline: min(deadline, requested ?? deadline), connected: connected)
             }
             result = ["ok": true, "status": outcome.status.rawValue,

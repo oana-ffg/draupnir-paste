@@ -211,7 +211,7 @@ struct IOTests {
         precondition(process.terminationStatus == 0, "The writer process could not copy.")
     }
 
-    private static func transaction(_ board: NSPasteboard, text: String = "pasted", concealed: Bool = false,
+    private static func transaction(_ board: NSPasteboard, text: String = "pasted", protection: Paste.Protection = .ordinary,
                                     prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool = false,
                                     timing: PasteDelivery.Timing = unread,
                                     deadline: DispatchTime = .now() + 5, connected: @escaping () -> Bool = { true },
@@ -219,7 +219,7 @@ struct IOTests {
                                     changed: @escaping (Paste.Change) -> Void = { _ in },
                                     send: @escaping () -> Void) throws -> Paste.Outcome {
         try offMain {
-            try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), concealed: concealed,
+            try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), protection: protection,
                                   prepared: prepared, allowUnrestorable: allowUnrestorable, deadline: deadline,
                                   timing: timing, connected: connected, verify: verify, send: send, changed: changed)
         }
@@ -291,12 +291,39 @@ struct IOTests {
         // A concealed paste is marked concealed while it is on the clipboard.
         try write(board, original)
         var marked = false
-        outcome = try transaction(board, concealed: true, timing: read) {
+        outcome = try transaction(board, protection: .secret, timing: read) {
             marked = board.types?.contains(.concealed) == true && board.types?.contains(.transient) == true
             reader = try? Reader(board)
         }
         try check(marked && outcome == Paste.Outcome(status: .restored, delivered: true))
         try check(try reader?.text() == "pasted")
+        try intact()
+        // Every agent paste is concealed, ordinary text included.
+        outcome = try transaction(board, protection: .concealed) { marked = board.types?.contains(.concealed) == true }
+        try check(marked && outcome == Paste.Outcome(status: .restored, delivered: false))
+        try intact()
+
+        // The provider is a timing hint: a request before the keystroke is not a delivery.
+        // A secret read before then is withdrawn and the paste undone.
+        checks = 0
+        var early: String?
+        let withdrawn = try abort {
+            try transaction(board, protection: .secret, verify: {
+                checks += 1
+                if checks == 2 { early = try? Reader(board).text() }
+                return true
+            }) { fatalError("Sent a secret another app had already read.") }
+        }
+        try check(withdrawn.code == .error && !withdrawn.previousLost && early == "<nothing>")
+        try intact()
+        // Ordinary agent text read early is served, but only a later request counts.
+        checks = 0
+        outcome = try transaction(board, protection: .concealed, verify: {
+            checks += 1
+            if checks == 2 { early = try? Reader(board).text() }
+            return true
+        }) {}
+        try check(early == "pasted" && outcome == Paste.Outcome(status: .restored, delivered: false))
         try intact()
 
         // Refusals before anything is sent leave the clipboard as it was.
@@ -347,7 +374,7 @@ struct IOTests {
         }
         try lazy(board, gone)
         snapshot = ClipboardSnapshot.take(board, access: .allowed)
-        outcome = try transaction(board, concealed: true, prepared: snapshot, allowUnrestorable: true, timing: read) {
+        outcome = try transaction(board, protection: .secret, prepared: snapshot, allowUnrestorable: true, timing: read) {
             reader = try? Reader(board)
         }
         try check(outcome == Paste.Outcome(status: .cleared, delivered: true))
@@ -365,7 +392,7 @@ struct IOTests {
         try check(outcome == Paste.Outcome(status: .restoreFailed, delivered: true) && (try reader?.text()) == "pasted")
         try check(board.pasteboardItems?.isEmpty == true) // The paste is never left behind.
         try write(board, original)
-        outcome = try transaction(board, concealed: true, prepared: broken()) {}
+        outcome = try transaction(board, protection: .secret, prepared: broken()) {}
         try check(outcome.status == .restoreFailed && board.pasteboardItems?.isEmpty == true)
         // A failed undo before sending is reported with the refusal.
         try write(board, original)
@@ -410,16 +437,31 @@ struct IOTests {
                   == ["public.html", "public.utf8-plain-text"])
         try expect(.invalid) { try PasteContent(["kind": "text", "text": ""]) }
         try expect(.invalid) { try PasteContent(["kind": "gif", "data": png.base64EncodedString()]) }
+        // Conversions run before anything is written, so one that fails refuses the paste up front.
+        try expect(.invalid) { try content("webp", Data([1])) }
         // Apps that cannot read the original get a readable picture of the same size.
         let tiff = try content("png", png).flavors[1]
         try check(tiff.type == .tiff)
-        guard let tiffData = tiff.data() else { throw Check(line: #line) }
-        let (_, tiffWidth, tiffHeight) = try Images.source(tiffData)
+        let (_, tiffWidth, tiffHeight) = try Images.source(tiff.data)
         try check(tiffWidth == 256 && tiffHeight == 256)
         let fromWebP = try content("webp", webp)
         try check(fromWebP.flavors.map(\.type.rawValue) == ["org.webmproject.webp", "public.png", "public.tiff"])
-        guard let converted = fromWebP.flavors[1].data() else { throw Check(line: #line) }
+        let converted = fromWebP.flavors[1].data
         try check(converted.starts(with: [137, 80, 78, 71]) && (try Images.source(converted).1) == 1)
+        // Only a successful request that began after arming is a delivery.
+        let text = try PasteContent(["kind": "text", "text": "served"])
+        let early = NSPasteboardItem(), late = NSPasteboardItem()
+        let ordinary = PasteDelivery(text, secret: false)
+        ordinary.pasteboard(nil, item: early, provideDataForType: .string)
+        try check(early.string(forType: .string) == "served" && ordinary.arm() && !ordinary.waitForDelivery(unread))
+        ordinary.pasteboard(nil, item: late, provideDataForType: .string)
+        try check(late.string(forType: .string) == "served" && ordinary.waitForDelivery(unread))
+        let secret = PasteDelivery(text, secret: true), declined = NSPasteboardItem()
+        secret.pasteboard(nil, item: declined, provideDataForType: .string)
+        try check(declined.types.isEmpty && !secret.arm())
+        secret.pasteboard(nil, item: declined, provideDataForType: .string)
+        try check(declined.types.isEmpty && !secret.waitForDelivery(unread))
+
         // Copy writes every flavour at once; nothing lazy outlives Draupnir.
         let board = board()
         _ = try Paste.copy(content("webp", webp), concealed: false, to: board)
@@ -721,7 +763,7 @@ struct IOTests {
                 board.clearContents()
                 board.setString("original", forType: .string)
                 do {
-                    _ = try Paste.transaction(board, content: PasteContent(["text": "test"]), concealed: true,
+                    _ = try Paste.transaction(board, content: PasteContent(["text": "test"]), protection: .secret,
                                               allowUnrestorable: false, deadline: deadline, connected: connected, verify: {
                         if board.types?.contains(.injected) == true {
                             swapped.signal()

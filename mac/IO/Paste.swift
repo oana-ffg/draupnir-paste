@@ -136,12 +136,12 @@ enum KeyLayout {
 }
 
 /// What a paste or copy puts on the clipboard, built from a core item
-/// (`kind`, `text`, `data`). Images come in the formats ordinary apps read.
+/// (`kind`, `text`, `data`). Images come in the formats ordinary apps read,
+/// converted before anything is written so a failure refuses the paste up front.
 struct PasteContent {
     struct Flavor {
         let type: NSPasteboard.PasteboardType
-        /// Conversions run only when a reader asks for them.
-        let data: () -> Data?
+        let data: Data
     }
 
     let flavors: [Flavor]
@@ -150,24 +150,25 @@ struct PasteContent {
         let invalid = Paste.Abort(.invalid, "This item cannot be pasted.")
         let kind = item["kind"] as? String ?? "text"
         var flavors: [Flavor] = []
-        func eager(_ type: NSPasteboard.PasteboardType, _ data: Data) -> Flavor { Flavor(type: type) { data } }
         if let encoded = item["data"] as? String, !encoded.isEmpty {
             guard let data = Data(base64Encoded: encoded), !data.isEmpty else { throw invalid }
-            func converted(_ type: NSPasteboard.PasteboardType) -> Flavor {
-                Flavor(type: type) { try? Images.convert(data, to: type.rawValue) }
+            func converted(_ type: NSPasteboard.PasteboardType) throws -> Flavor {
+                do { return Flavor(type: type, data: try Images.convert(data, to: type.rawValue)) } catch {
+                    throw Paste.Abort(.invalid, "This image cannot be pasted: \(error.localizedDescription)")
+                }
             }
             switch kind {
-            case "png": flavors = [eager(.png, data), converted(.tiff)]
-            case "webp": flavors = [eager(.webp, data), converted(.png), converted(.tiff)]
-            case "jpeg": flavors = [eager(.jpeg, data), converted(.tiff)]
-            case "html": flavors = [eager(.html, data)]
-            case "rtf": flavors = [eager(.rtf, data)]
+            case "png": flavors = [Flavor(type: .png, data: data), try converted(.tiff)]
+            case "webp": flavors = [Flavor(type: .webp, data: data), try converted(.png), try converted(.tiff)]
+            case "jpeg": flavors = [Flavor(type: .jpeg, data: data), try converted(.tiff)]
+            case "html": flavors = [Flavor(type: .html, data: data)]
+            case "rtf": flavors = [Flavor(type: .rtf, data: data)]
             default: throw invalid
             }
         }
         if let text = item["text"] as? String, !text.isEmpty {
-            if kind == "url" { flavors.append(eager(.URL, Data(text.utf8))) }
-            flavors.append(eager(.string, Data(text.utf8)))
+            if kind == "url" { flavors.append(Flavor(type: .URL, data: Data(text.utf8))) }
+            flavors.append(Flavor(type: .string, data: Data(text.utf8)))
         }
         guard !flavors.isEmpty else { throw invalid }
         self.flavors = flavors
@@ -197,6 +198,17 @@ enum Paste {
             self.code = code
             self.message = message
         }
+    }
+
+    /// How a paste's content is protected while it is on the clipboard.
+    enum Protection {
+        /// A human paste of an ordinary clip.
+        case ordinary
+        /// Marked concealed and never left on the clipboard: every agent paste.
+        case concealed
+        /// Concealed, and withdrawn when another app reads it before the
+        /// keystroke: Vault and Private clips, and agent text marked concealed.
+        case secret
     }
 
     struct Outcome: Equatable {
@@ -235,7 +247,7 @@ enum Paste {
     /// A real copy of `content`: every flavour written at once, so nothing lazy outlives Draupnir.
     private static func copyItem(_ content: PasteContent, concealed: Bool) throws -> (item: NSPasteboardItem, transaction: String) {
         guard let written = item(markers: concealed ? [.concealed] : []),
-              content.flavors.allSatisfy({ flavor in flavor.data().map { written.item.setData($0, forType: flavor.type) } ?? true })
+              content.flavors.allSatisfy({ written.item.setData($0.data, forType: $0.type) })
         else { throw Abort(.invalid, "This item cannot be copied.") }
         return written
     }
@@ -272,12 +284,12 @@ enum Paste {
     /// - `allowUnrestorable`: paste even when the previous clipboard cannot be
     ///   put back (a human confirmed it). Ordinary content then stays on the
     ///   clipboard as a plain copy; concealed content is cleared after delivery.
-    /// - `concealed`: secret content, marked concealed and never left behind.
+    /// - `protection`: see `Protection`.
     /// - `verify`: the target check. It may block, so ownership of the
     ///   clipboard is checked after it, immediately before `send`.
     /// - `changed`: every generation Draupnir itself produced, so the
     ///   clipboard watcher does not capture them.
-    static func transaction(_ board: NSPasteboard, content: PasteContent, concealed: Bool,
+    static func transaction(_ board: NSPasteboard, content: PasteContent, protection: Protection,
                             prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool,
                             deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
                             connected: () -> Bool, verify: () -> Bool, send: () -> Void,
@@ -296,14 +308,14 @@ enum Paste {
             guard DispatchTime.now() < deadline else { throw Abort(.expired, "The paste request expired.") }
         }
         // Everything that can fail is prepared before the clipboard is touched.
-        let delivery = PasteDelivery(content)
+        let delivery = PasteDelivery(content, secret: protection == .secret)
         let written: (item: NSPasteboardItem, transaction: String)
-        let keep = snapshot.unrestorable != nil && !concealed
+        let keep = snapshot.unrestorable != nil && protection == .ordinary
         if keep {
             // Confirmed over an unrestorable clipboard: the clip stays as a plain copy.
             written = try copyItem(content, concealed: false)
         } else {
-            guard let lazy = item(markers: [.transient, .injected] + (concealed ? [.concealed] : [])),
+            guard let lazy = item(markers: [.transient, .injected] + (protection == .ordinary ? [] : [.concealed])),
                   lazy.item.setDataProvider(delivery, forTypes: delivery.types)
             else { throw Abort(.error, "Could not prepare the clipboard. Nothing was pasted.") }
             written = lazy
@@ -334,7 +346,11 @@ enum Paste {
             send()
             return Outcome(status: .kept, delivered: nil)
         }
-        delivery.arm()
+        // A secret another app read before this point is withdrawn: the paste is undone, never sent.
+        guard delivery.arm() else {
+            throw undo(Abort(.error, "Another app read the clipboard before the paste, so the content was withdrawn. "
+                             + "Nothing was pasted."))
+        }
         send()
         let delivered = delivery.waitForDelivery(timing)
         return Outcome(status: putBack(snapshot, on: board, over: own, changed: changed), delivered: delivered)
