@@ -3,11 +3,12 @@
 //!
 //! Classification has two tiers. Strong credential signatures (key headers,
 //! known token prefixes, JWTs, URL userinfo, Authorization headers,
-//! secret-named assignments, credential CLI flags, fixed app-password shapes)
-//! and whole-clip high-confidence random tokens are `Secret`. Ambiguous hits
-//! (password-shaped clips, random runs inside larger text, TOTP seeds, card
-//! numbers) are `Private`: they stay in local history but never sync and are
-//! never shown to agents, so those rules can afford to be aggressive.
+//! secret-named assignments and query parameters, filled password fields,
+//! credential CLI flags, fixed app-password shapes) and whole-clip
+//! high-confidence random tokens are `Secret`. Ambiguous hits (password-shaped
+//! clips or lines of a short note, random runs inside larger text, TOTP seeds,
+//! card numbers) are `Private`: they stay in local history but never sync and
+//! are never shown to agents, so those rules can afford to be aggressive.
 
 use base64::{
     Engine,
@@ -38,25 +39,21 @@ pub fn classify(text: &str) -> Class {
     if signed == Class::Secret {
         return Class::Secret;
     }
-    let whole = whole_clip(&text);
+    let lone = lone_tokens(&text);
     let embedded = if embedded_random_run(&text) {
         Class::Private
     } else {
         Class::Ordinary
     };
-    signed.max(whole).max(embedded)
+    signed.max(lone).max(embedded)
 }
 
 /// Classify an HTML or RTF representation by credential signatures only, never
-/// by entropy: formatting makes markup look random. Its plain-text fallback is
-/// classified separately.
+/// by entropy: formatting makes markup look random. The verdict matches the
+/// signatures of plain text, including `Private` for a multi-word secret
+/// value. Its plain-text fallback is classified separately.
 pub fn classify_markup(raw: &str) -> Class {
-    let raw = normalized(raw);
-    if shared_signature(&raw) == Class::Secret || password_input(&raw) {
-        Class::Secret
-    } else {
-        Class::Ordinary
-    }
+    shared_signature(&normalized(raw))
 }
 
 /// Whether short metadata (an agent or slot name, a purpose, a label) carries
@@ -215,10 +212,13 @@ static JWT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(eyJ[A-Za-z0-9_-]{8,})\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
         .expect("constant JWT pattern")
 });
+// The credential is RFC 7235 `token68` characters, so templates such as
+// `Bearer ${token}`, `Bearer <token>` and `Basic {}` never match.
 static AUTHORIZATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\bauthorization["']?\s*:\s*["']?(?:basic|bearer|token|digest|negotiate)\s+(\S{8,})"#,
-    )
+    Regex::new(concat!(
+        r#"(?i)\bauthorization["']?\s*:\s*["']?(?:basic|bearer|token|digest|negotiate)\s+"#,
+        r"([-A-Za-z0-9._~+/=]{8,})",
+    ))
     .expect("constant authorization pattern")
 });
 static BEARER: LazyLock<Regex> = LazyLock::new(|| {
@@ -271,6 +271,24 @@ static APPLE_PASSWORD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[a-zA-Z0-9]{6}-[a-zA-Z0-9]{6}-[a-zA-Z0-9]{6}$")
         .expect("constant Apple password pattern")
 });
+// A complete template expression: `<token>`, `$TOKEN`, `$1`, `$env:TOKEN`,
+// `${TOKEN}`, `${{ secrets.TOKEN }}`, `$(cmd)`, `#{token}`, `{{ token }}`,
+// `{% token %}`, `{}`, `{token}`, `%s`, `%(token)s`, `%TOKEN%`.
+static PLACEHOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"^(?:<[^<>]+>|\$(?:env:)?[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?]",
+        r"|\$\{[^{}]*\}|\$\{\{[^{}]*\}\}|\$\([^()]*\)|#\{[^{}]*\}",
+        r"|\{\{[^{}]*\}\}|\{%[^{}]*%\}|\{[A-Za-z0-9_.:!]*\}",
+        r"|%[sd]|%\([A-Za-z_][A-Za-z0-9_]*\)[sd]|%[A-Za-z_][A-Za-z0-9_]*%)$",
+    ))
+    .expect("constant placeholder pattern")
+});
+// A program identifier, optionally a dotted path: `token2`,
+// `config.password`, `process.env.TOKEN`.
+static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*)*$")
+        .expect("constant identifier pattern")
+});
 static PASSWORD_INPUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)<input\s+[^>]*\b(?:type|name)\s*=\s*["']?password\b[^>]*>"#)
         .expect("password input")
@@ -279,11 +297,18 @@ static INPUT_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?i)\bvalue\s*=\s*["']?[^"'\s>]+"#).expect("nonempty input value")
 });
 
-/// Signatures that apply to plain text and markup alike. Returns `Private`
-/// for a secret-named key with a quoted multi-word value (likely UI copy,
-/// possibly a passphrase).
+/// Signatures that apply to plain text and markup alike, including a filled
+/// password field copied as HTML source. Returns `Private` for a
+/// secret-named key with a quoted multi-word value (likely UI copy, possibly
+/// a passphrase).
 fn shared_signature(text: &str) -> Class {
-    if TOKEN.is_match(text) || userinfo(text) || jwt(text) || authorization(text) || bearer(text) {
+    if TOKEN.is_match(text)
+        || userinfo(text)
+        || jwt(text)
+        || authorization(text)
+        || bearer(text)
+        || password_input(text)
+    {
         return Class::Secret;
     }
     assignment(text)
@@ -336,7 +361,7 @@ fn jwt(text: &str) -> bool {
 fn authorization(text: &str) -> bool {
     AUTHORIZATION
         .captures_iter(text)
-        .any(|found| !placeholder(found[1].trim_matches(['"', '\''])))
+        .any(|found| !placeholder(&found[1]))
 }
 
 /// `Bearer` followed by something token-shaped. Plain words ("Bearer
@@ -352,27 +377,29 @@ fn bearer(text: &str) -> bool {
 
 /// A secret-named key with a literal value. Code that merely names a secret
 /// (`token: String`, `let token = getToken();`, `password == other`,
-/// `f(password=password)`) is not a credential.
+/// `f(password=password)`) is not a credential, and neither is a pagination
+/// cursor (`nextPageToken=2`).
 fn assignment(text: &str) -> Class {
     let mut verdict = Class::Ordinary;
-    // The end of the current line, found once per line so that many
-    // assignments on one long line stay linear.
+    // The current line's end and whether the line ends a statement (`…;`),
+    // found once per line so that many assignments on one long line stay
+    // linear.
     let mut line_end = 0;
+    let mut statement_line = false;
     for found in ASSIGNMENT.captures_iter(text) {
         let key = &found["key"];
         let value = &found["value"];
-        let sep = &found["sep"];
-        let eq = &found["eq"];
         // `:=` is an assignment; `==`, `===` and `= =` are comparisons.
-        let sep = match (sep, eq) {
-            (_, "") => sep,
+        let sep = match (&found["sep"], &found["eq"]) {
+            (sep, "") => sep,
             (":", "=") => "=",
             _ => continue,
         };
-        let at_line_start = found.name("lead").is_some();
-        let preceding = found
-            .name("key")
-            .and_then(|key| text[..key.start()].chars().next_back());
+        if pagination(key) {
+            continue;
+        }
+        let key_start = found.name("key").map_or(0, |m| m.start());
+        let preceding = text[..key_start].chars().next_back();
         // A quote after the key closes a quoted key (`"password": …`); after
         // a bare word it ends a string (`? "New password" : "Old"`).
         if found.name("close").is_some() && !matches!(preceding, Some('"' | '\'')) {
@@ -380,6 +407,21 @@ fn assignment(text: &str) -> Class {
         }
         let value_end = found.name("value").map_or(text.len(), |m| m.end());
         let rest = &text[value_end..];
+        let tight = found["before"].is_empty() && found["after"].is_empty();
+        if sep == "=" && tight && matches!(preceding, Some('?' | '&' | '#')) {
+            // A query, fragment or form parameter: a literal that runs to the
+            // next parameter or the end of the link. Numbers are counts and
+            // page cursors.
+            let parameter = value
+                .split(['&', '#', '"', '\'', '`', '<', '>', ')', ']'])
+                .next()
+                .unwrap_or(value)
+                .trim_end_matches(['.', ',', ';']);
+            if placeholder(parameter) || parameter.bytes().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            return Class::Secret;
+        }
         if let Some(inner) = quoted(value) {
             // `"Bearer " + token`: the literal only starts an expression.
             if placeholder(inner)
@@ -404,24 +446,24 @@ fn assignment(text: &str) -> Class {
             }
             return Class::Secret;
         }
-        let bare = value.trim_end_matches([',', ';', ':', ')', ']', '}']);
+        let unquoted = enclosed(value);
+        let bare = bare_value(unquoted);
         if placeholder(bare) || code(bare) || same_word(bare, key) || version(bare) {
             continue;
         }
+        let at_line_start = found.name("lead").is_some();
         let secret = if sep == "=" {
-            let tight = found["before"].is_empty() && found["after"].is_empty();
-            // Line starts, query strings and `Server=…;Password=…;`.
-            let literal_context = at_line_start || matches!(preceding, Some('?' | '&' | ';'));
-            // `token = parent2;`, `token = a ? b : c;` and `token = !other`:
-            // in code, credentials are quoted literals.
+            // Line starts and `Server=…;Password=…;` hold literals.
+            let literal_context = at_line_start || preceding == Some(';');
             if line_end < value_end {
                 line_end = rest.find('\n').map_or(text.len(), |i| value_end + i);
+                statement_line = text[..line_end].trim_end().ends_with(';');
             }
-            let statement = !tight
-                && (value.ends_with(';')
-                    || text[value_end..line_end].trim_end().ends_with(';')
-                    || value.starts_with('!'));
-            (literal_context && tight) || (!statement && credential_like(bare))
+            // `token = parent2;`, `token = a ? b : c;` and `token = !other`:
+            // in code, credentials are quoted.
+            let expression =
+                !tight && (unquoted.ends_with(';') || statement_line || unquoted.starts_with('!'));
+            (literal_context && tight) || (!expression && credential_like(bare))
         } else if let Some(typed) = TYPED_LITERAL.captures(rest) {
             // `token: String = "…"`: the annotation names a type, the
             // literal after it is the value.
@@ -434,14 +476,23 @@ fn assignment(text: &str) -> Class {
             }
             true
         } else {
-            // `token: str`, `token: Option<String>,`, `token: string|null`
-            // and `key: Ed25519Key;` name types. References, tuples and
-            // arrays are already code.
+            // `token: str`, `token: Option<String>,`, `token: string|null`,
+            // `f(token: AuthToken2)` and `key: Ed25519Key;` name types.
+            // References, tuples and arrays are already code.
             let annotation = TYPES.contains(&bare.to_ascii_lowercase().as_str())
                 || value
-                    .find(['<', '|', ',', ';'])
+                    .find(['<', '|', ',', ';', ')'])
                     .is_some_and(|end| type_name(&value[..end]));
-            let literal_context = at_line_start || matches!(preceding, Some('"' | '\''));
+            // YAML and INI lines, quoted keys and flow mappings
+            // (`{user: demo, password: …}`) hold literals. In braces a plain
+            // identifier is a variable (`{ token: token2 }`).
+            let before = text[..key_start]
+                .trim_end_matches([' ', '\t'])
+                .chars()
+                .next_back();
+            let literal_context = at_line_start
+                || matches!(before, Some('"' | '\''))
+                || (matches!(before, Some('{' | ',')) && !IDENTIFIER.is_match(bare));
             !annotation && literal_context && credential_like(bare)
         };
         if secret {
@@ -449,6 +500,62 @@ fn assignment(text: &str) -> Class {
         }
     }
     verdict
+}
+
+/// Keys of pagination cursors, which are not credentials.
+fn pagination(key: &str) -> bool {
+    let key = key.to_ascii_lowercase().replace(['_', '-', '.'], "");
+    [
+        "pagetoken",
+        "paginationtoken",
+        "nexttoken",
+        "continuationtoken",
+        "synctoken",
+    ]
+    .iter()
+    .any(|cursor| key.ends_with(cursor))
+}
+
+/// An unquoted value up to the quote that ends the string or code span the
+/// assignment sits in (`"TOKEN=demo".utf8`, `f"password={password!r}"`).
+fn enclosed(value: &str) -> &str {
+    value
+        .char_indices()
+        .skip(1)
+        .find(|(_, c)| matches!(c, '"' | '\'' | '`'))
+        .map_or(value, |(end, _)| &value[..end])
+}
+
+/// A bare value without the punctuation that follows it in code and prose
+/// (`x,`, `f(x)`, `{a: x}`), keeping brackets the value opened itself
+/// (`{token}`).
+fn bare_value(value: &str) -> &str {
+    let unmatched = |close: char, open: char| {
+        value
+            .matches(close)
+            .count()
+            .saturating_sub(value.matches(open).count())
+    };
+    let mut excess = [
+        unmatched(')', '('),
+        unmatched(']', '['),
+        unmatched('}', '{'),
+    ];
+    let mut bare = value;
+    loop {
+        bare = bare.trim_end_matches([',', ';', ':']);
+        let index = match bare.chars().next_back() {
+            Some(')') => 0,
+            Some(']') => 1,
+            Some('}') => 2,
+            _ => return bare,
+        };
+        if excess[index] == 0 {
+            return bare;
+        }
+        excess[index] -= 1;
+        bare = &bare[..bare.len() - 1];
+    }
 }
 
 /// A type name: built in (`str`, `u64`) or a path made of words (`Option`,
@@ -488,7 +595,8 @@ const TYPES: [&str; 22] = [
     "void",
 ];
 
-/// Values that are program text rather than a literal.
+/// Values that are program text rather than a literal, including member
+/// paths (`self.key_password`). `Demo.Clip42!` is a literal.
 fn code(value: &str) -> bool {
     const KEYWORDS: [&str; 16] = [
         "await",
@@ -508,38 +616,39 @@ fn code(value: &str) -> bool {
         "input",
         "prompt",
     ];
-    let member_access = value
-        .as_bytes()
-        .windows(2)
-        .any(|w| w[0] == b'.' && w[1].is_ascii_alphabetic());
-    ["(", "::", "[", "${", "$(", "{{", "://"]
+    ["(", "::", "[", "${", "$(", "{{", "://", "->"]
         .iter()
         .any(|syntax| value.contains(syntax))
         || value.starts_with(['&', '*', '>', '/', '~', ':'])
         || value.starts_with("./")
-        || member_access
+        || (value.contains('.') && IDENTIFIER.is_match(value))
         || KEYWORDS.contains(&value.to_ascii_lowercase().as_str())
 }
 
 /// Values that stand in for a credential in documentation, templates and
-/// format strings: masks with no letters or digits but `x` (`****`,
-/// `xxxx-xxxx`, empty), `<token>`, `$TOKEN`, `%s`, `{}`, `your-key`,
-/// `jwt-placeholder`, and constant names such as `HEADER.PAYLOAD.SIGNATURE`.
+/// format strings. Only complete stand-ins count: masks with no letters or
+/// digits but `x` (`****`, `xxxx-xxxx`, empty), template expressions
+/// (`<token>`, `$TOKEN`, `{}`, `%s`), stand-in words (`your-key`,
+/// `example_token`, `changeme`, `jwt-placeholder`) and constant names such as
+/// `HEADER.PAYLOAD.SIGNATURE`. A literal that only starts like one
+/// (`$2b$12$…`, `%24Demo42!`) is a value.
 fn placeholder(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
+    let stand_in_word = lower
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || matches!(c, b'_' | b'-' | b'.'))
+        && (["your", "example", "changeme", "xxx"]
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+            || lower.contains("placeholder"));
     let constant_name = value.contains(['.', '_', '-'])
         && !value.contains(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
         && identifier_ish(value);
     value
         .chars()
         .all(|c| matches!(c, 'x' | 'X') || !c.is_alphanumeric())
-        || value.starts_with(['<', '$', '%', '{'])
-        || value.contains("${")
-        || value.contains("{{")
-        || ["your", "example", "changeme", "xxx"]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
-        || lower.contains("placeholder")
+        || PLACEHOLDER.is_match(value)
+        || stand_in_word
         || constant_name
 }
 
@@ -666,6 +775,12 @@ fn app_password(clip: &str) -> bool {
 
 /// Clips longer than this are documents or data, never a lone password.
 const WHOLE_CLIP_MAX: usize = 256;
+/// The longest password the app's generator makes.
+const PASSWORD_MAX: usize = 128;
+/// Characters that mark a line of a multi-line clip as code or markup.
+const CODE_PUNCTUATION: [char; 14] = [
+    '(', ')', '[', ']', '{', '}', '<', '>', '"', '\'', '`', '/', ',', ';',
+];
 
 static URL: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -678,9 +793,9 @@ static RUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Za-z0-9+/=_-]{20,}").expect("constant run pattern"));
 static HUMAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"^(?:[A-Za-z]{3,}[0-9]{1,6}[!#$%&*?@^~+=]{1,3}",
-        r"|[A-Za-z]{3,}[!#$%&*?@^~+=]{1,3}[0-9]{1,6}",
-        r"|[!#$%&*?@^~+=]{1,3}[A-Za-z]{3,}[0-9]{1,6})$",
+        r"^(?:\p{L}{3,}[0-9]{1,6}[!#$%&*?@^~+=]{1,3}",
+        r"|\p{L}{3,}[!#$%&*?@^~+=]{1,3}[0-9]{1,6}",
+        r"|[!#$%&*?@^~+=]{1,3}\p{L}{3,}[0-9]{1,6})$",
     ))
     .expect("constant human password pattern")
 });
@@ -732,16 +847,39 @@ static BASE32: LazyLock<Regex> = LazyLock::new(|| {
 static CARD: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9]+(?:[ -][0-9]+)*$").expect("constant card pattern"));
 
-/// A clip that is one password-shaped token, a TOTP seed or a card number.
-fn whole_clip(text: &str) -> Class {
+/// A short clip that is one password-shaped token, a TOTP seed or a card
+/// number, or a short note with one on a line of its own (`user@example.org`
+/// above `QFXgNnV9ghYO3P`). A token on its own line is at most `Private`:
+/// lines of code and data are often single tokens.
+fn lone_tokens(text: &str) -> Class {
     let clip = text.trim();
     if clip.is_empty() || clip.len() > WHOLE_CLIP_MAX {
         return Class::Ordinary;
     }
+    if !clip.contains('\n') {
+        return lone_token(clip);
+    }
+    // Code is full of one-token lines (`isBlock,`, `indent2++;`,
+    // `eq_f64[f64]`, `<li>One</li>`). Generated passwords have no brackets,
+    // quotes, slashes, commas or semicolons.
+    if CODE.is_match(clip) {
+        return Class::Ordinary;
+    }
+    clip.lines()
+        .map(str::trim)
+        .filter(|line| !line.contains(CODE_PUNCTUATION))
+        .map(|line| lone_token(line).min(Class::Private))
+        .max()
+        .unwrap_or(Class::Ordinary)
+}
+
+/// A trimmed clip or line that is a password-shaped token, a TOTP seed or a
+/// card number.
+fn lone_token(clip: &str) -> Class {
     if card_number(clip) || totp_seed(clip) {
         return Class::Private;
     }
-    if clip.contains(char::is_whitespace) {
+    if clip.is_empty() || clip.contains(char::is_whitespace) {
         return Class::Ordinary;
     }
     candidates(clip)
@@ -802,15 +940,19 @@ fn trim_punctuation(text: &str) -> &str {
     })
 }
 
-/// A lone token that looks like a password: printable ASCII mixing character
-/// classes, and not a link, address, version, digest, path, reference number
-/// or identifier made of words.
+/// A lone token that looks like a password: a word with digits and a symbol
+/// (`København54#`), or printable ASCII mixing character classes that is not
+/// a link, address, version, digest, path, reference number, lowercase slug
+/// (`x86_64-pc-windows-msvc`, `cv-2026.pdf`) or identifier made of words.
 fn password_shaped(token: &str) -> bool {
-    if !(6..=64).contains(&token.len()) || !token.bytes().all(|c| c.is_ascii_graphic()) {
+    if !(6..=PASSWORD_MAX).contains(&token.chars().count()) {
         return false;
     }
     if HUMAN.is_match(token) {
         return true;
+    }
+    if !token.bytes().all(|c| c.is_ascii_graphic()) {
+        return false;
     }
     let classes = class_count(token);
     if token.len() < 8 || !(classes >= 3 || (classes == 2 && token.len() >= 12)) {
@@ -831,7 +973,22 @@ fn password_shaped(token: &str) -> bool {
         || sequential(token)
         || image_tag
         || reference_number(token)
+        || slug(token)
         || identifier_ish(if stem.is_empty() { token } else { &stem }))
+}
+
+/// Lowercase names, file names and target triples of three or more parts:
+/// `fix-login-123`, `cv-2026.pdf`, `x86_64-pc-windows-msvc`. Generated
+/// passwords mix in capitals.
+fn slug(token: &str) -> bool {
+    token
+        .bytes()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'-' | b'_' | b'.'))
+        && token
+            .split(['-', '_', '.'])
+            .filter(|part| !part.is_empty())
+            .count()
+            >= 3
 }
 
 /// A password-shaped token random enough to treat as a credential outright.
@@ -1246,6 +1403,8 @@ mod tests {
         assert!(!signature("sk-fading-circle sk-circle1"));
     }
 
+    /// Markup is judged by the same signatures as plain text, so copying a
+    /// page as HTML source gives the same verdict as its rich-text form.
     #[test]
     fn rich_text_uses_signatures_instead_of_formatting_entropy() {
         for raw in [
@@ -1265,9 +1424,14 @@ mod tests {
             r#"<span title="Bearer 8f3k2Lm9Qx7Wp1Zr">read</span>"#,
             r"{\rtf1\ansi{\*\comment ghp_abcdefghij123456} benign}",
             "<!-- sk-proj-abcdef\u{200b}ghijklmnopqrstuvwxyz0123 -->",
+            r#"<input type="password" value="Sommer2024!">"#,
         ] {
             assert_eq!(classify_markup(raw), Class::Secret, "{raw}");
+            assert_eq!(classify(raw), Class::Secret, "{raw}");
         }
+        let passphrase = r#"<param password="it has spaces">"#;
+        assert_eq!(classify_markup(passphrase), Class::Private);
+        assert_eq!(classify(passphrase), Class::Private);
     }
 
     #[test]
@@ -1287,6 +1451,7 @@ mod tests {
             "Ship it 🚀 (👨‍👩‍👧 edition) ❤️",
         ] {
             assert!(!signature(accepted), "{accepted}");
+            assert_eq!(classify(accepted), Class::Ordinary, "{accepted}");
             assert_eq!(visible(accepted), accepted, "{accepted}");
         }
         for rejected in [
@@ -1423,11 +1588,11 @@ mod tests {
     type Format = (&'static str, fn(&mut StdRng) -> String);
 
     /// Generated and human passwords copied on their own are at least
-    /// `Private` in 99% of cases.
+    /// `Private` in 99% of cases, across the app generator's 12–128 range.
     #[test]
     fn password_formats_are_detected() {
         const SAMPLES: usize = 2000;
-        let formats: [Format; 9] = [
+        let formats: [Format; 14] = [
             ("Bitwarden default, 14 alphanumeric", |rng| {
                 generate(rng, ALPHANUMERIC, 14, &[LOWER, UPPER, DIGITS])
             }),
@@ -1440,6 +1605,11 @@ mod tests {
             ("app generator, 16", |rng| generator(rng, 16)),
             ("app generator, 20", |rng| generator(rng, 20)),
             ("app generator, 24", |rng| generator(rng, 24)),
+            ("app generator, 64", |rng| generator(rng, 64)),
+            ("app generator, 65", |rng| generator(rng, 65)),
+            ("app generator, 80", |rng| generator(rng, 80)),
+            ("app generator, 96", |rng| generator(rng, 96)),
+            ("app generator, 128", |rng| generator(rng, 128)),
             ("Apple strong password", apple),
             ("human Word99#", human),
         ];
@@ -1567,5 +1737,53 @@ mod tests {
             eprintln!("{name}: {elapsed:?}");
             assert!(elapsed < LIMIT, "{name} took {elapsed:?}");
         }
+    }
+
+    /// The fastest of a few runs, to keep scheduler noise out of timings.
+    fn fastest(input: &str) -> Duration {
+        (0..3)
+            .map(|_| {
+                let start = Instant::now();
+                classify(input);
+                classify_markup(input);
+                start.elapsed()
+            })
+            .min()
+            .expect("several runs")
+    }
+
+    /// Four times the input takes about four times as long. A quadratic scan
+    /// takes sixteen times as long; the bound leaves room for noise.
+    #[test]
+    fn classification_time_scales_linearly() {
+        const N: usize = 32 * 1024;
+        type Input = (&'static str, fn(usize) -> String);
+        let inputs: [Input; 5] = [
+            ("assignments before trailing spaces", |size| {
+                let half = "token = abc1 ".repeat(size / 26);
+                format!("{half}{}", " ".repeat(size / 2))
+            }),
+            ("assignment lines", |size| {
+                "token = abc1 \n".repeat(size / 14)
+            }),
+            ("flow mapping keys", |size| {
+                "{ token:\t value1, ".repeat(size / 19)
+            }),
+            ("query parameters", |size| {
+                "?nextPageToken=1&".repeat(size / 17)
+            }),
+            ("statements", |size| "token = abc1;".repeat(size / 13)),
+        ];
+        let mut failures = Vec::new();
+        for (name, make) in inputs {
+            let small = fastest(&make(N));
+            let large = fastest(&make(4 * N));
+            let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
+            eprintln!("{name}: {small:?} at {N} bytes, {large:?} at 4x ({ratio:.1}x)");
+            if ratio > 8.0 {
+                failures.push(format!("{name}: {ratio:.1}x"));
+            }
+        }
+        assert!(failures.is_empty(), "superlinear: {failures:?}");
     }
 }
