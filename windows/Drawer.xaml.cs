@@ -225,6 +225,13 @@ internal partial class Drawer : Window
         vaultKey = null;
     }
 
+    // The vault key changed or was lost: the unlocked session ends now.
+    internal void LockVault()
+    {
+        Lock();
+        if (pane == Pane.Vault && IsVisible) Dismiss();
+    }
+
     private void SessionSwitched(object sender, SessionSwitchEventArgs e)
     {
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
@@ -410,7 +417,13 @@ internal partial class Drawer : Window
         IsEnabled = false;
         try
         {
-            var key = await VaultLock.UnlockAsync(wrapped, this);
+            VaultKey key;
+            try { key = await VaultLock.UnlockAsync(wrapped, this); }
+            catch (VaultKeyLostException ex)
+            {
+                App.VaultLost(ex.Message);
+                throw;
+            }
             if (!IsVisible || (!IsActive && !Activate()))
             {
                 key.Dispose();

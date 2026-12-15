@@ -1,0 +1,94 @@
+using System;
+using System.Threading.Tasks;
+
+namespace Draupnir;
+
+// The Sensitive Vault as the shell knows it after opening the history.
+internal enum VaultState
+{
+    // The history has no vault binding and this device has no vault key: setting one up deletes nothing.
+    NotSetUp,
+    Ready,
+    // The history is bound to a vault whose private key this device does not have (a missing or
+    // different key copy, or a removed Windows Hello key). Its entries cannot be read; new
+    // possible secrets stay masked in history. Only an explicit, counted reset replaces it.
+    Lost
+}
+
+// The private key of the vault is gone for good (for example its Windows Hello key was removed),
+// as opposed to a cancelled prompt or a provider that is temporarily unavailable.
+internal sealed class VaultKeyLostException(string message, Exception? inner = null) : Exception(message, inner);
+
+// The vault changed between the user's consent and the commit: entries were added or expired.
+internal sealed class VaultChangedException(long entries)
+    : Exception($"The Sensitive Vault changed while you confirmed: it now holds {entries} {(entries == 1 ? "entry" : "entries")}. Nothing was reset; try again.")
+{
+    internal long Entries { get; } = entries;
+}
+
+// What a setup or reset would replace. Destructive: an existing binding or any entry is lost.
+internal sealed record VaultPlan(VaultState State, long Entries)
+{
+    internal bool Destructive => State != VaultState.NotSetUp || Entries > 0;
+}
+
+// The steps a vault setup or reset takes outside this class, so the order can be tested.
+internal interface IVaultSetup
+{
+    // vaultSummary: the number of entries, without any key.
+    Task<long> CountAsync();
+    // Ask the user. Only called for a destructive plan, and must name plan.Entries.
+    bool Confirm(VaultPlan plan);
+    Task<(VaultKey Private, byte[] Public)> KeypairAsync();
+    // Protect the new private key behind Windows Hello or the Windows password; authenticates the user.
+    Task<WrappedKey> WrapAsync(VaultKey key);
+    // With nothing else reaching the core in between (no deposits): check that the vault still
+    // holds expectedEntries, then delete the vault and bind the new key. Throws
+    // VaultChangedException when the count differs and CoreException when the core refuses; in
+    // both cases nothing changed.
+    Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key);
+    // Remove a Windows Hello key that no key file uses any more. Reports its own failures.
+    void DeleteProviderKey(Guid id);
+}
+
+// Set up or reset the Sensitive Vault (AR-W1, AR-W11). One at a time. A reset of an existing
+// binding or of a vault with entries needs consent that names the entries lost; the count is
+// checked again at the commit, under the core's gate so nothing is deposited in between. The new
+// key file is staged before the core changes anything and becomes current only after the core
+// acknowledged; a crash in between is settled at the next start by the database binding
+// (KeyStore.SelectAsync). The old Windows Hello key goes only after the new one is current.
+internal sealed class VaultTransition(KeyStore store)
+{
+    private bool running;
+
+    // The new keys, or null when the user declined.
+    internal async Task<Keys?> RunAsync(Keys current, VaultState state, IVaultSetup setup)
+    {
+        if (running) throw new InvalidOperationException("A Sensitive Vault change is already running. Finish that one first.");
+        running = true;
+        try
+        {
+            long entries = await setup.CountAsync();
+            var plan = new VaultPlan(state, entries);
+            if (plan.Destructive && !setup.Confirm(plan)) return null;
+            var (secret, publicKey) = await setup.KeypairAsync();
+            using (secret)
+            {
+                var wrapped = await setup.WrapAsync(secret);
+                var (next, staged) = store.Stage(current with { PublicKey = publicKey, Vault = wrapped });
+                try { await setup.CommitAsync(entries, publicKey, secret); }
+                catch (Exception ex) when (ex is CoreException or VaultChangedException)
+                {
+                    // The core changed nothing: the staged key file and its new Windows Hello key never applied.
+                    KeyStore.Discard(staged);
+                    if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused);
+                    throw;
+                }
+                store.Promote(staged, next);
+                if (current.Vault?.HelloId is Guid old) setup.DeleteProviderKey(old);
+                return next;
+            }
+        }
+        finally { running = false; }
+    }
+}

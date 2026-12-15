@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -89,6 +91,63 @@ internal static class Core
     public static Task<JsonElement> SyncAsync(object request) => Task.Run(() => Call(request));
 
     public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
+
+    // Several calls with no other call in between, for a check and the change that depends on
+    // it: captures, agents and the drawer wait until work returns.
+    public static Task<T> ExclusiveAsync<T>(Func<Func<object, JsonElement>, T> work) => Serialized(() => work(Call));
+
+    // A new vault key pair. The private key goes from the core's reply straight into a pinned
+    // array; it never becomes a managed string, and the core wipes its reply when it is freed.
+    public static Task<(VaultKey Private, byte[] Public)> KeypairAsync() => Serialized(() =>
+    {
+        unsafe
+        {
+            fixed (byte* request = "{\"op\":\"keypair\"}\0"u8)
+            {
+                nint reply = draupnir_call(request);
+                if (reply == 0) throw new CoreException(CoreCode.Error, "The core returned no reply.");
+                try { return ParseKeypair(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)reply)); }
+                finally { draupnir_free(reply); }
+            }
+        }
+    });
+
+    // A `keypair` reply: {"ok":true,"privateKey":<Base64>,"publicKey":<Base64>} or a failure.
+    internal static (VaultKey Private, byte[] Public) ParseKeypair(ReadOnlySpan<byte> reply)
+    {
+        var key = new VaultKey();
+        try
+        {
+            var reader = new Utf8JsonReader(reply);
+            bool ok = false, havePrivate = false;
+            byte[]? publicKey = null;
+            string code = CoreCode.Error, error = "The core's key pair reply is invalid.";
+            while (reader.Read())
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1) continue;
+                string name = reader.GetString()!;
+                reader.Read();
+                switch (name)
+                {
+                    case "ok": ok = reader.TokenType == JsonTokenType.True; break;
+                    case "code" when reader.TokenType == JsonTokenType.String: code = reader.GetString()!; break;
+                    case "error" when reader.TokenType == JsonTokenType.String: error = reader.GetString()!; break;
+                    case "publicKey" when reader.TokenType == JsonTokenType.String: publicKey = reader.GetBytesFromBase64(); break;
+                    case "privateKey" when reader.TokenType == JsonTokenType.String && !reader.ValueIsEscaped:
+                        havePrivate = Base64.DecodeFromUtf8(reader.ValueSpan, key.Bytes, out _, out int written) == OperationStatus.Done && written == 32;
+                        break;
+                }
+            }
+            if (!ok) throw new CoreException(code, error);
+            if (!havePrivate || publicKey is not { Length: 32 }) throw new CoreException(CoreCode.Error, "The core's key pair reply is invalid.");
+            return (key, publicKey);
+        }
+        catch
+        {
+            key.Dispose();
+            throw;
+        }
+    }
 
     // `maintain` and `paths` copy and verify files without the core's history lock, so they run
     // outside the gate and never hold up captures, the shelf or agents. A second one meanwhile

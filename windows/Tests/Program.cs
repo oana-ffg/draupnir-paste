@@ -15,7 +15,7 @@ byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
 const string Secret = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVATE KEY-----";
 
 // Each suite runs in a process of its own, because the core opens one database per process.
-// Without arguments both run, and their temporary folder is removed once they have exited.
+// Without arguments all run, and their temporary folder is removed once they have exited.
 switch (args)
 {
     case []:
@@ -24,10 +24,14 @@ switch (args)
         await ArchiveBridge.RunAsync(archiveFolder);
         Console.WriteLine("C# bridge passed archive search, paging, restore and delete.");
         return 0;
+    case ["keys", var keysFolder]:
+        await KeysBridge.RunAsync(keysFolder);
+        Console.WriteLine("C# bridge passed key copies against the vault binding.");
+        return 0;
     case ["history", _]:
         break;
     default:
-        Console.Error.WriteLine("Usage: Bridge [history|archive <empty folder>]");
+        Console.Error.WriteLine("Usage: Bridge [history|archive|keys <empty folder>]");
         return 2;
 }
 
@@ -37,7 +41,7 @@ static async Task<int> RunSuitesAsync()
     try
     {
         int failed = 0;
-        foreach (var suite in new[] { "history", "archive" })
+        foreach (var suite in new[] { "history", "archive", "keys" })
         {
             string folder = Directory.CreateDirectory(Path.Combine(root, suite)).FullName;
             string self = Environment.ProcessPath ?? throw new InvalidOperationException("The test's own path is unknown.");

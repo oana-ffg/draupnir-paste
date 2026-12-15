@@ -33,7 +33,14 @@ Where Hello is not set up, the vault can use the Windows account password instea
 - `keys.dat` holds the history key and the wrapped vault key. It is written only at creation and when the vault is set up or reset.
 - `settings.dat` holds preferences and the sync credential.
 
-Each write goes to `<file>.new` with write-through, then the current file becomes `<file>.bak` before the new one replaces it. Loading uses the first readable copy of the file, its backup and the pending write, and repairs the file from it. A legacy `profile.dat` is split into both files once and kept as `profile.dat.migrated`.
+Both files carry a generation that grows with every write. A write goes to `<file>.tmp-<id>` with write-through and then replaces its target with a write-through rename; nothing ever overwrites another copy. Loading reads every copy (current, `.bak`, unfinished `.new`/`.tmp-*`, staged `.staged-*`, set-aside `.kept-*`, and `profile.dat.migrated`) and changes nothing until it has chosen:
+
+- Keys: the core checks each copy read-only against the history (`checkVaultEnrollment`). The copy whose history key opens the database and whose vault key matches its binding wins, newest generation first. Only then is `keys.dat` repaired from it; copies that differ are renamed to `.kept-*`, never deleted. A damaged vault part never costs the history key.
+- Settings: the newest readable generation wins. A backup, an unfinished write, fields that had to be reset, or missing settings on a profile that has history all count as recovered settings and are reported.
+
+A vault setup or reset stages the new key file as `keys.dat.staged-*`, and it becomes current only after the core has bound the new key. If the app stops in between, the next start follows the database binding. A history that is bound to a vault this device has no key for opens with the vault unavailable, not as a first-time setup. Resetting it, or a vault with entries, needs consent that names the number of entries lost, and the count is checked again at the commit.
+
+A legacy `profile.dat` is split into both files once and kept as `profile.dat.migrated`.
 
 ## Updates
 

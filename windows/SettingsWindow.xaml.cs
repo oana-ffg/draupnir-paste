@@ -456,26 +456,19 @@ internal partial class SettingsWindow : Window
         SyncStatus.Text = App.SyncRevoked ? "This device was revoked. Forget the pairing on this device to pair it again." : App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nThis device  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
-        VaultButton.Content = App.Keys?.Vault == null ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
+        VaultButton.Content = App.Vault == VaultState.NotSetUp ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
         VaultButton.IsEnabled = App.Keys != null;
     }
 
-    private static string Origin(string config) => Validate(JsonSerializer.Deserialize<JsonElement>(config).Text("url"));
+    // A configuration that cannot be read is dropped when settings load (Preferences.Validated).
+    private static string Origin(string config) => SyncAccount.Origin(config) ?? throw new FormatException("That is not a pairing code.");
 
-    private static string Validate(string address)
-    {
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps ||
-            url.UserInfo.Length != 0 || url.Query.Length != 0 || url.Fragment.Length != 0 || url.AbsolutePath != "/" ||
-            !url.GetLeftPart(UriPartial.Authority).Equals(address.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-            throw new FormatException("Enter an HTTPS origin without credentials, path or query.");
-        return url.GetLeftPart(UriPartial.Authority);
-    }
-
-    private Task AuthenticateAsync() => VaultLock.VerifyUserAsync(App.Keys?.Vault, this);
+    // A vault that cannot be opened here cannot confirm anyone, so the Windows password does.
+    private Task AuthenticateAsync() => VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this);
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        string url = Validate(Worker.Text.Trim());
+        string url = SyncAccount.ValidateOrigin(Worker.Text.Trim());
         if (!Dialogs.Confirm(this, $"Create a new encrypted history account for {url}?")) return;
         await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "bootstrap", url });
