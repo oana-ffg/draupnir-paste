@@ -78,7 +78,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     // Take this on the UI thread, before fetching or converting the clip.
     internal readonly record struct PasteIntent(uint Sequence, long Generation, CancellationToken Session);
-    internal PasteIntent Intent() => new(clipboard.Sequence, ForegroundGeneration, session.Token);
+    internal PasteIntent Intent() => new(clipboard.Sequence, ForegroundGeneration, Session);
 
     internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, uint? consent, PasteIntent intent, Action dismiss) => Task.Run(async () =>
     {
@@ -110,7 +110,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     private Task CopyAsync(Content content, bool concealed, CancellationToken token, DateTimeOffset? expires)
     {
-        var current = session.Token;
+        var current = Session;
         return Task.Run(async () =>
         {
             using var request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, current, token);
@@ -126,6 +126,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
             count => $"The outcome of {count} agent paste request(s) could not be recorded. Check the destination before retrying.");
 
     public uint ClipboardSequence => clipboard.Sequence;
+    public CancellationToken Session => Volatile.Read(ref session).Token;
     public long ForegroundGeneration => foreground?.Generation ?? 0;
 
     public string? ForegroundTarget() => WindowTarget.Foreground()?.Id;
@@ -144,7 +145,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         if (window == null || window.Id != target || foreground == null || generation != foreground.Generation)
             throw new PasteRefusedException(PasteRefusal.TargetChanged, "The target window is no longer in front.");
         var pinned = window.Pinned(() => foreground.Generation == generation);
-        using var expiry = CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token, session.Token);
+        using var expiry = CancellationTokenSource.CreateLinkedTokenSource(token, stop.Token);
         expiry.CancelAfter(left);
         return await flow.AgentPasteAsync(pinned, NativeClipboard.Payload(new Content("text", text), null), sequence, deadline, expiry.Token);
     }

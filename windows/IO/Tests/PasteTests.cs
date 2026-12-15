@@ -91,6 +91,7 @@ internal static class PasteTests
         }
         public void AuditFailed(Exception error) => Reported = error is IOException;
         public uint ClipboardSequence => 1;
+        public CancellationToken Session { get; set; }
         public long ForegroundGeneration { get; set; }
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
@@ -180,6 +181,17 @@ internal static class PasteTests
             (_, _, changed, _) = await AskAsync(Request(op), """{"ok":true}""", new Desktop());
             Check(changed == 1, "slot changes refresh Activity");
         }
+        using var beforeLock = new CancellationTokenSource();
+        var locked = new Desktop { Session = beforeLock.Token };
+        var lockedReply = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        {
+            locked.Session = default;
+            beforeLock.Cancel();
+            return Task.FromResult(Inject);
+        }, locked, () => { }, TimeProvider.System, default);
+        Check(locked.Attempts == 0 && locked.Reports.Single() == (Audit, "refused", "refused") &&
+            JsonSerializer.Deserialize<JsonElement>(lockedReply).Text("code") == CoreCode.Refused,
+            "locking during approval invalidates the paste even if the foreground did not change");
         var desktop = new Desktop();
         var moved = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
         {

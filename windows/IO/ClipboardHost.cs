@@ -49,6 +49,8 @@ internal sealed class ClipboardHost : IDisposable
     private readonly List<Func<bool>> pending = [];
     private bool retrying;
     private volatile bool closing;
+    private long session;
+    private long Session => Interlocked.Read(ref session);
 
     // failed receives clipboard failures nothing else reports, on any thread.
     internal ClipboardHost(IClipboardSystem system, Problems problems, TimeProvider time, Action<Exception> failed, Func<bool> excluded)
@@ -178,6 +180,8 @@ internal sealed class ClipboardHost : IDisposable
             data.Wipe();
             return new(data, reason, system.Sequence, system.OwnerWindow);
         }
+        if (own is Copied { Expires: not null } timed && timed.Session != Session)
+            return Unrestorable("A concealed copy from before a session lock is awaiting cleanup.");
         if (own is Offer) return Unrestorable("Draupnir's previous paste is still on the clipboard.");
         if (own == null && (excluded() || Protected(listed)))
             return Unrestorable("The clipboard holds a copy another app (such as a password manager) keeps private, which Draupnir cannot put back with that protection.");
@@ -334,15 +338,16 @@ internal sealed class ClipboardHost : IDisposable
     private SettleResult Replace(Offer offer, Settlement settlement)
     {
         // Our own concealed copy that would have expired meanwhile is not put back.
-        if (settlement == Settlement.Restore && offer.Prior.ConcealedUntil is { } until && (offer.Locked || until <= time.GetUtcNow())) settlement = Settlement.Clear;
         for (int attempt = 0; attempt < 2; attempt++)
         {
+            if (settlement == Settlement.Restore && offer.Prior.ConcealedUntil is { } until &&
+                (offer.Revoked || until <= time.GetUtcNow())) settlement = Settlement.Clear;
             // EmptyClipboard destroys the previous owner even on a retry. Each attempt needs
             // a fresh placement so a later clear or concealed-copy expiry still recognizes it.
             var (formats, next) = settlement switch
             {
-                Settlement.Restore => (Restoring(offer.Prior), Placement(offer.Prior)),
-                Settlement.Keep => (offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data)), new Copied(null)),
+                Settlement.Restore => (Restoring(offer.Prior), Placement(offer)),
+                Settlement.Keep => (offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data)), new Copied(null, offer.Session)),
                 _ => (Enumerable.Empty<(uint, byte[]?)>(), (Placed?)null)
             };
             try
@@ -373,7 +378,11 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // How a restored snapshot is owned: our own concealed copy comes back with its remaining time.
-    private Placed Placement(ClipboardSnapshot prior) => prior.ConcealedUntil is { } expires ? new Copied(expires) : new Restored();
+    private static Placed Placement(Offer offer) => offer.Prior.ConcealedUntil is { } expires
+        ? new Copied(expires, offer.Session) : new Restored(offer.Session);
+
+    internal static PasteRefusedException UnsafeFallback() =>
+        new(PasteRefusal.Elevated, "The target runs as administrator and the clipboard cannot be restored. Nothing was copied.");
 
     internal static PasteRefusedException CopyExpired() =>
         new(PasteRefusal.Expired, "The copy expired before it could be placed on the clipboard.");
@@ -394,6 +403,7 @@ internal sealed class ClipboardHost : IDisposable
                 if (expected is { } sequence && system.Sequence != sequence)
                     throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
                 var prior = Snapshot();
+                if (expected != null && prior.Unrestorable != null) throw UnsafeFallback();
                 var transaction = Prepare(prior, new ClipboardData([]), concealed, 0);
                 try
                 {
@@ -411,7 +421,7 @@ internal sealed class ClipboardHost : IDisposable
                     }
                     var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
                     Write(concealed ? Markers(offer: false).Concat(formats) : formats, transaction, Check);
-                    var copy = new Copied(clearAt) { Generation = transaction.Generation };
+                    var copy = new Copied(clearAt, transaction.Session) { Generation = transaction.Generation };
                     system.Owner = copy;
                     if (clearAt is { } until) _ = ExpireAsync(copy, until);
                 }
@@ -435,24 +445,20 @@ internal sealed class ClipboardHost : IDisposable
     // Retry an occupied clipboard only for this placement, never a later copy.
     internal async Task RevokeAsync()
     {
-        uint atLock = system.Sequence;
-        try { await system.InvokeAsync(() => Revoke(open: false), stop.Token); }
+        // Revoke synchronously, even if posting fails or an older cleanup runs first.
+        long atLock = Interlocked.Increment(ref session);
+        try { await system.InvokeAsync(() => Revoke(atLock, open: false), stop.Token); }
         catch (Win32Exception ex)
         {
             failed(ex);
-            Defer(() => system.Sequence != atLock || Revoke(open: true));
+            Defer(() => Revoke(atLock, open: true));
         }
     }
 
-    private bool Revoke(bool open)
+    private bool Revoke(long atLock, bool open)
     {
-        if (system.Owner is not Placed current || !Ours(current)) return true;
-        if (current is Offer offer)
-        {
-            offer.Invalidated = true;
-            offer.Locked = true;
-        }
-        else if (current is not Copied { Expires: not null }) return true;
+        if (system.Owner is not Placed current || current.Session >= atLock || !Ours(current)) return true;
+        if (current is not (Offer or Copied { Expires: not null })) return true;
 
         bool Clear() => current is Offer active
             ? Settle(active, active.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear) != SettleResult.Pending
@@ -591,10 +597,7 @@ internal sealed class ClipboardHost : IDisposable
             bool settled = ResolvePending();
             if (system.Owner is Copied { Expires: not null } copy && !ClearIfOurs(copy)) return false;
             if (system.Owner is Offer offer && Ours(offer))
-            {
-                offer.Locked = true;
                 return RollBack(offer) != SettleResult.Pending;
-            }
             return settled;
         }, TimeSpan.FromSeconds(2), CancellationToken.None));
         try
@@ -607,8 +610,9 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // Something this app put on the clipboard.
-    internal abstract class Placed : IClipboardOwner
+    internal abstract class Placed(long session) : IClipboardOwner
     {
+        internal long Session { get; } = session;
         private volatile bool gone;
         private volatile uint generation;
 
@@ -626,10 +630,10 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // A snapshot put back after a paste.
-    private sealed class Restored : Placed;
+    private sealed class Restored(long session) : Placed(session);
 
     // An explicit copy; a concealed one expires.
-    private sealed class Copied(DateTimeOffset? expires) : Placed
+    private sealed class Copied(DateTimeOffset? expires, long session) : Placed(session)
     {
         internal DateTimeOffset? Expires => expires;
     }
@@ -645,9 +649,10 @@ internal sealed class ClipboardHost : IDisposable
 
         // Clipboard thread only.
         internal Placed? Partial { get; set; }
-        internal bool Locked { get; set; }
+        internal bool Revoked => host.closing || Session != host.Session;
 
         internal Offer(ClipboardHost host, ClipboardSnapshot prior, ClipboardData payload, bool sensitive, uint targetProcess)
+            : base(host.Session)
         {
             this.host = host;
             Prior = prior;
@@ -670,7 +675,7 @@ internal sealed class ClipboardHost : IDisposable
 
         internal bool Invalidated
         {
-            get => invalidated;
+            get => invalidated || Revoked;
             set => invalidated = value;
         }
 
@@ -682,7 +687,7 @@ internal sealed class ClipboardHost : IDisposable
         public override void Render(uint format)
         {
             bool armed = Armed;
-            if (invalidated || !host.Ours(this)) return;
+            if (Invalidated || !host.Ours(this)) return;
             uint requester = host.system.Requester();
             if (!armed && Sensitive)
             {
@@ -712,7 +717,7 @@ internal sealed class ClipboardHost : IDisposable
             try
             {
                 if (!host.Ours(this)) return;
-                if (Sensitive || invalidated) system.Empty();
+                if (Sensitive || Invalidated) system.Empty();
                 else foreach (var (format, data) in Payload.Formats) system.Set(format, data);
             }
             finally

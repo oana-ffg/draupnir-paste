@@ -306,6 +306,29 @@ internal static class TransactionTests
             var contents = await interrupted.Snapshot();
             Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
         }
+        using var revoked = new Fixture();
+        var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true, 42);
+        try
+        {
+            await revoked.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await revoked.Host.ArmAsync(offer, default), "the offer is armed before the lock");
+            revoked.Board.FailedPosts = 1;
+            await revoked.Host.RevokeAsync();
+            Check(revoked.Board.Request(42) == null && !revoked.Host.Current(offer),
+                "revocation blocks even an armed reader without waiting for a window message");
+            Check(await revoked.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
+                "revoked input does not prevent restoration of ordinary prior content");
+        }
+        finally { offer.Release(); }
+        using var delayedLock = new Fixture();
+        await delayedLock.Flow.CopyAsync(PrepareCopy, true, default);
+        delayedLock.Target.AfterSend = () => delayedLock.Board.Busy = true;
+        Check((await delayedLock.Run()).Status == "restore_failed", "the old concealed copy is waiting to be restored");
+        delayedLock.Board.FailedPosts = 1;
+        await delayedLock.Host.RevokeAsync();
+        delayedLock.Board.Busy = false;
+        Check((await delayedLock.Snapshot()).Data.Formats.Count == 0,
+            "a rejected lock message cannot let an older retry resurrect a pre-lock timed copy");
         using var locked = new Fixture();
         await locked.Flow.CopyAsync(PrepareCopy, true, default);
         locked.Board.Busy = true;
@@ -349,7 +372,13 @@ internal static class TransactionTests
         f.Board.Data[f.Board.Register(ClipboardFormats.ExcludeName)] = [];
         await Reject<PasteRefusedException>(() => Paste(f.Target, old));
         Check(f.Board.Text == 5, "destructive consent cannot travel to a newer clipboard");
-        Check(await Paste(f.Target, f.Board.Sequence) == null && f.Board.Text == 2 && (await f.Snapshot()).ConcealedUntil != null,
+        await Reject<PasteRefusedException>(() => Paste(f.Target, f.Board.Sequence));
+        Check(f.Board.Text == 5 && !f.Target.Sent, "consent to a single paste cannot authorize a timed copy over protected content");
+        f.Board.Foreign(6);
+        await Reject<PasteRefusedException>(() => Paste(f.Target, dismiss: () => f.Board.Excluded = true));
+        Check(f.Board.Text == 6, "a newly excluded clipboard cannot be overwritten by fallback");
+        f.Board.Excluded = false;
+        Check(await Paste(f.Target) == null && f.Board.Text == 2 && (await f.Snapshot()).ConcealedUntil != null,
             "only a verified elevated target can receive a timed fallback copy");
     }
 }
