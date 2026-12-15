@@ -2089,15 +2089,55 @@ fn forgetting_the_account_keeps_history_and_unsent_changes() -> Result<()> {
         "0"
     );
     assert_eq!(
-        a.query::<String>(&format!("SELECT op FROM pending WHERE id='{unsent}'")),
+        a.query::<String>(&format!("SELECT op FROM parked WHERE id='{unsent}'")),
         "put"
     );
     // Joining the same account again uploads what was waiting.
     a.sync()?;
     assert!(relay.row(&unsent).is_some());
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM detached"), 0);
     assert!(a.call("bootstrap", json!({"url":ORIGIN})).is_err());
     a.call("forgetAccount", json!({}))?;
     a.call("bootstrap", json!({"url":ORIGIN}))?;
+    Ok(())
+}
+
+#[test]
+fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    let b = Node::joined(&first, &a, "Laptop");
+    let synced = a.capture(text("first account"));
+    a.sync()?;
+    b.sync()?;
+    let unsent = b.capture(text("queued for the first account"));
+    b.call("forgetAccount", json!({}))?;
+    let fresh = b.capture(text("captured while unpaired"));
+    let second = Relay::new();
+    let c = Node::first(&second, "Phone");
+    let mut b = Rc::try_unwrap(b).ok().unwrap();
+    b.relay = second.clone();
+    b.join(s(&c.call("pair", json!({}))?, "code"))?;
+    b.sync()?;
+    // Edits and deletions of the old history stay local too.
+    b.native("edit", json!({"id":synced,"pinned":true,"label":""}))?;
+    b.native("delete", json!({"id":unsent}))?;
+    b.native("retention", json!({"days":10}))?;
+    b.sync()?;
+    c.sync()?;
+    assert!(c.has(&fresh));
+    assert!(!c.has(&synced) && second.row(&synced).is_none());
+    assert!(second.row(&unsent).is_none());
+    assert!(b.has(&synced));
+    // Back on the first account, everything waiting goes there.
+    b.call("forgetAccount", json!({}))?;
+    b.relay = first.clone();
+    b.join(a.config.borrow().as_deref().unwrap())?;
+    b.sync()?;
+    a.sync()?;
+    assert!(a.query::<bool>(&format!("SELECT pinned FROM clips WHERE id='{synced}'")));
+    assert!(!a.has(&unsent));
+    assert!(!a.has(&fresh));
     Ok(())
 }
 

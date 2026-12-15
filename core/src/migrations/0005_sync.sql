@@ -10,6 +10,14 @@ ALTER TABLE pending ADD COLUMN edits INTEGER;
 CREATE TABLE lineage(id TEXT PRIMARY KEY, replaces TEXT NOT NULL);
 CREATE INDEX lineage_replaces ON lineage(replaces);
 
+-- History of a forgotten account stays here as local-only history: its IDs
+-- never go to another account, and its queued operations wait in parked
+-- until this device joins that account again.
+CREATE TABLE detached(id TEXT PRIMARY KEY, account TEXT NOT NULL);
+CREATE TABLE parked(
+ account TEXT NOT NULL, id TEXT NOT NULL, op TEXT NOT NULL, nonce TEXT NOT NULL,
+ edits INTEGER, PRIMARY KEY(account, id));
+
 -- Clips withdrawn from the relay while this device keeps them (made private).
 -- nonce is that of the signed deletion this device sent: its own echo leaves
 -- the local copy alone, any other deletion of the ID still removes it.

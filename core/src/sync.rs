@@ -339,7 +339,33 @@ impl Store {
                     "This history belongs to another sync account. Forget that account first.",
                 ));
             }
-            None if bind => self.put_setting("account", &current)?,
+            None if bind => {
+                // Joining an account this device forgot resumes its history.
+                let legacy = legacy_account_id(root, url);
+                let tx = self.db.unchecked_transaction()?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings VALUES('account',?)",
+                    [&current],
+                )?;
+                tx.execute(
+                    "INSERT INTO pending(id,op,nonce,edits)
+                     SELECT id,op,nonce,edits FROM parked WHERE account IN (?1,?2)
+                     ON CONFLICT(id) DO UPDATE SET
+                       op=CASE WHEN excluded.op='delete' THEN 'delete' ELSE op END,
+                       edits=CASE WHEN excluded.op='delete' OR op='delete' THEN NULL
+                         ELSE edits|excluded.edits END",
+                    params![current, legacy],
+                )?;
+                tx.execute(
+                    "DELETE FROM parked WHERE account IN (?1,?2)",
+                    params![current, legacy],
+                )?;
+                tx.execute(
+                    "DELETE FROM detached WHERE account IN (?1,?2)",
+                    params![current, legacy],
+                )?;
+                tx.commit()?;
+            }
             None => {}
         }
         Ok(())
@@ -363,13 +389,38 @@ impl Store {
         );
         Ok(())
     }
-    /// Local unbind. Clips, unsent edits and deletions, and the memory of
-    /// deleted IDs stay, so joining again loses nothing.
+    /// Local unbind. The account's clips stay as local-only history, and its
+    /// unsent edits and deletions wait, until this device joins that account
+    /// again; another account never receives them. Clips captured while no
+    /// account is bound upload to the next one.
     fn forget_account(&mut self) -> Result<()> {
         let tx = self.db.transaction()?;
+        let account: Option<String> = tx
+            .query_row("SELECT v FROM settings WHERE k='account'", [], |r| r.get(0))
+            .optional()?;
+        if let Some(account) = account {
+            tx.execute(
+                "INSERT OR IGNORE INTO detached
+                 SELECT id,?1 FROM versions UNION SELECT id,?1 FROM pending",
+                [&account],
+            )?;
+            // Operations wait for the account their clip belongs to. A
+            // deletion supersedes an earlier edit and intents add up.
+            tx.execute(
+                "INSERT INTO parked(account,id,op,nonce,edits)
+                 SELECT coalesce(d.account,?1),p.id,p.op,p.nonce,p.edits
+                 FROM pending p LEFT JOIN detached d USING(id) WHERE true
+                 ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,
+                   op=CASE WHEN excluded.op='delete' THEN 'delete' ELSE op END,
+                   edits=CASE WHEN excluded.op='delete' OR op='delete' THEN NULL
+                     ELSE edits|excluded.edits END",
+                [&account],
+            )?;
+            tx.execute("DELETE FROM pending", [])?;
+        }
         tx.execute(
-            "DELETE FROM settings WHERE k IN
-             ('account','epoch','labelSent','conflict','restore','keyFor','policy','policyAt')",
+            "DELETE FROM settings WHERE k IN ('account','epoch','labelSent','conflict',
+             'restore','keyFor','policy','policyAt','policyDirty')",
             [],
         )?;
         tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
@@ -588,7 +639,8 @@ impl Store {
             .prepare(
                 "SELECT id FROM pending p JOIN clips c USING(id)
                  WHERE p.op!='delete' AND c.syncable
-                 AND EXISTS(SELECT 1 FROM tombstones t WHERE t.id=p.id AND t.manual)",
+                 AND EXISTS(SELECT 1 FROM tombstones t WHERE t.id=p.id AND t.manual)
+                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)",
             )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -842,7 +894,8 @@ impl Store {
     }
 
     /// The next pending operation, except `skip`. Attachments wait while
-    /// their storage is offline; text still syncs. A clip that stopped being
+    /// their storage is offline; text still syncs. Operations on the history
+    /// of a forgotten account wait until it is joined again. A clip that stopped being
     /// syncable after it was queued is never sent. An edit waits while the
     /// relay's current version of its clip is unread here, so it never
     /// replaces a version nobody on this device has seen; a deletion does not.
@@ -852,7 +905,8 @@ impl Store {
             .query_row(
                 "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
                  WHERE (?1 OR NOT coalesce(c.blob,0)) AND p.nonce IS NOT ?2
-                 AND (p.op='delete' OR ((c.id IS NULL OR c.syncable)
+                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
+                 AND (p.op='delete' OR (c.syncable
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,coalesce(c.blob,0),p.rowid LIMIT 1",
                 params![self.blobs_ready(), skip],
@@ -1269,7 +1323,8 @@ impl Store {
             // Attachment uploads, including withdrawn clips to republish.
             waiting += self.db.query_row(
                 "SELECT count(*) FROM clips c WHERE blob AND syncable
-                 AND EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')",
+                 AND EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
+                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)",
                 [],
                 |r| r.get::<_, i64>(0),
             )?;
