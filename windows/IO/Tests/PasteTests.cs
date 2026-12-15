@@ -262,8 +262,13 @@ internal static class PasteTests
             new Desktop { Failure = new PasteRefusedException(PasteRefusal.ClipboardBusy, "busy") });
         Check(reply.Text("code") == CoreCode.Busy, "a busy clipboard is retryable");
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject, new Desktop { Failure = new OperationCanceledException() });
-        Check(reply.Text("status") == "aborted" && reply.Text("code") == CoreCode.Expired, "a deadline that passes is expired");
-        Private(raw, "expiry");
+        Check(reply.Text("status") == "aborted" && reply.Text("code") == CoreCode.Refused, "shutdown before expiry is a refusal");
+        Private(raw, "shutdown");
+        var interrupted = new Desktop { Failure = new PasteRefusedException(PasteRefusal.Cancelled, Secret, SettleResult.Failed) };
+        (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject, interrupted);
+        Check(reply.Text("code") == CoreCode.Refused && reply.Text("clipboard") == "restore_failed" &&
+            interrupted.Reports.Single() == (Audit, "refused", CoreCode.Refused), "failed cleanup preserves cancellation in reply and audit");
+        Private(raw, "cancel after publishing");
         desktop = new Desktop();
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), """{"ok":true,"inject":false,"text":"x","target":"y"}""", desktop);
         Check(reply.Text("code") == CoreCode.Refused && desktop.Pasted == null, "only inject:true pastes");

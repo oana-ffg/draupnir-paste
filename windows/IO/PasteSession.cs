@@ -136,6 +136,13 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
                     if (delivered) await Task.Delay(timings.Settle);
                     await clipboard.WaitClosedAsync(timings.Closed);
                 }
+                catch (OperationCanceledException) when (!sent && deadline != DateTimeOffset.MaxValue)
+                {
+                    // Classify before cleanup, which can run past a still-valid deadline.
+                    throw time.GetUtcNow() >= deadline
+                        ? new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.")
+                        : new PasteRefusedException(PasteRefusal.Cancelled, "The paste was cancelled.");
+                }
                 finally
                 {
                     // Consent to paste and keep a clip does not authorize Copy if input fails.
@@ -150,7 +157,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
             }
             catch (OperationCanceledException) when (!sent && cleanup is SettleResult.Failed or SettleResult.Pending)
             {
-                throw new PasteRefusedException(PasteRefusal.Expired, "The paste was cancelled and the clipboard could not be restored.", cleanup);
+                throw new PasteRefusedException(PasteRefusal.Cancelled, "The paste was cancelled and the clipboard could not be restored.", cleanup);
             }
             return new(cleanup switch
             {

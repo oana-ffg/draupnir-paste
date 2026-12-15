@@ -73,6 +73,29 @@ internal static class TransactionTests
         await Cleanup();
         await Fallback();
         await DestructivePaste();
+        await InterruptedOffer();
+    }
+
+    private static async Task InterruptedOffer()
+    {
+        foreach (bool expired in new[] { false, true })
+        {
+            using var f = new Fixture();
+            using var cancel = new CancellationTokenSource();
+            var deadline = f.Clock.Now.AddSeconds(1);
+            f.Target.VerifyAction = () =>
+            {
+                if (expired) f.Clock.Now = deadline;
+                cancel.Cancel();
+                f.Board.Busy = true;
+            };
+            try { await f.Run(token: cancel.Token, deadline: deadline); throw new Exception("paste should stop"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(!f.Target.Sent && ex.CleanupFailed && ex.Code == (expired ? CoreCode.Expired : CoreCode.Refused),
+                    "cancellation after publication keeps the cause and deferred cleanup");
+            }
+        }
     }
 
     private static async Task Generations()

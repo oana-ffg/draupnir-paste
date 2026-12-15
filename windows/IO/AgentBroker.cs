@@ -120,15 +120,15 @@ internal static class AgentBroker
         catch (PasteRefusedException ex)
         {
             code = ex.Code;
+            if (ex.Reason == PasteRefusal.Cancelled) token.ThrowIfCancellationRequested();
             return Aborted(code, ex.AgentMessage, ex.CleanupFailed);
         }
         catch (OperationCanceledException)
         {
-            code = token.IsCancellationRequested || session.IsCancellationRequested ? CoreCode.Refused : CoreCode.Expired;
+            bool expired = !token.IsCancellationRequested && !session.IsCancellationRequested && deadline <= clock.GetUtcNow();
+            code = expired ? CoreCode.Expired : CoreCode.Refused;
             if (token.IsCancellationRequested) throw;
-            if (session.IsCancellationRequested)
-                return Aborted(code, "The Windows session changed before the paste.", cleanupFailed: false);
-            return Aborted(code, "The request deadline passed before the paste.", cleanupFailed: false);
+            return Aborted(code, expired ? "The request deadline passed before the paste." : "The paste was cancelled.", false);
         }
         finally
         {
