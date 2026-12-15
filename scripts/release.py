@@ -3,6 +3,7 @@
 import argparse
 import base64
 import binascii
+import fnmatch
 import hashlib
 import json
 import os
@@ -384,7 +385,22 @@ def check_portable(portable, package):
             require(copy.read(name) == content, f"{portable.name} differs from {package.name}: {name}")
 
 
+def mac_bundle_id(root=Path(".")):
+    return project_setting(root / "mac/project.yml", "PRODUCT_BUNDLE_IDENTIFIER")
+
+
 def check_mac_candidate(app, info, version, key, root=Path(".")):
+    require(
+        info["CFBundleIdentifier"] == mac_bundle_id(root),
+        f"Expected the bundle identifier {mac_bundle_id(root)} from mac/project.yml",
+    )
+    # Zero turns off Sparkle's recovery mode, which after 20 days of failing feed signatures
+    # would read the unverified feed to tell the user about an update.
+    interval = info.get("SUSignedFeedFailureExpirationInterval")
+    require(
+        type(interval) in (int, float) and interval == 0,
+        "Set SUSignedFeedFailureExpirationInterval to 0 in mac/Info.plist",
+    )
     require(
         info["CFBundleShortVersionString"] == version
         and info["CFBundleVersion"] == str(build_number(version)),
@@ -445,20 +461,27 @@ def archive(app, path):
     run("ditto", "-c", "-k", "--keepParent", "--norsrc", app, path)
 
 
-def sign(app, identity="-", entitlements=None):
+def signed_components(app):
+    """Everything sign() signs, nested code first and the app last."""
     framework = app / "Contents/Frameworks/Sparkle.framework"
     version = framework / "Versions/Current"
-    command = ["codesign", "--force", "--sign", identity]
-    if identity != "-":
-        command.extend(["--options", "runtime", "--timestamp"])
-    for component in (
+    return [
         version / "XPCServices/Downloader.xpc",
         version / "XPCServices/Installer.xpc",
         version / "Autoupdate",
         version / "Updater.app",
         framework,
         app / "Contents/Helpers/draupnir",
-    ):
+        app,
+    ]
+
+
+def sign(app, identity="-", entitlements=None):
+    command = ["codesign", "--force", "--sign", identity]
+    if identity != "-":
+        command.extend(["--options", "runtime", "--timestamp"])
+    *nested, _ = signed_components(app)
+    for component in nested:
         run(*command, component)
     if entitlements:
         command.extend(["--entitlements", entitlements])
@@ -546,25 +569,89 @@ def download(repository, artifacts, name, directory):
     return directory / name
 
 
-def provision(app, info, work):
-    profile = Path(os.environ["MAC_PROVISIONING_PROFILE"])
-    metadata = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", profile]))
-    bundle = info["CFBundleIdentifier"]
-    prefix = metadata["ApplicationIdentifierPrefix"][0] + "."
-    app_id = metadata["Entitlements"]["com.apple.application-identifier"]
+def signing_team(identity):
+    """The team ID at the end of a Developer ID Application identity's full name."""
+    match = re.fullmatch(r"Developer ID Application: .+ \(([A-Z0-9]{10})\)", identity)
     require(
-        app_id == prefix + bundle and metadata.get("ProvisionsAllDevices"),
-        "Expected a matching Developer ID distribution profile",
+        match,
+        "Set MAC_SIGNING_IDENTITY to the full name of a Developer ID Application identity, "
+        "including its team ID in parentheses",
     )
-    shutil.copyfile(profile, app / "Contents/embedded.provisionprofile")
-    source = Path("mac/Draupnir.entitlements").read_text()
-    entitlements = work / "Draupnir.entitlements"
-    entitlements.write_text(
-        source.replace("$(AppIdentifierPrefix)", prefix).replace(
-            "$(PRODUCT_BUNDLE_IDENTIFIER)", bundle
+    return match[1]
+
+
+def expected_entitlements(team, bundle, root=Path(".")):
+    """The app's entitlements as mac/Draupnir.entitlements defines them for this team and bundle."""
+    source = (root / "mac/Draupnir.entitlements").read_text()
+    rendered = source.replace("$(AppIdentifierPrefix)", team + ".")
+    return plistlib.loads(rendered.replace("$(PRODUCT_BUNDLE_IDENTIFIER)", bundle).encode())
+
+
+def check_profile(profile, team, entitlements):
+    """A Developer ID profile of the signing team that grants exactly what the app claims."""
+    granted = profile.get("Entitlements", {})
+    require(
+        profile.get("TeamIdentifier") == [team]
+        and profile.get("ApplicationIdentifierPrefix") == [team]
+        and granted.get("com.apple.developer.team-identifier") == team,
+        f"The provisioning profile does not belong to team {team}",
+    )
+    require(
+        profile.get("ProvisionsAllDevices") is True,
+        "Expected a Developer ID provisioning profile",
+    )
+    for name, value in entitlements.items():
+        allowed = granted.get(name)
+        patterns = allowed if isinstance(allowed, list) else [allowed]
+        values = value if isinstance(value, list) else [value]
+        require(
+            all(
+                any(isinstance(p, str) and fnmatch.fnmatchcase(v, p) for p in patterns)
+                for v in values
+            ),
+            f"The provisioning profile does not grant {name} {value}",
         )
+
+
+def signature_details(component):
+    return subprocess.run(
+        ["codesign", "--display", "--verbose=2", component],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+
+
+def check_signature(app, team, bundle, entitlements):
+    """After signing: every component carries the team, and the app its identity and entitlements."""
+    for component in signed_components(app):
+        require(
+            re.search(rf"^TeamIdentifier={team}$", signature_details(component), re.MULTILINE),
+            f"{component.name} is not signed by team {team}",
+        )
+    require(
+        re.search(rf"^Identifier={re.escape(bundle)}$", signature_details(app), re.MULTILINE),
+        f"The app is not signed as {bundle}",
     )
-    return entitlements
+    signed = plistlib.loads(
+        subprocess.check_output(["codesign", "--display", "--entitlements", "-", "--xml", app])
+    )
+    require(
+        signed == entitlements,
+        f"The signed entitlements {signed} differ from mac/Draupnir.entitlements",
+    )
+
+
+def provision(app, team, bundle, work):
+    """Embed the provisioning profile and return the entitlements file to sign with."""
+    path = Path(os.environ["MAC_PROVISIONING_PROFILE"])
+    profile = plistlib.loads(subprocess.check_output(["security", "cms", "-D", "-i", path]))
+    entitlements = expected_entitlements(team, bundle)
+    check_profile(profile, team, entitlements)
+    shutil.copyfile(path, app / "Contents/embedded.provisionprofile")
+    rendered = work / "Draupnir.entitlements"
+    rendered.write_bytes(plistlib.dumps(entitlements))
+    return rendered
 
 
 def notarize(submission):
@@ -586,14 +673,10 @@ def notarize(submission):
     )
 
 
-def sign_and_notarize(app, info, work):
-    identity = os.environ["MAC_SIGNING_IDENTITY"]
-    require(
-        identity.startswith("Developer ID Application: "),
-        "Select a Developer ID Application identity",
-    )
-    entitlements = provision(app, info, work)
+def sign_and_notarize(app, identity, team, bundle, entitlements, work):
+    """Sign with the provisioned entitlements, check the result, notarize and staple."""
     sign(app, identity, entitlements)
+    check_signature(app, team, bundle, expected_entitlements(team, bundle))
     submission = work / "submit.zip"
     archive(app, submission)
     notarize(submission)
@@ -622,6 +705,8 @@ def appcast(app, tools, assets, prefix, version):
 def draft(number):
     require(not os.environ.get("CI"), "Signing is local only")
     require(not output("git", "status", "--porcelain"), "Use a clean checkout")
+    identity = os.environ["MAC_SIGNING_IDENTITY"]
+    team = signing_team(identity)
     commit = output("git", "rev-parse", "HEAD")
     version = check_versions()
     keys = {platform: update_key(platform) for platform in ACCOUNTS}
@@ -668,11 +753,12 @@ def draft(number):
             f"The Keychain key {account} does not match {update_key_path(platform)}. "
             "Installed apps would reject its signatures.",
         )
+    entitlements = provision(app, team, info["CFBundleIdentifier"], work)
     require(
         input(f"Type {tag} to sign {commit}, notarize and upload a GitHub draft: ") == tag,
         "Cancelled",
     )
-    sign_and_notarize(app, info, work)
+    sign_and_notarize(app, identity, team, info["CFBundleIdentifier"], entitlements, work)
     assets = work / "assets"
     assets.mkdir()
     files.extend(appcast(app, tools, assets, base + f"download/{tag}/", version))

@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import plistlib
 import struct
 import subprocess
 import tempfile
@@ -502,15 +503,23 @@ class ReleaseChecks(unittest.TestCase):
         for text in release.SHIPPED_TEXTS:
             (self.root / text).write_text(f"committed {text}\n")
             (resources / text).write_text(f"committed {text}\n")
+        (self.root / "mac").mkdir()
+        (self.root / "mac/project.yml").write_text("    PRODUCT_BUNDLE_IDENTIFIER: org.example.app\n")
         info = {
+            "CFBundleIdentifier": "org.example.app",
             "CFBundleShortVersionString": "0.2.0",
             "CFBundleVersion": "200",
             "SUPublicEDKey": key,
             "SURequireSignedFeed": True,
             "SUVerifyUpdateBeforeExtraction": True,
+            "SUSignedFeedFailureExpirationInterval": 0,
         }
         release.check_mac_candidate(app, info, "0.2.0", key, self.root)
         for change in (
+            {"CFBundleIdentifier": "org.example.other"},
+            {"SUSignedFeedFailureExpirationInterval": 1728000},
+            {"SUSignedFeedFailureExpirationInterval": False},
+            {"SUSignedFeedFailureExpirationInterval": "0"},
             {"CFBundleShortVersionString": "0.2.0-ci.1.gabc"},
             {"CFBundleVersion": "1"},
             {"SUPublicEDKey": ""},
@@ -577,6 +586,92 @@ class ReleaseChecks(unittest.TestCase):
         other = json.dumps([{"ref": "refs/tags/v0.2.0-rc"}])
         with patch.object(release, "output", return_value=other):
             release.require_new_release("upstream/project", "v0.2.0", [])
+
+
+class MacSigningIdentity(unittest.TestCase):
+    team = "ABCDE12345"
+    bundle = "org.example.app"
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "mac").mkdir()
+        source = Path(__file__).resolve().parents[1] / "mac/Draupnir.entitlements"
+        (self.root / "mac/Draupnir.entitlements").write_bytes(source.read_bytes())
+        self.entitlements = release.expected_entitlements(self.team, self.bundle, self.root)
+
+    def test_team_comes_from_the_identity_name(self):
+        identity = f"Developer ID Application: Example Maker ({self.team})"
+        self.assertEqual(release.signing_team(identity), self.team)
+        for invalid in (
+            "Developer ID Application: Example Maker",
+            f"Apple Development: Example Maker ({self.team})",
+            f"Developer ID Application: Example Maker ({self.team.lower()})",
+        ):
+            with self.subTest(identity=invalid), self.assertRaises(SystemExit):
+                release.signing_team(invalid)
+
+    def test_entitlements_render_the_project_file(self):
+        app_id = f"{self.team}.{self.bundle}"
+        self.assertEqual(
+            self.entitlements,
+            {"com.apple.application-identifier": app_id, "keychain-access-groups": [app_id]},
+        )
+
+    def profile(self, **changes):
+        profile = {
+            "TeamIdentifier": [self.team],
+            "ApplicationIdentifierPrefix": [self.team],
+            "ProvisionsAllDevices": True,
+            "Entitlements": {
+                "com.apple.application-identifier": f"{self.team}.{self.bundle}",
+                "com.apple.developer.team-identifier": self.team,
+                "keychain-access-groups": [f"{self.team}.*"],
+            },
+        }
+        for key, value in changes.items():
+            target = profile["Entitlements"] if key.startswith(("com.", "keychain")) else profile
+            target[key] = value
+        return profile
+
+    def test_profile_must_belong_to_the_team_and_grant_the_entitlements(self):
+        release.check_profile(self.profile(), self.team, self.entitlements)
+        for changes in (
+            {"TeamIdentifier": ["ZZZZZ99999"]},
+            {"ApplicationIdentifierPrefix": ["ZZZZZ99999"]},
+            {"com.apple.developer.team-identifier": "ZZZZZ99999"},
+            {"ProvisionsAllDevices": False},
+            {"com.apple.application-identifier": f"{self.team}.org.example.other"},
+            {"keychain-access-groups": ["ZZZZZ99999.*"]},
+            {"keychain-access-groups": []},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(SystemExit):
+                release.check_profile(self.profile(**changes), self.team, self.entitlements)
+
+    def signed(self, team=None, identifier=None, entitlements=None):
+        details = f"Identifier={identifier or self.bundle}\nTeamIdentifier={team or self.team}\n"
+        claimed = plistlib.dumps(entitlements or self.entitlements)
+        with (
+            patch.object(
+                release.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", details),
+            ),
+            patch.object(release.subprocess, "check_output", return_value=claimed),
+        ):
+            release.check_signature(Path("Draupnir.app"), self.team, self.bundle, self.entitlements)
+
+    def test_signed_app_must_carry_team_identity_and_entitlements(self):
+        self.signed()
+        for changes in (
+            {"team": "ZZZZZ99999"},
+            {"identifier": "org.example.other"},
+            {"entitlements": {**self.entitlements, "keychain-access-groups": ["ZZZZZ99999.x"]}},
+            {"entitlements": {**self.entitlements, "com.apple.security.get-task-allow": True}},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(SystemExit):
+                self.signed(**changes)
 
 
 class Notarization(unittest.TestCase):
