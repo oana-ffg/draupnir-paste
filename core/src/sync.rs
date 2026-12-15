@@ -16,6 +16,14 @@ use zeroize::Zeroizing;
 const POLICY: &str = "00000000-0000-4000-8000-000000000001";
 /// Uploads attempted per call. Calls are paced by the shell.
 const UPLOADS: usize = 6;
+/// Operations this account can publish. Temporary gates (snapshot,
+/// storage, backoff) delay attempts but still need problem reporting.
+/// A private copy's edits wait for clearance and are not upload failures.
+const SYNC_OPERATIONS: &str =
+    "FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
+    WHERE NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
+      AND (p.op='delete' OR (c.syncable AND NOT c.private)
+           OR (c.id IS NULL AND p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))";
 /// Receipts verified and sent per call (one request).
 const RECEIPTS: usize = 16;
 /// Set-aside changes fetched again per call.
@@ -955,11 +963,14 @@ impl Store {
             Err(error) if reason(&error) == Some(STORAGE) => {
                 self.db
                     .execute("UPDATE versions SET stale=1 WHERE id=?", [id])?;
-                if self.blobs_ready()
-                    || self
-                        .db
-                        .prepare("SELECT 1 FROM clips WHERE id=? AND spooled>0")?
-                        .exists([id])?
+                // A masked source waits for authentication. No attachment
+                // read was attempted, so there is no upload to back off.
+                if self
+                    .db
+                    .prepare(
+                        "SELECT 1 FROM clips WHERE id=?1 AND checked>=0 AND (?2 OR spooled>0)",
+                    )?
+                    .exists(params![id, self.blobs_ready()])?
                 {
                     self.defer_upload(id)?;
                 }
@@ -1185,15 +1196,13 @@ impl Store {
         Ok(self
             .db
             .query_row(
-                "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL AND v.content IS NULL THEN v.nonce END
-                 FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
-                 WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?2
-                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND ((c.syncable AND NOT c.private)
-                      OR (c.id IS NULL AND p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
+                &format!("SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL AND v.content IS NULL THEN v.nonce END
+                 {SYNC_OPERATIONS} AND p.retry_at<=?2
+                 AND (p.op='delete' OR (NOT coalesce(v.stale,0)
+                   AND (v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
-                 LIMIT 1",
+                 LIMIT 1"),
                 params![self.blobs_ready(), now()],
                 |r| Ok(PendingUpload{id:r.get(0)?,nonce:r.get(1)?,op:r.get(2)?,expired_base:r.get(3)?}),
             ).optional()?)
@@ -1785,14 +1794,15 @@ impl Store {
             [STORAGE, SUPERSEDED, TRANSFER],
             |r| r.get(0),
         )?;
-        if self
-            .db
-            .prepare(
-                "SELECT 1 FROM pending p WHERE conflicts>2
-            AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)",
-            )?
-            .exists([])?
-        {
+        let (conflict, failed_upload): (bool, bool) = self.db.query_row(
+            &format!(
+                "SELECT coalesce(max(p.conflicts),0)>2,coalesce(max(p.failures),0)>0
+                      {SYNC_OPERATIONS} AND (p.conflicts>2 OR p.failures>0)"
+            ),
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if conflict {
             problems.push(problem("conflict","A change repeatedly conflicted with a newer version. Sync will retry it after a delay."));
         }
         if quarantined > 0 {
@@ -1814,9 +1824,8 @@ impl Store {
                 "Some synced attachments could not be downloaded. They will be retried.",
             ));
         }
-        if self.db.prepare("SELECT 1 FROM withdrawals w JOIN clips USING(id) WHERE syncable AND w.failures>0 AND blob AND (?1 OR spooled>0)
+        if failed_upload || self.db.prepare("SELECT 1 FROM withdrawals w JOIN clips USING(id) WHERE syncable AND w.failures>0 AND blob AND (?1 OR spooled>0)
             AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id)
-            UNION ALL SELECT 1 FROM pending p WHERE failures>0 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
             UNION ALL SELECT 1 FROM archives JOIN versions USING(id) WHERE receipt_after>0 AND received=0")?.exists([self.blobs_ready()])? {
             problems.push(problem("attachment_unreadable","Some attachments could not be read or verified. Check storage access. Sync will retry them."));
         }

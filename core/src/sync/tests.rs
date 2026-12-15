@@ -1571,6 +1571,91 @@ fn private_edits_end_with_local_removal_after_relay_expiry() -> Result<()> {
     Ok(())
 }
 
+fn expired_unpin_for_private_reimport() -> Result<SyncedCapture> {
+    let (relay, a, b, id) = private_import()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(!a.has(&id));
+    assert!(a.query::<bool>(
+        "SELECT expired_created IS NOT NULL AND expired_grace IS NOT NULL FROM pending"
+    ));
+    a.store(|s| s.rescan())?;
+    Ok((relay, a, b, id))
+}
+
+#[test]
+fn private_reimport_resets_backoff_before_the_next_snapshot() -> Result<()> {
+    let (_relay, a, _, id) = expired_unpin_for_private_reimport()?;
+    a.execute_sql(
+        "UPDATE pending SET conflicts=3,failures=1,retry_at=?",
+        [now() + DAY],
+    );
+    let report = a.sync()?;
+    assert!(a.query::<bool>("SELECT private AND NOT syncable FROM clips"));
+    assert!(a.query::<bool>("SELECT conflicts=0 AND failures=0 AND retry_at=0 FROM pending"));
+    assert!(codes(&report).is_empty());
+    a.execute_sql("UPDATE versions SET stale=1", []);
+    let root = a.root();
+    a.store(|s| s.finish_snapshot(&root))?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert!(a.has(&id));
+    Ok(())
+}
+
+#[test]
+fn private_storage_mask_suspends_retries_until_the_source_verifies() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(
+        json!({"kind":"html","text":"fallback","data":b64(b"<b>old</b>"),"source":"editor"}),
+    );
+    a.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.execute_sql(
+        "UPDATE pending SET conflicts=3,failures=1,retry_at=?",
+        [now() + DAY],
+    );
+    let path = a.store.borrow().blobs.join(&id);
+    let away = a.dir.path().join("away");
+    std::fs::rename(&path, &away)?;
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.store(Store::reclassify)?;
+    assert!(a.query::<bool>("SELECT private AND checked<0 FROM clips"));
+    assert!(a.query::<bool>("SELECT conflicts=0 AND failures=0 AND retry_at=0 FROM pending"));
+    // A missing snapshot version still cannot rekey the masked copy.
+    let root = a.root();
+    a.execute_sql("UPDATE versions SET stale=1", []);
+    a.store(|s| s.finish_snapshot(&root))?;
+    assert!(a.query::<bool>("SELECT retry_at=0 AND failures=0 FROM pending"));
+    std::fs::rename(away, path)?;
+    a.store(Store::reclassify)?;
+    a.store(|s| s.finish_snapshot(&root))?;
+    assert!(!a.has(&id) && a.has(&replacement_id(&root, &id)));
+    Ok(())
+}
+
+#[test]
+fn private_puts_do_not_report_upload_problems_but_deletions_still_do() -> Result<()> {
+    let (_relay, _, b, id) = private_import()?;
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    // Even stale counters must not report a problem for an ineligible put.
+    b.execute_sql("UPDATE pending SET conflicts=3,failures=1", []);
+    let problems = |s: &mut Store| -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        s.sync_problems(&mut problems)?;
+        Ok(codes(&json!({"problems":problems})))
+    };
+    assert!(b.store(problems)?.is_empty());
+    b.store(|s| store::queue_delete(&s.db, &id))?;
+    b.execute_sql("UPDATE pending SET conflicts=3", []);
+    assert_eq!(b.store(problems)?, ["conflict"]);
+    Ok(())
+}
+
 #[test]
 fn classification_keeps_a_private_import_local_until_cleared_after_peer_deletion() -> Result<()> {
     let (relay, a, b, id) = private_import()?;

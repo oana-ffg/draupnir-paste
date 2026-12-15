@@ -916,12 +916,7 @@ impl Store {
             tx.execute("INSERT INTO thumbs VALUES(?,?)", params![id, thumb])?;
         }
         if origin == Origin::Remote && private {
-            // A reimport may have merged an expired edit. It now belongs
-            // to a live private row and can only travel after clearance.
-            tx.execute(
-                "UPDATE pending SET expired_created=NULL,expired_grace=NULL WHERE id=? AND op='put'",
-                [&id],
-            )?;
+            hold_private_edits(&tx, &id)?;
         }
         if origin != Origin::Remote && syncable {
             queue_put(&tx, &id, EDIT_ALL)?;
@@ -1467,6 +1462,17 @@ pub(crate) const EDIT_ALL: i64 = EDIT_DATE | EDIT_PIN | EDIT_LABEL;
 pub(crate) const EDIT_LEGACY: i64 = 8;
 /// The owner's clearance, retained even after local history expires.
 pub(crate) const EDIT_CLEARED: i64 = 16;
+
+/// A live private row retains its field edits, but has no expired upload
+/// or retry in progress. Never interrupt a signed deletion.
+pub(super) fn hold_private_edits(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE pending SET expired_created=NULL,expired_grace=NULL,
+            conflicts=0,failures=0,retry_at=0 WHERE id=? AND op='put'",
+        [id],
+    )?;
+    Ok(())
+}
 
 /// Remember edits on a private remote copy so a pull merges only the
 /// fields the owner changed here. The upload gate in next_pending
