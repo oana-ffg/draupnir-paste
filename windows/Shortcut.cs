@@ -174,6 +174,54 @@ internal static class ShelfActivation
     }
 }
 
+// One non-activating notice at a time. Only shelf notices share their lifetime
+// with tray feedback. A delayed Closed from a previous window must not clear its successor.
+internal sealed class AttentionOverlay(Action trayChanged)
+{
+    private Action? close;
+    private string? feedback;
+
+    internal void Show(Action dismiss, string? shelfMessage)
+    {
+        close?.Invoke();
+        close = dismiss;
+        SetFeedback(shelfMessage);
+    }
+
+    internal void Closed(Action dismiss)
+    {
+        if (dismiss != close) return;
+        close = null;
+        SetFeedback(null);
+    }
+
+    private void SetFeedback(string? message)
+    {
+        if (feedback == message) return;
+        feedback = message;
+        trayChanged();
+    }
+
+    internal void ClearShelf()
+    {
+        if (feedback != null) close?.Invoke();
+    }
+
+    internal (bool Badge, string Tip) Tray(int count)
+    {
+        string tip = count switch
+        {
+            0 => "Draupnir Paste",
+            1 => "Draupnir Paste: 1 problem",
+            _ => $"Draupnir Paste: {count} problems"
+        };
+        if (feedback != null) tip += " — " + feedback;
+        // NOTIFYICONDATA.szTip holds 128 UTF-16 code units including the terminator.
+        if (tip.Length > 127) tip = tip[..(char.IsHighSurrogate(tip[125]) ? 125 : 126)] + "…";
+        return (count > 0 || feedback != null, tip);
+    }
+}
+
 internal sealed class TrayMenu
 {
     private bool open, requested;

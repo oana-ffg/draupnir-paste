@@ -7,8 +7,45 @@ namespace Draupnir.Bridge;
 
 internal static class ShortcutTests
 {
+    private static void TrayFeedback()
+    {
+        int updates = 0;
+        var overlay = new AttentionOverlay(() => updates++);
+        var normal = overlay.Tray(0);
+        var problems = overlay.Tray(3);
+        void Close() => overlay.Closed(Close);
+        bool replacementClosed = false;
+        void CloseReplacement()
+        {
+            replacementClosed = true;
+            overlay.Closed(CloseReplacement);
+        }
+        overlay.Show(Close, "waiting");
+        Require(overlay.Tray(0).Badge && overlay.Tray(0).Tip.Contains("waiting"), "A live notice reaches the tray");
+        Close();
+        Require(updates == 2 && overlay.Tray(0) == normal && !normal.Badge,
+            "Closing the overlay by click or timeout must refresh the tray and remove transient feedback");
+
+        overlay.Show(Close, "first");
+        overlay.Show(CloseReplacement, "second");
+        Close();
+        Require(overlay.Tray(0).Tip.Contains("second"), "A late close cannot clear the replacement");
+        Require(overlay.Tray(3).Tip.StartsWith(problems.Tip, StringComparison.Ordinal) && problems.Tip.Contains('3'),
+            "Transient feedback cannot hide the problem count");
+        overlay.ClearShelf();
+        Require(replacementClosed && overlay.Tray(0) == normal && overlay.Tray(3) == problems && problems.Badge,
+            "Activation and dismissal resolve only transient feedback");
+        overlay.Show(Close, new string('x', 200));
+        Require(overlay.Tray(1).Tip.Length <= 127 && overlay.Tray(1).Tip.Contains('1'), "The full count fits the native tooltip");
+        bool otherClosed = false;
+        overlay.Show(() => otherClosed = true, null);
+        overlay.ClearShelf();
+        Require(!otherClosed && overlay.Tray(0) == normal, "Resolving the shelf leaves unrelated notices alone");
+    }
+
     internal static void Run()
     {
+        TrayFeedback();
         int calls = 0, error = 1409;
         var ids = new HashSet<int>();
         int? Register(int id, int mods, int vk)

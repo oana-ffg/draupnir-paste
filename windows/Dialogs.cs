@@ -35,11 +35,8 @@ internal static class Dialogs
     [DllImport("user32", SetLastError = true)]
     private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
 
-    private static Window? attention;
-    internal static void ClearAttention() => attention?.Close();
-    internal static void Attention(string text)
+    internal static void Attention(string text, bool shelf = false)
     {
-        attention?.Close();
         var note = new Window
         {
             Title = "Draupnir Paste", ShowActivated = false, ShowInTaskbar = false, Topmost = true,
@@ -48,14 +45,22 @@ internal static class Dialogs
             Left = SystemParameters.WorkArea.Left + 18, Top = SystemParameters.WorkArea.Top + 18,
             Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, Foreground = Brushes.White, Margin = new Thickness(16) }
         };
-        attention = note;
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(7) };
         timer.Tick += (_, _) => note.Close();
-        note.Closed += (_, _) => { timer.Stop(); attention = null; };
+        note.Closed += (_, _) => { timer.Stop(); App.Overlay.Closed(note.Close); };
         note.MouseLeftButtonDown += (_, _) => note.Close();
         // Let WPF finish initial sizing before Win32 places it in physical
         // coordinates on a monitor that may have a different DPI.
-        note.Show();
+        try
+        {
+            App.Overlay.Show(note.Close, shelf ? text : null);
+            note.Show();
+        }
+        catch
+        {
+            App.Overlay.Closed(note.Close);
+            throw;
+        }
         try
         {
             var (work, scale) = DrawerPlacement.PointerMonitor();
@@ -70,7 +75,7 @@ internal static class Dialogs
             App.Problems.Report("attention-position", CoreCode.Error,
                 "Draupnir is showing notices on the primary display. " + ex.Message, App.Problems.Dismiss("attention-position"));
         }
-        timer.Start();
+        if (note.IsVisible) timer.Start();
     }
 
     internal static bool Confirm(Window? owner, string message, string accept = "Yes", string cancel = "No")
