@@ -135,8 +135,12 @@ internal sealed class VaultTransition(KeyStore store)
                 catch (Exception ex) when (ex is CoreException or VaultChangedException or OperationCanceledException)
                 {
                     // The core changed nothing: the staged key file and its new Windows Hello key never applied.
-                    KeyStore.Discard(staged);
-                    if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused);
+                    try { KeyStore.Discard(staged); }
+                    catch (Exception cleanup)
+                    {
+                        throw new AggregateException("Vault change refused. Its unused staged file could not be removed.", ex, cleanup);
+                    }
+                    finally { if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused); }
                     throw;
                 }
                 catch (Exception ex) { throw new VaultCommitUncertainException(ex); }

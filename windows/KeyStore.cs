@@ -57,8 +57,7 @@ internal sealed record KeySelection(Keys? Keys, KeyFit Fit, string? Source, bool
 // preference change. Loading compares every readable copy with the database before repairing
 // anything (AR-W10), so a backup of an older generation can never replace the one the database
 // is bound to.
-internal sealed class KeyStore(string path, IDataProtector protector, IEnumerable<string> extraCopies,
-    Func<byte[], Keys> parseExtra)
+internal sealed class KeyStore(string path, IDataProtector protector, IEnumerable<string> extraCopies)
 {
     private readonly DurableFile file = new(path, protector);
 
@@ -72,7 +71,7 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         var damaged = scan.Damaged.ToList();
         foreach (var extra in extraCopies.Where(File.Exists))
         {
-            if (file.Read(extra, data => new KeyCopy(extra, parseExtra(data), false)) is { } copy) intact.Add(copy);
+            if (file.Read(extra, Parse) is { } copy) intact.Add(copy with { Path = extra });
             else damaged.Add(System.IO.Path.GetFileName(extra));
         }
         return (intact, damaged);
@@ -102,7 +101,7 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         var superseded = fits.Where(candidate => fit == KeyFit.Fits &&
                 candidate.Copy.Path.StartsWith(file.Current + ".staged-", StringComparison.Ordinal) &&
                 candidate.Copy.Keys.Generation > chosen.Keys.Generation &&
-                candidate.Fit == KeyFit.VaultMismatch && candidate.Copy.Keys.Vault != null)
+                candidate.Fit is KeyFit.VaultMismatch or KeyFit.Unbound && candidate.Copy.Keys.Vault != null)
             .Select(candidate => candidate.Copy.Keys).ToList();
         var keys = fit == KeyFit.Unbound ? chosen.Keys with { Vault = null, PublicKey = null } : chosen.Keys;
         return new(keys, fit, chosen.Path, chosen.VaultDamaged, damaged, superseded);

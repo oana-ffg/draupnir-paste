@@ -116,7 +116,7 @@ internal sealed class ProfileStore
         this.protector = protector;
         settings = new(Path.Combine(root, "settings.dat"), protector);
         // A migrated profile.dat stays a candidate, so its key generation can still be recovered.
-        Keys = new(Path.Combine(root, "keys.dat"), protector, [Legacy + ".migrated"], LegacyKeys);
+        Keys = new(Path.Combine(root, "keys.dat"), protector, [Legacy + ".migrated"]);
     }
 
     internal DurableFile Incidents => new(Path.Combine(root, "incidents.dat"), protector);
@@ -246,8 +246,6 @@ internal sealed class ProfileStore
     private static Preferences ParseSettings(byte[] data) =>
         JsonSerializer.Deserialize<Preferences>(data) ?? throw new InvalidDataException("Empty settings.");
 
-    private static Keys LegacyKeys(byte[] data) => KeyStore.Parse(data).Keys;
-
     // Split the legacy profile.dat, which held the history key and every preference in one file
     // rewritten on each change, into keys.dat and settings.dat. The legacy file is renamed only
     // after both new files read back, so the history key never exists in no file; the renamed
@@ -259,7 +257,7 @@ internal sealed class ProfileStore
         try
         {
             var legacy = JsonSerializer.Deserialize<LegacyProfile>(plain) ?? throw new InvalidDataException("The legacy profile is empty.");
-            var migrated = LegacyKeys(plain);
+            var migrated = KeyStore.Parse(plain).Keys;
             var (existing, damaged) = Keys.Scan();
             if (legacy.Settings == null || legacy.Settings.Denylist == null) throw new InvalidDataException("Missing legacy preferences.");
             // The intact legacy file remains authoritative until both replacements

@@ -13,6 +13,22 @@ internal static class KeysBridge
 {
     private static WrappedKey Hello() => new([], [], RandomNumberGenerator.GetBytes(256), [], Guid.NewGuid());
 
+    private sealed class Setup(Action commit) : IVaultSetup
+    {
+        internal readonly WrappedKey Created = Hello();
+        internal Guid? Deleted;
+        public Task<long> CountAsync() => Task.FromResult(0L);
+        public bool Confirm(VaultPlan plan) => true;
+        public Task<(VaultKey Private, byte[] Public)> KeypairAsync() => Core.KeypairAsync();
+        public Task<WrappedKey> WrapAsync(VaultKey key) => Task.FromResult(Created);
+        public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key)
+        {
+            commit();
+            return Task.CompletedTask;
+        }
+        public void DeleteProviderKey(Guid id) => Deleted = id;
+    }
+
     internal static async Task RunAsync(string folder)
     {
         string db = Path.Combine(folder, "keys.sqlite");
@@ -51,12 +67,14 @@ internal static class KeysBridge
         Require(KeyStore.Parse(KeyStore.Serialize(bad)).VaultDamaged, "Damaged wrap loses no history key");
         byte[] malformed = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { history.Key, PublicKey = "%", Vault = 1 });
         Require(KeyStore.Parse(malformed).VaultDamaged, "An invalid Vault field cannot destroy a history key");
-        var store = new KeyStore(file.Current, protector, [], _ => throw new InvalidDataException("No legacy copies."));
+        var store = new KeyStore(file.Current, protector, []);
         var selection = await store.SelectAsync(HistoryCheck.For(db));
         Require(selection.Fit == KeyFit.Fits && KeyStore.Same(selection.Keys!, vault), "The binding chooses the key copy");
         Require(selection.Superseded.Single().Vault!.HelloId == other.Vault!.HelloId, "The unapplied reset is superseded");
         var unbound = await store.SelectAsync(keys => Task.FromResult(keys.Vault == null ? KeyFit.Fits : KeyFit.Unbound));
         Require(unbound.Source == file.Backup, "Uncommitted setup never binds on its own after cancellation");
+        Require(unbound.Superseded.SingleOrDefault()?.Vault?.HelloId == other.Vault!.HelloId,
+            "An interrupted first enrollment retires only its proven unused staged provider");
         file.WriteNew(KeyStore.Serialize(other with { Vault = Hello(), Generation = 4 }), "newer-backup");
         var restored = await store.SelectAsync(HistoryCheck.For(db));
         Require(restored.Superseded.Count == 1, "A restored older database must not retire an ordinary newer backup provider");
@@ -71,6 +89,23 @@ internal static class KeysBridge
             new { history.Key, PublicKey = "%", Vault = false, Settings = new Preferences() }));
         Require(legacy.MigrateLegacy() && (await legacy.Keys.SelectAsync(null)).Keys!.Key.SequenceEqual(history.Key),
             "Malformed optional legacy wrapper preserves independently readable history");
+        Require(legacy.Keys.Scan().Intact.Single(c => c.Path.EndsWith(".migrated", StringComparison.Ordinal)).VaultDamaged,
+            "Malformed optional legacy wrapper stays marked as damaged in the candidate scan");
+        var refused = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "discard")).FullName, protector);
+        var original = refused.Keys.Create(vault);
+        var setup = new Setup(() =>
+        {
+            string pending = Directory.GetFiles(refused.Root, "keys.dat.staged-*").Single();
+            File.Move(pending, pending + ".saved");
+            Directory.CreateDirectory(pending);
+            throw new CoreException(CoreCode.Refused, "Synthetic refusal.");
+        });
+        try { await new VaultTransition(refused.Keys).RunAsync(original, VaultState.Ready, setup); throw new Exception("Reset accepted"); }
+        catch (AggregateException ex)
+        {
+            Require(ex.InnerExceptions[0] is CoreException && setup.Deleted == setup.Created.HelloId,
+                "Failed discard preserves the original error and retires the unused provider");
+        }
         var upgrade = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "upgrade")).FullName, protector);
         File.WriteAllBytes(Path.Combine(upgrade.Root, "profile.dat"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
             new { vault.Key, vault.PublicKey, vault.Vault, Settings = new Preferences() }));
