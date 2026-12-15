@@ -8,7 +8,7 @@ mod store;
 mod sync;
 mod transport;
 mod vault;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use crypto::*;
 use rand::{Rng, rngs::OsRng};
 use rusqlite::params;
@@ -22,10 +22,18 @@ use store::{Store, queue};
 use zeroize::Zeroize;
 
 const DAY: i64 = 86400;
-#[derive(PartialEq)]
+/// Where a capture comes from. It decides which fields are trusted and
+/// whether the content is classified.
+#[derive(Clone, Copy, PartialEq)]
 enum Origin {
+    /// A native shell capture. It may carry an import ID, an original date,
+    /// a label, a pin and a thumbnail.
+    Native,
+    /// Created inside the core on this device: an agent stage or an archive restore.
     Local,
+    /// Received from another device through sync.
     Remote,
+    /// Moved out of the vault after the user declared it not a secret.
     Rescue,
 }
 fn now() -> i64 {
@@ -34,13 +42,19 @@ fn now() -> i64 {
         .expect("system clock before 1970")
         .as_secs() as i64
 }
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_millis() as i64
+}
 fn s<'a>(q: &'a Value, k: &str) -> &'a str {
     q[k].as_str().unwrap_or_default()
 }
 fn req<'a>(q: &'a Value, k: &str) -> Result<&'a str> {
     q[k].as_str()
         .filter(|v| !v.is_empty())
-        .with_context(|| format!("missing {k}"))
+        .ok_or_else(|| coded("invalid", format!("missing {k}")))
 }
 /// A failure with a stable machine-readable class. Shells and the CLI branch
 /// on `code`; `message` is for people and never contains clip content.
@@ -56,140 +70,81 @@ impl std::fmt::Display for Coded {
 }
 impl std::error::Error for Coded {}
 /// Build a classified failure. Unclassified failures report the code `error`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "first production callers arrive with the classified sync and capture failures"
-    )
-)]
 fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Coded {
         code,
         message: message.into(),
     })
 }
+/// Fail with a classified error unless `condition` holds.
+fn check(condition: bool, code: &'static str, message: &str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(coded(code, message))
+    }
+}
+/// The stable code of a failure, `error` when it was never classified.
+fn code_of(error: &anyhow::Error) -> &'static str {
+    error.downcast_ref::<Coded>().map_or("error", |c| c.code)
+}
+/// A degraded condition reported in a reply's `problems`. The shell shows it
+/// until a later reply of the same operation no longer contains it.
+fn problem(code: &'static str, message: impl Into<String>) -> Value {
+    json!({"code":code,"message":message.into()})
+}
+/// Overwrite every string in a request or reply before it is freed.
+fn wipe(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => items.iter_mut().for_each(wipe),
+        Value::Object(fields) => fields.values_mut().for_each(wipe),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
 static STORE: Mutex<Option<Store>> = Mutex::new(None);
 fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
     let mut guard = STORE
         .lock()
         .map_err(|_| anyhow::anyhow!("restart required after core failure"))?;
-    f(guard.as_mut().context("open history first")?)
+    f(guard
+        .as_mut()
+        .ok_or_else(|| coded("invalid", "open history first"))?)
 }
 impl Store {
     fn native(&mut self, op: &str, q: &Value) -> Result<Value> {
         match op {
-            "capture" => self.capture(q, Origin::Local),
+            "capture" => self.capture(q, Origin::Native),
             "list" => self.list(q),
-            "get" => {
-                let mut v = self.full(req(q, "id")?)?;
-                match s(q, "mode") {
-                    "plain" | "strip" => {
-                        if s(q, "mode") == "strip" {
-                            v["text"] = json!(policy::strip(s(&v, "text"))?);
-                        }
-                        v["kind"] = json!("text");
-                        v.as_object_mut().context("invalid clip")?.remove("data");
-                    }
-                    "original" | "" => {}
-                    _ => bail!("invalid paste mode"),
-                }
-                Ok(json!({"item":v}))
-            }
-            "boards" => {
-                let labels=self.db.prepare("SELECT DISTINCT label FROM clips WHERE label!='' ORDER BY label COLLATE NOCASE")?.query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"labels":labels}))
-            }
-            "audit" => {
-                let items=self.db.prepare("SELECT created,op,agent,purpose FROM audit ORDER BY rowid DESC LIMIT 100")?.query_map([],|r|Ok(json!({"created":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,"agent":r.get::<_,String>(2)?,"purpose":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"items":items}))
-            }
-            "slots" => Ok(self.slots.metadata()),
-            "edit" => {
-                let id = req(q, "id")?;
-                let label = s(q, "label");
-                ensure!(
-                    label.len() <= 128 && !policy::signature(label),
-                    "invalid or sensitive label"
-                );
-                let pinned = q["pinned"].as_bool().context("missing pinned")?;
-                let tx = self.db.transaction()?;
-                ensure!(tx.execute("UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN ?3 ELSE grace END WHERE id=?4",params![pinned,label,now()+DAY,id])?==1,"clip not found");
-                if tx
-                    .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
-                    .exists([id])?
-                {
-                    queue(&tx, id, "put")?;
-                }
-                tx.commit()?;
-                Ok(json!({}))
-            }
-            "grant" => {
-                let id = req(q, "id")?;
-                ensure!(
-                    self.db
-                        .prepare(
-                            "SELECT 1 FROM clips WHERE id=? AND kind NOT IN ('file','png','webp')"
-                        )?
-                        .exists([id])?,
-                    "only text can be shared"
-                );
-                self.grants.insert(id.into(), now() + 900);
-                Ok(json!({}))
-            }
-            "grantArchive" => {
-                self.grants.insert("archive".into(), now() + 900);
-                Ok(json!({}))
-            }
+            "get" => self.get(req(q, "id")?, s(q, "mode")),
+            "boards" => self.boards(),
+            "edit" => self.edit(q),
             "delete" => self.delete(req(q, "id")?, true),
+            "thumbnail" => self.thumbnail(req(q, "id")?),
+            "setThumbnail" => self.set_thumbnail(req(q, "id")?, req(q, "data")?),
+            "declassify" => self.declassify(req(q, "id")?),
+            "audit" => self.audit_log(),
+            "slots" => Ok(self.slots.metadata()),
+            "grant" => self.grant(req(q, "id")?),
+            "grantArchive" => self.grant_archive(),
+            "revokeGrants" => self.revoke_grants(),
             "maintain" => self.maintain(),
             "paths" => self.paths(q),
             "retention" => {
                 if let Some(days) = q["days"].as_i64() {
-                    ensure!((0..=36500).contains(&days), "invalid days");
+                    check((0..=36500).contains(&days), "invalid", "invalid days")?;
                     self.set_days(days, true)?;
                 }
                 Ok(json!({"days":self.days()?}))
             }
-            "generate" => {
-                let length = q["length"].as_u64().unwrap_or(24);
-                ensure!((12..=128).contains(&length), "length must be 12–128");
-                let chars =
-                    b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%&*-_+=?";
-                let mut pw = String::new();
-                loop {
-                    pw.clear();
-                    for _ in 0..length {
-                        pw.push(chars[OsRng.gen_range(0..chars.len())] as char)
-                    }
-                    if pw.contains(|c: char| c.is_ascii_digit())
-                        && pw.contains(|c: char| c.is_ascii_uppercase())
-                        && pw.contains(|c: char| c.is_ascii_lowercase())
-                        && pw.contains(|c: char| !c.is_ascii_alphanumeric())
-                    {
-                        break;
-                    }
-                }
-                let id = uuid::Uuid::new_v4().to_string();
-                let stored = self.deposit(
-                    &id,
-                    now(),
-                    "Generator",
-                    "password",
-                    &json!({"kind":"password","text":pw}),
-                );
-                pw.zeroize();
-                stored?;
-                Ok(json!({"id":id}))
-            }
+            "generate" => self.generate(q),
             "vaultChallenge" => self.vault_challenge(req(q, "id")?),
             "vault" | "reveal" | "rescue" => self.vault(op, q),
-            "forget" => {
-                self.db
-                    .execute("DELETE FROM vault WHERE id=?", [req(q, "id")?])?;
-                Ok(json!({}))
-            }
-            _ => bail!("unknown operation"),
+            "forget" => self.forget(req(q, "id")?),
+            "vaultMove" => self.vault_move(req(q, "id")?),
+            "vaultSummary" => self.vault_summary(),
+            "vaultReset" => self.vault_reset(q),
+            _ => Err(coded("invalid", "unknown operation")),
         }
     }
 }
@@ -205,9 +160,10 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
             let mut guard = STORE
                 .lock()
                 .map_err(|_| anyhow::anyhow!("core unavailable"))?;
-            ensure!(guard.is_none(), "already open");
-            *guard = Some(Store::open(q)?);
-            Ok(json!({}))
+            check(guard.is_none(), "invalid", "already open")?;
+            let (store, opened) = Store::open(q)?;
+            *guard = Some(store);
+            Ok(opened)
         }
         "bootstrap" | "join" | "sync" | "pair" | "revoke" => sync::run(op, q),
         _ => with_store(|db| db.native(op, q)),
@@ -218,14 +174,30 @@ fn bridge(input: *const c_char, agent: bool) -> *mut c_char {
         ensure!(!input.is_null(), "null request");
         // SAFETY: the caller keeps the NUL-terminated UTF-8 buffer alive for the call.
         let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
-        ensure!(
+        check(
             bytes.len() <= if agent { 1024 * 1024 } else { 48 * 1024 * 1024 },
-            "request too large"
-        );
-        let q: Value =
-            serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid JSON"))?;
-        dispatch(&q, agent)
+            "too_large",
+            "request too large",
+        )?;
+        let mut q: Value =
+            serde_json::from_slice(bytes).map_err(|_| coded("invalid", "invalid JSON"))?;
+        let result = dispatch(&q, agent);
+        // Requests carry slot text, keys and captured content.
+        wipe(&mut q);
+        result
     })
+}
+
+/// Counts encoded bytes so the reply buffer is allocated once at its final size.
+struct Measure(usize);
+impl std::io::Write for Measure {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_char {
@@ -234,22 +206,19 @@ fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_c
             value["ok"] = json!(true);
             value
         }
-        Ok(Err(e)) => {
-            let code = e.downcast_ref::<Coded>().map_or("error", |c| c.code);
-            json!({"ok":false,"error":e.to_string(),"code":code})
-        }
+        Ok(Err(e)) => json!({"ok":false,"error":e.to_string(),"code":code_of(&e)}),
         Err(_) => json!({"ok":false,"error":"core failure, restart required","code":"error"}),
     };
-    let encoded = out.to_string();
-    // In particular, wipe the parsed payload of a vault reveal after encoding.
-    if let Some(fields) = out.get_mut("item").and_then(Value::as_object_mut) {
-        for value in fields.values_mut() {
-            if let Value::String(data) = value {
-                data.zeroize();
-            }
-        }
-    }
-    CString::new(encoded).expect("JSON escapes NUL").into_raw()
+    // A growing buffer would leave copies of revealed content in freed memory.
+    let mut size = Measure(0);
+    serde_json::to_writer(&mut size, &out).expect("JSON values always serialize");
+    let mut encoded = Vec::with_capacity(size.0 + 1);
+    serde_json::to_writer(&mut encoded, &out).expect("JSON values always serialize");
+    encoded.push(0);
+    wipe(&mut out);
+    CString::from_vec_with_nul(encoded)
+        .expect("JSON escapes NUL")
+        .into_raw()
 }
 
 /// Native vault entry point. Keep raw key material out of strings and JSON.
@@ -303,18 +272,20 @@ pub unsafe extern "C" fn draupnir_free(ptr: *mut c_char) {
             .zeroize();
     }
 }
+/// Synthetic text every detector version must treat as a secret.
+#[cfg(test)]
+const TEST_SECRET: &str = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVATE KEY-----";
 #[cfg(test)]
 fn test_store() -> (tempfile::TempDir, Store) {
     let t = tempfile::tempdir().unwrap();
-    let db=Store::open(&json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test","key":b64([42;32]),"publicKey":pair()["publicKey"]})).unwrap();
+    let (db, _) = Store::open(&json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test","key":b64([42;32]),"publicKey":pair()["publicKey"]})).unwrap();
     (t, db)
 }
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn failure(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> Value {
-        let raw = reply(f);
+    fn decoded(raw: *mut c_char) -> Value {
         // SAFETY: `reply` returns an owned NUL-terminated string.
         let value = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes()).unwrap();
         unsafe { draupnir_free(raw) };
@@ -323,11 +294,27 @@ mod tests {
 
     #[test]
     fn failures_carry_a_stable_code_through_added_context() {
-        let plain = failure(|| bail!("unexpected"));
+        let plain = decoded(reply(|| Err(anyhow::anyhow!("unexpected"))));
         assert_eq!(plain["code"], "error");
-        let wrapped = failure(|| Err(coded("offline", "relay unreachable")).context("sync"));
+        let wrapped = decoded(reply(|| {
+            Err(coded("offline", "relay unreachable")).context("sync")
+        }));
         assert_eq!(wrapped["code"], "offline");
         assert_eq!(wrapped["error"], "sync");
         assert_eq!(wrapped["ok"], false);
+        let checked = decoded(reply(|| check(false, "invalid", "bad").map(|()| json!({}))));
+        assert_eq!(checked["code"], "invalid");
+    }
+
+    #[test]
+    fn replies_encode_exactly_and_wipe_nested_strings() {
+        let reply = decoded(reply(|| {
+            Ok(json!({"item":{"text":"é\u{0}x","list":["a"]}}))
+        }));
+        assert_eq!(reply["item"]["text"], "é\u{0}x");
+        assert_eq!(reply["ok"], true);
+        let mut value = json!({"a":["secret",{"b":"secret"}],"n":1});
+        wipe(&mut value);
+        assert_eq!(value, json!({"a":["",{"b":""}],"n":1}));
     }
 }

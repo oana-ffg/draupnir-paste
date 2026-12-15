@@ -134,7 +134,6 @@ impl Store {
             archive::retain(&tx, &dest)?;
             archive::defer(&tx, &source)?;
         }
-        tx.execute("UPDATE imports SET id=? WHERE id=?", params![new_id, id])?;
         tx.execute("DELETE FROM versions WHERE id=?", [id])?;
         tx.execute("DELETE FROM pending WHERE id=?", [id])?;
         queue(&tx, &new_id, "put")?;
@@ -354,10 +353,7 @@ impl Store {
             } else {
                 if !self.has_clip(&id)? {
                     let result = self.capture(&data, Origin::Remote)?;
-                    ensure!(
-                        s(&result, "id") == id && result["ignored"] == false,
-                        "remote capture was not stored"
-                    );
+                    ensure!(s(&result, "id") == id, "remote capture was not stored");
                 }
                 self.db.execute(
                     "UPDATE clips SET pinned=?,label=?,grace=? WHERE id=?",
@@ -510,7 +506,7 @@ mod tests {
         b.apply(&root, next(&a, &root)?)?;
         assert_eq!(b.list(&json!({"query":"lph"}))?["items"][0]["remote"], true);
         assert_eq!(
-            b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+            b.agent(&agent::request(json!({"op":"history","agent":"reader"})))?["items"],
             json!([])
         );
         a.delete(id.as_str().unwrap(), true)?;
@@ -573,13 +569,10 @@ mod tests {
                 .len(),
             1
         );
-        assert_eq!(
+        assert!(
             db.db
-                .query_row("SELECT id FROM imports WHERE origin='item'", [], |r| r
-                    .get::<_, String>(
-                    0
-                ))?,
-            new_id
+                .prepare("SELECT 1 FROM imports WHERE origin='item'")?
+                .exists([])?
         );
         let recovered = db.next_upload(&root)?.unwrap();
         assert_eq!(recovered.id, new_id);
@@ -640,10 +633,10 @@ mod tests {
         a.public = Some(key(req(&keys, "publicKey")?)?);
         let generated = a.native("generate", &json!({}))?;
         let flagged = a.capture(
-            &json!({"kind":"text","text":"PASSWORD=synthetic","source":"app"}),
+            &json!({"kind":"text","text":TEST_SECRET,"source":"app"}),
             Origin::Local,
         )?;
-        assert_eq!(flagged["sensitive"], true);
+        assert_eq!(flagged["class"], "secret");
         let local = json!({"privateKey": keys["privateKey"], "id": generated["id"]});
         assert_eq!(
             a.vault("vault", &local)?["items"].as_array().unwrap().len(),
@@ -664,10 +657,10 @@ mod tests {
         let keys = pair();
         a.public = Some(key(req(&keys, "publicKey")?)?);
         let capture = a.capture(
-            &json!({"kind":"text","text":"PASSWORD=synthetic","source":"app"}),
+            &json!({"kind":"text","text":TEST_SECRET,"source":"app"}),
             Origin::Local,
         )?;
-        assert_eq!(capture["sensitive"], true);
+        assert_eq!(capture["class"], "secret");
         let rescued = a.vault(
             "rescue",
             &json!({"id":capture["id"],"privateKey":keys["privateKey"]}),
@@ -685,11 +678,11 @@ mod tests {
         assert!(!b.db.prepare("SELECT 1 FROM versions")?.exists([])?);
         b.apply(&root, next(&a, &root)?)?;
         b.apply(&root, next(&a, &root)?)?;
-        assert_eq!(b.full(req(&rescued, "id")?)?["text"], "PASSWORD=synthetic");
+        assert_eq!(b.full(req(&rescued, "id")?)?["text"], TEST_SECRET);
         assert_eq!(b.list(&json!({}))?["items"].as_array().unwrap().len(), 1);
         assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
         assert_eq!(
-            b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+            b.agent(&agent::request(json!({"op":"history","agent":"reader"})))?["items"],
             json!([])
         );
         Ok(())

@@ -98,9 +98,12 @@ pub enum Class {
     /// Regular history: may sync, be archived and be read by agents.
     Ordinary,
     /// Possibly a secret. Stays in this device's history only.
-    #[expect(
-        dead_code,
-        reason = "constructed once the tiered detector replaces the stub"
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "constructed once the tiered detector replaces the stub"
+        )
     )]
     Private,
     /// A credential. Goes to the Sensitive Vault.
