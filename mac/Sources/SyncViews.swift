@@ -90,10 +90,12 @@ final class SyncSection {
     private let status = label("", 12, .secondaryLabelColor)
     private let actions = row([])
     private let devicesTitle = label("Devices", 13, .labelColor, .semibold)
-    private let devices = column([], spacing: 6)
+    private let devices = ScrollingColumn(width: 560, maxHeight: 180)
     /// The device list was asked for while paired, so redraws keep it current.
     private var listed = false
     let view: NSStackView
+    /// Called after the section's height may have changed.
+    var resized: () -> Void = {}
 
     init(_ cloud: Cloud) {
         self.cloud = cloud
@@ -151,6 +153,7 @@ final class SyncSection {
         } else if !listed {
             show([ActionButton("Show Devices") { [weak self] in self?.loadDevices() }])
         }
+        resized()
     }
 
     /// The device list changed (this Mac joined, or a device was revoked).
@@ -159,26 +162,28 @@ final class SyncSection {
     private func loadDevices() {
         listed = true
         show([label("Loading devices…", 12, .secondaryLabelColor)])
-        cloud.devices { [weak self] result in
-            guard let self else { return }
-            let refresh = ActionButton("Refresh") { [weak self] in self?.loadDevices() }
-            switch result {
-            case .success(let list): self.show(list.map(self.deviceRow) + [refresh])
-            case .failure(is Cloud.Superseded):
-                // The pairing changed meanwhile; the redraw that followed decides what shows.
-                self.listed = false
-                self.refresh(devices: false)
-            case .failure(let error):
-                self.show([label("Could not list devices. \(error.localizedDescription)", 12, .secondaryLabelColor),
-                           ActionButton("Try Again") { [weak self] in self?.loadDevices() }])
-            }
+        cloud.devices { [weak self] in self?.list($0) }
+    }
+
+    /// Show a device list reply.
+    func list(_ result: Result<[SyncDevice], Error>) {
+        switch result {
+        case .success(let list):
+            show(list.map(deviceRow) + [ActionButton("Refresh") { [weak self] in self?.loadDevices() }])
+        case .failure(is Cloud.Superseded):
+            // The pairing changed meanwhile; the redraw that followed decides what shows.
+            listed = false
+            refresh(devices: false)
+        case .failure(let error):
+            let message = note("Could not list devices. \(error.localizedDescription)")
+            message.widthAnchor.constraint(equalToConstant: 520).isActive = true
+            show([message, ActionButton("Try Again") { [weak self] in self?.loadDevices() }])
         }
     }
 
     private func show(_ views: [NSView]) {
-        devices.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        views.forEach(devices.addArrangedSubview)
-        devices.window?.setContentSize(devices.window?.contentView?.fittingSize ?? .zero)
+        devices.set(views)
+        resized()
     }
 
     private func deviceRow(_ device: SyncDevice) -> NSView {

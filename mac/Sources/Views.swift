@@ -30,12 +30,53 @@ func row(_ views: [NSView], spacing: CGFloat = 10) -> NSStackView {
     return stack
 }
 
+/// Secondary text that wraps.
+func note(_ text: String = "") -> NSTextField {
+    let field = NSTextField(wrappingLabelWithString: text)
+    field.font = .systemFont(ofSize: 12)
+    field.textColor = .secondaryLabelColor
+    return field
+}
+
 func column(_ views: [NSView], spacing: CGFloat = 12) -> NSStackView {
     let stack = NSStackView(views: views)
     stack.orientation = .vertical
     stack.alignment = .leading
     stack.spacing = spacing
     return stack
+}
+
+/// A column that scrolls once it is taller than `maxHeight`, so a long
+/// list never stretches the window around it.
+final class ScrollingColumn: NSScrollView {
+    private let stack: NSStackView
+    private let maxHeight: CGFloat
+    private lazy var height = heightAnchor.constraint(equalToConstant: 0)
+
+    init(width: CGFloat, maxHeight: CGFloat, spacing: CGFloat = 6) {
+        stack = column([], spacing: spacing)
+        self.maxHeight = maxHeight
+        super.init(frame: .zero)
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        drawsBackground = false
+        documentView = stack
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: width), height,
+                                     stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                                     stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                                     stack.topAnchor.constraint(equalTo: contentView.topAnchor)])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Replace the rows and fit the height to them, up to `maxHeight`.
+    func set(_ views: [NSView]) {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        views.forEach(stack.addArrangedSubview)
+        stack.layoutSubtreeIfNeeded()
+        height.constant = min(stack.fittingSize.height, maxHeight)
+    }
 }
 
 final class ActionButton: NSButton {

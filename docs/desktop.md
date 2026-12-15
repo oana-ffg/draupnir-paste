@@ -70,7 +70,7 @@ Background failures go to a persistent list in the menu-bar menu, never to a mod
 
 ## Settings (Mac)
 
-- The Problems list sits above the tabs (General, Storage, Sync) with each problem's code, message and action.
+- The Problems list sits above the tabs (General, Storage, Sync) with each problem's code, message and action. The window is at least 640 points wide and fits the tallest tab; the Problems list and the device list scroll once they are taller than 160 and 180 points.
 - Every control applies when it changes. Retention has its own Apply and asks first only when it shortens retention.
 - **Drawer shortcut:** five presets, named by the character their key types in the current layout (⌘⌥V, ⌘⇧V, ⌃⌥V, ⌘⌥C, ⌃⇧V), or Record Shortcut…: the next key press with ⌘, ⌃ or ⌥ (Escape cancels; the current shortcut is off while recording). Saved as key code and modifiers; the preset number earlier versions saved still works. A shortcut that cannot be registered keeps the old one and says why.
 - **Launch at login** shows `SMAppService` status: on, waiting for approval, not registered, or not found, with Open Login Items….

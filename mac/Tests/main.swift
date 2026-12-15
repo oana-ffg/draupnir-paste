@@ -322,6 +322,7 @@ func verify(workspace: URL) throws {
     try verifyArchiveCore()
     try verifyCommandLineTool(workspace)
     try verifySettingsWindow(workspace)
+    try verifySettingsSizing(workspace)
 }
 
 /// Previews with the real core: a clip without a thumbnail (as from sync)

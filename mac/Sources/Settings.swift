@@ -7,7 +7,8 @@ import ServiceManagement
 final class SettingsWindow: NSWindow {
     private unowned let app: App
     private var preferences: Preferences { app.profile.preferences }
-    private let problems = column([], spacing: 6)
+    private let problems = ScrollingColumn(width: 600, maxHeight: 160)
+    private lazy var problemsBox = column([label("Problems", 13, .labelColor, .semibold), problems], spacing: 6)
     private let shortcut = NSPopUpButton()
     private lazy var record = ActionButton("Record Shortcut…") { [weak self] in self?.recordShortcut() }
     private let shortcutNote = note()
@@ -28,7 +29,10 @@ final class SettingsWindow: NSWindow {
     private let progress = note()
     private var importing = false
     private var retention = 30
-    private let sync: SyncSection
+    let sync: SyncSection
+    /// The tabs' contents, which decide the tabs' height.
+    private var panes: [NSView] = []
+    private var tabsHeight: NSLayoutConstraint?
 
     init(_ app: App) {
         self.app = app
@@ -101,16 +105,18 @@ final class SettingsWindow: NSWindow {
             item.view = holder
             tabs.addTabViewItem(item)
         }
-        let height = [general, encrypted, sync.view].map(\.fittingSize.height).max() ?? 0
-        tabs.heightAnchor.constraint(equalToConstant: height + 70).isActive = true
+        panes = [general, encrypted, sync.view]
+        tabsHeight = tabs.heightAnchor.constraint(equalToConstant: 0)
+        tabsHeight?.isActive = true
         tabs.widthAnchor.constraint(equalToConstant: 600).isActive = true
-        let stack = column([problems, tabs], spacing: 12)
+        let stack = column([problemsBox, tabs], spacing: 12)
         stack.translatesAutoresizingMaskIntoConstraints = false
         contentView?.addSubview(stack)
         if let contentView {
             NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 20),
                                          stack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 18)])
         }
+        sync.resized = { [weak self] in self?.resize() }
         problemsChanged()
         center()
     }
@@ -144,21 +150,30 @@ final class SettingsWindow: NSWindow {
 
     /// The Problems list changed: it shows on top, with each problem's action.
     func problemsChanged() {
-        problems.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let found = app.problems.all
-        problems.isHidden = found.isEmpty
-        if !found.isEmpty { problems.addArrangedSubview(label("Problems", 13, .labelColor, .semibold)) }
-        for problem in found {
+        problemsBox.isHidden = found.isEmpty
+        problems.set(found.map { problem in
             let message = note(problem.message)
             message.textColor = .labelColor
-            message.widthAnchor.constraint(equalToConstant: 440).isActive = true
+            message.widthAnchor.constraint(equalToConstant: 420).isActive = true
             let code = label(problem.code, 11, .secondaryLabelColor)
             let views: [NSView] = [code, message] + (problem.action.map { action in [ActionButton(action.title, action: action.perform)] } ?? [])
-            problems.addArrangedSubview(row(views, spacing: 8))
-        }
+            return row(views, spacing: 8)
+        })
+        // Sync's status repeats its problem.
         syncChanged()
+        resize()
+    }
+
+    /// The one place Settings sizes itself: the tabs as tall as the tallest
+    /// pane, the window around them and the Problems list, never narrower
+    /// than 640 points. Long lists scroll inside their own areas.
+    private func resize() {
         guard let contentView, let stack = contentView.subviews.first else { return }
-        setContentSize(NSSize(width: 640, height: stack.fittingSize.height + 36))
+        tabsHeight?.constant = (panes.map(\.fittingSize.height).max() ?? 0) + 70
+        stack.layoutSubtreeIfNeeded()
+        let size = stack.fittingSize
+        setContentSize(NSSize(width: max(640, size.width + 40), height: size.height + 36))
     }
 
     // MARK: General
@@ -335,13 +350,6 @@ enum StorageLocations {
         let warning = reply.string("warning")
         return Problems.parse(reply) + (warning.isEmpty ? [] : [.init(code: "storage_unavailable", message: warning)])
     }
-}
-
-private func note(_ text: String = "") -> NSTextField {
-    let field = NSTextField(wrappingLabelWithString: text)
-    field.font = .systemFont(ofSize: 12)
-    field.textColor = .secondaryLabelColor
-    return field
 }
 
 /// A checkbox that reports its new state.

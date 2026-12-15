@@ -90,3 +90,47 @@ func verifySettingsWindow(_ workspace: URL) throws {
     app.problems.clear(.capture)
     try expect(!shows("A synthetic problem.") && settings.frame.height < 760)
 }
+
+/// Settings keeps a usable size while the device list and the Problems list
+/// change under it, with many entries and long messages (AR-M11).
+func verifySettingsSizing(_ workspace: URL) throws {
+    let keychain = FakeKeychain()
+    keychain.items[.cloud] = "{}"
+    let app = App(profile: testProfile(workspace, keychain: keychain))
+    app.cloud.restore()
+    try expect(app.cloud.state == .off)
+    let settings = app.settings
+    guard let content = settings.contentView else { throw Failure("Missing settings content") }
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    guard let tabs = descendants(content).compactMap({ $0 as? NSTabView }).first else { throw Failure("Missing tabs") }
+    tabs.selectTabViewItem(withIdentifier: "Sync")
+    func usable(line: Int = #line) throws {
+        let size = content.frame.size
+        try expect(size.width >= 640 && size.height >= 300 && size.height <= 900, line: line)
+        for scroll in descendants(content).compactMap({ $0 as? NSScrollView }) where !scroll.isHiddenOrHasHiddenAncestor {
+            try expect(scroll.frame.height <= 200, line: line)
+        }
+    }
+    try usable()
+    let long = String(repeating: "The relay did not answer in time. ", count: 12)
+    let devices = try (0..<14).map { index in
+        try SyncDevice(["id": "device-\(index)-0123456789", "label": "Synthetic Mac \(index)", "current": index == 0])
+    }
+    settings.sync.list(.success(devices))
+    try usable()
+    settings.sync.list(.failure(Failure(long)))
+    try usable()
+    settings.sync.list(.success(devices))
+    try usable()
+    for source in [Problems.Source.capture, .clipboard, .agents, .maintenance, .notifications, .shortcut] {
+        app.problems.report(source, code: "error", long)
+    }
+    try usable()
+    tabs.selectTabViewItem(withIdentifier: "General")
+    settings.sync.list(.success(Array(devices.prefix(2))))
+    try usable()
+    for source in [Problems.Source.capture, .clipboard, .agents, .maintenance, .notifications, .shortcut] {
+        app.problems.clear(source)
+    }
+    try usable()
+}
