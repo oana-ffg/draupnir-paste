@@ -26,7 +26,7 @@ The vault uses Windows Hello where configured. Enter a PIN or use biometrics onl
 
 Where Hello is not set up, the vault can use the Windows account password instead. Existing password vaults retain that method. Windows verifies the current SID with an interactive logon, and Draupnir uses PBKDF2-HMAC-SHA256 with a random salt and AES-GCM. The password is never saved. A Windows password change can lock a password-protected vault.
 
-Sync pairing, enrollment and enabling sync ask for the vault's authentication, or for the Windows password when no vault exists. Vault entries and generated passwords remain on this device. A clip explicitly rescued into ordinary history becomes eligible for sync. The vault locks when the drawer closes or after one minute without a dialog open. Screen capture exclusion is best effort, protected views refuse to open if Windows rejects it, and it ends when the vault locks.
+Sync pairing, enrollment and enabling sync ask for the vault's authentication, or for the Windows password when no vault exists. Vault entries and generated passwords remain on this device. A clip explicitly rescued into ordinary history becomes eligible for sync. The vault locks 60 seconds after the drawer hides, when the session locks and when the computer sleeps.
 
 ## Profile files
 
@@ -43,7 +43,16 @@ If no copy of the key file can be read, the history is never replaced silently: 
 
 Use **Alt+Win+V** to open the shelf on the monitor under the pointer, or use the tray icon; either way it pastes into the last window you used. The shortcut always responds: while a Draupnir dialog is open it brings that dialog forward, and it opens the shelf after a running paste. Settings is an ordinary window. If the shortcut cannot be registered, the problem list says so. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings.
 
-The shelf keeps the selected clip selected while the history changes, and shows **N new** instead of reordering the cards; select it or press F5 to show them. More cards load as you scroll. Private clips appear masked with **Show**, **Not a secret** and **Move to Vault**.
+Tabs run All · Pinned · boards · Staged · Private · Vault · Archive · Activity; Ctrl+PgUp and Ctrl+PgDn switch them. The shelf keeps the selected clip selected while the history changes, and shows **N new** instead of reordering the cards; select it or press F5 to show them. More cards load as you scroll. Ctrl+C copies the selected clip (concealed for Private and Vault clips) unless the search box has a selection. Delete removes it with **Undo** (Ctrl+Z) for five seconds; closing the shelf or switching tabs makes it final. Shift+F10 or the menu key opens its actions. **Delete last item…** in the tray menu deletes the newest clip after a confirmation. Card dots use the macOS hue hash of the device label, so a device has the same colour on both desktops.
+
+- **Private** clips appear as "•••••• · N characters · Possible secret" with **Show**/**Hide**, **Not a secret…**, **Move to Vault**, Copy (concealed) and Paste. A copy that becomes private or goes to the vault says so once.
+- **Pin or label…** sets the pin and board label in one dialog, without authentication. Labels follow the core's rules: at most 128 bytes, not a built-in tab name (all, pinned, staged, private, vault, archive, activity); the core also refuses credential-like labels. In Pinned and board tabs, **New prefill…** saves typed text with an optional label, pinned by default.
+- **Send to agent** appears only for clips the core can share (not images, files or private clips) and answers in the status line.
+- **Vault** shows its entry count without authentication. Opening it asks once; the key then stays until 60 seconds after the shelf hides, the session locks or the computer sleeps, and the shelf reopens on the Vault meanwhile. **Generate password** offers 16–64 characters (24 in bold); the new password is selected, so Enter pastes it and Ctrl+C copies it as often as needed in that time. Cards say "Generated password" or "Protected kind".
+- **Archive** searches expired clips in the archive index, including image text, with **Restore to history** and **Delete from archive…** (confirmed). When the archive drive is unplugged it says "Archive storage is not connected"; search still works and restoring waits.
+- **Activity** lists agent slots (concealed ones marked) and agent requests with their item and outcome, and offers **Revoke agent access**.
+
+The shelf, Settings and every dialog are kept out of screenshots, as on macOS. If Windows refuses that for the shelf, a problem says so, and the Vault and **Show** stay closed.
 
 ## Pasting and copying
 

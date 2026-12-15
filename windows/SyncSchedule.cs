@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 
 namespace Draupnir;
@@ -107,15 +108,10 @@ internal static class SyncReport
 
     internal static IReadOnlyList<(string Code, string Message)> Problems(JsonElement reply, DateTimeOffset now)
     {
-        var problems = new List<(string Code, string Message)>();
-        if (reply.TryGetProperty("problems", out var list) && list.ValueKind == JsonValueKind.Array)
-            foreach (var problem in list.EnumerateArray())
-            {
-                string code = problem.Text("code");
-                problems.Add((code, code == ProblemCode.ArchiveOverdue && reply.Number("overdueSince") is > 0 and var since
-                    ? ArchiveOverdue(since, reply.Number("serverTime") is > 0 and var relay ? relay : now.ToUnixTimeSeconds())
-                    : problem.Text("message")));
-            }
+        var problems = reply.Problems().Select(problem => (problem.Code,
+            problem.Code == ProblemCode.ArchiveOverdue && reply.Number("overdueSince") is > 0 and var since
+                ? ArchiveOverdue(since, reply.Number("serverTime") is > 0 and var relay ? relay : now.ToUnixTimeSeconds())
+                : problem.Message)).ToList();
         if (reply.Number("retryAfter") is > 0 and var wait)
             problems.Add(("rate_limited", $"The sync relay asked Draupnir to wait {Duration(TimeSpan.FromSeconds(wait))} before syncing again."));
         return problems;

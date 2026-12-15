@@ -4,13 +4,15 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using QRCoder;
 
 namespace Draupnir;
 
-// Small modal dialogs. Every one goes through Modal, so the hotkey can bring it forward.
+// Small modal dialogs. Every one goes through Modal, so the hotkey can bring it forward, and
+// every one is kept out of screenshots, as on macOS.
 internal static class Dialogs
 {
     [DllImport("user32.dll", SetLastError = true)]
@@ -29,7 +31,7 @@ internal static class Dialogs
 
     internal static bool Confirm(Window? owner, string message, string accept = "Yes", string cancel = "No")
     {
-        var (dialog, stack) = Dialog(owner, "Draupnir Paste", false);
+        var (dialog, stack) = Dialog(owner, "Draupnir Paste");
         stack.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, 16, 0, 0) };
@@ -43,7 +45,7 @@ internal static class Dialogs
         return Modal.Show(dialog) == true;
     }
 
-    private static (Window, StackPanel) Dialog(Window? owner, string title, bool protect)
+    private static (Window, StackPanel) Dialog(Window? owner, string title)
     {
         var stack = new StackPanel { Margin = new Thickness(18) };
         var dialog = new Window
@@ -58,30 +60,89 @@ internal static class Dialogs
             dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
         }
         else dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        if (protect) Protect(new WindowInteropHelper(dialog).EnsureHandle());
+        Protect(new WindowInteropHelper(dialog).EnsureHandle());
         return (dialog, stack);
     }
 
-    internal static string? Input(Window? owner, string title, string initial, bool protect = false)
+    // concealed: the value is typed into a password box, for pairing codes.
+    internal static string? Input(Window? owner, string title, string initial, bool concealed = false)
     {
-        var (dialog, stack) = Dialog(owner, title, protect);
-        var box = new TextBox { Text = initial, Padding = new Thickness(6), IsUndoEnabled = !protect };
+        var (dialog, stack) = Dialog(owner, title);
+        var box = new TextBox { Text = initial, Padding = new Thickness(6), IsUndoEnabled = !concealed };
         var password = new PasswordBox { Padding = new Thickness(6), MaxLength = 8192 };
-        Control field = protect ? password : box;
+        Control field = concealed ? password : box;
         stack.Children.Add(field);
-        var accept = new Button { Content = "Confirm", IsDefault = true, Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(6) };
-        accept.Click += (_, _) => dialog.DialogResult = true;
-        stack.Children.Add(accept);
         dialog.Loaded += (_, _) => { field.Focus(); box.SelectAll(); };
-        if (Modal.Show(dialog) != true) return null;
-        return protect ? password.Password : box.Text;
+        if (!Form(dialog, stack, "Confirm", () => null)) return null;
+        return concealed ? password.Password : box.Text;
+    }
+
+    // Pin or label a clip. No authentication: both only keep a clip longer.
+    internal static (string Label, bool Pinned)? PinOrLabel(Window? owner, string label, bool pinned)
+    {
+        var (dialog, stack) = Dialog(owner, "Pin or label");
+        stack.Children.Add(Note("Pinned and labelled clips do not expire. A label puts the clip on a board of that name; leave it blank for none."));
+        var (box, pin) = LabelFields(stack, label, pinned);
+        dialog.Loaded += (_, _) => { box.Focus(); box.SelectAll(); };
+        // A label the clip already has, for example from another device, is kept as it is.
+        if (!Form(dialog, stack, "Save", () => box.Text.Trim() == label ? null : CardText.LabelProblem(box.Text.Trim()))) return null;
+        return (box.Text.Trim(), pin.IsChecked == true);
+    }
+
+    // A new clip typed here for later pasting ("New prefill…").
+    internal static (string Text, string Label, bool Pinned)? Prefill(Window? owner, string label)
+    {
+        var (dialog, stack) = Dialog(owner, "New prefill");
+        var text = new TextBox
+        {
+            Padding = new Thickness(6), Height = 120, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        stack.Children.Add(text);
+        var (box, pin) = LabelFields(stack, label, pinned: true);
+        dialog.Loaded += (_, _) => text.Focus();
+        if (!Form(dialog, stack, "Save", () => text.Text.Trim().Length == 0 ? "Type the text to keep." : CardText.LabelProblem(box.Text.Trim())))
+            return null;
+        return (text.Text, box.Text.Trim(), pin.IsChecked == true);
+    }
+
+    private static (TextBox Label, CheckBox Pinned) LabelFields(StackPanel stack, string label, bool pinned)
+    {
+        stack.Children.Add(Note("Board label (optional)"));
+        var box = new TextBox { Text = label, Padding = new Thickness(6), MaxLength = CardText.MaxLabelBytes };
+        var pin = new CheckBox { Content = "Pinned", IsChecked = pinned, Margin = new Thickness(0, 10, 0, 0) };
+        stack.Children.Add(box);
+        stack.Children.Add(pin);
+        return (box, pin);
+    }
+
+    private static TextBlock Note(string text) => new() { Text = text, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 6) };
+
+    // Show a form. check runs on the accept button; a message it returns keeps the form open.
+    private static bool Form(Window dialog, StackPanel stack, string action, Func<string?> check)
+    {
+        var error = new TextBlock { Foreground = Brushes.Firebrick, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed,
+            Margin = new Thickness(0, 8, 0, 0) };
+        var accept = new Button { Content = action, IsDefault = true, Margin = new Thickness(0, 12, 0, 0), Padding = new Thickness(6) };
+        accept.Click += (_, _) =>
+        {
+            if (check() is { } problem)
+            {
+                error.Text = problem;
+                error.Visibility = Visibility.Visible;
+            }
+            else dialog.DialogResult = true;
+        };
+        stack.Children.Add(error);
+        stack.Children.Add(accept);
+        return Modal.Show(dialog) == true;
     }
 
     // The first device's ID and enrollment fingerprint, for the Worker's enroll command. Neither is a
     // secret; the fingerprint is a digest of the bearer token, which is never shown.
     internal static void Enrollment(Window? owner, DesktopIO io, string id, string digest)
     {
-        var (dialog, stack) = Dialog(owner, "Operator enrollment", true);
+        var (dialog, stack) = Dialog(owner, "Operator enrollment");
         stack.Children.Add(new TextBlock
         {
             Text = "On your Worker, run npm run enroll -- followed by the device ID below. Supply the enrollment fingerprint on standard input, then turn on sync.",
@@ -97,7 +158,7 @@ internal static class Dialogs
     // until it expires. Copy puts it on the clipboard concealed, cleared after 60 seconds.
     internal static void Pairing(Window? owner, DesktopIO io, string code, DateTimeOffset expires)
     {
-        var (dialog, stack) = Dialog(owner, "Pair another device", true);
+        var (dialog, stack) = Dialog(owner, "Pair another device");
         stack.Children.Add(new TextBlock
         {
             Text = "On the other device, choose Join and scan this code, or paste it there after Copy pairing code. " +

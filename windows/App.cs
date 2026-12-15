@@ -244,7 +244,7 @@ internal sealed class App : Application
             Keys = keys;
             Problems.Clear(StartupProblem);
             ShowVaultState(reply);
-            Problems.ReportGroup("open", Reported(reply));
+            Problems.ReportGroup("open", reply.Problems());
             bool starting = !servicesStarted;
             StartServices();
             if (created && Problems.Current.FirstOrDefault(problem => problem.Key == VaultProblem) is { } vault && Dialogs.Confirm(null,
@@ -287,11 +287,6 @@ internal sealed class App : Application
         Keys = null;
         Problems.Report(StartupProblem, code, message, action);
     }
-
-    private static IEnumerable<(string Code, string Message)> Reported(JsonElement reply) =>
-        reply.TryGetProperty("problems", out var list) && list.ValueKind == JsonValueKind.Array
-            ? list.EnumerateArray().Select(problem => (problem.Text("code"), problem.Text("message"))).ToList()
-            : [];
 
     private static void ShowVaultState(JsonElement reply)
     {
@@ -424,7 +419,7 @@ internal sealed class App : Application
         {
             var reply = await Core.CallAsync(new { op = "maintain", syncEnabled = SyncActive });
             Problems.Clear(MaintainProblem);
-            Problems.ReportGroup("maintain", Reported(reply));
+            Problems.ReportGroup("maintain", reply.Problems());
             more = reply.Flag("more");
         }
         catch (Exception ex)

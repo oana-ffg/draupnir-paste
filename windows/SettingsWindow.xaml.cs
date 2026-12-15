@@ -5,6 +5,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -25,6 +26,13 @@ internal partial class SettingsWindow : Window
         this.drawer = drawer;
         this.io = io;
         InitializeComponent();
+        // Kept out of screenshots, as on macOS.
+        try { Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle()); }
+        catch (InvalidOperationException ex)
+        {
+            App.Problems.Report("settings-exclusion", CoreCode.Error, "Settings can appear in screenshots. " + ex.Message,
+                App.Problems.Dismiss("settings-exclusion"));
+        }
         ShortcutText.Text = Current.Shortcut;
         Device.Text = Current.Device;
         Denylist.Text = string.Join(", ", Current.Denylist);
@@ -311,7 +319,7 @@ internal partial class SettingsWindow : Window
         await LoadDevicesAsync();
     });
 
-    private void RefreshDevices(object sender, RoutedEventArgs e) => _ = LoadDevicesAsync();
+    private async void RefreshDevices(object sender, RoutedEventArgs e) => await LoadDevicesAsync();
 
     // The account's devices from the relay, each with Revoke. Loading never blocks other actions.
     private async Task LoadDevicesAsync()

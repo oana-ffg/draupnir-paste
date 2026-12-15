@@ -9,39 +9,51 @@ using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 namespace Draupnir;
 
 internal partial class Drawer : Window
 {
-    private enum Pane { History, Pinned, Staged, Board, Private, Vault, Slots, Activity }
-    private const string HotkeyProblem = "hotkey", OldHotkeyProblem = "hotkey-old", DesktopProblem = "desktop";
+    // In tab order (SHELLS §4); boards come after Pinned.
+    private enum Pane { All, Pinned, Board, Staged, Private, Vault, Archive, Activity }
+    private const string HotkeyProblem = "hotkey", OldHotkeyProblem = "hotkey-old", DesktopProblem = "desktop",
+        ExclusionProblem = "capture-exclusion";
     private const int MaxThumbnailSide = 512;
-    private static readonly Brush[] Dots = [Brushes.SkyBlue, Brushes.MediumAquamarine, Brushes.Plum, Brushes.SandyBrown, Brushes.LightPink];
+    private static readonly int[] GeneratorLengths = [16, 20, 24, 32, 48, 64];
+    private const int DefaultLength = 24;
     private readonly ShelfList shelf = new();
+    private readonly List<(Pane Pane, string? Board)> tabs = [];
     private readonly Dictionary<string, BitmapSource> thumbnails = [];
-    private readonly HashSet<string> previewFailures = [];
+    private readonly Dictionary<string, Brush> deviceColors = [];
+    private readonly HashSet<string> previewFailures = [], revealed = [];
+    // The vault stays unlocked for this long after the drawer hides.
     private readonly DispatcherTimer lockTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+    private readonly DispatcherTimer undoTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly nint handle;
     private readonly Shortcut shortcut;
     private readonly ForegroundTracker? foreground;
     private DesktopIO? io;
     private int revision;
     private string? board, confirmUnrestorable;
-    private string query = "";
+    private string query = "", archiveState = "";
     private Pane pane;
     private VaultKey? vaultKey;
     private WindowTarget? target;
+    private (ShelfItem Item, string Operation)? pendingDelete;
     private bool pasting, openAfterPaste, loadingMore, exhausted, excluded;
     private Brush Gold => (Brush)Resources["Gold"];
     private Brush Muted => (Brush)Resources["Muted"];
-    private bool Paged => pane is Pane.History or Pane.Pinned or Pane.Staged or Pane.Board or Pane.Private;
-    private bool Actionable => pane is not (Pane.Activity or Pane.Slots);
+    private bool Paged => pane is not (Pane.Vault or Pane.Activity);
+    // Panes whose cards paste and copy: Enter, Ctrl+1–9 and Ctrl+C.
+    private bool Pastes => pane is not (Pane.Archive or Pane.Activity);
+    private bool Searchable => pane is not (Pane.Vault or Pane.Activity);
 
     internal Drawer()
     {
@@ -55,9 +67,19 @@ internal partial class Drawer : Window
             App.Problems.Report("foreground", CoreCode.Error,
                 "A shelf opened from the tray icon cannot tell which window to paste into. " + ex.Message, App.Problems.Dismiss("foreground"));
         }
-        lockTimer.Tick += (_, _) => Dismiss();
-        Modal.Changed += PauseLockTimer;
+        // Clip contents stay out of screenshots, as on macOS. The vault and a shown private clip
+        // refuse to open without this (EnsureExcluded).
+        try { EnsureExcluded(); }
+        catch (InvalidOperationException ex)
+        {
+            App.Problems.Report(ExclusionProblem, CoreCode.Error, "The shelf can appear in screenshots. " + ex.Message,
+                App.Problems.Dismiss(ExclusionProblem));
+        }
+        lockTimer.Tick += (_, _) => Lock();
+        undoTimer.Tick += (_, _) => CommitDelete();
         Deactivated += (_, _) => { if (!Modal.Active) Dismiss(); };
+        SystemEvents.SessionSwitch += SessionSwitched;
+        SystemEvents.PowerModeChanged += PowerChanged;
     }
 
     // The hotkey always does something visible: it raises an open dialog, explains a pending
@@ -120,6 +142,8 @@ internal partial class Drawer : Window
 
     internal void Stop()
     {
+        SystemEvents.SessionSwitch -= SessionSwitched;
+        SystemEvents.PowerModeChanged -= PowerChanged;
         Lock();
         io?.Dispose();
         io = null;
@@ -146,7 +170,10 @@ internal partial class Drawer : Window
     internal async Task OpenAsync()
     {
         target = PasteTarget();
-        pane = Pane.History;
+        lockTimer.Stop();
+        // A vault unlocked in this session reopens on the Vault, so a generated password can be
+        // pasted into the website and then into the password manager with one authentication.
+        pane = vaultKey != null ? Pane.Vault : Pane.All;
         board = null;
         query = "";
         Search.Clear();
@@ -160,7 +187,7 @@ internal partial class Drawer : Window
         // The first show and a move to a monitor with another scale can resize the window.
         Place(bounds);
         Activate();
-        Search.Focus();
+        ShowSearch();
         App.RequestSync(SyncTrigger.Now);
         await LoadAsync();
     }
@@ -175,38 +202,53 @@ internal partial class Drawer : Window
             throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
+    // Throws when Windows refuses; protected views then stay closed.
+    private void EnsureExcluded()
+    {
+        if (excluded) return;
+        Dialogs.Protect(handle);
+        excluded = true;
+        App.Problems.Clear(ExclusionProblem);
+    }
+
+    // Forget the vault key: 60 seconds after the drawer hides, when the session locks or the
+    // computer sleeps, and when Draupnir stops.
     private void Lock()
     {
         lockTimer.Stop();
         vaultKey?.Dispose();
         vaultKey = null;
-        if (!excluded) return;
-        excluded = false;
-        try { Dialogs.Protect(handle, false); }
-        catch (InvalidOperationException ex)
-        {
-            App.Problems.Report("capture-exclusion", CoreCode.Error, "The shelf stays hidden from screenshots. " + ex.Message,
-                App.Problems.Dismiss("capture-exclusion"));
-        }
     }
 
-    // While a dialog or Windows Security prompt is open, the vault stays unlocked.
-    private void PauseLockTimer()
+    private void SessionSwitched(object sender, SessionSwitchEventArgs e)
     {
-        if (vaultKey == null) return;
-        lockTimer.Stop();
-        if (!Modal.Active) lockTimer.Start();
+        if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
+            Dispatcher.InvokeAsync(LockNow);
+    }
+
+    private void PowerChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend) Dispatcher.InvokeAsync(LockNow);
+    }
+
+    private void LockNow()
+    {
+        Dismiss();
+        Lock();
     }
 
     internal void Dismiss()
     {
         revision++;
-        Lock();
+        CommitDelete();
+        if (vaultKey != null) lockTimer.Start();
         Hide();
         shelf.Clear();
         thumbnails.Clear();
+        revealed.Clear();
         Shelf.Children.Clear();
         Tabs.Children.Clear();
+        tabs.Clear();
         query = "";
         Search.Clear();
         confirmUnrestorable = null;
@@ -250,14 +292,20 @@ internal partial class Drawer : Window
     private void OpenSettings(object sender, RoutedEventArgs e) => Settings();
     private void TogglePause(object sender, RoutedEventArgs e) => Pause();
 
-    private void DeleteLast(object sender, RoutedEventArgs e) => Run(async () =>
+    // From the tray menu: the newest clip, whatever board it is on.
+    internal void DeleteLast() => Run(async () =>
     {
         var list = (await Core.CallAsync(new { op = "list", limit = 1 })).GetProperty("items");
-        if (list.GetArrayLength() == 0) return;
+        if (list.GetArrayLength() == 0)
+        {
+            Tell("The history is empty.");
+            return;
+        }
         var row = list[0];
-        if (!Dialogs.Confirm(this, $"Delete the newest {row.Text("kind")} item from {row.Text("source")}?")) return;
-        await Core.CallAsync(new { op = "delete", id = row.Text("id") });
-        await ChangedAsync();
+        if (!Dialogs.Confirm(null, $"Delete the newest {row.Text("kind")} item, from {row.Text("source")}?", "Delete", "Cancel")) return;
+        var reply = await Core.CallAsync(new { op = "delete", id = row.Text("id") });
+        App.Refresh();
+        Tell(reply.Problems() is [var problem, ..] ? problem.Message : "Deleted the newest item.");
     });
 
     private void SearchChanged(object sender, TextChangedEventArgs e)
@@ -273,11 +321,17 @@ internal partial class Drawer : Window
     }
 
     // The history changed. An open shelf never reorders under the person; it offers the new clips.
+    // Activity loads again in place; the archive and the vault do not follow history changes.
     internal void Refresh()
     {
-        if (!IsVisible || !Paged || App.Keys == null) return;
+        if (!IsVisible || App.Keys == null || pane is Pane.Archive or Pane.Vault) return;
         Run(async () =>
         {
+            if (pane == Pane.Activity)
+            {
+                await LoadAsync(keepSelection: true);
+                return;
+            }
             int version = revision;
             var fresh = await FetchAsync(null);
             if (version != revision) return;
@@ -297,26 +351,47 @@ internal partial class Drawer : Window
         await LoadAsync(keepSelection: true);
     }
 
-    private void Tab(string title, Pane next, string? label = null)
+    private void AddTab(string title, Pane next, string? label = null)
     {
+        tabs.Add((next, label));
         bool active = next == pane && label == board;
         var button = new Button { Content = title, Foreground = active ? Gold : Muted };
         button.Click += (_, _) => Run(() => SwitchAsync(next, label));
         Tabs.Children.Add(button);
     }
 
+    // Ctrl+PgUp and Ctrl+PgDn, wrapping around.
+    private void StepTab(int delta)
+    {
+        if (tabs.Count == 0) return;
+        int index = Math.Max(0, tabs.FindIndex(tab => tab.Pane == pane && tab.Board == board));
+        var (next, label) = tabs[(index + delta + tabs.Count) % tabs.Count];
+        Run(() => SwitchAsync(next, label));
+    }
+
     private async Task SwitchAsync(Pane next, string? label)
     {
         if (next == Pane.Vault && vaultKey == null && !await UnlockAsync()) return;
-        if (next != Pane.Vault) Lock();
+        CommitDelete();
         pane = next;
         board = label;
         query = "";
         Search.Clear();
-        Search.Focus();
+        revealed.Clear();
+        ShowSearch();
         await LoadAsync();
     }
 
+    // The Vault and Activity have nothing to search; the Archive searches the archive.
+    private void ShowSearch()
+    {
+        SearchBox.Visibility = Searchable ? Visibility.Visible : Visibility.Hidden;
+        Hint.Text = pane == Pane.Archive ? "Search the archive, including image text" : "Search text, labels or image text";
+        if (Searchable) Search.Focus();
+        else Focus();
+    }
+
+    // One authentication per session: the key stays until Lock.
     private async Task<bool> UnlockAsync()
     {
         if (!App.VaultReady || App.Keys?.Vault is not { } wrapped)
@@ -324,8 +399,7 @@ internal partial class Drawer : Window
             Status.Text = "The Sensitive Vault is not set up. Set it up from the tray menu or Settings.";
             return false;
         }
-        Dialogs.Protect(handle);
-        excluded = true;
+        EnsureExcluded();
         // Windows Hello owns a separate window. Keep processing focus
         // changes while the provider waits, then relock if focus was lost.
         IsEnabled = false;
@@ -340,7 +414,6 @@ internal partial class Drawer : Window
                 return false;
             }
             vaultKey = key;
-            lockTimer.Start();
             return true;
         }
         finally { IsEnabled = true; }
@@ -365,27 +438,31 @@ internal partial class Drawer : Window
             var boards = await Core.CallAsync(new { op = "boards" });
             long vaultCount = (await Core.CallAsync(new { op = "vaultSummary" })).Number("count");
             if (version != revision) return;
+            tabs.Clear();
             Tabs.Children.Clear();
-            Tab("History", Pane.History);
-            Tab("Pinned", Pane.Pinned);
-            Tab("Staged", Pane.Staged);
+            AddTab("All", Pane.All);
+            AddTab("Pinned", Pane.Pinned);
             foreach (var name in boards.GetProperty("labels").EnumerateArray())
-                if (name.GetString() is { Length: > 0 } label) Tab(label, Pane.Board, label);
-            Tab("Private", Pane.Private);
-            Tab(vaultCount > 0 ? $"Vault ({vaultCount})" : "Vault", Pane.Vault);
-            Tab("Slots", Pane.Slots);
-            Tab("Activity", Pane.Activity);
+                if (name.GetString() is { Length: > 0 } label) AddTab(label, Pane.Board, label);
+            AddTab("Staged", Pane.Staged);
+            AddTab("Private", Pane.Private);
+            AddTab(vaultCount > 0 ? $"Vault ({vaultCount})" : "Vault", Pane.Vault);
+            AddTab("Archive", Pane.Archive);
+            AddTab("Activity", Pane.Activity);
+            if (pane is Pane.Pinned or Pane.Board) Tabs.Children.Add(PaneButton("＋ New prefill…", NewPrefillAsync));
             if (pane == Pane.Vault) Tabs.Children.Add(GenerateButton());
+            if (pane == Pane.Activity) Tabs.Children.Add(PaneButton("Revoke agent access", RevokeAgentsAsync));
 
             var page = await FetchAsync(null);
             if (version != revision) return;
             if (!keepSelection) shelf.Clear();
             shelf.Reset(page);
             exhausted = !Paged || page.Count < ShelfList.PageSize;
-            Shelf.Children.Clear();
-            for (int i = 0; i < shelf.Items.Count; i++) Shelf.Children.Add(Card(shelf.Items[i], i));
-            Empty.Text = shelf.Items.Count == 0 ? (query.Length > 0 ? "Nothing matches" : "No items here") : "";
-            Status.Text = Hints();
+            Render();
+            Empty.Text = shelf.Items.Count > 0 ? "" : pane == Pane.Archive && App.Preferences.Archive == null
+                ? "The archive is off. Choose an archive folder in Settings › Storage."
+                : query.Length > 0 ? "Nothing matches" : "No items here";
+            Status.Text = pane == Pane.Archive && archiveState.Length > 0 ? archiveState : Hints();
             if (!keepSelection) Viewport.ScrollToLeftEnd();
             Highlight(scroll: keepSelection);
             await ThumbnailsAsync(version);
@@ -397,10 +474,17 @@ internal partial class Drawer : Window
         }
     }
 
+    private void Render()
+    {
+        Shelf.Children.Clear();
+        for (int i = 0; i < shelf.Items.Count; i++) Shelf.Children.Add(Card(shelf.Items[i], i));
+    }
+
     // Startup could not open the history: say why and offer the fix.
     private void ShowBlocked()
     {
         Tabs.Children.Clear();
+        tabs.Clear();
         Shelf.Children.Clear();
         var problem = App.Problems.Current.FirstOrDefault(item => item.Key == App.StartupProblem);
         Empty.Text = problem?.Text ?? "The clipboard history is not open yet.";
@@ -415,31 +499,72 @@ internal partial class Drawer : Window
         Tabs.Children.Add(fix);
     }
 
+    private Button PaneButton(string title, Func<Task> action)
+    {
+        var button = new Button { Content = title, Foreground = Gold };
+        button.Click += (_, _) => Run(action);
+        return button;
+    }
+
+    // The macOS lengths; the new password is selected so Enter pastes it and Ctrl+C copies it.
     private Button GenerateButton()
     {
         var generate = new Button { Content = "＋ Generate password", Foreground = Gold };
-        generate.Click += (_, _) => Run(async () =>
+        var lengths = new ContextMenu { PlacementTarget = generate, Placement = PlacementMode.Bottom };
+        foreach (int length in GeneratorLengths)
         {
-            string? value = Dialogs.Input(this, "Password length (12–128)", "24");
-            if (value == null) return;
-            if (!int.TryParse(value, out int length)) throw new FormatException("Enter a password length from 12 to 128.");
-            await Core.CallAsync(new { op = "generate", length });
-            await LoadAsync(keepSelection: false);
-        });
+            var entry = new MenuItem { Header = $"{length} characters", FontWeight = length == DefaultLength ? FontWeights.SemiBold : FontWeights.Normal };
+            entry.Click += (_, _) => Run(async () =>
+            {
+                string id = (await Core.CallAsync(new { op = "generate", length })).Text("id");
+                await LoadAsync(keepSelection: false);
+                SelectId(id);
+                Status.Text = "Password generated. Enter pastes it and Ctrl+C copies it, as often as needed until the vault locks.";
+            });
+            lengths.Items.Add(entry);
+        }
+        generate.Click += (_, _) => lengths.IsOpen = true;
         return generate;
+    }
+
+    private async Task NewPrefillAsync()
+    {
+        if (Dialogs.Prefill(this, board ?? "") is not { } form) return;
+        var reply = await Core.CallAsync(new
+        {
+            op = "capture", kind = Draupnir.Content.Classify(form.Text), text = form.Text, source = "Draupnir",
+            label = form.Label.Length > 0 ? form.Label : null, pinned = form.Pinned
+        });
+        await ChangedAsync();
+        Status.Text = CardText.ClassNotice(reply.Text("class")) ?? "Saved.";
+    }
+
+    private async Task RevokeAgentsAsync()
+    {
+        await Core.CallAsync(new { op = "revokeGrants" });
+        await LoadAsync(keepSelection: true);
+        Status.Text = "Agent access revoked: shared clips and archive access ended.";
     }
 
     private string Hints() => pane switch
     {
-        Pane.Vault => "Locks after 60 seconds  •  Enter pastes without adding to history  •  Entries expire after 30 days",
-        Pane.Private => "Possible secrets, kept on this computer only  •  Right-click to show, keep or move to the vault",
-        Pane.Activity => "Agent activity",
-        Pane.Slots => "Agent slots, kept in memory only",
-        _ => "← →  Select      Enter  Paste      Ctrl+1–9  Quick paste      Right-click  Actions      Esc  Close"
+        Pane.Vault => "Local only  •  Expires after 30 days  •  Enter pastes  •  Ctrl+C copies, clearing in 60 seconds",
+        Pane.Private => "Possible secrets, kept on this computer only  •  Enter pastes  •  Shift+F10 shows, keeps or moves to the Vault",
+        Pane.Archive => "Expired clips  •  Shift+F10 restores or deletes",
+        Pane.Activity => "Agent slots, kept in memory only, and agent requests",
+        _ => "← →  Select   Enter  Paste   Ctrl+1–9  Quick paste   Ctrl+C  Copy   Del  Delete   Ctrl+PgUp/PgDn  Tabs   Shift+F10  Actions"
     };
 
     private async Task<List<ShelfItem>> FetchAsync(object? before)
     {
+        if (pane == Pane.Archive)
+        {
+            var found = await ArchiveClient.SearchAsync(query, ShelfList.PageSize, before);
+            archiveState = found.Disconnected
+                ? "Archive storage is not connected. Search still works; restoring waits until it is connected."
+                : string.Join("  ", found.Problems.Select(problem => problem.Message));
+            return found.Items;
+        }
         if (Paged)
         {
             string name = pane switch
@@ -448,19 +573,21 @@ internal partial class Drawer : Window
             };
             var reply = await Core.CallAsync(new { op = "list", board = name, query = query.Length > 0 ? query : null,
                 limit = ShelfList.PageSize, before });
-            return reply.GetProperty("items").EnumerateArray().Select(ShelfItem.From).ToList();
+            // A clip waiting for its undo period is already gone from the person's view.
+            return reply.GetProperty("items").EnumerateArray().Select(ShelfItem.From)
+                .Where(item => item.Id != pendingDelete?.Item.Id).ToList();
         }
-        var rows = pane switch
+        if (pane == Pane.Vault)
         {
-            Pane.Vault => await Core.VaultAsync("vault", "", vaultKey ?? throw new InvalidOperationException("The vault is locked.")),
-            Pane.Activity => await Core.CallAsync(new { op = "audit" }),
-            _ => await Core.CallAsync(new { op = "slots" })
-        };
-        // Slots and activity rows have no ID; their position identifies them in this view.
-        return rows.GetProperty("items").EnumerateArray()
-            .Where(row => row.EnumerateObject().Any(field => field.Value.ToString().Contains(query, StringComparison.OrdinalIgnoreCase)))
-            .Select((row, index) => new ShelfItem(row.Text("id") is { Length: > 0 } id ? id : $"{pane}:{index}", row.Number("created"), row))
-            .ToList();
+            var rows = await Core.VaultAsync("vault", "", vaultKey ?? throw new InvalidOperationException("The vault is locked."));
+            return rows.GetProperty("items").EnumerateArray().Select(ShelfItem.From).ToList();
+        }
+        // Slots and requests have no ID; their position identifies them in this view.
+        var slots = (await Core.CallAsync(new { op = "slots" })).GetProperty("items").EnumerateArray()
+            .Select((row, index) => new ShelfItem($"slot:{index}", row.Number("created"), row));
+        var audit = (await Core.CallAsync(new { op = "audit" })).GetProperty("items").EnumerateArray()
+            .Select((row, index) => new ShelfItem($"audit:{index}", row.Number("created"), row));
+        return [.. slots, .. audit];
     }
 
     private async Task LoadMoreAsync()
@@ -494,7 +621,7 @@ internal partial class Drawer : Window
         var age = DateTimeOffset.UtcNow - DateTimeOffset.FromUnixTimeSeconds(item.Created);
         string time = age.TotalDays >= 1 ? $"{(int)age.TotalDays}d" : age.TotalHours >= 1 ? $"{(int)age.TotalHours}h" :
             age.TotalMinutes >= 1 ? $"{(int)age.TotalMinutes}m" : "now";
-        string hint = Actionable && index < 9 ? $"Ctrl+{index + 1}" : "";
+        string hint = Pastes && index < 9 ? $"Ctrl+{index + 1}" : "";
         var layout = new DockPanel();
         void Line(string text, Dock dock, Brush brush)
         {
@@ -502,8 +629,7 @@ internal partial class Drawer : Window
             DockPanel.SetDock(line, dock);
             layout.Children.Add(line);
         }
-        var color = Dots[device.Aggregate(0, (n, c) => (n * 31 + c) % Dots.Length)];
-        Line($"●  {device}  {row.Text("source")}  {row.Text("agent")}  ·  {time}", Dock.Top, color);
+        Line($"●  {device}  {row.Text("source")}  {row.Text("agent")}  ·  {time}", Dock.Top, DeviceBrush(device));
         Line($"{hint}   {(row.Flag("pinned") ? "★ " : "")}{row.Text("label")}  {row.Text("kind")}", Dock.Bottom, Muted);
         if (row.Text("purpose") is { Length: > 0 } purpose) Line(purpose, Dock.Bottom, Gold);
         layout.Children.Add(Body(item));
@@ -513,29 +639,37 @@ internal partial class Drawer : Window
         card.MouseLeftButtonDown += (_, e) =>
         {
             SelectId(item.Id);
-            if (e.ClickCount == 2 && Actionable) Run(() => PasteAsync(item));
+            if (e.ClickCount == 2 && Pastes) Run(() => PasteAsync(item));
         };
         card.MouseRightButtonDown += (_, _) => SelectId(item.Id);
-        // A full page would otherwise allocate 40 menus and hundreds of commands on every refresh.
-        if (Actionable) card.ContextMenuOpening += (_, e) =>
+        // Built when opened, so a page does not allocate 40 menus and its labels are current.
+        if (pane != Pane.Activity) card.ContextMenuOpening += (_, e) =>
         {
-            if (card.ContextMenu != null) return;
             e.Handled = true;
-            var menu = card.ContextMenu = Actions(item);
-            menu.PlacementTarget = card;
-            menu.IsOpen = true;
+            ShowActions(card, item, PlacementMode.MousePoint);
         };
         return card;
+    }
+
+    private Brush DeviceBrush(string device)
+    {
+        if (deviceColors.TryGetValue(device, out var brush)) return brush;
+        var (red, green, blue) = CardText.DeviceColor(device);
+        brush = new SolidColorBrush(Color.FromRgb(red, green, blue));
+        brush.Freeze();
+        return deviceColors[device] = brush;
     }
 
     private UIElement Body(ShelfItem item)
     {
         var row = item.Row;
-        if (pane == Pane.Vault) return BodyText("••••••••••");
-        if (pane == Pane.Slots) return BodyText(row.Text("name") + (row.Flag("concealed") ? "\n(concealed)" : ""));
-        if (pane == Pane.Activity) return BodyText($"{row.Text("op")}  {row.Text("outcome")}\n{row.Text("item")}");
-        if (row.Flag("private")) return BodyText("••••••••••\nPossible secret");
-        if (!IsImage(row.Text("kind"))) return BodyText(row.Text("text"));
+        if (pane == Pane.Vault) return BodyText(CardText.VaultCard(row.Text("kind")));
+        if (pane == Pane.Activity)
+            return BodyText(item.Id.StartsWith("slot:", StringComparison.Ordinal)
+                ? $"Slot {row.Text("name")}{(row.Flag("concealed") ? "  ·  concealed" : "")}\n{row.Number("bytes")} bytes"
+                : $"{row.Text("op")}  ·  {(row.Text("outcome") is { Length: > 0 } outcome ? outcome : "running")}\n{row.Text("item")}");
+        if (row.Flag("private")) return BodyText(CardText.PrivateMask(row.Text("kind"), row.Text("text")));
+        if (!CardText.IsImage(row.Text("kind"))) return BodyText(row.Text("text"));
         if (thumbnails.TryGetValue(item.Id, out var image)) return new Image { Source = image, Stretch = Stretch.Uniform };
         return BodyText(row.Text("text") is { Length: > 0 } text ? text : "Image");
     }
@@ -545,8 +679,6 @@ internal partial class Drawer : Window
         Text = text, Margin = new Thickness(0, 7, 0, 6), FontSize = 15, TextWrapping = TextWrapping.Wrap,
         TextTrimming = TextTrimming.CharacterEllipsis
     };
-
-    private static bool IsImage(string kind) => kind is "png" or "webp" or "jpeg";
 
     private void SetBody(string id, UIElement body)
     {
@@ -564,10 +696,11 @@ internal partial class Drawer : Window
     // another device) gets one made and stored once; one that fails is not retried until restart.
     private async Task ThumbnailsAsync(int version)
     {
-        if (!Paged) return;
+        if (pane is not (Pane.All or Pane.Pinned or Pane.Board or Pane.Staged)) return;
         foreach (var item in shelf.Items.ToList())
         {
-            if (!IsImage(item.Row.Text("kind")) || item.Row.Flag("private") || thumbnails.ContainsKey(item.Id) || previewFailures.Contains(item.Id))
+            if (!CardText.IsImage(item.Row.Text("kind")) || item.Row.Flag("private") || thumbnails.ContainsKey(item.Id) ||
+                previewFailures.Contains(item.Id))
                 continue;
             try
             {
@@ -612,80 +745,164 @@ internal partial class Drawer : Window
         return image;
     }
 
+    private void ShowActions(Border card, ShelfItem item, PlacementMode placement)
+    {
+        var menu = Actions(item);
+        menu.PlacementTarget = card;
+        menu.Placement = placement;
+        menu.IsOpen = true;
+    }
+
     private ContextMenu Actions(ShelfItem item)
     {
         var menu = new ContextMenu();
         var row = item.Row;
         string id = item.Id;
-        void Add(string title, Func<Task> command)
+        void Add(string title, Func<Task> command, string keys = "")
         {
-            var entry = new MenuItem { Header = title };
+            var entry = new MenuItem { Header = title, InputGestureText = keys };
             entry.Click += (_, _) => Run(command);
             menu.Items.Add(entry);
         }
-        Add("Paste here", () => PasteAsync(item));
+        if (pane == Pane.Archive)
+        {
+            Add("Restore to history", () => RestoreAsync(item));
+            Add("Delete from archive…", () => DeleteArchivedAsync(item), "Del");
+            return menu;
+        }
+        Add("Paste here", () => PasteAsync(item), "Enter");
         if (pane == Pane.Vault)
         {
-            Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true));
+            Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true), "Ctrl+C");
             if (row.Text("kind") != "password") Add("Not a secret: move to history", () => RescueAsync(id));
-            Add("Delete", () => DeleteAsync(item, "forget"));
+            Add("Delete", () => DeleteAsync(item), "Del");
             return menu;
         }
         if (row.Flag("private"))
         {
-            Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true));
-            Add("Show", () => RevealAsync(item));
-            Add("Not a secret", () => DeclassifyAsync(id));
+            Add("Copy, clearing in 60 seconds", () => CopyAsync(item, concealed: true), "Ctrl+C");
+            if (revealed.Contains(id)) Add("Hide", () => HideAsync(item));
+            else Add("Show", () => RevealAsync(item));
+            Add("Not a secret…", () => DeclassifyAsync(id));
             Add("Move to Vault", () => MoveToVaultAsync(id));
-            Add("Delete", () => DeleteAsync(item, "delete"));
+            Add("Delete", () => DeleteAsync(item), "Del");
             return menu;
         }
         Add("Paste literal plain text", () => PasteAsync(item, "plain"));
         Add("Strip markup and paste", () => PasteAsync(item, "strip"));
-        Add("Copy", () => CopyAsync(item, concealed: false));
-        Add(row.Flag("pinned") ? "Unpin" : "Pin", () => EditAsync(id, !row.Flag("pinned"), row.Text("label")));
-        Add("Edit board label…", async () =>
-        {
-            string? value = Dialogs.Input(this, "Board label (blank removes)", row.Text("label"));
-            if (value != null) await EditAsync(id, row.Flag("pinned"), value.Trim());
-        });
-        Add("Share with agents for 15 minutes", async () =>
-        {
-            if (!Dialogs.Confirm(this, "Allow local agents to read this text for 15 minutes?")) return;
-            await Core.CallAsync(new { op = "grant", id });
-            Status.Text = "Shared with agents for 15 minutes.";
-        });
-        Add("Delete", () => DeleteAsync(item, "delete"));
+        Add("Copy", () => CopyAsync(item, concealed: false), "Ctrl+C");
+        Add("Pin or label…", () => PinOrLabelAsync(item));
+        if (CardText.Grantable(row.Text("kind"), isPrivate: false)) Add("Send to agent", () => SendToAgentAsync(id));
+        Add("Delete", () => DeleteAsync(item), "Del");
         return menu;
     }
 
-    private async Task EditAsync(string id, bool pinned, string label)
+    private async Task PinOrLabelAsync(ShelfItem item)
     {
-        await Core.CallAsync(new { op = "edit", id, pinned, label });
+        if (Dialogs.PinOrLabel(this, item.Row.Text("label"), item.Row.Flag("pinned")) is not { } choice) return;
+        await Core.CallAsync(new { op = "edit", id = item.Id, pinned = choice.Pinned, label = choice.Label });
         await ChangedAsync();
     }
 
-    private async Task DeleteAsync(ShelfItem item, string operation)
+    // No confirmation; the answer shows inline.
+    private async Task SendToAgentAsync(string id)
     {
-        string what = pane == Pane.Vault || item.Row.Flag("private") ? "this possible secret" : $"this {item.Row.Text("kind")} item";
-        if (!Dialogs.Confirm(this, $"Delete {what} from {item.Row.Text("source")}?")) return;
-        await Core.CallAsync(new { op = operation, id = item.Id });
-        await ChangedAsync();
+        try { await Core.CallAsync(new { op = "grant", id }); }
+        catch (CoreException ex) when (ex.Code == CoreCode.Refused)
+        {
+            Status.Text = "This clip looks like a secret, so agents cannot be given it.";
+            return;
+        }
+        Status.Text = "Sent: agents can read this clip for the next 15 minutes.";
+    }
+
+    // Delete without asking, with Undo for five seconds. Closing the drawer, switching tabs or
+    // another delete makes it final at once.
+    private Task DeleteAsync(ShelfItem item)
+    {
+        CommitDelete();
+        pendingDelete = (item, pane == Pane.Vault ? "forget" : "delete");
+        shelf.Remove(item.Id);
+        Render();
+        Highlight(scroll: true);
+        Empty.Text = shelf.Items.Count == 0 ? "No items here" : "";
+        Status.Text = "Deleted.";
+        Undo.Visibility = Visibility.Visible;
+        undoTimer.Start();
+        return Task.CompletedTask;
+    }
+
+    private void CommitDelete()
+    {
+        undoTimer.Stop();
+        Undo.Visibility = Visibility.Collapsed;
+        if (pendingDelete is not { } pending) return;
+        pendingDelete = null;
+        var (item, operation) = pending;
+        Run(async () =>
+        {
+            var reply = await Core.CallAsync(new { op = operation, id = item.Id });
+            App.Refresh();
+            // Files that cannot be removed yet, for example on an unplugged drive.
+            if (reply.Problems() is [var problem, ..]) Tell(problem.Message);
+        });
+    }
+
+    private void UndoDelete()
+    {
+        undoTimer.Stop();
+        Undo.Visibility = Visibility.Collapsed;
+        if (pendingDelete == null) return;
+        pendingDelete = null;
+        Run(async () =>
+        {
+            await LoadAsync(keepSelection: true);
+            Status.Text = "Kept.";
+        });
+    }
+
+    private void UndoClicked(object sender, RoutedEventArgs e) => UndoDelete();
+
+    private async Task RestoreAsync(ShelfItem item)
+    {
+        string verdict;
+        try { verdict = await ArchiveClient.RestoreAsync(item.Id); }
+        catch (CoreException ex) when (ex.Code == CoreCode.StorageUnavailable)
+        {
+            Status.Text = "Archive storage is not connected. Connect it, then restore again.";
+            return;
+        }
+        App.Refresh();
+        Status.Text = CardText.ClassNotice(verdict) is { } notice ? "Restored. " + notice : "Restored to All.";
+    }
+
+    private async Task DeleteArchivedAsync(ShelfItem item)
+    {
+        if (!Dialogs.Confirm(this, "Delete this clip from the archive for good? It cannot be restored afterwards.", "Delete", "Cancel")) return;
+        var problems = await ArchiveClient.DeleteAsync(item.Id);
+        await LoadAsync(keepSelection: true);
+        if (problems is [var problem, ..]) Status.Text = problem.Message;
     }
 
     private async Task RevealAsync(ShelfItem item)
     {
+        EnsureExcluded();
         var full = (await Core.CallAsync(new { op = "get", id = item.Id })).GetProperty("item");
         if (!IsVisible) return;
-        // Keep revealed text out of screenshots until the shelf closes.
-        Dialogs.Protect(handle);
-        excluded = true;
+        revealed.Add(item.Id);
         SetBody(item.Id, BodyText(full.Text("text")));
+    }
+
+    private Task HideAsync(ShelfItem item)
+    {
+        revealed.Remove(item.Id);
+        SetBody(item.Id, Body(item));
+        return Task.CompletedTask;
     }
 
     private async Task DeclassifyAsync(string id)
     {
-        if (!Dialogs.Confirm(this, "Keep this as ordinary history? It syncs to your other devices. Agents can read it only if you share it.")) return;
+        if (!Dialogs.Confirm(this, "Keep this as ordinary history? It syncs to your other devices. Agents can read it only if you send it to them.")) return;
         await Core.CallAsync(new { op = "declassify", id });
         await ChangedAsync();
     }
@@ -731,7 +948,7 @@ internal partial class Drawer : Window
 
     private async Task PasteAsync(ShelfItem item, string mode = "original")
     {
-        if (pasting || !IsVisible || !Actionable) return;
+        if (pasting || !IsVisible || !Pastes) return;
         pasting = true;
         try
         {
@@ -784,13 +1001,28 @@ internal partial class Drawer : Window
 
     private void KeyPressed(object sender, KeyEventArgs e)
     {
-        if (e.Key == Key.Escape) Dismiss();
-        else if (e.Key == Key.F5) Run(() => LoadAsync(keepSelection: true));
-        else if (e.OriginalSource is Button && e.Key == Key.Enter) return;
-        else if (e.Key is Key.Left or Key.Right) Step(e.Key == Key.Right ? 1 : -1);
-        else if (e.Key == Key.Enter && Actionable && shelf.Selected is { } selected) Run(() => PasteAsync(selected));
-        else if (e.Key is >= Key.D1 and <= Key.D9 && Keyboard.Modifiers == ModifierKeys.Control && Actionable &&
-            shelf.Shortcut(e.Key - Key.D0) is { } quick) Run(() => PasteAsync(quick));
+        // F10 and Alt combinations arrive as system keys.
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        var modifiers = Keyboard.Modifiers;
+        bool control = modifiers == ModifierKeys.Control;
+        // Keys the search box needs while it holds text or a selection.
+        bool editing = Search.IsKeyboardFocusWithin && Search.Text.Length > 0;
+        var selected = shelf.Selected;
+        if (key == Key.Escape) Dismiss();
+        else if (key == Key.F5) Run(() => LoadAsync(keepSelection: true));
+        else if (key is Key.PageUp or Key.PageDown && control) StepTab(key == Key.PageDown ? 1 : -1);
+        else if (key == Key.Z && control && pendingDelete != null) UndoDelete();
+        else if (e.OriginalSource is Button && key == Key.Enter) return;
+        else if (key is Key.Left or Key.Right && modifiers == ModifierKeys.None) Step(key == Key.Right ? 1 : -1);
+        else if (key == Key.Enter && Pastes && selected != null) Run(() => PasteAsync(selected));
+        else if (key is >= Key.D1 and <= Key.D9 && control && Pastes && shelf.Shortcut(key - Key.D0) is { } quick) Run(() => PasteAsync(quick));
+        else if (key == Key.C && control && Pastes && selected != null && !(Search.IsKeyboardFocusWithin && Search.SelectionLength > 0))
+            Run(() => CopyAsync(selected, concealed: pane == Pane.Vault || selected.Row.Flag("private")));
+        else if (key == Key.Delete && modifiers == ModifierKeys.None && !editing && pane != Pane.Activity && selected != null)
+            Run(() => pane == Pane.Archive ? DeleteArchivedAsync(selected) : DeleteAsync(selected));
+        else if ((key == Key.Apps || (key == Key.F10 && modifiers == ModifierKeys.Shift)) && pane != Pane.Activity && selected != null &&
+            Shelf.Children.Cast<Border>().FirstOrDefault(card => (string)card.Tag == selected.Id) is { } card)
+            ShowActions(card, selected, PlacementMode.Bottom);
         else return;
         e.Handled = true;
     }

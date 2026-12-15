@@ -1,27 +1,25 @@
 using Draupnir;
+using Draupnir.Bridge;
 using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
-using System.Threading.Tasks;
-
-static void Require(bool predicate, string reason)
-{
-    if (!predicate) throw new InvalidOperationException(reason);
-}
-
-static async Task<string> FailureCode(Func<Task> operation)
-{
-    try { await operation(); }
-    catch (CoreException ex) { return ex.Code; }
-    throw new InvalidOperationException("Expected a core failure.");
-}
+using static Draupnir.Bridge.Checks;
 
 // A 1×1 PNG, valid as an image and as a thumbnail.
 byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==");
 const string Secret = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVATE KEY-----";
+
+// The archive operations are pending the core merge. Until then their tests run alone, on request,
+// in a process of their own because the core opens one database per process.
+if (args is ["archive"])
+{
+    await ArchiveBridge.RunAsync(Directory.CreateTempSubdirectory("Draupnir-Archive-").FullName);
+    Console.WriteLine("C# bridge passed archive search, paging, restore and delete.");
+    return;
+}
 
 var path = Directory.CreateTempSubdirectory("Draupnir-Bridge-").FullName;
 var pair = await Core.CallAsync(new { op = "keypair" });
@@ -49,6 +47,14 @@ Require(stripped.GetProperty("item").Text("text") == "Smørrebrød", "Markup con
 await Core.CallAsync(new { op = "edit", id, pinned = true, label = "Synthetic" });
 var result = await Core.CallAsync(new { op = "list", board = "Synthetic", query = "mør" });
 Require(result.GetProperty("items")[0].Flag("pinned"), "Board query failed");
+// The drawer's built-in tab names, which its Pin or label and New prefill forms refuse too.
+foreach (var reserved in CardText.ReservedLabels)
+    Require(await FailureCode(() => Core.CallAsync(new { op = "edit", id, pinned = true, label = reserved.ToUpperInvariant() })) == CoreCode.Invalid,
+        $"Reserved label {reserved} accepted");
+// New prefill: typed text saved straight onto a board, pinned.
+var prefill = await Core.CallAsync(new { op = "capture", kind = "text", text = "Synthetic prefill", source = "Draupnir", label = "Synthetic", pinned = true });
+Require(prefill.Text("class") == "ordinary" && (await Core.CallAsync(new { op = "list", board = "Synthetic", query = "prefill" })).GetProperty("items")[0].Flag("pinned"),
+    "Prefill on a board");
 Require(await FailureCode(() => Core.CallAsync(new { op = "get", id = Guid.NewGuid().ToString() })) == CoreCode.NotFound, "Missing clip code");
 Require(await FailureCode(() => Core.CallAsync(new { op = "nonsense" })) == CoreCode.Invalid, "Unknown operation code");
 
@@ -106,6 +112,14 @@ Require(unread.Text("class") == "private", "Unread image not private");
 Require((await Core.CallAsync(new { op = "list", board = "private" })).GetProperty("items").EnumerateArray().Any(row => row.Text("id") == unread.Text("id")),
     "Unread image missing from the private board");
 
+// Send to agent: offered only where the core grants, and Revoke agent access.
+await Core.CallAsync(new { op = "grant", id });
+Require(!CardText.Grantable("png", false) && await FailureCode(() => Core.CallAsync(new { op = "grant", id = image.Text("id") })) == CoreCode.Refused,
+    "An image was shared with agents");
+Require(!CardText.Grantable("png", true) && await FailureCode(() => Core.CallAsync(new { op = "grant", id = unread.Text("id") })) == CoreCode.Refused,
+    "A private clip was shared with agents");
+await Core.CallAsync(new { op = "revokeGrants" });
+
 // Keyset paging returns every clip once.
 for (int i = 0; i < 45; i++)
     await Core.CallAsync(new { op = "capture", kind = "text", text = $"Synthetic page item {i}", source = "Synthetic", created = 1_700_000_000 + i });
@@ -126,4 +140,6 @@ Require(maintained.GetProperty("problems").ValueKind == JsonValueKind.Array &&
     maintained.GetProperty("more").ValueKind is JsonValueKind.True or JsonValueKind.False, "Maintain reply shape");
 Require(await FailureCode(() => Core.CallAsync(new { op = "maintain" })) == CoreCode.Invalid, "Maintain requires syncEnabled");
 await Core.SyncAsync(new { op = "forgetAccount" });
-Console.WriteLine("C# bridge passed history, classes, private clips, the native vault entry point, thumbnails, paging, maintenance, forgetting the account and failure codes.");
+Console.WriteLine("C# bridge passed history, classes, private clips, reserved labels, prefills, the native vault entry point, thumbnails, " +
+    "agent grants, paging, maintenance, forgetting the account and failure codes.");
+Console.WriteLine("Archive bridge tests are pending the core merge; run them with the argument archive.");
