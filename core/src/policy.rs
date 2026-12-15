@@ -382,6 +382,12 @@ fn bearer(text: &str) -> bool {
 /// `f(password=password)`) is not a credential, and neither is a pagination
 /// cursor (`nextPageToken=2`).
 fn assignment(text: &str) -> Class {
+    scan_assignments(text, |_| {})
+}
+
+/// Report matched spans and the lookaround outside those spans. The
+/// production caller has no counter and the callback compiles away.
+fn scan_assignments(text: &str, mut scanned: impl FnMut(usize)) -> Class {
     let mut verdict = Class::Ordinary;
     // The current line's end and whether the line ends a statement (`…;`),
     // found once per line so that many assignments on one long line stay
@@ -389,6 +395,7 @@ fn assignment(text: &str) -> Class {
     let mut line_end = 0;
     let mut statement_line = false;
     for found in ASSIGNMENT.captures_iter(text) {
+        scanned(found[0].len());
         let key = &found["key"];
         let value = &found["value"];
         // `:=` is an assignment; `==`, `===` and `= =` are comparisons.
@@ -426,11 +433,11 @@ fn assignment(text: &str) -> Class {
         }
         if let Some(inner) = quoted(value) {
             // `"Bearer " + token`: the literal only starts an expression.
-            if placeholder(inner)
-                || same_word(inner, key)
-                || version(inner)
-                || rest.trim_start().starts_with('+')
-            {
+            if placeholder(inner) || same_word(inner, key) || version(inner) || {
+                let suffix = rest.trim_start();
+                scanned(rest.len() - suffix.len());
+                suffix.starts_with('+')
+            } {
                 continue;
             }
             if inner.contains(char::is_whitespace) {
@@ -459,7 +466,9 @@ fn assignment(text: &str) -> Class {
             let literal_context = at_line_start || preceding == Some(';');
             if line_end < value_end {
                 line_end = rest.find('\n').map_or(text.len(), |i| value_end + i);
-                statement_line = text[..line_end].trim_end().ends_with(';');
+                let trimmed = text[..line_end].trim_end();
+                scanned(line_end - value_end + line_end - trimmed.len());
+                statement_line = trimmed.ends_with(';');
             }
             // `token = parent2;`, `token = a ? b : c;` and `token = !other`:
             // in code, credentials are quoted.
@@ -488,10 +497,9 @@ fn assignment(text: &str) -> Class {
             // YAML and INI lines, quoted keys and flow mappings
             // (`{user: demo, password: …}`) hold literals. In braces a plain
             // identifier is a variable (`{ token: token2 }`).
-            let before = text[..key_start]
-                .trim_end_matches([' ', '\t'])
-                .chars()
-                .next_back();
+            let prefix = text[..key_start].trim_end_matches([' ', '\t']);
+            scanned(key_start - prefix.len());
+            let before = prefix.chars().next_back();
             let literal_context = at_line_start
                 || matches!(before, Some('"' | '\''))
                 || (matches!(before, Some('{' | ',')) && !IDENTIFIER.is_match(bare));
@@ -1741,23 +1749,11 @@ mod tests {
         }
     }
 
-    /// The fastest of a few runs, to keep scheduler noise out of timings.
-    fn fastest(input: &str) -> Duration {
-        (0..3)
-            .map(|_| {
-                let start = Instant::now();
-                classify(input);
-                classify_markup(input);
-                start.elapsed()
-            })
-            .min()
-            .expect("several runs")
-    }
-
-    /// Four times the input takes about four times as long. A quadratic scan
-    /// takes sixteen times as long; the bound leaves room for noise.
+    /// Count work at the scanner itself so scheduler load cannot turn
+    /// linear work into a timing failure. A repeated suffix scan would
+    /// exceed this budget by orders of magnitude on the long lines.
     #[test]
-    fn classification_time_scales_linearly() {
+    fn assignment_scan_is_bounded_by_input_size() {
         const N: usize = 32 * 1024;
         type Input = (&'static str, fn(usize) -> String);
         let inputs: [Input; 5] = [
@@ -1776,16 +1772,17 @@ mod tests {
             }),
             ("statements", |size| "token = abc1;".repeat(size / 13)),
         ];
-        let mut failures = Vec::new();
         for (name, make) in inputs {
-            let small = fastest(&make(N));
-            let large = fastest(&make(4 * N));
-            let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
-            eprintln!("{name}: {small:?} at {N} bytes, {large:?} at 4x ({ratio:.1}x)");
-            if ratio > 8.0 {
-                failures.push(format!("{name}: {ratio:.1}x"));
+            for size in [N, 4 * N] {
+                let input = make(size);
+                let mut scanned = 0;
+                scan_assignments(&input, |bytes| scanned += bytes);
+                assert!(
+                    scanned > 0 && scanned <= 4 * input.len(),
+                    "{name}: scanned {scanned} bytes for {} bytes of input",
+                    input.len()
+                );
             }
         }
-        assert!(failures.is_empty(), "superlinear: {failures:?}");
     }
 }

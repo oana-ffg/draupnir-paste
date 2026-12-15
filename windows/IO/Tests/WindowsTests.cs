@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.Versioning;
@@ -20,8 +22,53 @@ internal static class WindowsTests
 
     internal static async Task RunAsync()
     {
+        await JobAsync();
+        await WindowAsync();
         await ClipboardAsync();
         await PipeAsync();
+    }
+
+    private static async Task JobAsync()
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true
+        };
+        if (System.IO.Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(typeof(WindowsTests).Assembly.Location);
+        start.ArgumentList.Add("--job-child");
+        using var child = Process.Start(start) ?? throw new Exception("Test worker did not start.");
+        try
+        {
+            using (WorkerJob.Attach(child))
+            {
+                Check(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)) == "ready" && !child.HasExited,
+                    "the test worker is waiting on its pipe");
+            }
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Check(child.HasExited, "closing the only job handle stops a blocked worker");
+        }
+        finally { if (!child.HasExited) child.Kill(); }
+    }
+
+    private static async Task WindowAsync()
+    {
+        var failures = new List<Exception>();
+        using var window = new ClipboardWindow(failures.Add);
+        var stale = new WindowTarget(window.Handle, (uint)Environment.ProcessId, "test.exe", 0);
+        Throws<PasteRefusedException>(() => stale.Elevated(), "a live HWND with the wrong process start time is refused before input");
+        using var cancelled = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var blocker = window.InvokeAsync(() => { started.SetResult(); return release.Wait(Budget); }, default);
+        await started.Task.WaitAsync(Budget);
+        int writes = 0;
+        var queued = window.InvokeAsync(() => ++writes, cancelled.Token);
+        cancelled.Cancel();
+        release.Set();
+        await Reject<OperationCanceledException>(() => queued);
+        Check(await blocker && await window.InvokeAsync(() => ++writes, default) == 1 && failures.Count == 0,
+            "a cancelled job never executes on the Win32 message pump");
     }
 
     private static ClipboardData Text(string text) => new([(ClipboardFormats.Unicode, Content.Utf16.GetBytes(text + "\0"))]);
@@ -32,23 +79,35 @@ internal static class WindowsTests
     // A target app in this process: Ctrl+V makes it read the whole clipboard on its own window.
     private sealed class ReadingTarget(ClipboardHost reader) : IPasteTarget
     {
-        internal Task<ClipboardSnapshot>? Reading { get; private set; }
+        internal Task<string>? Reading { get; private set; }
+        public bool Elevated() => false;
+        public void PrepareInput() { }
         public uint ProcessId => (uint)Environment.ProcessId;
         public Task FocusAsync(bool activate, CancellationToken token) => Task.CompletedTask;
         public void Verify() { }
 
         public bool SendPaste()
         {
-            Reading = Task.Run(() => reader.SnapshotAsync(Budget, default));
+            Reading = Task.Run(() => reader.LockedAsync(() =>
+            {
+                var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
+                Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
+                    NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
+                var read = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
+                Check(read.Status == ReadStatus.Data, "GetClipboardData completed the WM_RENDERFORMAT round trip");
+                return Content.DecodeText(read.Data!);
+            }, Budget, default));
             return true;
         }
     }
 
     private static async Task ClipboardAsync()
     {
-        var failures = new List<Exception>();
-        using var host = new ClipboardHost(failures.Add);
-        using var reader = new ClipboardHost(failures.Add);
+        var failures = new ConcurrentQueue<Exception>();
+        var problems = new Problems(TimeProvider.System);
+        ClipboardHost Host() => new(new ClipboardWindow(failures.Enqueue), problems, TimeProvider.System, failures.Enqueue, () => false);
+        using var host = Host();
+        using var reader = Host();
         var original = await host.SnapshotAsync(Budget, default);
         if (original.Unrestorable is { } reason)
         {
@@ -57,33 +116,54 @@ internal static class WindowsTests
         }
         try
         {
-            await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, default);
+            await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, null, default);
+            await Reject<PasteRefusedException>(() => host.CopyAsync(Text("expired"), true, null, default, DateTimeOffset.UtcNow));
+            await Reject<OperationCanceledException>(() => host.CopyAsync(Text("cancelled"), false, null, new CancellationToken(true)));
             var prior = await host.SnapshotAsync(Budget, default);
             Check(prior.Unrestorable == null && Unicode(prior.Data) == "Draupnir test: previous clipboard", "a plain copy is restorable");
 
             var target = new ReadingTarget(reader);
-            var problems = new List<PasteProblem>();
-            var outcome = await new PasteSession(host, PasteTimings.Default, problems.Add)
-                .RunAsync(prior, Text("Draupnir test: pasted"), concealed: false, target, activate: true, default);
-            var received = await target.Reading!;
-            Check(Unicode(received.Data) == "Draupnir test: pasted", "the target receives the clip through delayed rendering");
-            Check(received.Data.Formats.Any(entry => entry.Format == NativeClipboard.Exclude), "the offer is hidden from clipboard tools");
-            Check(outcome is { Status: "restored", Delivery: "delivered" } && problems.Count == 0, "the request counts as delivery");
+            var outcome = await new PasteSession(host, PasteTimings.Default, TimeProvider.System,
+                () => throw new Exception("unreleased key"))
+                .RunAsync(prior, Text("Draupnir test: pasted"), true, target, true, DateTimeOffset.MaxValue, default);
+            Check(await target.Reading! == "Draupnir test: pasted", "the target receives the delayed text");
+            Check(outcome is { Status: "restored", Delivery: "delivered" }, "the actual render advanced the expected generation");
 
-            var after = await reader.SnapshotAsync(Budget, default);
+            var after = await host.SnapshotAsync(Budget, default);
             Check(Unicode(after.Data) == "Draupnir test: previous clipboard", "the previous clipboard is back");
-            Check(after.Data.Formats.Any(entry => entry.Format == NativeClipboard.History && BitConverter.ToUInt32(entry.Data) == 0),
-                "a restore stays out of Windows clipboard history");
-
-            await host.CopyAsync(Text("Draupnir test: concealed"), concealed: true, default);
-            var read = await reader.LockedAsync(NativeClipboard.Capture, Budget, default);
+            Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
+            await reader.LockedAsync(() =>
+            {
+                foreach (uint flag in new[] { NativeClipboard.History, NativeClipboard.Cloud, NativeClipboard.Exclude })
+                    Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
+                return true;
+            }, Budget, default);
+            await host.CopyAsync(Text("Draupnir test: concealed"), true, null, default);
+            var read = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
-            var empty = await host.SnapshotAsync(Budget, default);
-            Check(empty.Data.Formats.Count == 0 && empty.Unrestorable == null, "a paste over a concealed copy leaves the clipboard empty afterwards");
+            var timed = await host.SnapshotAsync(Budget, default);
+            Check(timed.ConcealedUntil != null && Unicode(timed.Data) == "Draupnir test: concealed", "owned concealment survives a snapshot");
+            var stale = host.Prepare(timed, Text("stale"), true, target.ProcessId);
+            try
+            {
+                await reader.CopyAsync(Text("newer"), false, null, default);
+                await Reject<PasteRefusedException>(() => host.PublishAsync(stale, DateTimeOffset.MaxValue, default));
+                Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "newer", "a different clipboard owner wins");
+            }
+            finally { stale.Release(); }
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[2048]),
+                (NativeClipboard.MimePng, new byte[64])]), false, null, default);
+            var alternatives = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(alternatives is { Clip.Kind: "png", Clip.Data.Length: >= 64 and <= 1024, Failures: 1 },
+                "reserve GlobalSize before copying and try the other PNG encoding");
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Html, "broken header"u8.ToArray()),
+                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
+            var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
         }
         finally
         {
-            await host.CopyAsync(original.Data, concealed: false, default);
+            await host.CopyAsync(original.Data, concealed: false, null, default);
             original.Data.Wipe();
         }
         Check(failures.Count == 0, "no clipboard failures: " + string.Join("; ", failures.Select(failure => failure.Message)));
@@ -104,5 +184,22 @@ internal static class WindowsTests
             }
         }
         Check(problems.Current.Count == 0, "the pipe served both connections without problems");
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = new AgentPipe(name, async (_, token) =>
+        {
+            started.SetResult();
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { if (token.IsCancellationRequested) cancelled.SetResult(); }
+            return "unexpected";
+        }, problems);
+        using (var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous))
+        {
+            await client.ConnectAsync(5000);
+            await client.WriteAsync("request\n"u8.ToArray());
+            await started.Task.WaitAsync(Budget);
+        }
+        await cancelled.Task.WaitAsync(Budget);
     }
 }

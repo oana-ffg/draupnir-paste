@@ -14,6 +14,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (4, include_str!("migrations/0004_archive.sql")),
     (5, include_str!("migrations/0005_sync.sql")),
     (6, include_str!("migrations/0006_core.sql")),
+    (7, include_str!("migrations/0007_spool.sql")),
 ];
 const BACKUP_DAYS: i64 = 7;
 /// Pages copied per backup step. Only this process writes history while it
@@ -215,7 +216,7 @@ impl Store {
         let tx = self.db.transaction()?;
         for (id, kind, text, blob) in rows {
             let data = if blob {
-                match store::read_attachment(&self.blobs, &self.key, &id) {
+                match store::read_attachment(&tx, &self.blobs, &self.key, &id) {
                     Ok(data) => data,
                     Err(_) => {
                         unreadable += 1;
@@ -281,7 +282,7 @@ impl Store {
             for (id, kind, text, ocr, blob, remote) in &rows {
                 let markup = *blob && (kind == "html" || kind == "rtf");
                 let class = if markup {
-                    match store::read_attachment(&self.blobs, &self.key, id) {
+                    match store::read_attachment(&tx, &self.blobs, &self.key, id) {
                         Ok(data) => store::verdict(kind, text, ocr, &Zeroizing::new(data)),
                         Err(_) => policy::Class::Private,
                     }

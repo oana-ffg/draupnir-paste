@@ -31,6 +31,7 @@ pub(crate) const STORAGE: &str = "storage_unavailable";
 /// Reason for a current version to apply again after this device learned
 /// that its own operation, merged into it, had already been committed.
 const SUPERSEDED: &str = "superseded";
+const TRANSFER: &str = "transfer_failed";
 static SYNC: Mutex<()> = Mutex::new(());
 
 /// Device credentials. Shells keep this compact JSON string in the OS key store.
@@ -250,6 +251,33 @@ fn validate_clip(data: &Value, id: &str, retention: Retention) -> Result<()> {
     }
 }
 
+fn decode_clip(
+    root: &[u8; 32],
+    id: &str,
+    nonce: &str,
+    retention: Retention,
+    cipher: &[u8],
+) -> Result<Value> {
+    let raw = Zeroizing::new(
+        decrypt(root, cipher, &aad(id, nonce, retention))
+            .map_err(|_| set_aside("undecryptable"))?,
+    );
+    let data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
+    validate_clip(&data, id, retention)?;
+    Ok(data)
+}
+
+enum Preparation {
+    Idle,
+    Deferred,
+    Ready(Upload),
+    Expired {
+        id: String,
+        nonce: String,
+        expected: String,
+    },
+}
+
 struct Upload {
     id: String,
     nonce: String,
@@ -280,9 +308,13 @@ impl Store {
         )?;
         Ok(())
     }
+    pub(super) fn clock_skewed(&self) -> Result<bool> {
+        Ok(self.setting("clockSkew")?.is_some())
+    }
     fn may_expire(&self, id: &str) -> Result<bool> {
         let days = self.days()?;
         Ok(days > 0
+            && !self.clock_skewed()?
             && self
                 .db
                 .prepare(
@@ -315,7 +347,8 @@ impl Store {
         Ok(self
             .db
             .prepare(
-                "SELECT 1 FROM versions v WHERE id=? AND nonce=? AND NOT EXISTS
+                "SELECT 1 FROM versions v WHERE id=? AND nonce=?
+                 AND (NOT stale OR EXISTS(SELECT 1 FROM clips WHERE id=v.id)) AND NOT EXISTS
                  (SELECT 1 FROM unapplied u WHERE u.id=v.id AND u.nonce=v.nonce)",
             )?
             .exists(params![id, nonce])?)
@@ -348,8 +381,8 @@ impl Store {
                     [&current],
                 )?;
                 tx.execute(
-                    "INSERT INTO pending(id,op,nonce,edits)
-                     SELECT id,op,nonce,edits FROM parked WHERE account IN (?1,?2)
+                    "INSERT INTO pending(id,op,nonce,edits,expired_created,expired_grace)
+                     SELECT id,op,nonce,edits,expired_created,expired_grace FROM parked WHERE account IN (?1,?2)
                      ON CONFLICT(id) DO UPDATE SET
                        op=CASE WHEN excluded.op='delete' THEN 'delete' ELSE op END,
                        edits=CASE WHEN excluded.op='delete' OR op='delete' THEN NULL
@@ -407,10 +440,11 @@ impl Store {
             // Operations wait for the account their clip belongs to. A
             // deletion supersedes an earlier edit and intents add up.
             tx.execute(
-                "INSERT INTO parked(account,id,op,nonce,edits)
-                 SELECT coalesce(d.account,?1),p.id,p.op,p.nonce,p.edits
+                "INSERT INTO parked(account,id,op,nonce,edits,expired_created,expired_grace)
+                 SELECT coalesce(d.account,?1),p.id,p.op,p.nonce,p.edits,p.expired_created,p.expired_grace
                  FROM pending p LEFT JOIN detached d USING(id) WHERE true
                  ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,
+                   expired_created=excluded.expired_created,expired_grace=excluded.expired_grace,
                    op=CASE WHEN excluded.op='delete' THEN 'delete' ELSE op END,
                    edits=CASE WHEN excluded.op='delete' OR op='delete' THEN NULL
                      ELSE edits|excluded.edits END",
@@ -420,7 +454,7 @@ impl Store {
         }
         tx.execute(
             "DELETE FROM settings WHERE k IN ('account','epoch','labelSent',
-             'restore','keyFor','policy','policyAt','policyDirty')",
+             'restore','keyFor','policy','policyAt','policyDirty','overdueSince','clockSkew')",
             [],
         )?;
         tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
@@ -450,10 +484,10 @@ impl Store {
 
     /// Write `id`'s attachment again, encrypted for `new_id`.
     fn copy_attachment(&self, id: &str, new_id: &str) -> Result<()> {
-        let bytes = store::read_attachment(&self.blobs, &self.key, id)?;
+        let bytes = store::read_attachment(&self.db, &self.blobs, &self.key, id)?;
         archive::stage(
             &self.db,
-            &self.blobs.join(new_id),
+            &store::attachment(&self.db, &self.blobs, id)?.with_file_name(new_id),
             &[&encrypt(&self.key, &bytes, new_id)?],
         )
     }
@@ -467,11 +501,11 @@ impl Store {
         new_id: &str,
         blob: bool,
     ) -> Result<()> {
-        tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
         if blob {
-            archive::retain(tx, &blobs.join(new_id))?;
-            archive::defer(tx, &blobs.join(id))?;
+            let from = store::retire_attachment(tx, blobs, id)?;
+            archive::retain(tx, &from.with_file_name(new_id))?;
         }
+        tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
         Ok(())
     }
 
@@ -493,8 +527,8 @@ impl Store {
         if blob {
             if exists {
                 ensure!(
-                    store::read_attachment(&self.blobs, &self.key, id)?
-                        == store::read_attachment(&self.blobs, &self.key, &new_id)?,
+                    store::read_attachment(&self.db, &self.blobs, &self.key, id)?
+                        == store::read_attachment(&self.db, &self.blobs, &self.key, &new_id)?,
                     "replacement attachment mismatch"
                 );
             } else {
@@ -520,10 +554,10 @@ impl Store {
                 )? == 1,
                 "replacement content mismatch"
             );
-            tx.execute("DELETE FROM clips WHERE id=?", [id])?;
             if blob {
-                archive::defer(&tx, &self.blobs.join(id))?;
+                store::retire_attachment(&tx, &self.blobs, id)?;
             }
+            tx.execute("DELETE FROM clips WHERE id=?", [id])?;
         } else {
             Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         }
@@ -557,9 +591,6 @@ impl Store {
             )
             .optional()?;
         if let Some(blob) = protected {
-            if blob && !self.blobs_ready() {
-                return Err(set_aside(STORAGE));
-            }
             return self.reissue(root, id, blob);
         }
         // An unsigned expiry never cancels a local manual deletion.
@@ -657,9 +688,6 @@ impl Store {
         let blob: bool = self
             .db
             .query_row("SELECT blob FROM clips WHERE id=?", [id], |r| r.get(0))?;
-        if blob && !self.blobs_ready() {
-            return Err(set_aside(STORAGE));
-        }
         let new_id = Uuid::new_v4().to_string();
         if blob {
             self.copy_attachment(id, &new_id)?;
@@ -789,7 +817,7 @@ impl Store {
             params![upload.id, upload.nonce],
         )?;
         tx.execute(
-            "INSERT OR REPLACE INTO unapplied VALUES(?,?,0,?,?,?)",
+            "INSERT OR REPLACE INTO unapplied(id,nonce,cursor,reason,version,at) VALUES(?,?,0,?,?,?)",
             params![
                 upload.id,
                 current,
@@ -906,86 +934,136 @@ impl Store {
     /// syncable after it was queued is never sent. An edit waits while the
     /// relay's current version of its clip is unread here, so it never
     /// replaces a version nobody on this device has seen; a deletion does not.
-    fn next_upload(&self, root: &[u8; 32], skip: &[String]) -> Result<Option<Upload>> {
+    fn prepare_next(&self, root: &[u8; 32], skip: &[String]) -> Result<Preparation> {
         let row = self
             .db
             .query_row(
-                "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
-                 WHERE (?1 OR NOT coalesce(c.blob,0))
+                "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL THEN v.nonce END
+                 FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
+                 WHERE (p.op='delete' OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR (c.syncable
+                 AND (p.op='delete' OR ((c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
-                 ORDER BY p.op='delete' DESC,p.conflicts>2,coalesce(c.blob,0),p.conflicts,p.rowid
+                 ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",
-                params![self.blobs_ready(), serde_json::to_string(skip)?],
+                params![self.blobs_ready(), serde_json::to_string(skip)?,now()],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((id, nonce, op)) = row else {
-            return Ok(None);
+        let Some((id, nonce, op, expected)) = row else {
+            return Ok(Preparation::Idle);
         };
-        let mut retention = (false, 0, 0);
+        if let Some(expected) = expected {
+            return Ok(Preparation::Expired {
+                id,
+                nonce,
+                expected,
+            });
+        }
+        match self.prepare_upload(root, &id, &nonce, &op) {
+            Ok(upload) => Ok(Preparation::Ready(upload)),
+            Err(error) if reason(&error).is_some() => {
+                self.db.execute(
+                    "UPDATE pending SET failures=failures+1,retry_at=?2+(60<<min(failures,6))
+                     WHERE id=?1",
+                    params![id, now()],
+                )?;
+                Ok(Preparation::Deferred)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    // Maintenance has removed the active contents. The fields it can
+    // remove are known to be unpinned and unlabelled. A concurrent change
+    // to the other field still wins.
+    fn merge_expired(&self, id: &str, value: &mut Value) -> Result<()> {
+        if let Some((edits,created,grace))=self.db.query_row(
+            "SELECT edits,expired_created,expired_grace FROM pending WHERE id=? AND op='put' AND expired_created IS NOT NULL",
+            [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional()? {
+            if edits & store::EDIT_PIN!=0 {value["pinned"]=json!(false);}
+            if edits & store::EDIT_LABEL!=0 {value["label"]=json!("");}
+            value["created"]=json!(created.max(value["created"].as_i64().unwrap_or_default()));
+            value["grace"]=json!(grace.max(value["grace"].as_i64().unwrap_or_default()));
+        }
+        Ok(())
+    }
+
+    fn prepare_upload(&self, root: &[u8; 32], id: &str, nonce: &str, op: &str) -> Result<Upload> {
+        let retention = (false, 0, 0);
         let cipher = if op == "delete" {
             None
         } else {
-            let mut value = self.full(&id)?;
+            let mut value = self.full(id)?;
             let object = value.as_object_mut().context("invalid clip")?;
             for local in LOCAL_FIELDS {
                 object.remove(local);
             }
             let grace: i64 =
                 self.db
-                    .query_row("SELECT grace FROM clips WHERE id=?", [&id], |r| r.get(0))?;
+                    .query_row("SELECT grace FROM clips WHERE id=?", [id], |r| r.get(0))?;
             value["grace"] = json!(grace);
             let replaces: Option<String> = self
                 .db
-                .query_row("SELECT replaces FROM lineage WHERE id=?", [&id], |r| {
+                .query_row("SELECT replaces FROM lineage WHERE id=?", [id], |r| {
                     r.get(0)
                 })
                 .optional()?;
             if let Some(previous) = replaces {
                 value["replaces"] = json!(previous);
             }
-            let bound = retention_of(&value);
-            if let Retention::V2 {
-                keep,
-                anchor,
-                grace,
-            } = bound
-            {
-                retention = (keep, anchor, grace);
-            }
-            Some(encrypt(
-                root,
-                &serde_json::to_vec(&value)?,
-                &aad(&id, &nonce, bound),
-            )?)
+            return self.seal_upload(root, id, nonce, &value);
         };
-        let expected = self
-            .db
-            .query_row("SELECT nonce FROM versions WHERE id=?", [&id], |r| r.get(0))
-            .optional()?;
-        Ok(Some(Upload {
-            expected,
-            id,
-            nonce,
+        Ok(Upload {
+            id: id.into(),
+            nonce: nonce.into(),
             cipher,
             retention,
-        }))
+            expected: None,
+        })
+    }
+
+    fn seal_upload(&self, root: &[u8; 32], id: &str, nonce: &str, value: &Value) -> Result<Upload> {
+        let bound = retention_of(value);
+        let Retention::V2 {
+            keep,
+            anchor,
+            grace,
+        } = bound
+        else {
+            unreachable!()
+        };
+        let retention = (keep, anchor, grace);
+        let cipher = Some(encrypt(
+            root,
+            &serde_json::to_vec(&value)?,
+            &aad(id, nonce, bound),
+        )?);
+        let expected = self
+            .db
+            .query_row("SELECT nonce FROM versions WHERE id=?", [id], |r| r.get(0))
+            .optional()?;
+        Ok(Upload {
+            expected,
+            id: id.into(),
+            nonce: nonce.into(),
+            cipher,
+            retention,
+        })
     }
 
     /// Whether to download an attachment-sized version now.
     fn wants_blob(&self, id: &str, nonce: &str) -> Result<bool> {
-        Ok(!self.known(id, nonce)?
-            && !self.deleted_manually(id)?
-            && (self.has_clip(id)? || self.blobs_ready()))
+        // An object-sized envelope can contain plain text alone.
+        Ok(!self.known(id, nonce)? && !self.deleted_manually(id)?)
     }
 
     /// Apply one change, or set it aside with its reason. Only database
@@ -1009,7 +1087,11 @@ impl Store {
         }
         let version = matches!(
             payload,
-            Payload::Data(_) | Payload::Blob(_) | Payload::Lost | Payload::Malformed
+            Payload::Data(_)
+                | Payload::Blob(_)
+                | Payload::Lost
+                | Payload::Malformed
+                | Payload::TransferFailed
         );
         let outcome = match payload {
             // The newer version follows later in the stream.
@@ -1020,6 +1102,7 @@ impl Store {
             Payload::Data(cipher) => self.apply(root, &id, &nonce, retention, &cipher),
             Payload::Blob(_) => Err(set_aside(STORAGE)),
             Payload::Lost => Err(set_aside("missing_blob")),
+            Payload::TransferFailed => Err(set_aside(TRANSFER)),
             Payload::Malformed => Err(set_aside("malformed")),
             Payload::Expired => self.retired(root, &id),
             Payload::Deleted(proof) => self.apply_deletion(root, &id, &nonce, &proof),
@@ -1032,8 +1115,24 @@ impl Store {
             Err(error) => {
                 let reason = reason(&error).ok_or(error)?;
                 self.db.execute(
-                    "INSERT OR REPLACE INTO unapplied VALUES(?,?,?,?,?,?)",
-                    params![id, nonce, cursor, reason, env!("CARGO_PKG_VERSION"), now()],
+                    "INSERT INTO unapplied(id,nonce,cursor,reason,version,at,attempts,retry_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,1,?7)
+                     ON CONFLICT(id) DO UPDATE SET nonce=?2,cursor=?3,reason=?4,version=?5,at=?6,
+                       attempts=CASE WHEN nonce=?2 THEN attempts+1 ELSE 1 END,
+                       retry_at=CASE WHEN nonce=?2 THEN ?6+(60<<min(attempts,6)) ELSE ?7 END",
+                    params![
+                        id,
+                        nonce,
+                        cursor,
+                        reason,
+                        env!("CARGO_PKG_VERSION"),
+                        now(),
+                        if reason == STORAGE && !self.blobs_ready() {
+                            0
+                        } else {
+                            now() + 60
+                        }
+                    ],
                 )?;
                 // Local edits of this ID must build on the relay's version.
                 if version {
@@ -1112,12 +1211,8 @@ impl Store {
         retention: Retention,
         cipher: &[u8],
     ) -> Result<()> {
-        let raw = Zeroizing::new(
-            decrypt(root, cipher, &aad(id, nonce, retention))
-                .map_err(|_| set_aside("undecryptable"))?,
-        );
-        let mut data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
-        drop(raw);
+        let mut data = decode_clip(root, id, nonce, retention, cipher)?;
+        self.merge_expired(id, &mut data)?;
         // A replacement names the capture it replaces, which only a device
         // of this account can do.
         let replaces = match data.as_object_mut().and_then(|o| o.remove("replaces")) {
@@ -1144,7 +1239,6 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .optional()?;
-        validate_clip(&data, id, retention)?;
         // A local deletion is on its way and wins.
         if pending.as_ref().is_some_and(|(op, _)| op == "delete") {
             return self.record_version(id, nonce);
@@ -1228,9 +1322,6 @@ impl Store {
                 (remote_pinned, remote_label.clone(), remote_grace)
             }
         } else {
-            if data.get("data").is_some_and(|v| v != "") && !self.blobs_ready() {
-                return Err(set_aside(STORAGE));
-            }
             self.capture(&data, Origin::Remote)?;
             if !self.has_clip(id)? {
                 return Err(set_aside("invalid"));
@@ -1241,6 +1332,10 @@ impl Store {
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=?3,created=max(created,?4) WHERE id=?5",
             params![pinned, label, grace, remote_created, id],
+        )?;
+        tx.execute(
+            "UPDATE pending SET expired_created=NULL,expired_grace=NULL WHERE id=?",
+            [id],
         )?;
         // The relay holds a live version again, so an earlier expiry is void.
         tx.execute("DELETE FROM tombstones WHERE id=? AND NOT manual", [id])?;
@@ -1266,8 +1361,9 @@ impl Store {
             .db
             .prepare(
                 "SELECT id,nonce FROM unapplied
-                 WHERE CASE WHEN reason=?1 THEN ?2 WHEN reason=?5 THEN 1 ELSE version!=?3 END
-                 ORDER BY cursor LIMIT ?4",
+                 WHERE version!=?3 OR (retry_at<=?6 AND
+                      ((reason=?1 AND ?2) OR reason IN (?5,?7)))
+                 ORDER BY attempts,cursor LIMIT ?4",
             )?
             .query_map(
                 params![
@@ -1275,7 +1371,9 @@ impl Store {
                     self.blobs_ready(),
                     env!("CARGO_PKG_VERSION"),
                     RETRIES as i64,
-                    SUPERSEDED
+                    SUPERSEDED,
+                    now(),
+                    TRANSFER
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
@@ -1291,12 +1389,12 @@ impl Store {
             .db
             .prepare(
                 "SELECT id,nonce FROM versions v JOIN archives USING(id)
-                 WHERE received=0 AND NOT stale
+                 WHERE received=0 AND NOT stale AND receipt_after<=?
                  AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=v.id)
                  AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=v.id)
                  LIMIT ?",
             )?
-            .query_map([RECEIPTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([now(), RECEIPTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -1310,8 +1408,8 @@ impl Store {
     /// Current conditions of this device's sync, as problems.
     fn sync_problems(&self, problems: &mut Vec<Value>) -> Result<i64> {
         let quarantined: i64 = self.db.query_row(
-            "SELECT count(*) FROM unapplied WHERE reason NOT IN (?,?)",
-            [STORAGE, SUPERSEDED],
+            "SELECT count(*) FROM unapplied WHERE reason NOT IN (?,?,?)",
+            [STORAGE, SUPERSEDED, TRANSFER],
             |r| r.get(0),
         )?;
         if quarantined > 0 {
@@ -1323,6 +1421,38 @@ impl Store {
                 ),
             ));
         }
+        if self
+            .db
+            .prepare("SELECT 1 FROM unapplied WHERE reason=?")?
+            .exists([TRANSFER])?
+        {
+            problems.push(problem(
+                TRANSFER,
+                "Some synced attachments could not be downloaded. They will be retried.",
+            ));
+        }
+        if self.db.prepare("SELECT 1 FROM pending p WHERE failures>0 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
+            UNION ALL SELECT 1 FROM archives JOIN versions USING(id) WHERE receipt_after>0 AND received=0")?.exists([])? {
+            problems.push(problem("attachment_unreadable","Some attachments could not be read or verified. Check storage access. Sync will retry them."));
+        }
+        let lost: i64 =
+            self.db
+                .query_row("SELECT count(*) FROM archives WHERE damaged AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=archives.id)", [], |r| {
+                    r.get(0)
+                })?;
+        if lost > 0 {
+            problems.push(problem(
+                "archive_corrupt",
+                format!(
+                    "{lost} archived items failed verification and are no longer in history. \
+                     They were not confirmed to the relay."
+                ),
+            ));
+        }
+        Ok(quarantined)
+    }
+
+    pub(super) fn waiting_for_storage(&self) -> Result<i64> {
         let mut waiting: i64 = self.db.query_row(
             "SELECT count(*) FROM unapplied WHERE reason=?",
             [STORAGE],
@@ -1331,7 +1461,7 @@ impl Store {
         if !self.blobs_ready() {
             // Attachment uploads, including withdrawn clips to republish.
             waiting += self.db.query_row(
-                "SELECT count(*) FROM clips c WHERE blob AND syncable
+                "SELECT count(*) FROM clips c WHERE blob AND spooled=0 AND syncable
                  AND EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)",
                 [],
@@ -1345,24 +1475,7 @@ impl Store {
                 |r| r.get::<_, i64>(0),
             )?;
         }
-        if waiting > 0 {
-            problems.push(archive::storage_problem(waiting));
-        }
-        let lost: i64 =
-            self.db
-                .query_row("SELECT count(*) FROM versions WHERE received<0", [], |r| {
-                    r.get(0)
-                })?;
-        if lost > 0 {
-            problems.push(problem(
-                "archive_corrupt",
-                format!(
-                    "{lost} archived items failed verification and are no longer in history. \
-                     They were not confirmed to the relay."
-                ),
-            ));
-        }
-        Ok(quarantined)
+        Ok(waiting)
     }
 }
 
@@ -1586,16 +1699,23 @@ impl<'h, H: Host> Session<'h, H> {
                 None => return Err(error),
             },
         };
-        let quarantined = self
-            .host
-            .store(|db| db.sync_problems(&mut report.problems))?;
+        let (quarantined,overdue)=self.host.store(|db|{
+            if db.clock_skewed()? {
+                report.problems.push(problem("clock_skew","This device's clock differs from the relay's by more than an hour. Local expiry is paused until a sync confirms the time."));
+            }
+            let overdue=db.setting("overdueSince")?.map(|v|v.parse::<i64>()).transpose()?;
+            if overdue.is_some() {
+                report.problems.push(problem("archive_overdue","The relay last reported items more than two days overdue for archiving. It deletes unconfirmed items 14 days after they fall due."));
+            }
+            Ok((db.sync_problems(&mut report.problems)?,overdue))
+        })?;
         let mut out = json!({
             "more":more,"problems":report.problems,"quarantined":quarantined,
         });
         if let Some(time) = report.server_time {
             out["serverTime"] = json!(time);
         }
-        if let Some(since) = report.overdue_since {
+        if let Some(since) = overdue {
             out["overdueSince"] = json!(since);
         }
         if let Some(seconds) = report.retry_after {
@@ -1624,24 +1744,20 @@ impl<'h, H: Host> Session<'h, H> {
         self.host
             .store(|db| db.account(root, &self.config.url, true))?;
         report.server_time = Some(page.server_time);
-        if (page.server_time - now()).abs() > SKEW {
-            report.problems.push(problem(
-                "clock_skew",
-                "This device's clock differs from the relay's by more than an hour. \
-                 Set the correct time so items expire when they should.",
-            ));
-        }
-        if let Some(since) = page.overdue_since {
-            report.overdue_since = Some(since);
-            report.problems.push(problem(
-                "archive_overdue",
-                format!(
-                    "The archive has not confirmed synced items for {} days. \
-                     Unconfirmed items are deleted from the relay 14 days after they fall due.",
-                    (page.server_time - since).max(0) / DAY
-                ),
-            ));
-        }
+        // A positive signal matters immediately. An empty page at the
+        // end of a successful poll is required to clear an overdue warning.
+        self.host.store(|db| {
+            if page.server_time.abs_diff(now()) > SKEW as u64 {
+                db.put_setting("clockSkew", "1")?;
+            } else {
+                db.db
+                    .execute("DELETE FROM settings WHERE k='clockSkew'", [])?;
+            }
+            if let Some(since) = page.overdue_since {
+                db.put_setting("overdueSince", &since.to_string())?;
+            }
+            Ok(())
+        })?;
         let policy = self
             .host
             .store(|db| db.reconcile_policy(root, page.policy.as_ref()))?;
@@ -1688,7 +1804,15 @@ impl<'h, H: Host> Session<'h, H> {
                 Err(error) => return Err(error),
             }
         }
-        Ok(self.upload(report)? || more)
+        more |= self.upload(report)?;
+        if !more && page.overdue_since.is_none() {
+            self.host.store(|db| {
+                db.db
+                    .execute("DELETE FROM settings WHERE k='overdueSince'", [])?;
+                Ok(())
+            })?;
+        }
+        Ok(more)
     }
 
     fn download(&self, change: Change) -> Result<Change> {
@@ -1707,7 +1831,6 @@ impl<'h, H: Host> Session<'h, H> {
 
     fn retry(&self) -> Result<bool> {
         let due = self.host.store(|db| db.retries_due())?;
-        let mut applied = 0;
         for (id, nonce) in &due {
             match self.client.record(id, nonce)? {
                 // The relay moved on. The stream carries the newer version.
@@ -1720,13 +1843,11 @@ impl<'h, H: Host> Session<'h, H> {
                 })?,
                 Some(change) => {
                     let change = self.download(change)?;
-                    if self.host.store(|db| db.receive(&self.root, change))? {
-                        applied += 1;
-                    }
+                    self.host.store(|db| db.receive(&self.root, change))?;
                 }
             }
         }
-        Ok(due.len() == RETRIES && applied == RETRIES)
+        Ok(due.len() == RETRIES && self.host.store(|db| Ok(!db.retries_due()?.is_empty()))?)
     }
 
     fn send_receipts(&self, report: &mut Report) -> Result<bool> {
@@ -1734,14 +1855,31 @@ impl<'h, H: Host> Session<'h, H> {
         let mut verified = Vec::new();
         let mut repaired = 0;
         for (id, nonce) in &due {
-            match self.host.store(|db| db.preserved(id))? {
+            let preserved = self.host.store(|db| {
+                let status = match db.preserved(id) {
+                    Ok(status) => status,
+                    Err(error) if reason(&error).is_some() => Preserved::Unavailable,
+                    Err(error) => return Err(error),
+                };
+                let retry = if matches!(status, Preserved::Unavailable) && db.archive_ready() {
+                    now() + 60
+                } else {
+                    0
+                };
+                db.db.execute(
+                    "UPDATE archives SET receipt_after=? WHERE id=?",
+                    params![retry, id],
+                )?;
+                Ok(status)
+            })?;
+            match preserved {
                 Preserved::Verified => verified.push((id.clone(), nonce.clone())),
                 Preserved::Repaired => {
                     repaired += 1;
                     verified.push((id.clone(), nonce.clone()));
                 }
                 // Reported by `sync_problems` while storage is away.
-                Preserved::Unavailable => break,
+                Preserved::Unavailable => continue,
                 Preserved::Lost => self.host.store(|db| {
                     db.db.execute(
                         "UPDATE versions SET received=-1 WHERE id=? AND nonce=?",
@@ -1755,7 +1893,9 @@ impl<'h, H: Host> Session<'h, H> {
             report.problems.push(archive::repaired_problem(repaired));
         }
         if verified.is_empty() {
-            return Ok(false);
+            return self.host.store(|db| {
+                Ok(due.len() == RECEIPTS && db.archive_ready() && !db.receipts_due()?.is_empty())
+            });
         }
         self.client.receipts(&verified)?;
         self.host.store(|db| {
@@ -1774,8 +1914,49 @@ impl<'h, H: Host> Session<'h, H> {
         let root = &*self.root;
         let mut stuck = Vec::new();
         for _ in 0..UPLOADS {
-            let Some(upload) = self.host.store(|db| db.next_upload(root, &stuck))? else {
-                return Ok(false);
+            let upload = match self.host.store(|db| db.prepare_next(root, &stuck))? {
+                Preparation::Idle => return Ok(false),
+                Preparation::Deferred => continue,
+                Preparation::Ready(upload) => upload,
+                Preparation::Expired {
+                    id,
+                    nonce,
+                    expected,
+                } => {
+                    // Use the remote content only in memory. Never depend on
+                    // local disk space to forward an offline unpin.
+                    let Some(mut change) = self.client.record(&id, &expected)? else {
+                        self.host.store(|db| db.rescan())?;
+                        return Ok(true);
+                    };
+                    if let Payload::Blob(size) = change.payload {
+                        change.payload = self.client.blob(&id, &expected, size)?;
+                    }
+                    let upload = self.host.store(|db| {
+                        if !db
+                            .db
+                            .prepare("SELECT 1 FROM pending WHERE id=? AND nonce=?")?
+                            .exists(params![id, nonce])?
+                        {
+                            return Ok(None);
+                        }
+                        if let Payload::Data(cipher) = &change.payload
+                            && let Ok(mut data) =
+                                decode_clip(root, &id, &expected, change.retention, cipher)
+                        {
+                            db.merge_expired(&id, &mut data)?;
+                            return Ok(Some(db.seal_upload(root, &id, &nonce, &data)?));
+                        }
+                        // Let the same quarantine and retry path as a pull
+                        // handle unreadable versions.
+                        db.db
+                            .execute("UPDATE versions SET stale=1 WHERE id=?", [&id])?;
+                        db.receive(root, change)?;
+                        Ok(None)
+                    })?;
+                    let Some(upload) = upload else { continue };
+                    upload
+                }
             };
             let proof = upload
                 .cipher
@@ -1830,7 +2011,6 @@ impl<'h, H: Host> Session<'h, H> {
 struct Report {
     problems: Vec<Value>,
     server_time: Option<i64>,
-    overdue_since: Option<i64>,
     retry_after: Option<u64>,
 }
 

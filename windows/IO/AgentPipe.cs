@@ -1,6 +1,7 @@
 using Microsoft.Win32.SafeHandles;
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
@@ -25,7 +26,7 @@ internal sealed class AgentPipe : IDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly Task listener;
 
-    // respond answers one request; its token cancels only on shutdown.
+    // respond answers one request; its token cancels on shutdown, timeout or disconnect.
     internal AgentPipe(string name, Func<string, CancellationToken, Task<string>> respond, Problems problems)
     {
         this.name = name;
@@ -70,30 +71,56 @@ internal sealed class AgentPipe : IDisposable
         await pipe.WaitForConnectionAsync(stop.Token);
         try
         {
+            using var self = Process.GetCurrentProcess();
+            if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out uint session))
+                throw new IOException("Windows could not identify the client session.", new Win32Exception(Marshal.GetLastPInvokeError()));
+            if (session != self.SessionId) throw new InvalidDataException("The agent is in another Windows session.");
             string request;
             using (var reading = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
             {
                 reading.CancelAfter(Transfer);
                 request = await Framing.ReadLineAsync(pipe, reading.Token);
             }
-            string reply;
-            try { reply = await respond(request, stop.Token); }
-            catch (Exception ex) when (ex is not OperationCanceledException || !stop.IsCancellationRequested)
+            using var watching = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+            var peer = pipe.ReadAsync(new byte[1].AsMemory(), watching.Token).AsTask();
+            try
             {
-                Failed("Draupnir failed to answer an agent request. " + ex.Message);
-                reply = AgentBroker.Failure(CoreCode.Error, "Draupnir failed to handle the request.");
+                string reply = await AgentConnection.RespondAsync(peer, token => AnswerAsync(request, token), stop.Token);
+                if (Content.Utf8.GetByteCount(reply) >= Framing.Limit)
+                    reply = AgentBroker.Failure(CoreCode.TooLarge, "The reply exceeds the agent message limit.");
+                watching.CancelAfter(Transfer);
+                await pipe.WriteAsync(Content.Utf8.GetBytes(reply + "\n"), watching.Token);
+                // DisconnectNamedPipe discards unread data: wait until the client closes its end.
+                if (await peer != 0) throw new InvalidDataException("An agent sent more than one request on a connection.");
             }
-            if (Content.Utf8.GetByteCount(reply) >= Framing.Limit)
-                reply = AgentBroker.Failure(CoreCode.TooLarge, "The reply exceeds the agent message limit.");
-            using var writing = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            writing.CancelAfter(Transfer);
-            await pipe.WriteAsync(Content.Utf8.GetBytes(reply + "\n"), writing.Token);
-            // DisconnectNamedPipe discards unread data: wait until the client closes its end.
-            if (await pipe.ReadAsync(new byte[1], writing.Token) != 0) Failed("An agent sent more than one request on a connection.");
+            finally
+            {
+                // A read from this connection must never consume the next client's request.
+                watching.Cancel();
+                if (!peer.IsCompleted)
+                {
+                    try { await peer; }
+                    catch (OperationCanceledException) when (watching.IsCancellationRequested)
+                    {
+                        // This connection's read has stopped.
+                    }
+                }
+            }
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { Failed("An agent connection timed out."); }
         catch (Exception ex) when (ex is IOException or InvalidDataException) { Failed("An agent connection failed. " + ex.Message); }
         finally { pipe.Disconnect(); }
+    }
+
+    private async Task<string> AnswerAsync(string request, CancellationToken token)
+    {
+        try { return await respond(request, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            Failed($"Draupnir failed to answer an agent request ({ex.GetType().Name}).");
+            return AgentBroker.Failure(CoreCode.Error, "Draupnir failed to handle the request.");
+        }
     }
 
     private void Failed(string message) =>
@@ -135,5 +162,7 @@ internal sealed class AgentPipe : IDisposable
     [DllImport("advapi32", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string value,
         uint revision, out nint descriptor, nint length);
+    [DllImport("kernel32", SetLastError = true)]
+    private static extern bool GetNamedPipeClientSessionId(SafePipeHandle pipe, out uint session);
     [DllImport("kernel32")] private static extern nint LocalFree(nint handle);
 }
