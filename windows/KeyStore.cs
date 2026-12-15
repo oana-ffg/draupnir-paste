@@ -95,6 +95,9 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
             .ThenBy(candidate => Rank(candidate.Copy.Path))
             .ToList();
         if (usable.Count == 0) return new(null, KeyFit.WrongHistory, null, false, damaged, [], Unopenable: intact.Count > 0);
+        // A kept file still participates in recovery, including the no-usable-key
+        // check above. Its earlier quarantine is not a new repair each launch.
+        damaged.RemoveAll(IsKept);
         var (chosen, fit) = usable[0];
         // Only a staged replacement proves an unfinished transition. An ordinary
         // newer copy could be the key to a different backup of the same history.

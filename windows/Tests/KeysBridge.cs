@@ -124,6 +124,19 @@ internal static class KeysBridge
         Require(recovered.Fit == KeyFit.Fits && recovered.Keys?.Vault?.HelloId == vault.Vault!.HelloId &&
             File.Exists(upgrade.Keys.Path + ".bak") && File.Exists(Path.Combine(upgrade.Root, "profile.dat.migrated")) &&
             Directory.GetFiles(upgrade.Root, "keys.dat.kept-damaged-*").Length == 1, "Recover two verified copies and quarantine the truncation");
+        Require(recovered.Damaged.Count == 0, "A quarantined migration remnant must not restart the same incident every launch");
+        var restore = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "restore")).FullName, protector);
+        File.WriteAllBytes(restore.Keys.Path, KeyStore.Serialize(bad));
+        var impaired = await restore.Keys.SelectAsync(HistoryCheck.For(db));
+        Require(impaired.VaultDamaged && impaired.Fit == KeyFit.VaultMissing, "Initially the wrapper is unreadable");
+        restore.Keys.Commit(impaired);
+        File.WriteAllBytes(restore.Keys.Path + ".kept-unused-synthetic", KeyStore.Serialize(vault));
+        var repaired = await restore.Keys.SelectAsync(HistoryCheck.For(db));
+        Require(!repaired.VaultDamaged && repaired.Fit == KeyFit.Fits && KeyStore.Same(repaired.Keys!, vault),
+            "A repaired wrapper still wins against a prior damaged assessment");
+        restore.Keys.Commit(repaired);
+        Require((await restore.Keys.SelectAsync(HistoryCheck.For(db))).Source == restore.Keys.Path,
+            "The restored bound generation becomes current after a restart");
         await Core.CallAsync(new { op = "generate" });
         await Core.CallAsync(new { op = "vaultDisable" });
         Require(await FailureCode(() => Core.CallAsync(new { op = "generate" })) == CoreCode.VaultUnavailable &&
