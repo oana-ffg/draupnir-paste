@@ -31,6 +31,11 @@ internal static class IncidentTests
                 return problems;
             }
             var log = Restart();
+            log.Targeting("Synthetic tracker failure");
+            Require(log.Current.Single().Action == null, "Unknown agent targeting stays visible while the tracker is unavailable");
+            log = Restart();
+            log.Targeting(null);
+            Require(Restart().Current.Count == 0, "Restored tracking clears the persistent warning");
             log.Report("sync", ProblemCode.SyncFailing, "retry");
             log.Tally("delete", CoreCode.Error, n => n.ToString());
             clock.Now += TimeSpan.FromHours(5);

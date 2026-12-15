@@ -118,6 +118,14 @@ internal sealed class Problems(TimeProvider clock)
         get { lock (gate) return [.. items]; }
     }
 
+    internal void Targeting(string? error)
+    {
+        if (error == null) Clear("foreground");
+        else Report("foreground", CoreCode.Error,
+            "Agent target and paste-once are unavailable. A tray-opened shelf may also have no paste target. " +
+            "Use Copy or restart Draupnir to restore targeting. " + error);
+    }
+
     internal void Report(string key, string code, string message, ProblemAction? action = null) =>
         Record(key, code, _ => message, action, counted: false);
 

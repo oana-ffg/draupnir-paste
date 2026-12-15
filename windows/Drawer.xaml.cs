@@ -53,6 +53,7 @@ internal partial class Drawer : Window
     private Pane pane;
     private VaultKey? vaultKey;
     private WindowTarget? target;
+    private readonly string? targetingError;
     private bool pasting, openAfterPaste, loadingMore, exhausted, excluded;
     private Brush Gold => (Brush)Resources["Gold"];
     private Brush Muted => (Brush)Resources["Muted"];
@@ -70,8 +71,7 @@ internal partial class Drawer : Window
         try { foreground = new ForegroundTracker(); }
         catch (Win32Exception ex)
         {
-            App.Problems.Report("foreground", CoreCode.Error,
-                "A shelf opened from the tray icon cannot tell which window to paste into. " + ex.Message, App.Problems.Dismiss("foreground"));
+            targetingError = ex.Message;
         }
         // Clip contents stay out of screenshots, as on macOS. The vault and a shown private clip
         // refuse to open without this (EnsureExcluded).
@@ -117,6 +117,7 @@ internal partial class Drawer : Window
 
     internal void RegisterShortcut()
     {
+        App.Problems.Targeting(targetingError);
         observers.Start();
         try
         {
