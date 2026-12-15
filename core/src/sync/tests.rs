@@ -613,8 +613,10 @@ impl Http for Link {
 
 /// One device: its own history and stored credentials.
 struct Node {
-    dir: tempfile::TempDir,
+    // Fields drop in declaration order. Windows needs SQLite closed
+    // before TempDir can remove the history database.
     store: RefCell<Store>,
+    dir: tempfile::TempDir,
     relay: Rc<Relay>,
     config: RefCell<Option<String>>,
 }
@@ -1317,6 +1319,36 @@ fn repeated_conflicts_rescan_once_then_wait_per_upload() -> Result<()> {
     );
     assert_eq!(a.conflict("x", "n")?, Conflict::Stuck);
     assert_eq!(a.conflict("z", "m")?, Conflict::Rescan);
+    Ok(())
+}
+
+#[test]
+fn restore_clears_conflict_backoff_but_keeps_attachment_retries() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let stuck = a.capture(text("waiting after conflicts"));
+    let unavailable = a.capture(photo("waiting for its attachment"));
+    let nonce = a.query::<String>("SELECT nonce FROM pending ORDER BY rowid LIMIT 1");
+    a.store(|s| {
+        for _ in 0..3 {
+            s.conflict(&stuck, &nonce)?;
+        }
+        s.defer_upload(&unavailable)?;
+        assert!(s.next_pending()?.is_none());
+        s.begin_restore("replacement-epoch")?;
+        assert_eq!(
+            s.next_pending()?
+                .context("conflict delay survived restore")?
+                .id,
+            stuck
+        );
+        Ok(())
+    })?;
+    assert_eq!(a.query::<i64>("SELECT sum(conflicts) FROM pending"), 0);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM pending WHERE failures=1 AND retry_at>0"),
+        1
+    );
     Ok(())
 }
 
@@ -2309,10 +2341,17 @@ fn earlier_credentials_and_account_binding_still_work() -> Result<()> {
 }
 
 #[test]
-fn throttling_never_asks_a_shell_to_wait_longer_than_an_hour() -> Result<()> {
+fn throttling_waits_between_one_second_and_an_hour() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
-    for (delay, expected) in [(7, 7), (3600, 3600), (3601, 3600), (u64::MAX, 3600)] {
+    for (delay, expected) in [
+        (0, 1),
+        (1, 1),
+        (7, 7),
+        (3600, 3600),
+        (3601, 3600),
+        (u64::MAX, 3600),
+    ] {
         relay.state.borrow_mut().throttle = Some(delay);
         assert_eq!(a.sync_once()?["retryAfter"], expected);
     }
@@ -3215,6 +3254,51 @@ fn metadata_wrong_size_object_is_replaced_before_the_edit_is_acknowledged() -> R
 }
 
 #[test]
+fn a_batch_cannot_remask_or_unhide_a_withdrawn_replacement() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let prior = a.capture(text("first fallback"));
+    let replacement = a.capture(json!({"kind":"html","text":"other fallback",
+        "source":"app","data":b64(b"<b>ordinary</b>")}));
+    a.sync()?;
+    // Two members, loaded before the earlier row's OCR triggers a withdrawal.
+    a.execute_sql(
+        "INSERT INTO lineage VALUES(?,?)",
+        params![replacement, prior],
+    );
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.execute_sql(
+        "UPDATE clips SET ocr=? WHERE id=?",
+        params![TEST_SECRET, prior],
+    );
+    let path = a.store.borrow().blobs.join(&replacement);
+    let away = a.dir.path().join("away");
+    std::fs::rename(&path, &away)?;
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM withdrawals"), 2);
+    assert_eq!(
+        a.query::<i64>("SELECT min(checked) FROM clips"),
+        store::DETECTOR
+    );
+    // Reproduce a mask left by an interrupted older pass, then let an
+    // ordinary verdict arrive. The withdrawal must still win.
+    a.execute_sql("UPDATE clips SET checked=-1 WHERE id=?", [&replacement]);
+    std::fs::rename(&away, &path)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(
+        a.query::<i64>(
+            "SELECT count(*) FROM clips WHERE private AND NOT syncable AND NOT hoardable"
+        ),
+        2
+    );
+    assert_eq!(
+        a.query::<i64>("SELECT min(checked) FROM clips"),
+        store::DETECTOR
+    );
+    Ok(())
+}
+
+#[test]
 fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
@@ -3273,6 +3357,89 @@ fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> R
     assert_eq!(a.query::<i64>("SELECT checked FROM clips"), store::DETECTOR);
     a.sync()?;
     assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn masked_markup_is_reported_at_open_and_repaired_by_a_matching_repeat() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blobs = dir.path().join("blobs");
+    let opts =
+        json!({"db":dir.path().join("history"),"blobs":blobs,"device":"Desk","key":b64([7;32])});
+    let (mut store, _) = Store::open(&opts)?;
+    let html = json!({"kind":"html","text":"note","source":"app","data":b64(b"<b>note</b>")});
+    let id = req(&store.native("capture", &html)?, "id")?.to_owned();
+    store
+        .db
+        .execute("UPDATE clips SET checked=0 WHERE digest IS NOT NULL", [])?;
+    drop(store);
+    std::fs::rename(blobs.join(&id), dir.path().join("missing"))?;
+    let (mut store, opened) = Store::open(&opts)?;
+    assert_eq!(opened["problems"][0]["code"], STORAGE);
+    assert_eq!(codes(&opened), [STORAGE]);
+    assert_eq!(store.privacy(&id)?["private"], true);
+    assert_eq!(store.native("capture", &html)?["id"], id);
+    let maintained = store.maintain(&json!({"syncEnabled":true}))?;
+    assert!(codes(&maintained).is_empty());
+    assert_eq!(store.privacy(&id)?["private"], false);
+    assert_eq!(store.full(&id)?["data"], html["data"]);
+    Ok(())
+}
+
+#[test]
+fn deleting_masked_markup_is_local_even_on_retry_and_after_relay_expiry() -> Result<()> {
+    for expired in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        for node in [&a, &b] {
+            node.store(|s| {
+                s.paths(&json!({"blobs":s.blobs,"archive":node.dir.path().join("archive")}))
+            })?;
+        }
+        let html = json!({"kind":"html","text":"note","source":"editor","created":now()-35*DAY,"data":b64(b"<b>note</b>")});
+        let id = a.capture(html.clone());
+        a.sync()?;
+        b.sync()?;
+        for node in [&a, &b] {
+            node.store(|s| s.archive_one(&id))?;
+        }
+        std::fs::rename(
+            a.store.borrow().blobs.join(&id),
+            a.dir.path().join("missing"),
+        )?;
+        a.execute_sql("UPDATE clips SET checked=0", []);
+        a.store(Store::reclassify)?;
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        if expired {
+            relay_advance_and_sweep(&relay);
+            a.sync()?;
+            assert_eq!(
+                a.query::<i64>("SELECT count(*) FROM unapplied WHERE reason='storage_unavailable'"),
+                1
+            );
+        }
+        assert_eq!(a.store.borrow().waiting_for_storage()?, 1);
+        a.native("delete", json!({"id":id}))?;
+        assert!(!a.has(&id));
+        assert_eq!(
+            code_of(a.native("delete", json!({"id":id})).unwrap_err()),
+            "not_found"
+        );
+        assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+        assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+        a.sync()?;
+        b.sync()?;
+        assert_eq!(a.store.borrow().waiting_for_storage()?, 0);
+        assert!(relay.row(&id).unwrap().proof.is_none());
+        assert_eq!(b.store.borrow().full(&id)?["data"], html["data"]);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+        let restored = a.store(|s| s.archive_restore(&id, archive::Reader::Owner))?;
+        assert_eq!(
+            a.store.borrow().full(req(&restored, "id")?)?["data"],
+            html["data"]
+        );
+    }
     Ok(())
 }
 
@@ -3433,6 +3600,36 @@ fn relay_advance_and_sweep(relay: &Relay) {
 }
 
 #[test]
+fn detached_edits_do_not_block_expiry_and_merge_on_rejoin() -> Result<()> {
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    let b = Node::joined(&first, &a, "Laptop");
+    let id = a.capture(text("detached pin"));
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    a.call("forgetAccount", json!({}))?;
+    let second = Relay::new();
+    let c = Node::first(&second, "Phone");
+    let mut a = Rc::try_unwrap(a).ok().unwrap();
+    a.relay = second.clone();
+    a.join(s(&c.call("pair", json!({}))?, "code"))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.execute_sql("UPDATE clips SET created=0,grace=0", []);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id));
+    a.sync()?;
+    assert!(second.row(&id).is_none());
+    a.call("forgetAccount", json!({}))?;
+    a.relay = first.clone();
+    a.join(s(&b.call("pair", json!({}))?, "code"))?;
+    a.sync()?;
+    b.sync()?;
+    assert!(!b.query::<bool>("SELECT pinned FROM clips"));
+    Ok(())
+}
+
+#[test]
 fn declassified_history_archives_locally_without_sync_or_when_detached() -> Result<()> {
     // Case A: Local-only (sync off) with archive configured.
     let (root, mut store) = test_store();
@@ -3484,13 +3681,30 @@ fn declassified_history_archives_locally_without_sync_or_when_detached() -> Resu
     a.native("declassify", json!({"id":id}))?;
     a.sync()?;
 
-    a.execute_sql("UPDATE clips SET created=0", []);
-    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
-
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
     assert!(!a.has(&id));
-    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
-    let archived = a.query::<String>("SELECT id FROM archives");
+    let archived = a.query::<String>("SELECT id FROM clips");
     assert_ne!(archived, id);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM pending WHERE op='put'"),
+        0
+    );
+    assert_eq!(
+        a.query::<i64>(
+            "SELECT count(*) FROM parked JOIN detached USING(id,account) WHERE op='put'"
+        ),
+        1
+    );
+    // Detached history follows the local deadline, even during the extra
+    // hold that applies to items the current account might still upload.
+    a.execute_sql("UPDATE clips SET created=?", [now() - 31 * DAY]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&archived));
+    assert_eq!(a.query::<String>("SELECT id FROM archives"), archived);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM parked WHERE op='put'"),
+        0
+    );
     a.sync()?;
     assert!(second.row(&archived).is_none());
     a.store(|s| s.archive_restore(&archived, archive::Reader::Owner))?;

@@ -75,7 +75,7 @@ pub fn apply(db: &mut Connection, path: &Path, key: &[u8; 32]) -> Result<Vec<Val
         "This history was written by a newer Draupnir. Update the app.",
     )?;
     let made = if existing && version < current {
-        Some(back_up(db, path, key, version)?)
+        Some(back_up(db, path, key, version, now())?)
     } else {
         None
     };
@@ -103,7 +103,11 @@ fn io_cause(error: &std::io::Error) -> String {
     }
 }
 
-fn backup_failure(error: anyhow::Error, cleanup: Option<std::io::Error>) -> anyhow::Error {
+fn backup_failure(
+    stage: &'static str,
+    error: anyhow::Error,
+    cleanup: Option<std::io::Error>,
+) -> anyhow::Error {
     let mut cause = if let Some(io) = error.downcast_ref::<std::io::Error>() {
         io_cause(io)
     } else if let Some(sql) = error.downcast_ref::<rusqlite::Error>() {
@@ -112,7 +116,7 @@ fn backup_failure(error: anyhow::Error, cleanup: Option<std::io::Error>) -> anyh
             None => "SQLite could not open or verify the backup".to_owned(),
         }
     } else {
-        // Only static checks inside copy_aside may be shown verbatim.
+        // Only static checks inside verify_backup may be shown verbatim.
         error
             .downcast_ref::<&'static str>()
             .copied()
@@ -130,7 +134,7 @@ fn backup_failure(error: anyhow::Error, cleanup: Option<std::io::Error>) -> anyh
     coded(
         "storage_unavailable",
         format!(
-            "Could not back up history before upgrading it. {cause}. Check storage access and free space, then restart."
+            "Could not back up history before upgrading it ({stage}). {cause}. Check storage access and free space, then restart."
         ),
     )
 }
@@ -139,45 +143,77 @@ fn backup_failure(error: anyhow::Error, cleanup: Option<std::io::Error>) -> anyh
 /// copy holds every committed row, whatever the journal mode. It is published
 /// under its final name only once it opens with the key at the version it
 /// was taken from.
-fn back_up(db: &Connection, path: &Path, key: &[u8; 32], version: i64) -> Result<PathBuf> {
-    let made = backup(path, version.max(1), now());
+fn back_up(
+    db: &Connection,
+    path: &Path,
+    key: &[u8; 32],
+    version: i64,
+    created: i64,
+) -> Result<PathBuf> {
+    let made = backup(path, version.max(1), created);
     let mut partial = made.clone().into_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
-    // Only clean up a file this attempt actually created.
-    fs::File::create_new(&partial).map_err(|io| backup_failure(io.into(), None))?;
-    let published = copy_aside(db, &partial, key, version).and_then(|()| {
+    // Only clean up a file this attempt actually created. Drop the handle
+    // before SQLite opens it so Windows sharing modes cannot conflict.
+    fs::File::create_new(&partial).map_err(|io| backup_failure("create", io.into(), None))?;
+    let mut stage = "copy";
+    let published = (|| -> Result<()> {
+        copy_aside(db, &partial, key)?;
+        stage = "verify";
+        verify_backup(&partial, key, version)?;
+        stage = "flush";
+        // Windows refuses to flush a handle opened only for reading.
+        fs::File::options().write(true).open(&partial)?.sync_all()?;
+        stage = "publish";
+        // Exclusive creation of the partial serializes publishers of this
+        // name. Never rely on OS-specific rename-over-existing behaviour
+        // when an earlier upgrade already published in the same second.
+        match fs::symlink_metadata(&made) {
+            Ok(_) => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         fs::rename(&partial, &made)?;
+        stage = "directory flush";
         archive::sync_dir(&made)
-    });
+    })();
     if let Err(error) = published {
-        return Err(backup_failure(error, fs::remove_file(&partial).err()));
+        return Err(backup_failure(
+            stage,
+            error,
+            fs::remove_file(&partial).err(),
+        ));
     }
     Ok(made)
 }
 
-/// Write the backup to `partial`, check it and make it durable.
-fn copy_aside(db: &Connection, partial: &Path, key: &[u8; 32], version: i64) -> Result<()> {
-    {
-        let mut copy = Connection::open(partial)?;
-        store::apply_key(&copy, key)?;
-        rusqlite::backup::Backup::new(db, &mut copy)?.run_to_completion(
-            BACKUP_PAGES,
-            Duration::ZERO,
-            None,
-        )?;
-    }
-    {
-        let copy =
-            Connection::open_with_flags(partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        store::apply_key(&copy, key)?;
-        let held: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(held == version, "the backup holds another version");
-        let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        ensure!(check == "ok", "the backup is damaged");
-    }
-    // Windows refuses to flush a handle opened only for reading.
-    fs::File::options().write(true).open(partial)?.sync_all()?;
+fn copy_aside(db: &Connection, partial: &Path, key: &[u8; 32]) -> Result<()> {
+    let mut copy =
+        Connection::open_with_flags(partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    store::apply_key(&copy, key)?;
+    rusqlite::backup::Backup::new(db, &mut copy)?.run_to_completion(
+        BACKUP_PAGES,
+        Duration::ZERO,
+        None,
+    )?;
+    // A WAL source can leave the copy in WAL mode. Publish a standalone
+    // database, so verification cannot leave .partial-wal or .partial-shm.
+    copy.pragma_update(None, "journal_mode", "DELETE")?;
+    copy.close().map_err(|(_, error)| error)?;
+    Ok(())
+}
+
+fn verify_backup(partial: &Path, key: &[u8; 32], version: i64) -> Result<()> {
+    let copy = Connection::open_with_flags(partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    store::apply_key(&copy, key)?;
+    let held: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(held == version, "the backup holds another version");
+    let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    ensure!(check == "ok", "the backup is damaged");
+    // Make close failures visible here. A live SQLite handle can prevent
+    // both the Windows rename and cleanup of a failed upgrade.
+    copy.close().map_err(|(_, error)| error)?;
     Ok(())
 }
 
@@ -233,7 +269,7 @@ impl Store {
     /// here, at each open until none is missing. A row whose attachment cannot
     /// be read yet (an unplugged drive) is left out of duplicate matching and
     /// reported until it can be read.
-    pub(crate) fn fill_digests(&mut self) -> Result<Vec<Value>> {
+    pub(crate) fn fill_digests(&mut self) -> Result<()> {
         let rows = self
             .db
             .prepare("SELECT id,kind,text,blob FROM clips WHERE digest IS NULL")?
@@ -247,18 +283,15 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        let mut unreadable = 0;
         let tx = self.db.transaction()?;
         for (id, kind, text, blob) in rows {
             let data = if blob {
                 match store::read_attachment(&tx, &self.blobs, &self.key, &id) {
                     Ok(data) => data,
-                    Err(_) => {
-                        unreadable += 1;
-                        continue;
-                    }
+                    Err(error) if code_of(&error) == sync::STORAGE => continue,
+                    Err(error) => return Err(error),
                 }
             } else {
                 Vec::new()
@@ -269,16 +302,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(if unreadable == 0 {
-            Vec::new()
-        } else {
-            vec![problem(
-                "storage_unavailable",
-                format!(
-                    "{unreadable} clips have attachments that cannot be read. Reconnect the drive that holds them."
-                ),
-            )]
-        })
+        Ok(())
     }
 }
 
@@ -300,7 +324,8 @@ impl Store {
         }
         db.execute(
             "UPDATE clips SET checked=?, agent_blocked=0,
-             private=CASE WHEN checked<0 THEN 0 ELSE private END,
+             private=CASE WHEN checked<0 AND NOT EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=clips.id)
+                          THEN 0 ELSE private END,
              hoardable=CASE WHEN checked<0 THEN syncable ELSE hoardable END WHERE id=?",
             params![store::DETECTOR, id],
         )?;
@@ -316,7 +341,7 @@ impl Store {
             let rows = self
                 .db
                 .prepare(
-                    "SELECT rowid,id,kind,text,ocr,blob,checked<0 FROM clips
+                    "SELECT rowid,id,kind,text,ocr,blob FROM clips
                  WHERE checked<?1 AND (NOT private OR checked<0) AND NOT declassified
                  AND rowid>?2 ORDER BY rowid LIMIT ?3",
                 )?
@@ -330,13 +355,12 @@ impl Store {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, bool>(5)?,
-                            r.get::<_, bool>(6)?,
                         ))
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let tx = self.db.transaction()?;
-            for (row, id, kind, text, ocr, blob, waiting) in &rows {
+            for (row, id, kind, text, ocr, blob) in &rows {
                 after = *row;
                 let mut class = store::verdict(kind, text, ocr, &[]);
                 if class == policy::Class::Ordinary
@@ -346,9 +370,13 @@ impl Store {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
                         Ok(data) => class = store::verdict(kind, text, ocr, &Zeroizing::new(data)),
                         Err(error) if code_of(&error) == sync::STORAGE => {
-                            if !waiting {
-                                tx.execute("UPDATE clips SET checked=-1,private=1,hoardable=0,visible=0,seen=0 WHERE id=?", [id])?;
-                            }
+                            // Earlier rows in this batch may already have
+                            // withdrawn this entire lineage.
+                            tx.execute(
+                                "UPDATE clips SET checked=-1,private=1,hoardable=0,visible=0,seen=0
+                                 WHERE id=? AND NOT private AND checked>=0 AND checked<? AND NOT declassified",
+                                params![id,store::DETECTOR],
+                            )?;
                             continue;
                         }
                         Err(error) => return Err(error),
@@ -458,6 +486,10 @@ mod tests {
         // Committed, but only in the write-ahead log.
         db.execute("INSERT INTO settings VALUES('marker','kept')", [])?;
         apply(&mut db, &path, &KEY)?;
+        for entry in fs::read_dir(dir.path())? {
+            let name = entry?.file_name();
+            assert!(!name.to_string_lossy().contains(".partial"), "{name:?}");
+        }
         let copy = keyed(&backups(&path)?[0])?;
         let kept: String =
             copy.query_row("SELECT v FROM settings WHERE k='marker'", [], |r| r.get(0))?;
@@ -511,12 +543,28 @@ mod tests {
         }
         let failed = apply(&mut db, &path, &KEY).unwrap_err();
         assert_eq!(code_of(&failed), "storage_unavailable");
+        assert!(failed.to_string().contains("(publish)"), "{failed}");
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert!(version <= 1);
         for entry in fs::read_dir(dir.path())? {
             let name = entry?.file_name();
             assert!(!name.to_string_lossy().ends_with(".partial"), "{name:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_backup_collision_preserves_the_previous_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let db = version_one(&path)?;
+        let time = now();
+        let made = backup(&path, 1, time);
+        fs::write(&made, b"previous")?;
+        let error = back_up(&db, &path, &KEY, 0, time).unwrap_err();
+        assert_eq!(code_of(&error), "storage_unavailable");
+        assert!(error.to_string().contains("(publish)"));
+        assert_eq!(fs::read(made)?, b"previous");
         Ok(())
     }
 
@@ -531,12 +579,22 @@ mod tests {
         let diagnostic = cause.to_string();
         assert!(!diagnostic.contains("private-owner"));
         assert!(diagnostic.contains("NotFound"), "{diagnostic}");
+        assert!(diagnostic.contains("(create)"), "{diagnostic}");
+        let wrong_version = back_up(&db, &path, &KEY, 99, now()).unwrap_err();
+        assert!(
+            wrong_version.to_string().contains("(verify)"),
+            "{wrong_version}"
+        );
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-owner");
+        let flush = backup_failure("flush", denied.into(), None).to_string();
+        assert!(flush.contains("(flush)") && flush.contains("PermissionDenied"));
+        assert!(!flush.contains("private-owner"));
         let sql = rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
             Some("private-owner/history".into()),
         );
         let cleanup = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-owner");
-        let failed = backup_failure(sql.into(), Some(cleanup));
+        let failed = backup_failure("copy", sql.into(), Some(cleanup));
         let diagnostic = format!("{failed:#}");
         assert!(
             diagnostic.contains("DiskFull") && diagnostic.contains("PermissionDenied"),
@@ -544,6 +602,31 @@ mod tests {
         );
         assert!(!diagnostic.contains("private-owner"));
         assert!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? <= 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_only_history_allows_inspection_but_stops_before_backup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        drop(version_one(&path)?);
+        let opts =
+            json!({"db":path,"blobs":dir.path().join("blobs"),"device":"test","key":b64(KEY)});
+        let permissions = fs::metadata(&path)?.permissions();
+        let mut protected = permissions.clone();
+        protected.set_readonly(true);
+        fs::set_permissions(&path, protected)?;
+        let writable = File::options().write(true).open(&path).is_ok();
+        let inspected = vault::binding(&opts);
+        let opened = Store::open(&opts);
+        fs::set_permissions(&path, permissions)?;
+        assert_eq!(inspected?["binding"], "none");
+        // Some privileged Unix test users can still write a 0444 file.
+        if !writable {
+            let error = opened.err().context("unexpected writable history")?;
+            assert!(backups(&path)?.is_empty());
+            assert_eq!(code_of(&error), "storage_unavailable");
+        }
         Ok(())
     }
 
@@ -821,7 +904,9 @@ mod tests {
         assert_eq!(opened, json!({"vault":"ready"}));
         assert_eq!(snapshot(&store.db)?, before);
         assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 2);
-        drop(legacy.dir);
+        // Windows cannot remove a temporary database while SQLite holds it.
+        drop(store);
+        legacy.dir.close()?;
         Ok(())
     }
 
@@ -943,6 +1028,7 @@ mod tests {
         fs::rename(&blobs, &parked)?;
         let (store, opened) = Store::open(&legacy.options)?;
         assert_eq!(opened["problems"][0]["code"], "storage_unavailable");
+        assert_eq!(opened["problems"].as_array().unwrap().len(), 1);
         let missing: i64 =
             store
                 .db

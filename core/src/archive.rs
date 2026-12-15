@@ -37,6 +37,24 @@ pub(super) fn storage_problem(waiting: i64) -> Value {
     )
 }
 
+pub(super) fn attachment_problem(waiting: i64) -> Value {
+    problem(
+        sync::STORAGE,
+        format!(
+            "{waiting} items are waiting for storage. Reconnect the drive or restore the missing files. If the original content can be matched, copying it again also repairs the attachment."
+        ),
+    )
+}
+
+fn deletion_reply(pending: i64) -> Value {
+    let problems = if pending > 0 {
+        vec![storage_problem(pending)]
+    } else {
+        Vec::new()
+    };
+    json!({"problems":problems})
+}
+
 /// Preserve database and busy failures, but classify file I/O uniformly.
 pub(super) fn write_error(error: anyhow::Error) -> anyhow::Error {
     if error.downcast_ref::<std::io::Error>().is_some() && code_of(&error) == "error" {
@@ -248,13 +266,19 @@ fn claimed(db: &Connection, path: &Path) -> Result<bool> {
         .exists([path_str(path)?])?)
 }
 
+/// A missing name on an unplugged volume is no evidence that the file
+/// is gone. Keep its removal journalled until the directory is reachable.
+fn confirmed_absent(path: &Path, error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir)
+}
+
 /// Record one destination before exclusive creation. Never journal an
 /// existing file. If interrupted before confirmation, cleanup may remove
 /// only an empty reservation, since writing cannot have started.
 fn ensure_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(coded(sync::STORAGE, "A destination file already exists.")),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) if confirmed_absent(path, &error) => Ok(()),
         Err(error) => Err(write_error(error.into())),
     }
 }
@@ -379,7 +403,7 @@ pub(super) fn replace(db: &Connection, path: &Path, sealed: &[u8]) -> Result<()>
 fn remove(path: &Path) -> bool {
     match fs::remove_file(path) {
         Ok(()) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir),
+        Err(error) => confirmed_absent(path, &error),
     }
 }
 
@@ -430,10 +454,7 @@ fn drain<S: Shared>(session: &Session<S>) -> Result<bool> {
                 match fs::symlink_metadata(&path) {
                     Ok(m) if !m.is_file() || m.len() != 0 => true,
                     Ok(_) => remove(Path::new(&path)),
-                    Err(error) => {
-                        error.kind() == ErrorKind::NotFound
-                            && Path::new(&path).parent().is_some_and(Path::is_dir)
-                    }
+                    Err(error) => confirmed_absent(Path::new(&path), &error),
                 }
             } else {
                 remove(Path::new(&path))
@@ -720,6 +741,11 @@ pub(super) fn remove_clip(
             "DELETE FROM pending WHERE id=? AND op!='delete' AND expired_created IS NULL",
             [id],
         )?;
+        db.execute(
+            "DELETE FROM parked WHERE id=?1 AND op='put' AND expired_created IS NULL
+             AND account=(SELECT account FROM detached WHERE id=?1)",
+            [id],
+        )?;
         if publish && syncable {
             store::queue_delete(db, id)?;
         }
@@ -981,6 +1007,7 @@ fn write_copy(
 const DUE: &str = "NOT EXISTS(SELECT 1 FROM settings WHERE k='clockSkew')
     AND checked>=0 AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
     AND (NOT syncable OR NOT :sync
+      OR EXISTS(SELECT 1 FROM detached d WHERE d.id=clips.id)
       OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
       OR (created<=:hold AND grace<=:grace_hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
 
@@ -1101,16 +1128,17 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
                 .into_iter()
                 .filter(|p| p["code"] == "archive_unreadable"),
         );
-        let spooled: i64 =
-            store
-                .db
-                .query_row("SELECT count(*) FROM clips WHERE spooled>0", [], |r| {
-                    r.get(0)
-                })?;
-        let waiting =
-            work.waiting + pending_removals(&store.db)? + store.waiting_for_storage()? + spooled;
+        let waiting = work.waiting + pending_removals(&store.db)? + store.waiting_for_storage()?;
         if waiting > 0 {
-            problems.push(storage_problem(waiting));
+            let masked = store
+                .db
+                .prepare("SELECT 1 FROM clips WHERE checked<0")?
+                .exists([])?;
+            problems.push(if masked {
+                attachment_problem(waiting)
+            } else {
+                storage_problem(waiting)
+            });
         }
         Ok(json!({"problems":problems,"more":work.more}))
     })
@@ -1650,17 +1678,33 @@ impl Store {
         Ok(())
     }
 
-    /// Manual deletion, the primitive behind deleting from history and from
-    /// the archive. It queues the signed deletion for every device. Files
-    /// that cannot be removed yet stay journalled and are reported.
+    /// A history action needs a live row. In particular a retry after
+    /// discarding an unchecked local copy must never become archiveDelete.
     pub fn delete(&mut self, id: &str, manual: bool) -> Result<Value> {
-        let pending = self.delete_now(id, manual, manual)?;
-        let problems = if pending > 0 {
-            vec![storage_problem(pending)]
-        } else {
-            Vec::new()
-        };
-        Ok(json!({"problems":problems}))
+        let masked = store::found(
+            self.db
+                .query_row("SELECT checked<0 FROM clips WHERE id=?", [id], |r| {
+                    r.get::<_, bool>(0)
+                }),
+            "history clip",
+        )?;
+        if !masked {
+            return Ok(deletion_reply(self.delete_now(id, manual, manual)?));
+        }
+        // Storage loss is local. Discard only this row and its
+        // unsent edits, leaving the archive and peers untouched.
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM pending WHERE id=? AND op='put'", [id])?;
+        tx.execute("DELETE FROM parked WHERE id=? AND op='put'", [id])?;
+        // A deferred expiry can now run without the attachment.
+        tx.execute(
+            "UPDATE unapplied SET retry_at=0 WHERE id=? AND reason=?",
+            params![id, sync::STORAGE],
+        )?;
+        let paths = remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        tx.commit()?;
+        self.grants.remove(id);
+        Ok(deletion_reply(remove_now(&self.db, &paths)?))
     }
 
     pub(super) fn blobs_ready(&self) -> bool {
@@ -2042,7 +2086,7 @@ impl Store {
     /// Delete an archived item here and, by signed deletion, on every device.
     pub fn archive_delete(&mut self, id: &str) -> Result<Value> {
         self.archive_digest(id)?;
-        self.delete(id, true)
+        Ok(deletion_reply(self.delete_now(id, true, true)?))
     }
 }
 
@@ -2152,6 +2196,24 @@ mod tests {
     }
 
     #[test]
+    fn staging_on_an_unplugged_drive_preserves_a_pending_removal() -> Result<()> {
+        let (root, mut store) = test_store();
+        let target = store.blobs.join("retired");
+        fs::write(&target, b"previous attachment")?;
+        defer(&store.db, &target)?;
+        let away = root.path().join("unplugged");
+        fs::rename(&store.blobs, &away)?;
+        let error = stage(&store.db, &target, b"replacement").unwrap_err();
+        assert_eq!(count(&store, "garbage")?, 1);
+        assert_eq!(code_of(&error), sync::STORAGE);
+        fs::rename(&away, &store.blobs)?;
+        store.maintain(&unsynced())?;
+        assert!(!target.exists());
+        assert_eq!(count(&store, "garbage")?, 0);
+        Ok(())
+    }
+
+    #[test]
     fn storage_cleanup_and_creation_errors_report_unavailable() -> Result<()> {
         let (root, mut store) = test_store();
         let absent = root.path().join("unplugged");
@@ -2218,6 +2280,23 @@ mod tests {
             .map(|p| p["code"].as_str().unwrap())
             .collect()
     }
+    #[test]
+    fn history_delete_requires_an_active_clip_even_when_archived() -> Result<()> {
+        let (_root, mut store, id) = archived_store()?;
+        store.maintain(&unsynced())?;
+        let path = archive_path(store.archive.as_ref().unwrap(), &id);
+        for missing in [&id, &uuid::Uuid::new_v4().to_string()] {
+            let error = store.native("delete", &json!({"id":missing})).unwrap_err();
+            assert_eq!(code_of(&error), "not_found");
+        }
+        assert!(path.is_file());
+        assert_eq!(count(&store, "pending")?, 0);
+        store.native("archiveDelete", &json!({"id":id}))?;
+        assert!(!path.exists());
+        assert_eq!(count(&store, "pending")?, 1);
+        Ok(())
+    }
+
     #[test]
     fn encrypted_roundtrip_and_manual_delete() -> Result<()> {
         let (_root, mut store, id) = archived_store()?;

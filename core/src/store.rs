@@ -541,6 +541,16 @@ impl Store {
             ),
             _ => e.into(),
         })?;
+        // SQLite can silently fall back to read-only when the Windows
+        // read-only attribute or Unix permissions block writes. Stop
+        // before backing up a history we cannot upgrade. Vault inspection
+        // explicitly opens read-only and needs no write access.
+        if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE) && db.is_readonly("main")? {
+            return Err(coded(
+                sync::STORAGE,
+                "History is read-only. Check write access to the database and its folder.",
+            ));
+        }
         db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;")?;
         Ok((db, k))
     }
@@ -588,8 +598,18 @@ impl Store {
         store
             .db
             .execute("DELETE FROM receipts WHERE op LIKE 'slot.%'", [])?;
-        problems.extend(store.fill_digests()?);
+        store.fill_digests()?;
         store.reclassify()?;
+        // A detector upgrade can mask a clip that already has a digest.
+        // Count each unavailable attachment once, after both passes.
+        let unavailable = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE digest IS NULL OR checked<0",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        if unavailable > 0 {
+            problems.push(archive::attachment_problem(unavailable));
+        }
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});
         if let Some(reason) = reason {
             opened["vaultReason"] = json!(reason);
@@ -1427,11 +1447,28 @@ pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     {
         return Ok(());
     }
+    // A forgotten account owns this intent, even if a different account
+    // is currently syncing. Preserve any earlier deletion and its nonce.
+    let nonce = uuid::Uuid::new_v4().to_string();
+    if let Some(account) = db
+        .query_row("SELECT account FROM detached WHERE id=?", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        db.execute(
+            "INSERT INTO parked(account,id,op,nonce,edits) VALUES(?,?,'put',?,?)
+             ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,edits=edits|excluded.edits
+             WHERE parked.op='put'",
+            params![account, id, nonce, edits],
+        )?;
+        return Ok(());
+    }
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
          ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
            edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
-        params![id, uuid::Uuid::new_v4().to_string(), edits],
+        params![id, nonce, edits],
     )?;
     Ok(())
 }

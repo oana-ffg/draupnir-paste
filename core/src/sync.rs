@@ -832,12 +832,14 @@ impl Store {
         Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         // The signed delete for the old ID must still go out.
         tx.execute("UPDATE clips SET hoardable=1 WHERE id=?", [&new_id])?;
-        tx.execute(
+        let detached = tx.execute(
             "INSERT INTO detached SELECT ?,account FROM detached WHERE id=?",
             params![new_id, id],
-        )?;
+        )? != 0;
         tx.execute("DELETE FROM withdrawals WHERE id=?", [id])?;
-        store::queue_put(&tx, &new_id, store::EDIT_ALL)?;
+        // A detached replacement has never had a relay version. Park a
+        // full publication while live, with no edit to retain after expiry.
+        store::queue_put(&tx, &new_id, if detached { 0 } else { store::EDIT_ALL })?;
         tx.commit()?;
         self.grants.remove(id);
         Ok(())
@@ -882,7 +884,13 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute("INSERT OR REPLACE INTO settings VALUES('epoch',?)", [epoch])?;
         tx.execute("INSERT OR REPLACE INTO settings VALUES('restore','1')", [])?;
-        tx.execute("UPDATE pending SET conflicts=0", [])?;
+        // The restored relay no longer owns the conflicts that caused
+        // this delay. Leave independent attachment backoff in place.
+        tx.execute(
+            "UPDATE pending SET conflicts=0,retry_at=CASE WHEN conflicts>2 THEN 0 ELSE retry_at END
+             WHERE conflicts>0",
+            [],
+        )?;
         tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
         tx.execute("UPDATE versions SET stale=1,received=0", [])?;
         tx.commit()?;
@@ -1767,35 +1775,25 @@ impl Store {
     }
 
     pub(super) fn waiting_for_storage(&self) -> Result<i64> {
-        let mut waiting: i64 = self.db.query_row(
-            "SELECT count(*) FROM unapplied WHERE reason=?",
-            [STORAGE],
-            |r| r.get(0),
-        )?;
-        waiting += self
-            .db
-            .query_row("SELECT count(*) FROM clips WHERE checked<0", [], |r| {
-                r.get::<_, i64>(0)
-            })?;
-        if !self.blobs_ready() {
-            // Attachment uploads, including withdrawn clips to republish.
-            waiting += self.db.query_row(
-                "SELECT count(*) FROM clips c WHERE blob AND spooled=0 AND syncable
+        // A deferred expiry, a masked source and an upload can all
+        // refer to the same attachment. Count IDs, not reasons.
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM (
+               SELECT id FROM unapplied WHERE reason=?1
+               UNION SELECT id FROM clips WHERE checked<0 OR spooled>0
+               UNION SELECT id FROM clips c WHERE ?2 AND blob AND syncable
                  AND (EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=c.id)
                       OR (EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
-                          AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)))",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-        if self.archive.is_some() && !self.archive_ready() {
-            waiting += self.db.query_row(
-                "SELECT count(*) FROM versions JOIN archives USING(id) WHERE received=0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-        Ok(waiting)
+                          AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)))
+               UNION SELECT id FROM versions JOIN archives USING(id) WHERE ?3 AND received=0
+             )",
+            params![
+                STORAGE,
+                !self.blobs_ready(),
+                self.archive.is_some() && !self.archive_ready()
+            ],
+            |r| r.get(0),
+        )?)
     }
 }
 
