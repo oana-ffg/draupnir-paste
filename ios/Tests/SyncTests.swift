@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Security
 
@@ -637,5 +638,37 @@ extension Tests {
             await model.refresh()
             expect(model.sync.enabled)
         }
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func endedRefreshPreservesBackoff(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        rig.calls.fail("sync", .error)
+        await model.syncNow()
+        guard let retry = model.sync.retryAt, retry > rig.clock.now else {
+            fatalError("Expected automatic retry after a transient failure")
+        }
+        let list = rig.calls.hold("list")
+        let refreshing = Task { await model.refresh(userInitiated: true) }
+        await list.entered()
+        model.endVisit()
+        var updates = 0
+        let observation = model.$sync.dropFirst().sink { _ in updates += 1 }
+        list.release()
+        await refreshing.value
+        observation.cancel()
+        expect(model.phase == .closed && model.sync.retryAt == retry && updates == 0,
+               "An ended visit changed or republished sync status")
+        // A stale coordinator resume would make this background poll run,
+        // even if the foreground model never published the cleared deadline.
+        expect(await model.backgroundRefresh())
+        expect(rig.relay == ["sync"] && model.sync.retryAt == retry)
+        await model.activate()
+        expect(model.sync.retryAt == nil && model.listVisible)
+        await model.tick()
+        expect(rig.relay == ["sync", "sync"])
     }
 }

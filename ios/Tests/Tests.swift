@@ -54,6 +54,7 @@ struct Tests {
         try await validateSharingReset(directory)
         try await unavailablePairing(directory)
         try await pairingDecodeRecovery(directory)
+        try await endedRefreshPreservesBackoff(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)

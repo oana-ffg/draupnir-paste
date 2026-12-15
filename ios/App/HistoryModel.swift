@@ -216,8 +216,13 @@ final class HistoryModel: ObservableObject {
         guard current() else { return }
         if opening { phase = .loading }
         await load()
+        // The page request owns a new generation. The visit still has
+        // to be current before resetting backoff or publishing the result.
+        guard valid(visit) else { return }
         if userInitiated { await coordinator.resume() }
-        show(await coordinator.current())
+        let refreshed = await coordinator.current()
+        guard valid(visit) else { return }
+        show(refreshed)
     }
 
     func setHistoryAside() async {
