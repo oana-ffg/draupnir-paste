@@ -156,7 +156,7 @@ fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((blobs, archive))
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(super) fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode storage path")
 }
 
@@ -219,7 +219,7 @@ fn fill(mut file: File, path: &Path, parts: &[&[u8]]) -> Result<()> {
 }
 
 /// Make a new or renamed directory entry durable.
-fn sync_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path.parent().context("storage path has no parent")?)?.sync_all()?;
     Ok(())
@@ -233,6 +233,22 @@ pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()>
     fill(file, path, parts)
 }
 
+/// Replace a file's content while holding the lock: written beside it and
+/// renamed over it, so a crash leaves the old or the new file whole and at
+/// most a journalled leftover.
+pub(super) fn replace(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+    let name = path.file_name().context("storage path has no name")?;
+    let written = path.with_file_name(format!(
+        "{}.{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    stage(db, &written, parts)?;
+    fs::rename(&written, path)?;
+    sync_dir(path)?;
+    retain(db, &written)
+}
+
 /// Remove a journalled file. One already gone counts only while its folder
 /// is present, so an unplugged drive keeps it journalled.
 fn remove(path: &Path) -> bool {
@@ -244,7 +260,7 @@ fn remove(path: &Path) -> bool {
 
 /// Remove files an operation just journalled, while it holds the lock: at
 /// most an attachment and an archive file. Returns how many still wait.
-fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
+pub(super) fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
     let mut pending = 0;
     for path in paths {
         // A claimed file is cleanup's already.
@@ -326,7 +342,7 @@ fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn archive_path(root: &Path, id: &str) -> PathBuf {
+pub(super) fn archive_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.clip"))
 }
 
@@ -414,9 +430,23 @@ fn index(db: &Connection, id: &str, hash: &str, item: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Other IDs of the same capture: replacements published after the relay
+/// expired it, what they replaced, and so on.
+pub(super) fn lineage(db: &Connection, id: &str) -> Result<Vec<String>> {
+    Ok(db
+        .prepare(
+            "WITH RECURSIVE members(id) AS (SELECT ?1
+               UNION SELECT l.id FROM lineage l JOIN members m ON l.replaces=m.id
+               UNION SELECT l.replaces FROM lineage l JOIN members m ON l.id=m.id)
+             SELECT id FROM members WHERE id!=?1",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// Remove a clip, its attachment and, when purged, its archived copy.
 /// Returns the files journalled for removal.
-fn remove_clip(
+pub(super) fn remove_clip(
     db: &Connection,
     blobs: &Path,
     archive: Option<&Path>,
@@ -437,13 +467,13 @@ fn remove_clip(
         db.execute("DELETE FROM clips WHERE id=?", [id])?;
         db.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         if publish && syncable {
-            store::queue(db, id, "delete")?;
+            store::queue_delete(db, id)?;
         }
     }
     if purge && db.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
         removed.push(archive_path(archive.context("archive unconfigured")?, id));
         if publish && clip.is_none() {
-            store::queue(db, id, "delete")?;
+            store::queue_delete(db, id)?;
         }
     }
     for path in &removed {
@@ -1300,19 +1330,39 @@ impl Store {
         Ok(())
     }
 
-    /// Remove a clip and its files now. Returns how many files wait.
+    /// Remove a clip and its files now. Returns how many files wait. A
+    /// manual deletion covers the whole lineage of the capture; a published
+    /// one is sent for every member, so archives that hold only one purge it.
     fn delete_now(&mut self, id: &str, purge: bool, publish: bool) -> Result<i64> {
         let tx = self.db.transaction()?;
-        let paths = remove_clip(
-            &tx,
-            &self.blobs,
-            self.archive.as_deref(),
-            id,
-            purge,
-            publish,
-        )?;
+        let members = if purge { lineage(&tx, id)? } else { Vec::new() };
+        let mut paths = Vec::new();
+        for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            paths.extend(remove_clip(
+                &tx,
+                &self.blobs,
+                self.archive.as_deref(),
+                member,
+                purge,
+                publish,
+            )?);
+            // Members already deleted, or being deleted, need nothing more.
+            if publish
+                && member != id
+                && !tx
+                    .prepare(
+                        "SELECT 1 FROM pending WHERE id=?1 AND op='delete'
+                         UNION ALL SELECT 1 FROM tombstones WHERE id=?1 AND manual",
+                    )?
+                    .exists([member])?
+            {
+                store::queue_delete(&tx, member)?;
+            }
+        }
         tx.commit()?;
-        self.grants.remove(id);
+        for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            self.grants.remove(member);
+        }
         remove_now(&self.db, &paths)
     }
 
@@ -1709,11 +1759,16 @@ mod tests {
             json!({"items":[{"id":id,"kind":"png","text":"pic\u{202e}ture","created":0,
                 "device":"test","source":"test","label":""}],"problems":[]})
         );
-        let capture = store.agent(&agent::request(
+        let restore = agent::request(
             json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}),
-        ))?;
+        );
+        let capture = store.agent(&restore)?;
         let restored = req(&capture, "id")?;
         assert_ne!(id, restored);
+        // A retry restores nothing twice.
+        let clips = count(&store, "clips")?;
+        assert_eq!(store.agent(&restore)?, capture);
+        assert_eq!(count(&store, "clips")?, clips);
         assert_eq!(store.full(restored)?["data"], b64(b"image contents"));
         // The item left history, yet deleting it from the archive still
         // deletes it on every device.

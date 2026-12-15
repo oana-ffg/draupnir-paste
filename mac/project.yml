@@ -11,6 +11,8 @@ targets:
       - IO
       - path: ../THIRD_PARTY_NOTICES.txt
         buildPhase: resources
+      - path: ../LICENSE
+        buildPhase: resources
     dependencies:
       - framework: build/Sparkle/Sparkle.xcframework
         embed: true
