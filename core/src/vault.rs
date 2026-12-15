@@ -24,12 +24,27 @@ fn existing_pin(q: &Value) -> Result<Option<String>> {
 
 /// Inspect an existing database before deciding whether to enrol keys.
 pub fn binding(q: &Value) -> Result<Value> {
-    let binding = match existing_pin(q)? {
+    let stored = existing_pin(q)?;
+    let binding = match stored.as_deref() {
         None => "none",
         Some(pin) if pin.starts_with("v1:") => "hybrid",
         Some(_) => "classical",
     };
-    Ok(json!({"binding":binding}))
+    let mut reply = json!({"binding":binding});
+    if q.get("publicKey").is_some() || q.get("vaultMLKEM768").is_some() {
+        let classical = b64(key(req(q, "publicKey")?)?);
+        let kem = kem_bytes(q.get("vaultMLKEM768"))?;
+        let candidate = public_pin(&classical, kem.as_deref());
+        reply["matches"] = json!(stored.as_ref() == Some(&candidate));
+    }
+    Ok(reply)
+}
+
+fn public_pin(classical: &str, kem: Option<&[u8]>) -> String {
+    match kem {
+        Some(bytes) => format!("v1:{classical}:{}", b64(bytes)),
+        None => classical.to_owned(),
+    }
 }
 
 // Never synthesize a replacement for an already bound database.
@@ -87,12 +102,8 @@ pub fn bind(
         return Ok(None);
     };
     let classical = b64(pk);
-    let mut pin = classical.clone();
-    let mut key = None;
-    if let Some(bytes) = kem {
-        key = Some(kem_key(bytes)?);
-        pin = format!("v1:{classical}:{}", b64(bytes));
-    }
+    let pin = public_pin(&classical, kem);
+    let key = kem.map(kem_key).transpose()?;
     match stored.as_deref() {
         Some(bound) if bound == pin => {}
         None => {
@@ -311,6 +322,52 @@ mod tests {
         assert_eq!(
             code_of(&dispatch(&status, false).unwrap_err()),
             "unauthorized"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn contract_vault_binding_matches_both_pinned_keys_without_enrolling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut q = json!({"op":"vaultBinding","db":dir.path().join("db"),"key":b64([42;32]),
+            "device":"test","blobs":dir.path().join("blobs")});
+        drop(Store::open(&q)?);
+        q["publicKey"] = pair()["publicKey"].take();
+        assert_eq!(
+            dispatch(&q, false)?,
+            json!({"binding":"none","matches":false})
+        );
+        drop(Store::open(&q)?);
+        assert_eq!(
+            dispatch(&q, false)?,
+            json!({"binding":"classical","matches":true})
+        );
+        let mut hybrid = q.clone();
+        let generate = || {
+            b64(DecapsulationKey::generate(&ML_KEM_768)
+                .unwrap()
+                .encapsulation_key()
+                .unwrap()
+                .key_bytes()
+                .unwrap()
+                .as_ref())
+        };
+        hybrid["vaultMLKEM768"] = json!(generate());
+        assert_eq!(dispatch(&hybrid, false)?["matches"], false);
+        assert_eq!(dispatch(&q, false)?["matches"], true);
+        drop(Store::open(&hybrid)?);
+        assert_eq!(dispatch(&q, false)?["matches"], false);
+        let mut other = hybrid.clone();
+        other["publicKey"] = pair()["publicKey"].take();
+        assert_eq!(dispatch(&other, false)?["matches"], false);
+        other = hybrid.clone();
+        other["vaultMLKEM768"] = json!(generate());
+        assert_eq!(dispatch(&other, false)?["matches"], false);
+        other.as_object_mut().unwrap().remove("publicKey");
+        assert_eq!(code_of(&dispatch(&other, false).unwrap_err()), "invalid");
+        assert_eq!(
+            dispatch(&hybrid, false)?,
+            json!({"binding":"hybrid","matches":true})
         );
         Ok(())
     }
