@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
@@ -22,6 +23,40 @@ internal static class CapturePolicy
 
     internal static bool Paused(Preferences preferences, Func<bool> fullscreen) =>
         preferences.Paused || (preferences.PauseFullscreen && fullscreen());
+
+    internal static ClipboardRead Text(FormatRead input, Func<byte[]?>? readHtml, Func<byte[]?>? readRtf)
+    {
+        const string oversized = "text exceeding 1 MiB";
+        if (input.Status == ReadStatus.Empty) return new(null, null);
+        if (input.Status == ReadStatus.TooLarge) return new(null, oversized);
+        if (input.Data == null) return new(null, null, Failures: 1);
+        string text;
+        try { text = Content.DecodeText(input.Data); }
+        catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
+        {
+            return new(null, null, Failures: 1);
+        }
+        if (text.Length == 0) return new(null, null);
+        if (Content.Utf8.GetByteCount(text) > Content.MaxText) return new(null, oversized);
+
+        int failures = 0;
+        if (readHtml != null)
+        {
+            if (readHtml() is not { } html) failures++;
+            else
+            {
+                try { return new(new("html", text, Content.HtmlFragment(html)), null); }
+                catch (InvalidDataException) { failures++; }
+            }
+        }
+        if (readRtf != null)
+        {
+            if (readRtf() is { } rtf && Content.RtfDocument(rtf) is { } document)
+                return new(new("rtf", text, document), null, Failures: failures);
+            failures++;
+        }
+        return new(new(Content.Classify(text), text), null, Failures: failures);
+    }
 
     // Keep at most one alternate, charged to the same budget. A syntactically valid container
     // can still fail to decode after the clipboard has closed.

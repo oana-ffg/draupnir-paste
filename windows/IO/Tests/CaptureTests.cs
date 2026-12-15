@@ -22,6 +22,7 @@ internal static class CaptureTests
         await BlockedNormalizationAsync();
         await ImagesAsync();
         Policy();
+        TextFormats();
         int failures = 0;
         void Denied() => throw new Win32Exception(5);
         WorkerJob.Stop(Denied, () => true, _ => failures++);
@@ -141,6 +142,25 @@ internal static class CaptureTests
             budget, skipped.Enqueue, skipped.Enqueue);
         Check(!await recovering.CompleteAsync(TimeSpan.Zero, recovery.Task), "the recovery scan shares the same total deadline");
         recovery.SetResult();
+    }
+
+    private static void TextFormats()
+    {
+        static ClipboardRead Read(string text, byte[]? rich = null) =>
+            CapturePolicy.Text(new(ReadStatus.Data, Content.Utf16.GetBytes(text + "\0")), null, rich == null ? null : () => rich);
+        Check(Read("") is { Clip: null, Failures: 0, Skipped: null } &&
+            CapturePolicy.Text(new(ReadStatus.Empty), null, null) is { Failures: 0, Skipped: null }, "empty text stays quiet");
+        Check(Read(new string('å', Content.MaxText / 2 + 1)) is { Clip: null, Failures: 0, Skipped: not null } &&
+            CapturePolicy.Text(new(ReadStatus.TooLarge), null, null) is { Failures: 0, Skipped: not null },
+            "either byte limit skips text without a format failure");
+        Check(Read(new string('a', Content.MaxText)).Clip?.Text.Length == Content.MaxText, "the exact text limit fits");
+        Check(CapturePolicy.Text(new(ReadStatus.Unreadable), null, null).Failures == 1, "failed reads are still counted");
+        foreach (var bad in new[] { "other", "{\\rtf1 broken", "{\\rtfoo}", "{\\rtf1 truncated\0}" })
+            Check(Read("plain", Content.Utf8.GetBytes(bad)) is { Clip.Kind: "text", Clip.Text: "plain", Failures: 1 },
+                "invalid rich framing falls back to readable text");
+        var good = Read("plain", "{\\rtf1 plain}\r\n\0\0"u8.ToArray());
+        Check(good is { Clip.Kind: "rtf", Failures: 0 } && good.Clip.Data.AsSpan().SequenceEqual("{\\rtf1 plain}\r\n"u8),
+            "keep valid RTF without clipboard allocation padding");
     }
 
     private static void Policy()

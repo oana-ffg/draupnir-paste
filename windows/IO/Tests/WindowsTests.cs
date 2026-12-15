@@ -224,6 +224,16 @@ internal static class WindowsTests
                 (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
             var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
+            await host.CopyAsync(Text(""), false, null, default);
+            var empty = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(empty is { Clip: null, Skipped: null, Failures: 0 }, "empty Unicode text has no unsupported-format warning");
+            await host.CopyAsync(Text(new string('a', Content.MaxText + 100)), false, null, default);
+            var oversized = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(oversized is { Clip: null, Skipped: not null, Failures: 0 }, "oversized text is skipped only once");
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Rtf, "broken"u8.ToArray()),
+                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
+            var malformed = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(malformed is { Clip.Kind: "text", Clip.Text: "plain", Failures: 1 }, "invalid RTF preserves plain text");
         }
         finally
         {

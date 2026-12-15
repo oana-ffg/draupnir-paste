@@ -192,44 +192,23 @@ internal static class NativeClipboard
         return TextOrImage(images, failures);
     }
 
+    private static readonly (uint Format, string Kind)[] ImageFormats =
+        [(Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
+            (ClipboardFormats.Tiff, "tiff"), (MimeTiff, "tiff"), (MimeHeic, "heic"),
+            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib"), (Heic, "heic"), (MimeHeif, "heic")];
+
     private static ClipboardRead TextOrImage(ByteBudget images, int failures)
     {
         if (IsClipboardFormatAvailable(ClipboardFormats.Unicode))
         {
-            string? text = null;
-            var raw = Read(ClipboardFormats.Unicode, Content.MaxText * 2 + 16);
-            if (raw != null)
-            {
-                try { text = Content.DecodeText(raw); }
-                catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
-                {
-                    return Image(images, failures + 1);
-                }
-            }
-            if (text is { Length: > 0 } && Content.Utf8.GetByteCount(text) <= Content.MaxText)
-            {
-                if (IsClipboardFormatAvailable(Html))
-                {
-                    var html = Read(Html, Content.MaxBlob);
-                    if (html == null) failures++;
-                    else
-                    {
-                        try { return new(new("html", text, Content.HtmlFragment(html)), null, Failures: failures); }
-                        catch (InvalidDataException) { failures++; }
-                    }
-                }
-                if (IsClipboardFormatAvailable(Rtf))
-                {
-                    if (Read(Rtf, Content.MaxBlob) is { } rtf)
-                    {
-                        int end = Array.IndexOf(rtf, (byte)0);
-                        if (end != 0) return new(new("rtf", text, end < 0 ? rtf : rtf[..end]), null, Failures: failures);
-                    }
-                    failures++;
-                }
-                return new(new(Content.Classify(text), text), null, Failures: failures);
-            }
-            failures++;
+            var raw = Read(ClipboardFormats.Unicode, Content.MaxText * 2L + 16);
+            var text = CapturePolicy.Text(raw, IsClipboardFormatAvailable(Html) ? () => Read(Html, Content.MaxBlob) : null,
+                IsClipboardFormatAvailable(Rtf) ? () => Read(Rtf, Content.MaxBlob) : null);
+            failures += text.Failures;
+            // An empty text placeholder can accompany a real image. A size refusal is final.
+            if (text.Clip != null || text.Skipped != null ||
+                (text.Failures == 0 && !ImageFormats.Any(image => IsClipboardFormatAvailable(image.Format))))
+                return text with { Failures = failures };
         }
         return Image(images, failures);
     }
@@ -237,9 +216,7 @@ internal static class NativeClipboard
     private static ClipboardRead Image(ByteBudget images, int failures)
     {
         if (Formats().Count == 0) return new(null, null);
-        var image = CapturePolicy.Images([(Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
-            (ClipboardFormats.Tiff, "tiff"), (MimeTiff, "tiff"), (MimeHeic, "heic"),
-            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib"), (Heic, "heic"), (MimeHeif, "heic")], IsClipboardFormatAvailable,
+        var image = CapturePolicy.Images(ImageFormats, IsClipboardFormatAvailable,
             format => Read(format, format is ClipboardFormats.DibV5 or ClipboardFormats.Dib ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit, images), images);
         return image with { Failures = image.Failures + failures };
     }

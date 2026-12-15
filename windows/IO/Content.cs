@@ -39,6 +39,16 @@ internal sealed record Content(string Kind, string Text, byte[]? Data = null)
         throw new InvalidDataException("Missing text terminator.");
     }
 
+    // Recognize a bounded RTF envelope, without interpreting the document. Discard
+    // allocation padding after the terminator. Fall back to plain text on bad framing.
+    internal static byte[]? RtfDocument(byte[] bytes)
+    {
+        int end = Array.IndexOf(bytes, (byte)0);
+        ReadOnlySpan<byte> document = bytes.AsSpan(0, end < 0 ? bytes.Length : end);
+        if (!document.StartsWith("{\\rtf1"u8) || !document.TrimEnd(" \r\n\t"u8).EndsWith("}"u8)) return null;
+        return end < 0 ? bytes : bytes[..end];
+    }
+
     // CF_HTML uses byte offsets, including its own ASCII header. Only retain the
     // fragment so a clip from another OS never contains Windows-only framing.
     internal static byte[] HtmlFragment(byte[] bytes)
