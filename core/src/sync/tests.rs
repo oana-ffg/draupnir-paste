@@ -3264,3 +3264,89 @@ fn unreadable_markup_blocks_local_sharing_but_readable_secrets_still_withdraw() 
     assert!(relay.row(&id).unwrap().deleted);
     Ok(())
 }
+
+#[test]
+fn vault_withdrawal_purges_lineage_even_after_relay_restore() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let a_archive = a.dir.path().join("archive");
+    let b_archive = b.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":a_archive})))?;
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b_archive})))?;
+    let id = a
+        .capture(json!({"kind":"text","text":"bank secret","created":now()-31*DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    // Both A and B archive X.
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    a.sync()?;
+    b.sync()?;
+    // Snapshot the relay before expiry so we can simulate a restore later.
+    let pre_expiry_row = relay.row(&id).unwrap();
+    relay.sweep();
+    // A offline-pins X -> reissues as Y (lineage(Y, X)) and uploads Y.
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let y = replacement_id(&a.root(), &id);
+    assert!(a.has(&y));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+    // Before B pulls Y, A withdraws Y (private repeat) and moves Y to the vault.
+    a.make_private(&y);
+    a.native("vaultMove", json!({"id":y}))?;
+    assert!(!a_archive.join(format!("{id}.clip")).exists());
+    a.sync()?;
+    b.sync()?;
+    for n in [&a, &b] {
+        assert_eq!(n.query::<i64>("SELECT count(*) FROM archives"), 0);
+        assert!(
+            n.store(|s| s.archive_restore(&id, archive::Reader::Owner))
+                .is_err()
+        );
+    }
+    {
+        let mut state = relay.state.borrow_mut();
+        state.epoch = "restored-epoch".into();
+        state.history.clear();
+        state.deletions.clear();
+        state.retired.clear();
+        state.operations.clear();
+        state.history.insert(id.clone(), pre_expiry_row);
+    }
+    a.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    c.sync()?;
+    assert!(!c.has(&id));
+    Ok(())
+}
+
+#[test]
+fn vault_withdrawal_reports_unplugged_archive_and_removes_file_on_reconnect() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id = a.capture(text("archived secret"));
+    a.sync()?;
+    a.store(|s| s.archive_one(&id))?;
+    let clip_file = archive.join(format!("{id}.clip"));
+    assert!(clip_file.exists());
+    // Demote manually like a_synced_clip_moved_to_the_vault_is_withdrawn_everywhere,
+    // except unplug the archive drive first.
+    a.execute_sql(
+        "UPDATE clips SET private=1,visible=0,syncable=0,hoardable=0 WHERE id=?",
+        [&id],
+    );
+    let unplugged = a.dir.path().join("unplugged_archive");
+    std::fs::rename(&archive, &unplugged)?;
+    let moved = a.native("vaultMove", json!({"id":id}))?;
+
+    assert!(codes(&moved).contains(&STORAGE.to_string()));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM garbage"), 1);
+    std::fs::rename(&unplugged, &archive)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!clip_file.exists());
+    Ok(())
+}

@@ -696,45 +696,54 @@ impl Store {
         Ok(())
     }
 
-    /// Make a clip private inside the caller's transaction, for example
-    /// when it is reclassified as private or moved to the vault. Uploads still
-    /// queued for it are dropped. If it may have reached the relay, a signed
-    /// deletion removes it there and on every peer, archives included, and the
-    /// archived copy here goes now. Even an unacknowledged put may already
-    /// be in flight, so treat syncable history as potentially replicated.
-    /// Call it before removing the clip or to demote it in place:
-    /// `Store::withdraw(&tx, self.archive.as_deref(), id)`.
+    /// Withdraw the entire synced capture, including archived predecessors
+    /// unknown to peers that never saw the replacement. Return journalled
+    /// files so a vault move can attempt immediate removal after commit.
     pub(crate) fn withdraw(
         tx: &rusqlite::Connection,
         archive: Option<&Path>,
         id: &str,
-    ) -> Result<()> {
-        let reached = tx
-            .prepare(
-                "SELECT 1 FROM clips WHERE id=?1 AND syncable
-                 UNION ALL SELECT 1 FROM versions WHERE id=?1
-                 UNION ALL SELECT 1 FROM pending WHERE id=?1",
-            )?
-            .exists([id])?;
-        tx.execute(
-            "UPDATE clips SET private=1,visible=0,seen=0,syncable=0,hoardable=0,checked=? WHERE id=?",
-            params![store::DETECTOR,id],
-        )?;
-        tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
-        if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
-            let root = archive.context("archive unconfigured")?;
-            archive::defer(tx, &archive::archive_path(root, id))?;
-        }
-        if reached {
-            if !tx
-                .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
-                .exists([id])?
-            {
-                store::queue_delete(tx, id)?;
+    ) -> Result<Vec<std::path::PathBuf>> {
+        let members = archive::lineage(tx, id)?;
+        let reached = !members.is_empty()
+            || tx
+                .prepare(
+                    "SELECT 1 FROM clips WHERE id=?1 AND syncable
+             UNION ALL SELECT 1 FROM versions WHERE id=?1
+             UNION ALL SELECT 1 FROM pending WHERE id=?1",
+                )?
+                .exists([id])?;
+        let mut paths = Vec::new();
+        for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            tx.execute(
+                "UPDATE clips SET private=1,visible=0,seen=0,syncable=0,hoardable=0,checked=? WHERE id=?",
+                params![store::DETECTOR,member],
+            )?;
+            tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [member])?;
+            tx.execute("DELETE FROM parked WHERE id=? AND op!='delete'", [member])?;
+            let removed = tx.execute("DELETE FROM archives WHERE id=?", [member])? > 0;
+            if let Some(root) = archive {
+                let path = archive::archive_path(root, member);
+                if removed {
+                    archive::defer(tx, &path)?;
+                }
+                // A previous demotion may have already journalled this file.
+                if removed
+                    || tx
+                        .prepare("SELECT 1 FROM garbage WHERE path=?")?
+                        .exists([archive::path_str(&path)?])?
+                {
+                    paths.push(path);
+                }
+            } else {
+                ensure!(!removed, "archive unconfigured");
             }
-            tx.execute("INSERT OR IGNORE INTO withdrawals VALUES(?)", [id])?;
+            if reached {
+                store::ensure_deletion(tx, member)?;
+                tx.execute("INSERT OR IGNORE INTO withdrawals VALUES(?)", [member])?;
+            }
         }
-        Ok(())
+        Ok(paths)
     }
 
     /// Withdrawn clips that became syncable again. Their old ID is deleted on

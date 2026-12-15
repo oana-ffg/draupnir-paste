@@ -1188,9 +1188,15 @@ impl Store {
             s(item, "kind"),
             item,
         )?;
-        Store::withdraw(&tx, self.archive.as_deref(), id)?;
-        let paths =
-            archive::remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        let mut paths = Store::withdraw(&tx, self.archive.as_deref(), id)?;
+        paths.extend(archive::remove_clip(
+            &tx,
+            &self.blobs,
+            self.archive.as_deref(),
+            id,
+            false,
+            false,
+        )?);
         tx.commit()?;
         self.grants.remove(id);
         archive::remove_now(&self.db, &paths)
@@ -1380,6 +1386,20 @@ fn seal_entry(
         "INSERT INTO vault VALUES(?,?,?,?,?,?)",
         params![id, created, source, kind, boxed, epoch],
     )?;
+    Ok(())
+}
+
+/// Preserve a deletion's nonce across repeated or overlapping requests.
+pub(super) fn ensure_deletion(db: &Connection, id: &str) -> Result<()> {
+    if !db
+        .prepare(
+            "SELECT 1 FROM pending WHERE id=?1 AND op='delete'
+         UNION ALL SELECT 1 FROM tombstones WHERE id=?1 AND manual",
+        )?
+        .exists([id])?
+    {
+        queue_delete(db, id)?;
+    }
     Ok(())
 }
 

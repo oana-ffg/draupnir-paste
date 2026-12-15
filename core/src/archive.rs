@@ -1529,17 +1529,8 @@ impl Store {
                 purge,
                 publish,
             )?);
-            // Members already deleted, or being deleted, need nothing more.
-            if publish
-                && member != id
-                && !tx
-                    .prepare(
-                        "SELECT 1 FROM pending WHERE id=?1 AND op='delete'
-                         UNION ALL SELECT 1 FROM tombstones WHERE id=?1 AND manual",
-                    )?
-                    .exists([member])?
-            {
-                store::queue_delete(&tx, member)?;
+            if publish && member != id {
+                store::ensure_deletion(&tx, member)?;
             }
         }
         tx.commit()?;
