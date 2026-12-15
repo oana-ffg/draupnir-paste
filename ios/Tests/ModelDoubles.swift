@@ -29,6 +29,8 @@ final class ScriptedBridge: @unchecked Sendable {
     private let lock = NSLock()
     private var replies: [String: [Result<Data, CoreError>]] = [:]
     private var history: [String] = []
+    private var texts: [String] = []
+    var capturedTexts: [String] { lock.withLock { texts } }
     private var holds: [String: Turnstile] = [:]
     var operations: [String] { lock.withLock { history } }
 
@@ -53,6 +55,7 @@ final class ScriptedBridge: @unchecked Sendable {
             let op = request["op"] as! String
             let (hold, reply) = lock.withLock {
                 history.append(op)
+                if op == "capture", let text = request["text"] as? String { texts.append(text) }
                 let next = replies[op]?.isEmpty == false ? replies[op]?.removeFirst() : nil
                 return (holds.removeValue(forKey: op), next)
             }
