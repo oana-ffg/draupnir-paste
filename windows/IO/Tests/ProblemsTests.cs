@@ -9,6 +9,8 @@ internal sealed class ManualClock : TimeProvider
 {
     internal DateTimeOffset Now { get; set; } = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
     public override DateTimeOffset GetUtcNow() => Now;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => Now.UtcTicks;
 }
 
 internal static class ProblemsTests

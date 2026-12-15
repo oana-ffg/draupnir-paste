@@ -68,6 +68,8 @@ internal interface IClipboardHost
 internal interface IPasteTarget
 {
     uint ProcessId { get; }
+    bool Elevated();
+    void PrepareInput();
     // Bring the target forward (or only confirm it is foreground) and wait for modifier keys to be released.
     Task FocusAsync(bool activate, CancellationToken token);
     // Throws PasteRefusedException when the target changed, is elevated, or a modifier key is held.
@@ -110,7 +112,9 @@ internal sealed class PasteSession(IClipboardHost clipboard, PasteTimings timing
         IPasteTarget target, bool activate, CancellationToken token)
     {
         var settlement = prior.Unrestorable == null ? Settlement.Restore : concealed ? Settlement.Clear : Settlement.Keep;
+        if (target.Elevated()) throw new PasteRefusedException(PasteRefusal.Elevated, "The target runs as administrator.");
         await target.FocusAsync(activate, token);
+        target.PrepareInput();
         var offer = await clipboard.OfferAsync(payload, concealed, target.ProcessId, token);
         try
         {

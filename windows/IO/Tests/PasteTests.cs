@@ -99,6 +99,8 @@ internal static class PasteTests
         internal bool Requests { get; init; } = true;
         internal bool Released { get; init; } = true;
         internal bool Sent { get; private set; }
+        public bool Elevated() => false;
+        public void PrepareInput() { }
         public uint ProcessId => 42;
         public Task FocusAsync(bool activate, CancellationToken token) => Task.CompletedTask;
         public void Verify()
@@ -181,6 +183,7 @@ internal static class PasteTests
 
     private sealed class Desktop : IAgentDesktop
     {
+        public long ForegroundGeneration { get; set; }
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
         internal (string Target, string Text)? Pasted { get; private set; }
@@ -188,7 +191,7 @@ internal static class PasteTests
         public string Shortcut => "Alt+Win+V";
         public bool CapturePaused => true;
 
-        public Task<PasteOutcome> PasteAsync(string target, string text, DateTimeOffset deadline, CancellationToken token)
+        public Task<PasteOutcome> PasteAsync(string target, string text, long generation, DateTimeOffset deadline, CancellationToken token)
         {
             Pasted = (target, text);
             return Failure != null ? Task.FromException<PasteOutcome>(Failure) : Task.FromResult(new PasteOutcome("restored", true));
@@ -268,6 +271,13 @@ internal static class PasteTests
             Check(changed == 1, "slot changes refresh Activity");
         }
         var desktop = new Desktop();
+        var moved = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        {
+            desktop.ForegroundGeneration += 2;
+            return Task.FromResult(Inject);
+        }, desktop, () => { }, TimeProvider.System, default);
+        Check(desktop.Pasted == null && JsonSerializer.Deserialize<JsonElement>(moved).Text("code") == "target_mismatch",
+            "leaving and returning during core approval invalidates the request");
         (reply, raw, changed, _) = await AskAsync(Request("paste-once"), Inject, desktop);
         Check(reply.Flag("ok") && reply.Text("status") == "restored" && reply.Text("delivery") == "delivered" && changed == 1,
             "a paste reports its status and delivery");

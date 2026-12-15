@@ -8,7 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <!-- Platform-neutral shell code; Win32 calls in these files are compiled but never made here. -->
-    <Compile Include="../Content.cs;../Framing.cs;../ImageHeader.cs;../PasteRefusal.cs;../ClipboardFormats.cs;../PasteSession.cs;../AgentBroker.cs;../AgentConnection.cs;../Dib.cs;../ByteBudget.cs;../ClipboardQueue.cs" />
+    <Compile Include="../Content.cs;../Framing.cs;../ImageHeader.cs;../PasteRefusal.cs;../ClipboardFormats.cs;../PasteSession.cs;../AgentBroker.cs;../AgentConnection.cs;../Dib.cs;../ByteBudget.cs;../ClipboardQueue.cs;../ForegroundTracker.cs;../WindowTarget.cs" />
     <!-- Windows-only: run by WindowsTests on Windows, compiled everywhere. -->
     <Compile Include="../ClipboardWindow.cs;../ClipboardHost.cs;../NativeClipboard.cs;../AgentPipe.cs" />
     <Compile Include="../../Core.cs;../../Problems.cs;../../ProfileStore.cs;../../ShelfList.cs;../../DrawerPlacement.cs;../../Shortcut.cs;../../SyncSchedule.cs" />

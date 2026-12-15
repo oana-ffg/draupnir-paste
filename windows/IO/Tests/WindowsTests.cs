@@ -29,6 +29,8 @@ internal static class WindowsTests
     {
         var failures = new List<Exception>();
         using var window = new ClipboardWindow(failures.Add);
+        var stale = new WindowTarget(window.Handle, (uint)Environment.ProcessId, "test.exe", 0);
+        Throws<PasteRefusedException>(() => stale.Elevated(), "a live HWND with the wrong process start time is refused before input");
         using var cancelled = new CancellationTokenSource();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var release = new ManualResetEventSlim();
@@ -52,6 +54,8 @@ internal static class WindowsTests
     private sealed class ReadingTarget(ClipboardHost reader) : IPasteTarget
     {
         internal Task<ClipboardSnapshot>? Reading { get; private set; }
+        public bool Elevated() => false;
+        public void PrepareInput() { }
         public uint ProcessId => (uint)Environment.ProcessId;
         public Task FocusAsync(bool activate, CancellationToken token) => Task.CompletedTask;
         public void Verify() { }

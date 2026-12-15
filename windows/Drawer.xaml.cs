@@ -131,7 +131,7 @@ internal partial class Drawer : Window
     {
         try
         {
-            io = new DesktopIO(() => shortcut.Registered);
+            io = new DesktopIO(() => shortcut.Registered, foreground);
             App.Problems.Clear(DesktopProblem);
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)

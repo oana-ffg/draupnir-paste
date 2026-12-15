@@ -10,21 +10,49 @@ using System.Threading.Tasks;
 
 namespace Draupnir;
 
-// A window of another process that a paste goes into.
-internal sealed record WindowTarget(nint Handle, uint Pid, string Name) : IPasteTarget
+// A window of another process that a paste goes into: its handle, process and that process's
+// start time, to detect reuse by a different process.
+internal sealed class WindowTarget : IPasteTarget
 {
     private static readonly TimeSpan FocusWait = TimeSpan.FromMilliseconds(750);
+    private const ushort Control = 0x11, VKeyV = 0x56;
+    private Input[]? keys;
+    private ushort pasteKey = VKeyV;
+
+    internal WindowTarget(nint handle, uint pid, string name, long started)
+    {
+        Handle = handle;
+        Pid = pid;
+        Name = name;
+        Started = started;
+    }
+
+    internal nint Handle { get; }
+    internal uint Pid { get; }
+    internal string Name { get; }
+    internal long Started { get; }
+    // For an agent: false once the foreground changed at all since the request arrived.
+    private Func<bool>? Unchanged { get; init; }
 
     internal string Id => Name + "#" + Handle.ToInt64().ToString(CultureInfo.InvariantCulture);
     uint IPasteTarget.ProcessId => Pid;
 
+    internal bool Same(WindowTarget other) => Handle == other.Handle && Pid == other.Pid && Started == other.Started;
+
+    // This target, refused as soon as unchanged reports any foreground change.
+    internal WindowTarget Pinned(Func<bool> unchanged) => new(Handle, Pid, Name, Started) { Unchanged = unchanged };
+
     internal static WindowTarget? Foreground() => Find(GetForegroundWindow());
 
-    // The window as a target, or null when it is none of ours and its process can be named.
+    // The window as a target, or null when it is one of ours or its process cannot be identified.
     internal static WindowTarget? Find(nint handle)
     {
         if (handle == 0 || GetWindowThreadProcessId(handle, out uint pid) == 0 || pid == Environment.ProcessId) return null;
-        return ProcessName(pid) is { } name ? new(handle, pid, name) : null;
+        using var process = OpenProcess(0x1000, false, pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if (process.IsInvalid || !GetProcessTimes(process, out long created, out _, out _, out _)) return null;
+        uint capacity = 32768;
+        var path = new StringBuilder((int)capacity);
+        return QueryFullProcessImageNameW(process, 0, path, ref capacity) ? new(handle, pid, Path.GetFileName(path.ToString()), created) : null;
     }
 
     // The executable name of a process, or null when Windows does not say.
@@ -69,22 +97,30 @@ internal sealed record WindowTarget(nint Handle, uint Pid, string Name) : IPaste
 
     // Windows drops synthetic input into a process with a higher integrity level without telling
     // anyone, so such a target, or one whose level cannot be read, is refused up front.
-    private bool Elevated()
+    public bool Elevated()
     {
         using var process = OpenProcess(0x1000, false, Pid);
-        if (process.IsInvalid) return true;
+        if (ProcessOf(Handle) != Pid || process.IsInvalid ||
+            !GetProcessTimes(process, out long started, out _, out _, out _) || started != Started) throw Changed();
         int? own = Integrity(GetCurrentProcess()), target = Integrity(process.DangerousGetHandle());
-        return own == null || target == null || target > own;
+        if (own == null || target == null) throw Changed();
+        return target > own;
     }
 
     public async Task FocusAsync(bool activate, CancellationToken token)
     {
-        if (Elevated())
-            throw new PasteRefusedException(PasteRefusal.Elevated, "The target window runs as administrator, so Draupnir cannot type into it.");
-        if (activate) SetForegroundWindow(Handle);
+        token.ThrowIfCancellationRequested();
+        if (activate)
+        {
+            if (ProcessOf(Handle) != Pid || !StillStarted()) throw Changed();
+            SetForegroundWindow(Handle);
+        }
+        // An agent's window must already be in front and stay there; only the keys may need a moment.
+        else if (!InFront()) throw Changed();
         var clock = Stopwatch.StartNew();
         while (!Ready())
         {
+            if (!activate && !InFront()) throw Changed();
             if (clock.Elapsed >= FocusWait)
                 throw new PasteRefusedException(PasteRefusal.TargetChanged, "The target window is not in front, or a modifier key is held down.");
             await Task.Delay(15, token);
@@ -93,36 +129,52 @@ internal sealed record WindowTarget(nint Handle, uint Pid, string Name) : IPaste
 
     public void Verify()
     {
-        if (!Ready()) throw new PasteRefusedException(PasteRefusal.TargetChanged, "The target window changed, or a modifier key is held down.");
+        if (!Ready()) throw Changed();
     }
 
-    private bool Ready() => GetForegroundWindow() == Handle && ProcessOf(Handle) == Pid && Released();
+    private static PasteRefusedException Changed() =>
+        new(PasteRefusal.TargetChanged, "The target window changed, or a modifier key is held down.");
 
-    private static bool Released()
+    private bool InFront() => StillStarted() && ProcessOf(Handle) == Pid && GetForegroundWindow() == Handle && (Unchanged?.Invoke() ?? true);
+
+    private bool StillStarted()
     {
-        foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5b, 0x5c, 0x56 }) // Shift, Ctrl, Alt, both Windows keys, V
+        using var process = OpenProcess(0x1000, false, Pid);
+        return !process.IsInvalid && GetProcessTimes(process, out long created, out _, out _, out _) && created == Started;
+    }
+
+    private bool Ready() => InFront() && Released();
+
+    // No modifier, V or the key that types "v" in the target's layout may be down.
+    private bool Released()
+    {
+        foreach (int key in new[] { 0x10, 0x11, 0x12, 0x5b, 0x5c, VKeyV, pasteKey }) // Shift, Ctrl, Alt, both Windows keys, V
             if (GetAsyncKeyState(key) < 0) return false;
         return true;
     }
 
     // Ctrl+V with the key that types "v" in the target's keyboard layout, with matching scan codes
     // for apps that read those (terminals, remote desktops).
-    public bool SendPaste()
+    public void PrepareInput()
     {
         nint layout = GetKeyboardLayout(GetWindowThreadProcessId(Handle, out _));
         short scan = VkKeyScanExW('v', layout);
         // No key types "v" without modifiers (a non-Latin layout): apps still map Ctrl+V to VK_V.
-        ushort v = scan != -1 && (scan & 0xFF00) == 0 ? (ushort)(scan & 0xFF) : (ushort)0x56;
-        const ushort control = 0x11;
-        Input[] keys =
+        pasteKey = scan != -1 && (scan & 0xFF00) == 0 ? (ushort)(scan & 0xFF) : VKeyV;
+        keys =
         [
-            new(control, Scan(control, layout)), new(v, Scan(v, layout)),
-            new(v, Scan(v, layout), up: true), new(control, Scan(control, layout), up: true)
+            new(Control, Scan(Control, layout)), new(pasteKey, Scan(pasteKey, layout)),
+            new(pasteKey, Scan(pasteKey, layout), up: true), new(Control, Scan(Control, layout), up: true)
         ];
-        uint sent = SendInput((uint)keys.Length, keys, Marshal.SizeOf<Input>());
-        if (sent == keys.Length) return true;
-        // Release whatever went down, so no key stays held.
-        Input[] release = sent switch { 1 => [keys[3]], 2 => [keys[2], keys[3]], 3 => [keys[3]], _ => [] };
+    }
+
+    public bool SendPaste()
+    {
+        var input = keys ?? throw new InvalidOperationException("The paste keystroke was not prepared.");
+        uint sent = SendInput((uint)input.Length, input, Marshal.SizeOf<Input>());
+        if (sent == input.Length) return true;
+        // Release whatever went down, so no key stays held. V never goes down a second time.
+        Input[] release = sent switch { 1 => [input[3]], 2 => [input[2], input[3]], 3 => [input[3]], _ => [] };
         bool released = release.Length == 0 || SendInput((uint)release.Length, release, Marshal.SizeOf<Input>()) == release.Length;
         if (sent < 2)
             throw new PasteRefusedException(PasteRefusal.InputBlocked, released
@@ -164,6 +216,8 @@ internal sealed record WindowTarget(nint Handle, uint Pid, string Name) : IPaste
     [DllImport("shell32")] private static extern int SHQueryUserNotificationState(out int state);
     [DllImport("kernel32")] private static extern nint GetCurrentProcess();
     [DllImport("kernel32")] private static extern SafeProcessHandle OpenProcess(uint access, bool inherit, uint pid);
+    [DllImport("kernel32")]
+    private static extern bool GetProcessTimes(SafeProcessHandle process, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32", ExactSpelling = true, CharSet = CharSet.Unicode)]
     private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder path, ref uint capacity);
     [DllImport("advapi32")] private static extern bool OpenProcessToken(nint process, uint access, out SafeAccessTokenHandle token);

@@ -17,12 +17,14 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly CancellationTokenSource stop = new();
     private readonly Func<string?> shortcut;
+    private readonly ForegroundTracker? foreground;
 
     // Throws Win32Exception when Windows refuses the clipboard window or listener. shortcut names
     // the registered shelf hotkey for agents' config.
-    internal DesktopIO(Func<string?> shortcut)
+    internal DesktopIO(Func<string?> shortcut, ForegroundTracker? foreground)
     {
         this.shortcut = shortcut;
+        this.foreground = foreground;
         string pipe = AgentPipe.UserPipe();
         clipboard = new ClipboardHost(Failed);
         capture = new Capture(clipboard, Failed);
@@ -117,6 +119,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         finally { payload.Wipe(); }
     });
 
+    public long ForegroundGeneration => foreground?.Generation ?? 0;
     public string? ForegroundTarget() => WindowTarget.Foreground()?.Id;
 
     public string Shortcut => shortcut() ?? "";
@@ -125,14 +128,14 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     // An agent paste-once. Unlike a shelf paste it refuses with a reason, and it never activates a
     // window: the target must already be in front.
-    public async Task<PasteOutcome> PasteAsync(string target, string text, DateTimeOffset deadline, CancellationToken token)
+    public async Task<PasteOutcome> PasteAsync(string target, string text, long generation, DateTimeOffset deadline, CancellationToken token)
     {
         var left = deadline - DateTimeOffset.UtcNow;
         if (left <= TimeSpan.Zero) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
         using var expiry = CancellationTokenSource.CreateLinkedTokenSource(token);
         expiry.CancelAfter(left);
         var window = WindowTarget.Foreground();
-        if (window == null || window.Id != target)
+        if (window == null || window.Id != target || foreground == null || generation != foreground.Generation)
             throw new PasteRefusedException(PasteRefusal.TargetChanged, "The target window is no longer in front.");
         var payload = NativeClipboard.Formats(new Content("text", text), null);
         try
@@ -144,7 +147,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
                 prior = await SnapshotAsync(expiry.Token);
                 if (prior.Unrestorable != null) throw new PasteRefusedException(PasteRefusal.Unrestorable, prior.Unrestorable);
                 var timings = PasteTimings.Default.Within(deadline - DateTimeOffset.UtcNow);
-                return await new PasteSession(clipboard, timings, Report).RunAsync(prior, payload, true, window, activate: false, expiry.Token);
+                return await new PasteSession(clipboard, timings, Report).RunAsync(prior, payload, true, window.Pinned(() => generation == foreground.Generation), activate: false, expiry.Token);
             }
             finally
             {
