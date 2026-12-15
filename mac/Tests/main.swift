@@ -179,6 +179,7 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
                                        decapsulate: { _ in SymmetricKey(size: .bits256) })
         try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: { wrong }) }?.coreCode == .unauthorized)
         try expect(keychain.items[.vaultPublic] == previous)
+        try expect(keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
     }
     let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: recipient)
     try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")

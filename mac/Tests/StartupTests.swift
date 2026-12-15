@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import LocalAuthentication
 
 /// Synthetic text the core classifies as a secret.
@@ -86,6 +87,10 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     try run("missingPrivateKey", in: "missing")
     try run("damagedWhileRunning", in: "runtime")
     if #available(macOS 26, *) { try run("runtimeEnclave", in: "hybrid") }
+    if #available(macOS 26, *) {
+        try run("seedHybrid", in: "hybridPending")
+        try run("unfinishedHybrid", in: "hybridPending")
+    }
     try run("archiveLifecycle", in: "archiving")
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed"] {
@@ -189,6 +194,34 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         guard let keys = opened.vault else { throw Failure("Lost the vault after an incomplete reset") }
         try expect(keys.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
         try usable(keys)
+    case "seedHybrid":
+        guard #available(macOS 26, *) else { throw Failure("No software ML-KEM") }
+        let recipient = try testRecipient()
+        let opened = try Startup.open(testProfile(directory, keychain: keychain, enclave: { store, account, check in
+            try check()
+            let encoded = recipient.representation.base64EncodedString()
+            try store.add(account, encoded, nil)
+            return (recipient.publicKey, KeyItem.tag(of: encoded))
+        }))
+        try expect(opened.vault?.slot == .a && (try secretClass()) == "secret")
+        let pair = try Core.call(["op": "keypair"])
+        keychain.items[.vaultPrivateB] = try pair.required("privateKey")
+        keychain.items[.vaultPublicB] = try pair.required("publicKey")
+        keychain.tags[.vaultPrivateB] = VaultKeys.tag(try pair.required("publicKey"))
+        keychain.items[.vaultEnclaveB] = try testRecipient().representation.base64EncodedString()
+        keychain.items[.vaultSlots] = "a>b"
+        try keychain.save(saved)
+    case "unfinishedHybrid":
+        guard #available(macOS 26, *) else { throw Failure("No software ML-KEM") }
+        let before = keychain.items[.vaultEnclave]
+        let opened = try Startup.open(testProfile(directory, keychain: keychain, enclave: { store, account, _ in
+            guard let value = try store.read(account), let data = Data(base64Encoded: value) else { throw Failure("Missing test key") }
+            let key = try MLKEM768.PrivateKey(integrityCheckedRepresentation: data)
+            return (key.publicKey.rawRepresentation, KeyItem.tag(of: value))
+        }))
+        try expect(opened.vault?.slot == .a && keychain.items[.vaultSlots] == "a")
+        try expect(keychain.items[.vaultEnclave] == before && keychain.items[.vaultEnclaveB] == nil)
+        try expect(try Core.call(["op": "vaultSummary"])["count"] as? Int == 1)
     case "unfinishedReset":
         // Complete new keys the core never switched to: the old binding still proves the original keys.
         let pair = try Core.call(["op": "keypair"])

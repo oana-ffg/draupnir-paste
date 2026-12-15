@@ -91,17 +91,22 @@ enum Startup {
         return keys
     }
 
-    /// Between recording an intent and committing a reset, the previous
-    /// classical pin can prove exactly which key is still live. The enrollment
-    /// check alone also accepts an unbound database, so require both checks.
-    private static func originalIfBound(_ slot: VaultSlot, db: URL, history: String,
-                                        store: KeyStore, damaged: Set<String>) throws -> VaultKeys? {
-        let binding = try Core.call(["op": "vaultBinding", "db": db.path, "key": history])
-        guard binding.string("binding") == "classical", let original = try store.read(slot.publicKey) else { return nil }
-        do {
-            try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": original])
-        } catch where error.coreCode == .vaultUnavailable {
-            return nil // A committed reset: only the candidate can now match.
+    /// Check a slot without creating or upgrading keys.
+    private static func boundKeys(_ slot: VaultSlot, db: URL, history: String,
+                                        profile: Profile, damaged: Set<String>) throws -> VaultKeys? {
+        let store = profile.keys
+        guard let original = try store.read(slot.publicKey) else { return nil }
+        var query: JSON = ["op": "vaultBinding", "db": db.path, "key": history, "publicKey": original]
+        let binding = try Core.call(query)
+        if binding.string("binding") == "hybrid" {
+            guard let prepare = profile.enclave, try store.find(slot.enclave) != nil else { return nil }
+            let hardware = try prepare(store, slot.enclave) {
+                throw Failure("Cannot enroll keys while resolving an interrupted vault reset.")
+            }
+            query["vaultMLKEM768"] = hardware.publicKey.base64EncodedString()
+            guard try Core.call(query)["matches"] as? Bool == true else { return nil }
+        } else if binding["matches"] as? Bool != true {
+            return nil
         }
         return try existing(slot, publicKey: original, store: store, damaged: damaged)
     }
@@ -152,10 +157,17 @@ enum Startup {
         case .ready(let candidate), .resuming(let candidate):
             do {
                 var keys = candidate
-                if case .resuming = vault, exists,
-                   let original = try originalIfBound(candidate.slot.other, db: db, history: history,
-                                                       store: profile.keys, damaged: damaged) {
-                    keys = original
+                if case .resuming = vault, exists {
+                    do {
+                        keys = try boundKeys(candidate.slot.other, db: db, history: history,
+                                             profile: profile, damaged: damaged) ?? candidate
+                    } catch {
+                        // An unreadable *retired* key must not hide a committed
+                        // reset. Ignore its failure only on proof of the new pin.
+                        guard let committed = try boundKeys(candidate.slot, db: db, history: history,
+                                                            profile: profile, damaged: damaged) else { throw error }
+                        keys = committed
+                    }
                 }
                 // The vault opens with both keys or not at all, never weaker than it was bound.
                 if let enclave {
@@ -335,10 +347,15 @@ enum Startup {
         var encoded = try keys.privateKey(store, context: context)
         defer { encoded.resetBytes(in: encoded.indices) }
         try VaultSlots(current: slots.current, resetting: next).write(store)
-        // On failure the record still names the new slot: the next launch
-        // opens with it if the core switched, or recovers the original
-        // classical key if its binding can still be proven.
-        _ = try Core.unlock("vaultReset", id: challenge.required("id"), encoded: encoded, entry: entry)
+        do {
+            _ = try Core.unlock("vaultReset", id: challenge.required("id"), encoded: encoded, entry: entry)
+        } catch let refusal as CoreError where refusal.code == .invalid || refusal.code == .unauthorized {
+            // These challenge refusals precede the database transaction. An
+            // ambiguous failure must leave both slots for the next launch.
+            do { try VaultSlots.finish(slots.current, store) }
+            catch { throw Failure("\(refusal.localizedDescription) Could not roll back the key record. \(error.localizedDescription)") }
+            throw refusal
+        }
         do {
             try VaultSlots.finish(next, store)
             return Reset(keys: keys, unfinished: nil)
