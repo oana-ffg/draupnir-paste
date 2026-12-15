@@ -110,7 +110,8 @@ internal sealed class TrayIcon : IDisposable
             for (int i = 0; i < Math.Min(problems.Count, MaxProblems); i++)
             {
                 var problem = problems[i];
-                string label = problem.Text.Length > 110 ? problem.Text[..109] + "…" : problem.Text;
+                string text = $"{problem.Code}: {problem.Text}";
+                string label = text.Length > 110 ? text[..109] + "…" : text;
                 if (problem.Action != null) label += "  →  " + problem.Action.Label;
                 Append(menu, 0, ProblemBase + i, label.Replace("&", "&&"));
             }

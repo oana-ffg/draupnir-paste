@@ -41,7 +41,7 @@ If no copy of the key file can be read, the history is never replaced silently: 
 
 ## Using the shelf
 
-Use **Alt+Win+V** to open the shelf on the monitor under the pointer, or use the tray icon; either way it pastes into the last window you used. The shortcut always responds: while a Draupnir dialog is open it brings that dialog forward, and it opens the shelf after a running paste. Settings is an ordinary window. If the shortcut cannot be registered, the problem list says so. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings.
+Use **Alt+Win+V** (or the shortcut chosen in Settings) to open the shelf on the monitor under the pointer, or use the tray icon; either way it pastes into the last window you used. The shortcut always responds: while a Draupnir dialog is open it brings that dialog forward, and it opens the shelf after a running paste. Settings is an ordinary window. If the shortcut cannot be registered, the problem list says so. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings.
 
 Tabs run All · Pinned · boards · Staged · Private · Vault · Archive · Activity; Ctrl+PgUp and Ctrl+PgDn switch them. The shelf keeps the selected clip selected while the history changes, and shows **N new** instead of reordering the cards; select it or press F5 to show them. More cards load as you scroll. Ctrl+C copies the selected clip (concealed for Private and Vault clips) unless the search box has a selection. Delete removes it with **Undo** (Ctrl+Z) for five seconds; closing the shelf or switching tabs makes it final. Shift+F10 or the menu key opens its actions. **Delete last item…** in the tray menu deletes the newest clip after a confirmation. Card dots use the macOS hue hash of the device label, so a device has the same colour on both desktops.
 
@@ -62,7 +62,7 @@ If the window cannot take the paste (it runs as administrator, it lost focus, or
 
 An agent `paste-once` never activates a window and refuses instead of copying: `refused` for an elevated or changed target or a clipboard that cannot be put back, `busy` while another app holds the clipboard, `expired` after the request deadline.
 
-Copies made in other apps are saved unless the app is excluded in Settings (common password managers are excluded by default) or marks the copy as excluded. Copies made in Draupnir's own windows are never saved. **Pause in full-screen apps** (off by default) uses the full-screen state Windows reports for games, videos and presentations. Copies that could not be saved are counted in the problems list.
+Copies made in other apps are saved unless the app is excluded in Settings (common password managers are excluded by default) or marks the copy as excluded. Copies made in Draupnir's own windows are never saved. **Pause capture in full-screen apps** (off for new profiles; existing profiles keep their setting) uses the full-screen state Windows reports for games, videos and presentations. Copies that could not be saved are counted in the problems list.
 
 Images are saved as the app copied them (PNG, JPEG or WebP; bitmaps become PNG), reduced to 24 megapixels and 25 MiB when larger, with a preview of at most 512 px. A short-lived worker process decodes them, then reads their text for search. If the text cannot be read (OCR fails or takes over 20 seconds), the image is still saved but kept on this computer only, masked, and the problems list says why. Images waiting to be read may total 128 MiB; images copied beyond that are skipped and counted. Images synced without a preview get one the first time the shelf shows them.
 
@@ -71,6 +71,16 @@ Images are saved as the app copied them (PNG, JPEG or WebP; bitmaps become PNG),
 Settings › Sync creates the first device's enrollment for a self-hosted Worker (its fingerprint stays available there until the device is paired) or joins with a pairing code. **Pair another device** shows a one-time code as a QR code only, with the minutes left of its ten; **Copy pairing code** puts it on the clipboard concealed for 60 seconds. Joining keeps the configuration the core returns, never the code. The device list shows each device's name, when it was last seen and which one is this device, each with **Revoke…**; revoking this device also forgets its pairing. **Forget pairing on this device** drops the local account binding so the device can be paired again; its credential stays valid on the relay until another device revokes it. When the relay rejects this device, sync stops and the problem list says it was revoked, with **Forget pairing…**.
 
 Sync runs when the shelf opens, about two seconds after a clip changes here, on resume and every 60 seconds, never two at once; a request that arrives during a sync runs right after it. Failures retry after 30 seconds, doubling to 15 minutes, and a relay's Retry-After is honoured. Maintenance (`maintain`) runs at startup and hourly, and again a second later while it reports more work. The problems of each sync and maintenance reply stay listed until a later reply no longer reports them; an overdue archive says how many days remain before the relay deletes unconfirmed items, and is announced once.
+
+## Settings
+
+Each control applies when it changes. The problem list at the top shows each problem's code, message and action, as the tray menu does.
+
+- **Drawer shortcut:** the macOS presets with ⌘ as Win and ⌥ as Alt (Alt+Win+V, Shift+Win+V, Ctrl+Alt+V, Alt+Win+C, Ctrl+Shift+V), or **Record shortcut…**: the next key press with Ctrl, Alt or Win and a letter, digit or F1–F11. Esc cancels; the current shortcut is off while recording. Shift alone is refused, so typing a capital letter never opens the shelf. Letters follow the keyboard layout. A shortcut Windows refuses keeps the old one and says why.
+- **Device label** (1–80 bytes) and **excluded apps** apply when their field loses focus or Settings closes.
+- **Retention** has its own **Apply** and asks first only when it shortens history.
+- **Storage** shows the image and archive folders last applied here; the core cannot report its own yet. **Change…** picks a local folder and, after a confirmation and an identity check (the vault's Windows Hello or password, else the Windows password), the core copies and verifies the files before it switches. **Turn off…** disables an archive that holds nothing. Problems the switch reports follow "Storage folders updated." **Allow CLI archive access for 15 min** asks for the same check.
+- Agents' `config` reply also carries `shortcut` (the registered one, or empty) and `capturePaused`, as on macOS.
 
 ## Sign-in and PATH
 

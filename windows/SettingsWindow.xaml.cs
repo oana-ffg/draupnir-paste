@@ -1,23 +1,32 @@
+using Microsoft.Win32;
 using System;
+using System.ComponentModel;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace Draupnir;
 
-// A normal window, not a modal dialog: the hotkey keeps opening the shelf while it is open.
+// A normal window, not a modal dialog: the hotkey keeps opening the shelf while it is open. Each
+// control applies when it changes; only shortening retention asks first.
 internal partial class SettingsWindow : Window
 {
     private static SettingsWindow? open;
     private readonly Drawer drawer;
     private readonly DesktopIO? io;
-    private bool busy;
+    private bool busy, recording, showingShortcut;
+    private int? retention;
     private static Preferences Current => App.Preferences;
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
@@ -33,7 +42,6 @@ internal partial class SettingsWindow : Window
             App.Problems.Report("settings-exclusion", CoreCode.Error, "Settings can appear in screenshots. " + ex.Message,
                 App.Problems.Dismiss("settings-exclusion"));
         }
-        ShortcutText.Text = Current.Shortcut;
         Device.Text = Current.Device;
         Denylist.Text = string.Join(", ", Current.Denylist);
         Fullscreen.IsChecked = Current.PauseFullscreen;
@@ -44,8 +52,6 @@ internal partial class SettingsWindow : Window
             UpdateNote.Text = reason;
             UpdateNote.Visibility = Visibility.Visible;
         }
-        Archive.Text = Current.Archive ?? "";
-        Blobs.Text = Current.Blobs;
         Packaging.Text = Identity.Available ? "OCR identity package included." :
             "Local OCR uses bundled English and Danish models when Windows OCR is unavailable.";
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
@@ -55,9 +61,13 @@ internal partial class SettingsWindow : Window
         App.Problems.Changed += ProblemsChanged;
         // Task Manager can change the startup state while this window is open.
         Activated += (_, _) => ShowStartup();
-        Closing += (_, e) => e.Cancel = busy;
+        Deactivated += (_, _) => CancelRecording();
+        PreviewKeyDown += KeyRecorded;
+        // Closing with an invalid device label keeps the window open to say why.
+        Closing += (_, e) => e.Cancel = busy || (!Dispatcher.HasShutdownStarted && !SaveFields());
         Closed += (_, _) =>
         {
+            CancelRecording();
             timer.Stop();
             App.Problems.Changed -= ProblemsChanged;
             open = null;
@@ -65,11 +75,18 @@ internal partial class SettingsWindow : Window
         Loaded += async (_, _) =>
         {
             timer.Start();
-            if (App.Keys != null) Run(async () => Days.Text = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").ToString());
+            if (App.Keys != null) Run(async () =>
+            {
+                int days = (int)(await Core.CallAsync(new { op = "retention" })).Number("days");
+                retention = days;
+                Days.Text = days.ToString(CultureInfo.InvariantCulture);
+            });
             await LoadDevicesAsync();
         };
         ShowProblems();
         ShowStartup();
+        ShowShortcut();
+        ShowStorage();
         RefreshSync();
     }
 
@@ -98,7 +115,10 @@ internal partial class SettingsWindow : Window
                 DockPanel.SetDock(action, Dock.Right);
                 row.Children.Add(action);
             }
-            row.Children.Add(new TextBlock { Text = problem.Text, Margin = new Thickness(0), Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0x9C, 0x8A)) });
+            var text = new TextBlock { Margin = new Thickness(0), Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0x9C, 0x8A)) };
+            text.Inlines.Add(new Run(problem.Code) { FontWeight = FontWeights.SemiBold });
+            text.Inlines.Add(new Run("  " + problem.Text));
+            row.Children.Add(text);
             ProblemList.Children.Add(row);
         }
     }
@@ -125,31 +145,137 @@ internal partial class SettingsWindow : Window
 
     private DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
 
-    private void SaveGeneral(object sender, RoutedEventArgs e) => Run(() =>
+    // Saves preferences at once. A failure keeps the saved ones and says why.
+    private bool Save(Func<Preferences, Preferences> change)
     {
-        string device = Device.Text.Trim(), hotkey = ShortcutText.Text.Trim();
-        if (device.Length == 0) throw new FormatException("Enter a device label.");
-        if (!Dialogs.Confirm(this, "Save capture preferences, shortcut and GitHub update settings?")) return Task.CompletedTask;
-        string previous = Current.Shortcut;
-        bool change = !previous.Equals(hotkey, StringComparison.OrdinalIgnoreCase);
-        if (change) drawer.ChangeShortcut(hotkey);
         try
         {
-            App.Save(Current with
-            {
-                Shortcut = hotkey, Device = device, PauseFullscreen = Fullscreen.IsChecked == true,
-                Denylist = Denylist.Text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-                Updates = Updates.IsChecked == true
-            });
+            App.Save(change(Current));
+            return true;
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
         {
-            if (change) drawer.ChangeShortcut(previous);
-            throw;
+            Status.Text = "The setting could not be saved. " + ex.Message;
+            return false;
         }
-        Status.Text = "Preferences saved.";
-        return Task.CompletedTask;
-    });
+    }
+
+    // The presets, then the saved shortcut when it is not one of them.
+    private void ShowShortcut()
+    {
+        string saved;
+        try { saved = Shortcut.Normalize(Current.Shortcut); }
+        catch (FormatException) { saved = Current.Shortcut; }
+        showingShortcut = true;
+        ShortcutChoice.Items.Clear();
+        foreach (var preset in Shortcut.Presets) ShortcutChoice.Items.Add(preset);
+        if (!Shortcut.Presets.Contains(saved)) ShortcutChoice.Items.Add(saved);
+        ShortcutChoice.SelectedItem = saved;
+        showingShortcut = false;
+    }
+
+    private void ShowShortcutNote(string text)
+    {
+        ShortcutNote.Text = text;
+        ShortcutNote.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShortcutChosen(object sender, SelectionChangedEventArgs e)
+    {
+        if (!showingShortcut && ShortcutChoice.SelectedItem is string chosen && Shortcut.Presets.Contains(chosen)) UseShortcut(chosen);
+    }
+
+    // A shortcut Windows refuses leaves the saved one working and says why.
+    private void UseShortcut(string name)
+    {
+        try { drawer.ChangeShortcut(name); }
+        catch (Win32Exception ex)
+        {
+            ShowShortcutNote($"{name} is unavailable: {ex.Message} Close the app that uses it, or choose another shortcut.");
+            drawer.RegisterShortcut();
+            ShowShortcut();
+            return;
+        }
+        if (Save(preferences => preferences with { Shortcut = name })) ShowShortcutNote("");
+        else drawer.RegisterShortcut();
+        ShowShortcut();
+    }
+
+    // The next key press with Ctrl, Alt or Win becomes the shortcut. The current one is off meanwhile,
+    // so it can be recorded too.
+    private void RecordShortcut(object sender, RoutedEventArgs e)
+    {
+        if (recording) return;
+        recording = true;
+        drawer.SuspendShortcut();
+        RecordButton.Content = "Type the shortcut…";
+        ShowShortcutNote("Press the keys together, with Ctrl, Alt or Win. Esc cancels.");
+    }
+
+    private void KeyRecorded(object sender, KeyEventArgs e)
+    {
+        if (!recording) return;
+        e.Handled = true;
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key is Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) return;
+        if (key == Key.Escape)
+        {
+            CancelRecording();
+            return;
+        }
+        StopRecording();
+        string name;
+        try { name = Shortcut.Name((int)Keyboard.Modifiers, KeyInterop.VirtualKeyFromKey(key)); }
+        catch (FormatException ex)
+        {
+            ShowShortcutNote(ex.Message);
+            drawer.RegisterShortcut();
+            return;
+        }
+        UseShortcut(name);
+    }
+
+    // Esc, leaving Settings or closing it while recording brings the saved shortcut back.
+    private void CancelRecording()
+    {
+        if (!recording) return;
+        StopRecording();
+        ShowShortcutNote("");
+        drawer.RegisterShortcut();
+    }
+
+    private void StopRecording()
+    {
+        recording = false;
+        RecordButton.Content = "Record shortcut…";
+    }
+
+    private void FieldLeft(object sender, KeyboardFocusChangedEventArgs e) => SaveFields();
+
+    // The device label and the excluded apps apply when their field loses focus and when Settings
+    // closes. Returns false when they were not saved; the message says why.
+    private bool SaveFields()
+    {
+        string device = Device.Text.Trim();
+        string[] denylist = Denylist.Text.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (device.Length == 0 || Encoding.UTF8.GetByteCount(device) > 80)
+        {
+            Status.Text = "A device label has 1 to 80 bytes.";
+            return false;
+        }
+        return (device == Current.Device && denylist.SequenceEqual(Current.Denylist)) ||
+            Save(preferences => preferences with { Device = device, Denylist = denylist });
+    }
+
+    private void FullscreenClicked(object sender, RoutedEventArgs e)
+    {
+        if (!Save(preferences => preferences with { PauseFullscreen = Fullscreen.IsChecked == true })) Fullscreen.IsChecked = Current.PauseFullscreen;
+    }
+
+    private void UpdatesClicked(object sender, RoutedEventArgs e)
+    {
+        if (!Save(preferences => preferences with { Updates = Updates.IsChecked == true })) Updates.IsChecked = Current.Updates;
+    }
 
     private void Update(object sender, RoutedEventArgs e) => Run(() => App.CheckUpdates(true));
 
@@ -200,39 +326,77 @@ internal partial class SettingsWindow : Window
         Status.Text = App.VaultReady ? "The Sensitive Vault is ready." : "";
     });
 
+    // Shortening retention can expire history at once, so only that asks first.
     private void Retention(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        if (!int.TryParse(Days.Text, out int days) || days < 0 || days > 36500)
+        if (!int.TryParse(Days.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int days) || days > 36500)
             throw new FormatException("Choose 0 to 36,500 days.");
-        if (!Dialogs.Confirm(this, "Change account-wide retention? Old unpinned and unlabeled items may expire.")) return;
+        if (days == retention) return;
+        bool shorter = days != 0 && (retention is not { } current || current == 0 || days < current);
+        if (shorter && !Dialogs.Confirm(this, $"Keep regular history for {days} days? Older unpinned, unlabeled history expires now, on your other devices too."))
+            return;
         await Core.CallAsync(new { op = "retention", days });
+        retention = days;
         App.Refresh();
         Status.Text = "Retention saved.";
     });
 
-    private void Paths(object sender, RoutedEventArgs e) => Run(async () =>
+    // The folders last applied here; the core cannot report its own yet.
+    private void ShowStorage()
+    {
+        BlobsPath.Text = Current.Blobs;
+        ArchivePath.Text = Current.Archive ?? "Off. Expired history is deleted.";
+        ArchiveOff.IsEnabled = GrantButton.IsEnabled = Current.Archive != null;
+    }
+
+    private void ChooseBlobs(object sender, RoutedEventArgs e) => Run(async () =>
+    {
+        if (ChooseFolder("Choose a folder for encrypted images") is { } blobs) await MoveStorageAsync(blobs, Current.Archive);
+    });
+
+    private void ChooseArchive(object sender, RoutedEventArgs e) => Run(async () =>
+    {
+        if (ChooseFolder("Choose a folder for the encrypted archive") is { } archive) await MoveStorageAsync(Current.Blobs, archive);
+    });
+
+    private void TurnOffArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(Current.Blobs, null));
+
+    private string? ChooseFolder(string title)
+    {
+        var picker = new OpenFolderDialog { Title = title };
+        return picker.ShowDialog(this) == true ? picker.FolderName : null;
+    }
+
+    // Behind the same check as a sync credential, as on macOS.
+    private async Task MoveStorageAsync(string blobs, string? archive)
     {
         static string Local(string path)
         {
             if (!Path.IsPathFullyQualified(path) || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
                 new DriveInfo(path[..1]).DriveType is not (DriveType.Fixed or DriveType.Removable))
-                throw new FormatException("Select an absolute folder on a local disk.");
+                throw new FormatException("Select a folder on a local disk.");
             return Path.GetFullPath(path);
         }
-        string blobs = Local(Blobs.Text.Trim());
-        string? archive = string.IsNullOrWhiteSpace(Archive.Text) ? null : Local(Archive.Text.Trim());
-        if (!Dialogs.Confirm(this, $"Move encrypted images to {blobs} and set the archive to {archive ?? "off"}?")) return;
+        blobs = Local(blobs);
+        archive = archive == null ? null : Local(archive);
+        string question = archive == null
+            ? "Turn the archive off? Expired history is then deleted. An archive that holds clips cannot be turned off, only moved."
+            : $"Keep encrypted images in {blobs} and the archive in {archive}? Files are copied and checked before the switch.";
+        if (!Dialogs.Confirm(this, question)) return;
+        await AuthenticateAsync();
         // New folders are created private to this Windows user; existing ones keep their permissions.
         SecureFolder.Create(blobs);
         if (archive != null) SecureFolder.Create(archive);
-        var reply = await Core.CallAsync(new { op = "paths", blobs, archive });
+        var problems = await StoragePaths.ApplyAsync(blobs, archive);
         App.Save(Current with { Blobs = blobs, Archive = archive });
-        Status.Text = reply.Text("warning") is { Length: > 0 } warning ? "Storage folders updated. " + warning : "Storage folders updated.";
-    });
+        ShowStorage();
+        Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
+    }
 
     private void Grant(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!Dialogs.Confirm(this, "Allow local agents to search and restore archived history for 15 minutes?")) return;
+        await AuthenticateAsync();
         await Core.CallAsync(new { op = "grantArchive" });
         Status.Text = "Archive access granted for 15 minutes.";
     });

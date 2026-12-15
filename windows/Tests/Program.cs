@@ -134,6 +134,13 @@ while (true)
 }
 Require(seen.Count == seen.Distinct().Count() && seen.Count >= 45, "Keyset paging");
 
+// Settings › Storage: images move to a new folder and stay readable.
+string imageFolder = Path.Combine(path, "images");
+Directory.CreateDirectory(imageFolder);
+Require((await StoragePaths.ApplyAsync(imageFolder, null)).Count == 0, "Moving the image folder reported problems");
+Require((await Core.CallAsync(new { op = "get", id = image.Text("id") })).GetProperty("item").GetProperty("data").GetBytesFromBase64().SequenceEqual(png),
+    "An image was unreadable after the move");
+
 // Maintenance as the shell calls it hourly, and the local unbind behind "Forget pairing".
 var maintained = await Core.CallAsync(new { op = "maintain", syncEnabled = false });
 Require(maintained.GetProperty("problems").ValueKind == JsonValueKind.Array &&
@@ -141,5 +148,5 @@ Require(maintained.GetProperty("problems").ValueKind == JsonValueKind.Array &&
 Require(await FailureCode(() => Core.CallAsync(new { op = "maintain" })) == CoreCode.Invalid, "Maintain requires syncEnabled");
 await Core.SyncAsync(new { op = "forgetAccount" });
 Console.WriteLine("C# bridge passed history, classes, private clips, reserved labels, prefills, the native vault entry point, thumbnails, " +
-    "agent grants, paging, maintenance, forgetting the account and failure codes.");
+    "agent grants, paging, storage folders, maintenance, forgetting the account and failure codes.");
 Console.WriteLine("Archive bridge tests are pending the core merge; run them with the argument archive.");

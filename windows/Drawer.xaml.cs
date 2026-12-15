@@ -115,17 +115,25 @@ internal partial class Drawer : Window
     {
         bool released = shortcut.Register(value);
         App.Problems.Clear(HotkeyProblem);
-        if (!released)
-            App.Problems.Report(OldHotkeyProblem, CoreCode.Error, "The previous shortcut could not be released and opens the shelf until Draupnir restarts.",
-                App.Problems.Dismiss(OldHotkeyProblem));
+        if (!released) OldShortcutStuck();
     }
+
+    // No hotkey while Settings records a new one, so pressing the current one records it too.
+    internal void SuspendShortcut()
+    {
+        if (!shortcut.Release()) OldShortcutStuck();
+    }
+
+    private static void OldShortcutStuck() =>
+        App.Problems.Report(OldHotkeyProblem, CoreCode.Error, "The previous shortcut could not be released and opens the shelf until Draupnir restarts.",
+            App.Problems.Dismiss(OldHotkeyProblem));
 
     // Start capture, paste and the agent endpoint. A failure stays listed with a way to retry.
     internal void Start()
     {
         try
         {
-            io = new DesktopIO();
+            io = new DesktopIO(() => shortcut.Registered);
             App.Problems.Clear(DesktopProblem);
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
@@ -147,8 +155,7 @@ internal partial class Drawer : Window
         Lock();
         io?.Dispose();
         io = null;
-        if (!shortcut.Release())
-            App.Problems.Report(OldHotkeyProblem, CoreCode.Error, "The shortcut could not be released.", App.Problems.Dismiss(OldHotkeyProblem));
+        if (!shortcut.Release()) OldShortcutStuck();
     }
 
     protected override void OnClosing(CancelEventArgs e)

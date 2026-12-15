@@ -31,16 +31,20 @@
           <StackPanel>
             <CheckBox Name="StartAtSignIn" Content="Start with Windows" Click="ToggleStartup" Margin="0,4,0,0"/>
             <TextBlock Name="StartupNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
-            <TextBlock Text="Keyboard shortcut"/><TextBox Name="ShortcutText" MaxLength="40"/>
-            <TextBlock Text="Device label (applies after restart)"/><TextBox Name="Device" MaxLength="64"/>
-            <TextBlock Text="Ignore copies from these apps (comma-separated executable names)"/><TextBox Name="Denylist"/>
-            <CheckBox Name="Fullscreen" Content="Suspend capture in full-screen apps and games"/>
-            <CheckBox Name="Updates" Content="Check GitHub Releases daily for signed updates"/>
-            <TextBlock Name="UpdateNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <TextBlock Text="Drawer shortcut"/>
             <WrapPanel>
-              <Button Content="Save preferences" Click="SaveGeneral"/>
-              <Button Name="CheckNow" Content="Check updates now" Click="Update"/>
+              <ComboBox Name="ShortcutChoice" MinWidth="180" Padding="7" VerticalAlignment="Center" SelectionChanged="ShortcutChosen"/>
+              <Button Name="RecordButton" Content="Record shortcut…" Click="RecordShortcut" Margin="8,0,0,0"/>
             </WrapPanel>
+            <TextBlock Name="ShortcutNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <TextBlock Text="Device label (applies after restart)"/>
+            <TextBox Name="Device" MaxLength="80" LostKeyboardFocus="FieldLeft"/>
+            <TextBlock Text="Ignore copies from these apps (comma-separated executable names)"/>
+            <TextBox Name="Denylist" LostKeyboardFocus="FieldLeft"/>
+            <CheckBox Name="Fullscreen" Content="Pause capture in full-screen apps and games" Click="FullscreenClicked"/>
+            <CheckBox Name="Updates" Content="Check GitHub Releases daily for signed updates" Click="UpdatesClicked"/>
+            <TextBlock Name="UpdateNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <Button Name="CheckNow" Content="Check updates now" Click="Update" HorizontalAlignment="Left"/>
             <TextBlock Name="Packaging" Foreground="#A9B6CE"/>
           </StackPanel>
         </ScrollViewer>
@@ -48,15 +52,22 @@
       <TabItem Header="Storage">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
-            <TextBlock Text="History retention in days (0 keeps everything)"/><TextBox Name="Days" MaxLength="5"/>
-            <Button Content="Apply retention" Click="Retention" HorizontalAlignment="Left"/>
-            <TextBlock Text="Encrypted image folder"/><TextBox Name="Blobs"/>
-            <TextBlock Text="Encrypted archive folder (leave blank to disable)"/><TextBox Name="Archive"/>
+            <TextBlock Text="History retention in days (0 keeps everything)"/>
             <WrapPanel>
-              <Button Content="Apply folders" Click="Paths"/>
-              <Button Content="Allow CLI archive access for 15 min" Click="Grant"/>
+              <TextBox Name="Days" MaxLength="5" Width="90" VerticalAlignment="Center"/>
+              <Button Content="Apply" Click="Retention" Margin="8,0,0,0"/>
             </WrapPanel>
             <TextBlock Text="Pinning or labeling an item prevents automatic expiration. Vault items expire after 30 days regardless of these settings." Foreground="#A9B6CE"/>
+            <TextBlock Text="Encrypted image folder"/>
+            <TextBlock Name="BlobsPath" Foreground="#A9B6CE" Margin="0"/>
+            <Button Content="Change…" Click="ChooseBlobs" HorizontalAlignment="Left"/>
+            <TextBlock Text="Encrypted archive folder"/>
+            <TextBlock Name="ArchivePath" Foreground="#A9B6CE" Margin="0"/>
+            <WrapPanel>
+              <Button Content="Change…" Click="ChooseArchive"/>
+              <Button Name="ArchiveOff" Content="Turn off…" Click="TurnOffArchive"/>
+              <Button Name="GrantButton" Content="Allow CLI archive access for 15 min" Click="Grant"/>
+            </WrapPanel>
             <TextBlock Text="Sensitive Vault"/>
             <Button Name="VaultButton" Click="SetUpVault" HorizontalAlignment="Left"/>
           </StackPanel>
