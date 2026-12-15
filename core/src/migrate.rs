@@ -106,8 +106,23 @@ fn back_up(db: &Connection, path: &Path, key: &[u8; 32], version: i64) -> Result
     let mut partial = made.clone().into_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
+    let published = copy_aside(db, &partial, key, version).and_then(|()| {
+        fs::rename(&partial, &made)?;
+        archive::sync_dir(&made)
+    });
+    if published.is_err() {
+        // `open` fails either way. Removed now, so failed attempts on a full
+        // disk do not pile up; a copy that cannot be removed is left to the
+        // next prune, which reports it if it still cannot remove it.
+        let _left_for_prune = fs::remove_file(&partial);
+    }
+    published.map(|()| made)
+}
+
+/// Write the backup to `partial`, check it and make it durable.
+fn copy_aside(db: &Connection, partial: &Path, key: &[u8; 32], version: i64) -> Result<()> {
     {
-        let mut copy = Connection::open(&partial)?;
+        let mut copy = Connection::open(partial)?;
         store::apply_key(&copy, key)?;
         rusqlite::backup::Backup::new(db, &mut copy)?.run_to_completion(
             BACKUP_PAGES,
@@ -117,17 +132,15 @@ fn back_up(db: &Connection, path: &Path, key: &[u8; 32], version: i64) -> Result
     }
     {
         let copy =
-            Connection::open_with_flags(&partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            Connection::open_with_flags(partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         store::apply_key(&copy, key)?;
         let held: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(held == version, "the backup holds another version");
         let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "the backup is damaged");
     }
-    fs::File::open(&partial)?.sync_all()?;
-    fs::rename(&partial, &made)?;
-    archive::sync_dir(&made)?;
-    Ok(made)
+    fs::File::open(partial)?.sync_all()?;
+    Ok(())
 }
 
 /// Upgrade backups hold deleted clips too, so they must not outlive their use.
@@ -435,6 +448,27 @@ mod tests {
             assert!(kept.exists(), "{}", kept.display());
         }
         assert_eq!(backups(&path)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_backup_upgrades_nothing_and_leaves_nothing_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = version_one(&path)?;
+        // Folders where the finished backup would go, so publishing it fails.
+        let start = now();
+        for time in start..start + 5 {
+            fs::create_dir(backup(&path, 1, time))?;
+        }
+        let failed = apply(&mut db, &path, &KEY).unwrap_err();
+        assert_eq!(code_of(&failed), "storage_unavailable");
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert!(version <= 1);
+        for entry in fs::read_dir(dir.path())? {
+            let name = entry?.file_name();
+            assert!(!name.to_string_lossy().ends_with(".partial"), "{name:?}");
+        }
         Ok(())
     }
 
