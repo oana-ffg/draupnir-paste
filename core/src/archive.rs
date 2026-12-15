@@ -146,32 +146,63 @@ struct Files {
     key: Zeroizing<[u8; 32]>,
 }
 
-fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
-    let blobs = store::dir(req(q, "blobs")?)?;
-    let archive = q["archive"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map(store::dir)
-        .transpose()?;
+/// Resolve aliases even when the last components have not been created.
+/// In particular, SQLite may omit the Windows verbatim prefix on db.path().
+fn prospective(path: &Path) -> Result<PathBuf> {
+    check(path.is_absolute(), "invalid", "absolute directory required")?;
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(base) => {
+                let tail = path.strip_prefix(ancestor)?;
+                check(
+                    !tail
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir),
+                    "invalid",
+                    "Cannot resolve a missing parent directory.",
+                )?;
+                return Ok(base.join(tail));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(Coded {
+                    code: sync::STORAGE,
+                    message: "Cannot check storage folders. Check directory access.".into(),
+                }));
+            }
+        }
+    }
+    Err(coded(
+        sync::STORAGE,
+        "Storage is unavailable. Reconnect it.",
+    ))
+}
+
+fn directory_paths(q: &Value, spool: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let blobs = req(q, "blobs")?;
+    let archive = q["archive"].as_str().filter(|v| !v.is_empty());
+    let a = archive.map(|p| prospective(Path::new(p))).transpose()?;
+    check_storage_roots(spool, &prospective(Path::new(blobs))?, a.as_deref())?;
+    let blobs = store::dir(blobs)?;
+    let archive = archive.map(store::dir).transpose()?;
+    check_storage_roots(spool, &blobs, archive.as_deref())?;
     Ok((blobs, archive))
 }
 
-/// Both configured roots are canonical. Compare with the canonical spool
-/// too, since SQLite and the OS can spell the database folder differently.
-fn check_storage_roots(db: &Connection, blobs: &Path, archive: Option<&Path>) -> Result<()> {
-    let spool = store::spool(db)?;
-    let reserved = match fs::canonicalize(&spool) {
-        Ok(path) => path,
-        Err(e) if e.kind() == ErrorKind::NotFound => spool,
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(Coded {
-                code: sync::STORAGE,
-                message: "Cannot check the local attachment spool. Check directory access.".into(),
-            }));
-        }
+fn check_storage_roots(spool: &Path, blobs: &Path, archive: Option<&Path>) -> Result<()> {
+    let reserved = prospective(spool)?;
+    let inside = |path: &Path| {
+        let mut parts = path.components();
+        reserved.components().all(|c| {
+            parts.next().is_some_and(|p| {
+                p == c
+                    || (cfg!(any(windows, target_vendor = "apple"))
+                        && p.as_os_str().eq_ignore_ascii_case(c.as_os_str()))
+            })
+        })
     };
     check(
-        !blobs.starts_with(&reserved) && !archive.is_some_and(|path| path.starts_with(&reserved)),
+        !inside(blobs) && !archive.is_some_and(inside),
         "invalid",
         "The attachment spool is reserved.",
     )
@@ -1302,9 +1333,9 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         .file_work
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let (blobs, archive) = directory_paths(q)?;
+    let spool = session.with(|store| store::spool(&store.db))?;
+    let (blobs, archive) = directory_paths(q, &spool)?;
     session.with(|store| {
-        check_storage_roots(&store.db, &blobs, archive.as_deref())?;
         // Claims of an interrupted run; this one holds the file work lock.
         store
             .db
@@ -1445,12 +1476,14 @@ impl Store {
         } else {
             None
         };
-        let paths = match &saved {
-            Some(value) => serde_json::from_str(value)?,
-            None => directory_paths(q)?,
-        };
-        check_storage_roots(db, &paths.0, paths.1.as_deref())?;
-        if desktop && saved.is_none() {
+        let spool = store::spool(db)?;
+        if let Some(value) = saved {
+            let paths: (PathBuf, Option<PathBuf>) = serde_json::from_str(&value)?;
+            check_storage_roots(&spool, &paths.0, paths.1.as_deref())?;
+            return Ok(paths);
+        }
+        let paths = directory_paths(q, &spool)?;
+        if desktop {
             db.execute(
                 "INSERT INTO settings VALUES('paths',?)",
                 [serde_json::to_string(&paths)?],
@@ -1947,6 +1980,7 @@ mod tests {
             code_of(&Store::open(&options).err().context("unexpected open")?),
             "invalid"
         );
+        assert!(!spool.exists());
         options["blobs"] = json!(root.join("blobs"));
         let (mut store, _) = Store::open(&options)?;
         assert_eq!(
@@ -1966,6 +2000,21 @@ mod tests {
             "invalid"
         );
         assert_ne!(store.blobs, spool);
+        assert!(!spool.exists());
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(root, &alias)?;
+            let other = root.join("unused");
+            let err = store
+                .paths(&json!({"blobs":other, "archive":alias.join("history.spool/rogue")}))
+                .unwrap_err();
+            assert_eq!(code_of(&err), "invalid");
+            assert!(!spool.exists() && !other.exists());
+            let moved = alias.join("valid");
+            store.paths(&json!({"blobs":moved}))?;
+            assert_eq!(store.storage()?["blobs"], json!(moved.canonicalize()?));
+        }
         Ok(())
     }
 
