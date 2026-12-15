@@ -60,8 +60,10 @@ internal static class Modal
         finally { prompts--; }
     }
 
+    internal static bool OwnsForeground(nint handle) => GetForegroundWindow() == handle;
+
     internal static bool Foreground(Window window) =>
-        window.IsActive && GetForegroundWindow() == new WindowInteropHelper(window).Handle;
+        window.IsActive && OwnsForeground(new WindowInteropHelper(window).Handle);
 
     internal static bool Activate(Window window)
     {

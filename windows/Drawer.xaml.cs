@@ -259,11 +259,9 @@ internal partial class Drawer : Window
         var bounds = DrawerPlacement.Bounds(work, scale);
         Width = DrawerPlacement.Width(work, scale);
         Height = DrawerPlacement.Height;
-        bool focused = ShelfActivation.Raise(() =>
-        {
-            confirmUnrestorable = null;
-            target = PasteTarget();
-        }, () => Place(bounds), retry ? null : Show, () => Modal.Activate(this));
+        confirmUnrestorable = null;
+        bool focused = ShelfActivation.Raise(Modal.OwnsForeground(handle), () => target = PasteTarget(),
+            () => Place(bounds), retry ? null : Show, () => Modal.Activate(this));
         placed = bounds;
         if (focused) ShowSearch();
         if (!focused) Attention("Windows kept focus in another app. Click the shelf or press the shortcut again.");

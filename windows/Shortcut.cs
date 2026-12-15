@@ -150,9 +150,11 @@ internal static class ShelfActivation
         return true;
     }
 
-    internal static bool Raise(Action refreshTarget, Action position, Action? show, Func<bool> activate)
+    internal static bool Raise(bool drawerForeground, Action refreshTarget, Action position, Action? show, Func<bool> activate)
     {
-        refreshTarget();
+        // The drawer can own the foreground while another surface covers it.
+        // Querying a paste target then would replace the original window with null.
+        if (show != null || !drawerForeground) refreshTarget();
         position();
         if (show != null)
         {

@@ -65,8 +65,19 @@ internal static class ShortcutTests
         Require(rejected && Disclosure.Check(false, Deny) != null && Disclosure.Check(true, () => { }) == null,
             "Screen exclusion is required for secrets while ordinary recovery remains usable");
 
+        string? target = "Notepad";
+        int retargets = 0, positions = 0;
+        bool Retry(bool drawerForeground, string? current) => ShelfActivation.Raise(drawerForeground,
+            () => { retargets++; target = current; }, () => positions++, null, () => true);
+        Require(Retry(true, null) && target == "Notepad" && retargets == 0 && positions == 1,
+            "Raising a covered foreground drawer must preserve the window that opened it");
+        Require(Retry(false, "Editor") && target == "Editor" && retargets == 1 && positions == 2,
+            "Retry from a different foreground window must capture the new target");
+        Require(Retry(false, null) && target == null && retargets == 2,
+            "An ineligible foreground window must invalidate the old target");
+
         string steps = "";
-        Require(!ShelfActivation.Raise(() => steps += "target", () => steps += "place", null, () => { steps += "focus"; return false; }) &&
+        Require(!ShelfActivation.Raise(false, () => steps += "target", () => steps += "place", null, () => { steps += "focus"; return false; }) &&
             steps == "targetplacefocus", "Reposition and recapture the target even on denied-focus retry");
         Require(DrawerPlacement.AttentionOrigin(new(-1920, -500, 0, 600), 1.5) == (-1893, -473),
             "Overlay uses secondary work area and physical pixels");
@@ -84,7 +95,7 @@ internal static class ShortcutTests
         {
             if (++placements == 2) throw new Win32Exception(5);
         }
-        Require(!ShelfActivation.TryOpen(() => ShelfActivation.Raise(() => { }, Place, () => halfOpen = true, () => true),
+        Require(!ShelfActivation.TryOpen(() => ShelfActivation.Raise(false, () => { }, Place, () => halfOpen = true, () => true),
             incidents, _ => notices++, () => halfOpen = false) && !halfOpen && placements == 2,
             "A placement failure after Show must allow a full fresh open");
         var menu = new TrayMenu();
