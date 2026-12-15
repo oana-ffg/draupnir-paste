@@ -112,12 +112,12 @@ final class ModelRig {
         journal = SyncJournal { directory.appending(path: "sync-state.json") }
         history = History(directory: directory, key: Data(count: 32))
     }
-    func model(storage: HistoryStore? = nil) -> HistoryModel {
+    func model(storage: HistoryStore? = nil, recognition: Recognition? = nil) -> HistoryModel {
         let (outbox, history, phone) = (outbox, history, phone)
         return HistoryModel(services: Services(
             bridge: calls.bridge, preferences: preferences, pairing: pairing, journal: journal, clock: clock,
             outbox: { outbox }, history: storage ?? HistoryStore(directory: { history.directory },
-                read: { history.key }, create: { fatalError("Unexpected key creation") }), recognize: { _ in "" },
+                read: { history.key }, create: { fatalError("Unexpected key creation") }), recognize: { try recognition?.recognize($0) ?? "" },
             authenticator: { phone }, pasteboard: phone, system: phone))
     }
 

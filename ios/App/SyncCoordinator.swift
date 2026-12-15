@@ -14,6 +14,7 @@ actor SyncCoordinator {
     enum Outcome { case skipped, succeeded, failed }
 
     struct Status: Sendable {
+        var loaded = false
         var account: Account?
         var enabled = false
         var unreadable: String?
@@ -50,6 +51,7 @@ actor SyncCoordinator {
 
     func current() -> Status {
         var snapshot = status
+        snapshot.loaded = loaded
         snapshot.enabled = state.enabled && available
         snapshot.notBefore = state.notBefore
         snapshot.retryAt = schedule.retryAt

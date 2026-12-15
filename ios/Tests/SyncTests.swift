@@ -325,3 +325,41 @@ extension Tests {
         expect(!blocked.calls.operations.contains("forgetAccount"))
     }
 }
+
+extension Tests {
+    @MainActor
+    static func interruptedActivation(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        _ = try await rig.paired()
+        let model = rig.model()
+        let read = rig.pairing.holdRead()
+        let startup = Task { await model.activate() }
+        await read.entered()
+        startup.cancel()
+        model.becameInactive()
+        let prematurelyReady = model.ready
+        read.release()
+        await startup.value
+        await model.activate()
+        await model.tick()
+        expect(!prematurelyReady && model.sync.enabled && model.ready)
+        expect(rig.calls.operations.contains("maintain"))
+
+        let sharing = try ModelRig(root)
+        let ocr = Recognition()
+        ocr.script(.success("Coffee"))
+        ocr.hold()
+        let resumed = sharing.model(recognition: ocr)
+        try sharing.outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
+        try sharing.calls.reply("capture", ["id": "photo", "class": "ordinary"])
+        let importing = Task { await resumed.activate() }
+        try await ocr.held()
+        importing.cancel()
+        resumed.becameInactive()
+        await importing.value
+        ocr.release()
+        await resumed.activate()
+        expect(try sharing.outbox.entries().isEmpty)
+        expect(sharing.calls.operations.filter { $0 == "capture" }.count == 1)
+    }
+}

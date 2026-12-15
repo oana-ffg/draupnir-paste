@@ -44,6 +44,7 @@ final class HistoryModel: ObservableObject {
     private var maintaining = false
     private var nextMaintenance = Date.distantPast
     private var active = false
+    private var startupComplete = false
     private var copying = false
     private var inspecting = false
     private let gate: PrivacyGate
@@ -61,7 +62,11 @@ final class HistoryModel: ObservableObject {
     func activate() async {
         guard services.system.protectedDataAvailable else { endVisit(); return }
         active = true
-        if gate.becameActive() { await refresh(userInitiated: true) }
+        if gate.becameActive() || !startupComplete {
+            startupComplete = false
+            await refresh(userInitiated: true)
+            if active && !Task.isCancelled { startupComplete = true }
+        }
     }
 
     func run() async {
@@ -148,7 +153,6 @@ final class HistoryModel: ObservableObject {
         do {
             // Nil: history was already open and nothing was checked again.
             if let opened = try await core.open() { problems.set(.history, opened) }
-            ready = true
         } catch is HistoryKeyMissing where services.system.protectedDataAvailable {
             problems.set(.history, [Problems.Entry(code: "history_key_missing",
                 message: "The key for this encrypted history is missing. Try opening it again before starting fresh.",
@@ -164,7 +168,10 @@ final class HistoryModel: ObservableObject {
             return
         }
         show(await coordinator.load())
+        guard !Task.isCancelled else { return }
+        ready = true
         await importShares()
+        guard !Task.isCancelled else { return }
         await load()
         if userInitiated { await coordinator.resume() }
         show(await coordinator.current())
@@ -182,7 +189,7 @@ final class HistoryModel: ObservableObject {
     private func maintain() async {
         // An unreadable pairing is not consent to expire synced items
         // under the local-only policy. Retry once the binding is known.
-        guard !maintaining, sync.unreadable == nil, sync.pending == nil, !configuring else { return }
+        guard sync.loaded, !maintaining, sync.unreadable == nil, sync.pending == nil, !configuring else { return }
         maintaining = true
         defer { maintaining = false }
         do {
