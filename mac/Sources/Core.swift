@@ -55,70 +55,7 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
-enum Keychain {
-    enum Account: String { case history, vaultPrivate, vaultPublic, vaultEnclave, cloud, cloudEnabled }
-    private static func query(_ account: Account) -> JSON {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecUseDataProtectionKeychain as String: true,
-         kSecAttrService as String: "com.firefungames.draupnir",
-         kSecAttrAccount as String: account.rawValue]
-    }
-
-    private static func check(_ status: OSStatus) throws {
-        guard status == errSecSuccess else {
-            let reason = SecCopyErrorMessageString(status, nil) as String? ?? String(status)
-            throw Failure("Keychain • \(reason)")
-        }
-    }
-
-    static func read(_ account: Account, context: LAContext? = nil) throws -> String? {
-        guard let data = try readData(account, context: context) else { return nil }
-        guard let value = String(data: data, encoding: .utf8), !value.isEmpty else { throw Failure("Unreadable Keychain item") }
-        return value
-    }
-
-    static func readData(_ account: Account, context: LAContext? = nil) throws -> Data? {
-        var request = query(account)
-        request[kSecReturnData as String] = true
-        if let context { request[kSecUseAuthenticationContext as String] = context }
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        try check(status)
-        guard let data = result as? Data, !data.isEmpty else { throw Failure("Unreadable Keychain item") }
-        return data
-    }
-
-    static func add(_ account: Account, _ value: String) throws {
-        var request = query(account)
-        request[kSecValueData as String] = Data(value.utf8)
-        let protection = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        if account == .vaultPrivate {
-            var error: Unmanaged<CFError>?
-            guard let access = SecAccessControlCreateWithFlags(nil, protection, .userPresence, &error)
-            else { throw Failure("Cannot enforce user presence for the Sensitive Vault.") }
-            request[kSecAttrAccessControl as String] = access
-        } else {
-            request[kSecAttrAccessible as String] = protection
-        }
-        try check(SecItemAdd(request as CFDictionary, nil))
-    }
-
-    /// Replace an item, or add it when there is none.
-    static func replace(_ account: Account, _ value: String) throws {
-        try delete(account)
-        try add(account, value)
-    }
-
-    /// Remove an item; one that does not exist is already gone.
-    static func delete(_ account: Account) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        if status != errSecItemNotFound { try check(status) }
-    }
-}
-
 enum Core {
-    static let directory = URL.applicationSupportDirectory.appending(path: "Draupnir", directoryHint: .isDirectory)
     private static let queue = DispatchQueue(label: "Draupnir.core", qos: .userInitiated)
 
     static func background<T>(_ work: @escaping () throws -> T, then: @escaping (Result<T, Error>) -> Void) {
@@ -167,8 +104,8 @@ enum Core {
         return response
     }
 
-    static func vault(_ operation: String, id: String = "", context: LAContext) throws -> JSON {
-        guard var encoded = try Keychain.readData(.vaultPrivate, context: context) else {
+    static func vault(_ operation: String, id: String = "", keys: KeyStore, context: LAContext) throws -> JSON {
+        guard var encoded = try keys.readData(.vaultPrivate, context) else {
             throw Failure("Vault key unavailable. Restore the original Keychain.")
         }
         defer { encoded.resetBytes(in: encoded.indices) }
@@ -178,7 +115,7 @@ enum Core {
             guard #available(macOS 26, *), let bytes = Data(base64Encoded: challenge) else {
                 throw Failure("Cannot open this device-bound vault entry.")
             }
-            entry = try VaultEnclave.restore(context).decapsulate(bytes)
+            entry = try VaultEnclave.restore(keys, context: context).decapsulate(bytes)
         }
         return try unlock(operation, id: id, encoded: encoded, entry: entry)
     }

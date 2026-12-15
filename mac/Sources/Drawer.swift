@@ -253,7 +253,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// page at a time (one extra item tells whether another page follows);
     /// vault entries, the audit log and slots arrive whole.
     private static func content(_ tab: DrawerTab, query: String, before: JSON?, limit: Int,
-                                session: LAContext?) throws -> Content {
+                                keys: KeyStore, session: LAContext?) throws -> Content {
         func items(_ reply: JSON) throws -> [JSON] {
             guard let items = reply["items"] as? [JSON] else { throw Failure("Invalid item list") }
             return items
@@ -261,7 +261,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         switch tab {
         case .vault:
             guard let session else { return .locked }
-            return .clips(try items(Core.vault("vault", context: session)), more: false, notes: [])
+            return .clips(try items(Core.vault("vault", keys: keys, context: session)), more: false, notes: [])
         case .activity:
             return .activity(audit: try items(Core.call(["op": "audit"])), slots: try items(Core.call(["op": "slots"])))
         case .archive:
@@ -281,7 +281,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         guard isVisible else { return }
         generation += 1
         let version = generation, page = anchors.last, tab = selectedTab, query = search.stringValue, limit = pageSize
-        let session = tab == .vault ? app.vault.context : nil
+        let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys
         updatePause()
         footer.stringValue = "Loading…"
         clips = []
@@ -292,7 +292,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         Core.background({ () throws -> (labels: [String], vault: Int, content: Content) in
             let labels = try Core.call(["op": "boards"])["labels"] as? [String] ?? []
             let vault = try Core.call(["op": "vaultSummary"])["count"] as? Int ?? 0
-            return (labels, vault, try Drawer.content(tab, query: query, before: page?.before, limit: limit, session: session))
+            return (labels, vault, try Drawer.content(tab, query: query, before: page?.before, limit: limit, keys: keys, session: session))
         }) { [weak self] result in
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
@@ -348,8 +348,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         // Before the first page has loaded, that load brings the new items.
         guard isVisible, let loadedTop else { return }
         let version = generation, tab = selectedTab, query = search.stringValue, limit = pageSize
-        let session = tab == .vault ? app.vault.context : nil
-        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, session: session) }) { [weak self] result in
+        let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys
+        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, keys: keys, session: session) }) { [weak self] result in
             guard let self, self.generation == version, self.isVisible else { return }
             do {
                 if case .clips(let items, _, _) = try result.get() { self.showArrivals(loadedTop.arrivals(in: items)) }
@@ -501,12 +501,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// Fetch a clip's content: the vault entry for the Vault tab, otherwise the history item.
     private func content(of clip: JSON, mode: String, then: @escaping (JSON) -> Void) {
-        let id = clip.string("id"), version = generation
+        let id = clip.string("id"), version = generation, keys = app.profile.keys
         let fetch = { [weak self] (context: LAContext?) in
             guard let self else { return }
             if context != nil { self.modal = true }
             Core.background({
-                if let context { return try Core.vault("reveal", id: id, context: context).item() }
+                if let context { return try Core.vault("reveal", id: id, keys: keys, context: context).item() }
                 return try Core.call(["op": "get", "id": id, "mode": mode]).item()
             }) { [weak self] result in
                 guard let self, version == self.generation, self.isVisible else { return }
@@ -662,10 +662,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let move = confirm("Move this to regular history?", "It may become available to agents, sync and archives.", action: "Move")
         modal = false
         guard move else { return }
-        let id = item.string("id")
+        let id = item.string("id"), keys = app.profile.keys
         withVault("Move a Sensitive Vault entry to history") { [weak self] context in
             self?.modal = true
-            Core.background({ try Core.vault("rescue", id: id, context: context) }) { [weak self] result in
+            Core.background({ try Core.vault("rescue", id: id, keys: keys, context: context) }) { [weak self] result in
                 self?.modal = false
                 self?.app.changed(result)
             }

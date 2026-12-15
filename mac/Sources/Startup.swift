@@ -11,23 +11,6 @@ enum Startup {
         var errorDescription: String? { "The key to this Mac’s clipboard history is missing from the Keychain." }
     }
 
-    /// The Keychain items startup and sync read and write. The probe and tests
-    /// use `MemoryKeychain`.
-    struct KeyStore {
-        var read: (Keychain.Account) throws -> String?
-        var add: (Keychain.Account, String) throws -> Void
-        var replace: (Keychain.Account, String) throws -> Void
-        /// Removing an item that does not exist succeeds.
-        var delete: (Keychain.Account) throws -> Void
-
-        static let system = KeyStore(read: { account in
-            guard account == .vaultPrivate else { return try Keychain.read(account) }
-            let context = LAContext()
-            context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
-            return try Keychain.read(account, context: context)
-        }, add: Keychain.add, replace: Keychain.replace, delete: Keychain.delete)
-    }
-
     /// The Mac's Secure Enclave vault key: its stored representation and its
     /// ML-KEM-768 public key.
     struct EnclaveKey {
@@ -37,7 +20,7 @@ enum Startup {
 
     /// Prepares the enclave key at launch (creating it after the enrollment
     /// check when missing) and returns its public key. Nil without a Secure Enclave.
-    typealias Prepare = (_ checkEnrollment: () throws -> Void) throws -> Data
+    typealias Prepare = (_ keys: KeyStore, _ checkEnrollment: () throws -> Void) throws -> Data
 
     static var enclave: Prepare? {
         guard #available(macOS 26, *), SecureEnclave.isAvailable else { return nil }
@@ -68,7 +51,7 @@ enum Startup {
             throw Failure("Cannot generate a history key.")
         }
         let history = Data(random).base64EncodedString()
-        try store.add(.history, history)
+        try store.add(.history, history, nil)
         return (history, vault)
     }
 
@@ -76,16 +59,18 @@ enum Startup {
         if let key = try store.read(.vaultPublic) { return key }
         guard !databaseExists else { throw Failure("The Sensitive Vault key is missing from the Keychain.") }
         let publicKey: String
-        if let stored = try store.read(.vaultPrivate) {
+        let context = LAContext()
+        context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
+        if let stored = try store.read(.vaultPrivate, context: context) {
             guard let bytes = Data(base64Encoded: stored) else { throw Failure("Unreadable vault key") }
             publicKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes).publicKey.rawRepresentation
                 .base64EncodedString()
         } else {
             let pair = try Core.call(["op": "keypair"])
             publicKey = try pair.required("publicKey")
-            try store.add(.vaultPrivate, pair.required("privateKey"))
+            try store.add(.vaultPrivate, pair.required("privateKey"), nil)
         }
-        try store.add(.vaultPublic, publicKey)
+        try store.add(.vaultPublic, publicKey, nil)
         return publicKey
     }
 
@@ -113,7 +98,7 @@ enum Startup {
             do {
                 // The vault opens with both keys or not at all, never weaker than it was bound.
                 if let enclave {
-                    request["vaultMLKEM768"] = try enclave {
+                    request["vaultMLKEM768"] = try enclave(profile.keys) {
                         if exists {
                             try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": publicKey])
                         }
@@ -157,11 +142,12 @@ enum Startup {
         let key = try enclave?()
         let pair = try Core.call(["op": "keypair"])
         let publicKey = try pair.required("publicKey")
-        try store.replace(.vaultPrivate, pair.required("privateKey"))
-        try store.replace(.vaultPublic, publicKey)
+        try store.delete(.vaultPrivate)
+        try store.add(.vaultPrivate, pair.required("privateKey"), nil)
+        try store.set(.vaultPublic, publicKey)
         var request: JSON = ["op": "vaultReset", "publicKey": publicKey]
         if let key {
-            try store.replace(.vaultEnclave, key.representation.base64EncodedString())
+            try store.set(.vaultEnclave, key.representation.base64EncodedString())
             request["vaultMLKEM768"] = key.publicKey.base64EncodedString()
         }
         try Core.call(request)

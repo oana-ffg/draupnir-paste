@@ -34,7 +34,7 @@ final class Cloud {
     /// Called after `state` or `status` changes, to redraw Settings.
     var changed: () -> Void = {}
     var enabled: Bool { state == .on }
-    private var keys: Startup.KeyStore { app.profile.keys }
+    private var keys: KeyStore { app.profile.keys }
 
     init(_ app: App) { self.app = app }
 
@@ -192,7 +192,7 @@ final class Cloud {
             let url = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard confirm("Create the first device?", "\(url)\n\nSync stays off until you turn it on.", action: "Create") else { return }
             let keys = self.keys
-            self.request("bootstrap", ["url": url], then: { try keys.add(.cloud, $0.required("config")) }) { [weak self] result in
+            self.request("bootstrap", ["url": url], then: { try keys.add(.cloud, $0.required("config"), nil) }) { [weak self] result in
                 self?.finished(result) { reply in
                     self?.set(.off)
                     let fingerprint = label(try reply.required("digest"), 13)
@@ -220,7 +220,7 @@ final class Cloud {
                           + "Sync stays off until you turn it on.", action: "Join") else { return }
             let keys = self.keys
             // Store the configuration the core returns, never the code.
-            self.request("join", ["config": code], then: { try keys.add(.cloud, $0.required("config")) }) { [weak self] result in
+            self.request("join", ["config": code], then: { try keys.add(.cloud, $0.required("config"), nil) }) { [weak self] result in
                 self?.finished(result) { _ in
                     self?.set(.off)
                     if confirm("This Mac joined your history", "Turn sync on now?", action: "Turn On Sync", cancel: "Not Now") {
@@ -238,7 +238,7 @@ final class Cloud {
         let enable = { [weak self] in
             guard let self else { return }
             do {
-                try self.keys.replace(.cloudEnabled, "enabled")
+                try self.keys.set(.cloudEnabled, "enabled")
                 self.set(.on)
                 self.syncNow()
             } catch { self.app.alert(error.localizedDescription) }
@@ -321,7 +321,7 @@ final class Cloud {
         }
     }
 
-    private static func deleteCredentials(_ keys: Startup.KeyStore) throws {
+    private static func deleteCredentials(_ keys: KeyStore) throws {
         try keys.delete(.cloudEnabled)
         try keys.delete(.cloud)
     }

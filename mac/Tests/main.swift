@@ -23,12 +23,21 @@ final class FakeKeychain {
     }
     var unreadable: Set<Keychain.Account> = []
 
-    var store: Startup.KeyStore {
+    var tags: [Keychain.Account: String] {
+        get { memory.tags }
+        set { memory.tags = newValue }
+    }
+
+    var store: KeyStore {
         var store = memory.store
-        let read = store.read
-        store.read = { [self] account in
+        let read = store.readData, find = store.find
+        store.readData = { [self] account, context in
             if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
-            return try read(account)
+            return try read(account, context)
+        }
+        store.find = { [self] account in
+            if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
+            return try find(account)
         }
         return store
     }
@@ -126,7 +135,7 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
 
     // A failing Secure Enclave leaves only the vault unavailable.
     let opened = try Startup.open(testProfile(directory, keychain: keychain,
-                                              enclave: { _ in throw Failure("Simulated Secure Enclave failure") }))
+                                              enclave: { _, _ in throw Failure("Simulated Secure Enclave failure") }))
     try expect(opened.vaultReason == "Simulated Secure Enclave failure")
     try Core.call(["op": "list"])
     do {
@@ -397,6 +406,7 @@ do {
     try verifyKeySetup()
     try verifyProblems()
     try verifyProbeProfile(URL(fileURLWithPath: CommandLine.arguments[1]))
+    try verifyIdentity()
     try verifySyncReport()
     try verifyDevices()
     try verifyPairing()

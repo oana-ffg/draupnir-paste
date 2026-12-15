@@ -7,16 +7,16 @@ import AppKit
 struct Profile {
     let directory: URL
     let preferences: Preferences
-    let keys: Startup.KeyStore
+    let keys: KeyStore
     let enclave: Startup.Prepare?
     let pasteboard: NSPasteboard
     /// The footprint probe: opens and closes the drawer once, prints `ready`
     /// and never starts the updater.
     let probe: Bool
 
-    static func standard() -> Profile {
-        Profile(directory: Core.directory, preferences: Preferences(.standard), keys: .system,
-                enclave: Startup.enclave, pasteboard: .general, probe: false)
+    static func standard(_ identity: Identity = .current) -> Profile {
+        Profile(directory: identity.directory, preferences: Preferences(.standard),
+                keys: Keychain(service: identity.keychainService).store, enclave: Startup.enclave, pasteboard: .general, probe: false)
     }
 
     /// A private directory under `TMPDIR`, preferences and keys in memory,
@@ -76,17 +76,4 @@ final class Preferences {
     func blobs(in directory: URL) -> String { string(.blobs) ?? directory.appending(path: "Images").path }
     var archive: String { string(.archive) ?? "" }
     var device: String { string(.device) ?? "Mac" }
-}
-
-/// Keychain items in memory, as the real Keychain behaves: adding an item
-/// that exists fails. For the footprint probe and tests.
-final class MemoryKeychain {
-    var items: [Keychain.Account: String] = [:]
-
-    var store: Startup.KeyStore {
-        Startup.KeyStore(read: { [self] in items[$0] }, add: { [self] account, value in
-            guard items[account] == nil else { throw Failure("Keychain • The item already exists.") }
-            items[account] = value
-        }, replace: { [self] in items[$0] = $1 }, delete: { [self] in items[$0] = nil })
-    }
 }
