@@ -207,7 +207,8 @@ struct Clip<'a> {
     kind: &'a str,
     text: &'a str,
     ocr: &'a str,
-    data: Vec<u8>,
+    /// Decoded content, which may be a secret on its way to the vault.
+    data: Zeroizing<Vec<u8>>,
     /// `data` as the caller encoded it, for a vault deposit without re-encoding.
     encoded: &'a str,
     source: &'a str,
@@ -263,7 +264,7 @@ impl<'a> Clip<'a> {
             kind: req(q, "kind")?,
             text: s(q, "text"),
             ocr: s(q, "ocr"),
-            data: decode(s(q, "data"))?,
+            data: Zeroizing::new(decode(s(q, "data"))?),
             encoded: s(q, "data"),
             source: s(q, "source"),
             label: s(q, "label"),
