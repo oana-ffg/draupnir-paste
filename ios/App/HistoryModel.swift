@@ -594,13 +594,14 @@ final class HistoryModel: ObservableObject {
     private func show(_ status: SyncCoordinator.Status) {
         sync = status
         var pairing: [Problems.Entry] = []
+        let forget: [Problems.Action] = status.canForget ? [.forgetPairing] : []
         if let unreadable = status.unreadable {
-            pairing.append(Problems.Entry(code: "pairing_unreadable", message: unreadable, actions: [.forgetPairing]))
+            pairing.append(Problems.Entry(code: "pairing_unreadable", message: unreadable, actions: forget))
         }
         if status.pending != nil {
             pairing.append(Problems.Entry(code: "pairing_unfinished",
                                           message: status.pendingFailure ?? "A pairing change has not finished.",
-                                          actions: [.forgetPairing]))
+                                          actions: forget))
         }
         if let notice = status.notice {
             pairing.append(Problems.Entry(code: "pairing_interrupted", message: notice, actions: [.acknowledge]))
@@ -610,9 +611,9 @@ final class HistoryModel: ObservableObject {
         var failures: [Problems.Entry] = []
         let retry: [Problems.Action] = status.enabled ? [.syncNow] : []
         if let stop = status.stop {
-            let canForget: [CoreError.Code] = [.unauthorized, .accountMismatch, .accountKeyMismatch]
-            let actions = canForget.contains(CoreError.Code(rawValue: stop.code) ?? .error)
-                ? retry + [.forgetPairing] : retry
+            let recoverable: [CoreError.Code] = [.unauthorized, .accountMismatch, .accountKeyMismatch]
+            let actions = recoverable.contains(CoreError.Code(rawValue: stop.code) ?? .error)
+                ? retry + forget : retry
             failures.append(Problems.Entry(code: stop.code, message: stop.message, actions: actions))
         }
         if let failure = status.failure {

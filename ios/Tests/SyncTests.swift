@@ -491,3 +491,59 @@ extension Tests {
         expect(rig.relay.isEmpty)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func unavailablePairing(_ root: URL) async throws {
+        for stopped in [false, true] {
+            let rig = try ModelRig(root)
+            let model = try await rig.paired()
+            // The persisted authorization stop also normally offers Forget.
+            if stopped {
+                rig.calls.fail("sync", .unauthorized)
+                await model.syncNow()
+            }
+            let journal = try rig.journal.location()
+            let before = try Data(contentsOf: journal)
+            let credential = try rig.pairing.read()
+            let generation = try rig.outbox.generation()
+            rig.pairing.fail(.read)
+            await model.refresh()
+            expect(rig.phone.protectedDataAvailable && model.ready && model.sync.unreadable != nil)
+            let actions = model.problems.all.flatMap(\.actions)
+            // Exercise the guard too, even if a confirmation sheet was already up.
+            await model.configure(.forget)
+            expect(!rig.calls.operations.contains("forgetAccount"), "Transient read failure allowed local unbinding")
+            expect(!actions.contains(.forgetPairing) && model.failure != nil)
+            expect(try Data(contentsOf: journal) == before && rig.pairing.read() == credential)
+            expect(try rig.outbox.generation() == generation)
+            await model.refresh()
+            expect(model.account != nil && model.sync.enabled)
+            expect(model.problems.all.flatMap(\.actions).contains(.forgetPairing) == stopped)
+            await model.configure(.forget)
+            expect(try rig.pairing.read() == nil && rig.calls.operations.filter { $0 == "forgetAccount" }.count == 1)
+        }
+
+        // A corrupt journal does not override an inaccessible Keychain.
+        let both = try ModelRig(root)
+        _ = try await both.paired()
+        try Data("{".utf8).write(to: both.journal.location())
+        both.pairing.fail(.read)
+        let blocked = both.model()
+        await blocked.activate()
+        expect(!blocked.problems.all.flatMap(\.actions).contains(.forgetPairing))
+        await blocked.configure(.forget)
+        expect(try both.pairing.read() != nil && !both.calls.operations.contains("forgetAccount"))
+        await blocked.refresh()
+        expect(blocked.problems.all.flatMap(\.actions) == [.forgetPairing])
+
+        // Successfully read but invalid bytes still need a recovery path.
+        let damaged = try ModelRig(root)
+        try damaged.pairing.save(Data("{".utf8))
+        let recovery = damaged.model()
+        await recovery.activate()
+        expect(recovery.problems.all.flatMap(\.actions) == [.forgetPairing])
+        await recovery.configure(.forget)
+        expect(try damaged.pairing.read() == nil && recovery.sync.unreadable == nil)
+    }
+}
