@@ -660,23 +660,6 @@ impl Store {
         {
             return Ok(json!({"class":placement.class(),"duplicate":true}));
         }
-        if placement == Placement::Vault {
-            let id = uuid::Uuid::new_v4().to_string();
-            let mut item = json!({"kind":clip.kind,"text":clip.text,"ocr":clip.ocr,
-                "data":clip.encoded,"source":clip.source});
-            let stored = self.deposit_import(
-                &id,
-                clip.created,
-                clip.source,
-                clip.kind,
-                &item,
-                clip.import,
-            );
-            wipe(&mut item);
-            stored?;
-            return Ok(json!({"id":id,"class":"secret"}));
-        }
-        let private = placement == Placement::Private;
         let ordinary = placement == Placement::Ordinary;
         // Whether this capture is a copy made on this device that agents may
         // read while it is recent.
@@ -694,10 +677,27 @@ impl Store {
         if origin == Origin::Native
             && clip.label.is_empty()
             && !clip.pinned
-            && let Some(id) = self.repeat(&digest, private, visible, &clip)?
+            && let Some((id, class)) = self.repeat(&digest, placement, visible, &clip)?
         {
-            return Ok(json!({"id":id,"class":placement.class(),"duplicate":true}));
+            return Ok(json!({"id":id,"class":class,"duplicate":true}));
         }
+        if placement == Placement::Vault {
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut item = json!({"kind":clip.kind,"text":clip.text,"ocr":clip.ocr,
+                "data":clip.encoded,"source":clip.source});
+            let stored = self.deposit_import(
+                &id,
+                clip.created,
+                clip.source,
+                clip.kind,
+                &item,
+                clip.import,
+            );
+            wipe(&mut item);
+            stored?;
+            return Ok(json!({"id":id,"class":"secret"}));
+        }
+        let private = placement == Placement::Private;
         let (id, device) = match &clip.remote {
             Some((id, device)) => (id.clone(), *device),
             None => (uuid::Uuid::new_v4().to_string(), self.device.as_str()),
@@ -783,29 +783,63 @@ impl Store {
         }
     }
 
-    /// Find the clip a capture repeats. Unless the user pinned or labelled it,
-    /// move it to the top (and so to the top of every peer). A copy agents may
-    /// read counts as a fresh local observation of the clip, whatever its
-    /// origin, so its recency window starts again here and nowhere else.
+    /// Find the clip a capture repeats and reply with its class. Unless the
+    /// user pinned or labelled it, move it to the top (and so to the top of
+    /// every peer). Identical content takes the stronger verdict: a repeat
+    /// found private or secret makes every ordinary copy private and
+    /// withdraws it, except copies the user declared not a secret, and it
+    /// never goes to the vault a second time. A copy agents may read counts as a fresh local
+    /// observation of the clip, whatever its origin, so its recency window
+    /// starts again here and nowhere else.
     fn repeat(
         &mut self,
         digest: &[u8; 32],
-        private: bool,
+        placement: Placement,
         visible: bool,
         clip: &Clip,
-    ) -> Result<Option<String>> {
-        let tx = self.db.transaction()?;
-        let Some((id, kept, syncable, created)) = tx
+    ) -> Result<Option<(String, &'static str)>> {
+        let Some((id, kept, syncable, created, private, blob)) = self
+            .db
             .query_row(
-                "SELECT id,pinned OR label!='',syncable,created FROM clips WHERE digest=? AND private=?
-                 ORDER BY created DESC,ord DESC LIMIT 1",
-                params![digest, private],
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, i64>(3)?)),
+                "SELECT id,pinned OR label!='',syncable,created,private,blob
+                 FROM clips WHERE digest=? ORDER BY created DESC,ord DESC LIMIT 1",
+                [digest],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, bool>(1)?,
+                        r.get::<_, bool>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                },
             )
             .optional()?
         else {
             return Ok(None);
         };
+        if blob {
+            self.repair_attachment(&id, digest, &clip.data)?;
+        }
+        let tx = self.db.transaction()?;
+        // Every copy of the content the user has not declared harmless.
+        let demoted = if placement == Placement::Ordinary {
+            Vec::new()
+        } else {
+            tx.prepare("SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified")?
+                .query_map([digest], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for copy in &demoted {
+            tx.execute(
+                "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
+                [copy],
+            )?;
+            Store::withdraw(&tx, self.archive.as_deref(), copy)?;
+        }
+        let demote = demoted.contains(&id);
+        let private = private || demote;
         // An import keeps its original date, so it never moves a newer copy
         // down. A copy within the same second still moves to the top here.
         if !kept && clip.created >= created {
@@ -813,11 +847,11 @@ impl Store {
                 "UPDATE clips SET created=?1,ord=(SELECT max(ord)+1 FROM clips) WHERE id=?2",
                 params![clip.created, id],
             )?;
-            if syncable && clip.created > created {
+            if syncable && !demote && clip.created > created {
                 queue(&tx, &id, "put")?;
             }
         }
-        if visible {
+        if visible && !private {
             tx.execute(
                 "UPDATE clips SET visible=1,seen=? WHERE id=?",
                 params![now(), id],
@@ -833,7 +867,38 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(Some(id))
+        for copy in &demoted {
+            self.grants.remove(copy);
+        }
+        let class = if private { "private" } else { "ordinary" };
+        Ok(Some((id, class)))
+    }
+
+    /// Before incoming bytes are discarded as a duplicate, check that the
+    /// stored attachment they repeat still reads back as the same content,
+    /// and rewrite it from them when it is missing or damaged. While the
+    /// attachment folder is offline nothing can be checked or written; the
+    /// stored copy is assumed intact on the absent drive.
+    fn repair_attachment(&self, id: &str, expected: &[u8; 32], data: &[u8]) -> Result<()> {
+        if !self.blobs_ready() {
+            return Ok(());
+        }
+        if let Ok(stored) = read_attachment(&self.blobs, &self.key, id) {
+            let stored = Zeroizing::new(stored);
+            let (kind, text): (String, String) =
+                self.db
+                    .query_row("SELECT kind,text FROM clips WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+            if digest(&kind, &text, &stored) == *expected {
+                return Ok(());
+            }
+        }
+        archive::replace(
+            &self.db,
+            &self.blobs.join(id),
+            &[&encrypt(&self.key, data, id)?],
+        )
     }
 
     pub fn thumbnail(&self, id: &str) -> Result<Value> {
@@ -1454,11 +1519,113 @@ mod tests {
         let prefill = json!({"kind":"text","text":"hello","source":"Pesty","label":"Greetings"});
         assert_ne!(db.capture(&prefill, Origin::Native)?["id"], first);
         assert_ne!(db.capture(&hello, Origin::Local)?["id"], first);
-        // Possible secrets never merge with ordinary clips.
-        assert_ne!(db.capture_as(&hello, Class::Private)?["id"], first);
         assert_eq!(
             db.count("SELECT count(*) FROM clips WHERE text='hello'")?,
-            4
+            3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_repairs_a_missing_or_damaged_attachment() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let bytes = b64(png(8, 8));
+        let image = |extra: Value| {
+            let mut q = json!({"kind":"png","source":"screen","data":bytes});
+            q.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            q
+        };
+        let id = db.native("capture", &image(json!({})))?["id"].clone();
+        let id = id.as_str().unwrap();
+        let blob = db.blobs.join(id);
+        let shown = |db: &mut Store| -> Result<Value> {
+            Ok(db.native("get", &json!({"id":id}))?["item"]["data"].clone())
+        };
+        // Lost: an import of the same image restores it and is marked done.
+        fs::remove_file(&blob)?;
+        assert_eq!(
+            failure(db.native("get", &json!({"id":id}))),
+            "storage_unavailable"
+        );
+        let again = db.native(
+            "capture",
+            &image(json!({"importId":"p1","created":now() - 50})),
+        )?;
+        assert_eq!(again, json!({"id":id,"class":"ordinary","duplicate":true}));
+        assert_eq!(shown(&mut db)?, bytes);
+        assert_eq!(
+            db.native("capture", &image(json!({"importId":"p1"})))?,
+            json!({"class":"ordinary","duplicate":true})
+        );
+        // Damaged: rewritten whole, with nothing left behind.
+        fs::write(&blob, b"damaged")?;
+        assert_eq!(db.native("capture", &image(json!({})))?["id"], id);
+        assert_eq!(shown(&mut db)?, bytes);
+        assert_eq!(fs::read_dir(&db.blobs)?.count(), 1);
+        assert_eq!(db.count("SELECT count(*) FROM garbage")?, 0);
+        // An intact attachment is left alone.
+        let sealed = fs::read(&blob)?;
+        assert_eq!(db.native("capture", &image(json!({})))?["id"], id);
+        assert_eq!(fs::read(&blob)?, sealed);
+        // With the attachment folder unplugged nothing can be checked, and the
+        // stored copy is trusted.
+        let unplugged = db.blobs.with_file_name("unplugged");
+        fs::rename(&db.blobs, &unplugged)?;
+        assert_eq!(db.native("capture", &image(json!({})))?["id"], id);
+        fs::rename(&unplugged, &db.blobs)?;
+        assert_eq!(fs::read(&blob)?, sealed);
+        Ok(())
+    }
+
+    #[test]
+    fn identical_content_takes_the_stronger_verdict() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let bytes = b64(png(8, 8));
+        let image = |ocr: &str| json!({"kind":"png","source":"screen","data":bytes,"ocr":ocr});
+        let id = db.native("capture", &image("harbour at dusk"))?["id"].clone();
+        let id = id.as_str().unwrap();
+        db.native("edit", &json!({"id":id,"label":"Trips","pinned":true}))?;
+        // OCR now finds a secret in the same image: the ordinary clip becomes
+        // private, its queued upload is dropped and its relay copy deleted. It
+        // never goes to the vault a second time.
+        let again = db.native("capture", &image("password: Huginn2026!"))?;
+        assert_eq!(again, json!({"id":id,"class":"private","duplicate":true}));
+        assert_eq!(
+            db.count("SELECT count(*) FROM clips WHERE private AND NOT visible AND NOT syncable AND NOT hoardable")?,
+            1
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM pending WHERE op!='delete'")?,
+            0
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM pending WHERE op='delete'")?,
+            1
+        );
+        assert_eq!(db.count("SELECT count(*) FROM vault")?, 0);
+        // An ordinary repeat never weakens it.
+        assert_eq!(
+            db.native("capture", &image("harbour at dusk"))?["class"],
+            "private"
+        );
+        // Content the user declared not a secret keeps that verdict.
+        let scan = |ocr: &str, unchecked: bool| {
+            json!({"kind":"png","source":"screen",
+            "data":b64(png(9, 9)),"ocr":ocr,"private":unchecked})
+        };
+        let scanned = db.native("capture", &scan("", true))?;
+        assert_eq!(scanned["class"], "private");
+        let scanned = scanned["id"].as_str().unwrap();
+        db.native("declassify", &json!({"id":scanned}))?;
+        assert_eq!(
+            db.native("capture", &scan("password: Huginn2026!", false))?,
+            json!({"id":scanned,"class":"ordinary","duplicate":true})
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM clips WHERE NOT private AND syncable")?,
+            1
         );
         Ok(())
     }
@@ -1549,9 +1716,12 @@ mod tests {
             db.capture(&image(json!(true)), Origin::Native)?["class"],
             "private"
         );
+        let checked = json!({"kind":"png","source":"screen","data":b64(png(8, 9)),"private":false});
+        assert_eq!(db.capture(&checked, Origin::Native)?["class"], "ordinary");
+        // A later checked copy of the same image never weakens the verdict.
         assert_eq!(
             db.capture(&image(json!(false)), Origin::Native)?["class"],
-            "ordinary"
+            "private"
         );
         assert_eq!(
             failure(db.capture(&image(json!("yes")), Origin::Native)),

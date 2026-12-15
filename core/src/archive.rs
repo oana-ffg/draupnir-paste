@@ -233,6 +233,22 @@ pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()>
     fill(file, path, parts)
 }
 
+/// Replace a file's content while holding the lock: written beside it and
+/// renamed over it, so a crash leaves the old or the new file whole and at
+/// most a journalled leftover.
+pub(super) fn replace(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+    let name = path.file_name().context("storage path has no name")?;
+    let written = path.with_file_name(format!(
+        "{}.{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    stage(db, &written, parts)?;
+    fs::rename(&written, path)?;
+    sync_dir(path)?;
+    retain(db, &written)
+}
+
 /// Remove a journalled file. One already gone counts only while its folder
 /// is present, so an unplugged drive keeps it journalled.
 fn remove(path: &Path) -> bool {

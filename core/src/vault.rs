@@ -370,8 +370,10 @@ mod tests {
                 db.db
                     .query_row("SELECT v FROM settings WHERE k='public'", [], |r| r.get(0))?;
             assert!(pin.starts_with("v1:"));
+            // Not the rescued text: the user declared that one not a secret.
+            let secret = "-----BEGIN PRIVATE KEY-----\nMIIkept\n-----END PRIVATE KEY-----";
             let kept = db.capture(
-                &json!({"kind":"text","text":TEST_SECRET,"source":"test"}),
+                &json!({"kind":"text","text":secret,"source":"test"}),
                 Origin::Native,
             )?;
             assert_eq!(kept["class"], "private");
