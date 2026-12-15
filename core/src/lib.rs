@@ -367,6 +367,9 @@ pub unsafe extern "C" fn draupnir_get_bytes(
             .map_err(|_| coded("invalid", "invalid clip ID"))?;
         check(!id.is_empty(), "invalid", "missing clip ID")?;
         let (metadata, bytes) = with_store(|store| store.attachment_snapshot(id))?;
+        if bytes.is_empty() {
+            return Ok(metadata);
+        }
         let length = bytes.len();
         let data = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
         // SAFETY: transfer ownership only after all fallible work succeeded.
@@ -524,6 +527,10 @@ mod tests {
         let away = dir.path().join("away");
         std::fs::rename(&path, &away)?;
         assert_eq!(get(&id, &mut out)["code"], "storage_unavailable");
+        assert!(out.data.is_null() && out.length == 0);
+        let empty = with_store(|db| encrypt(&db.key, &[], id.to_str()?))?;
+        std::fs::write(&path, empty)?;
+        assert_eq!(get(&id, &mut out)["ok"], true);
         assert!(out.data.is_null() && out.length == 0);
         std::fs::rename(&away, &path)?;
         let snapshot = get(&id, &mut out);

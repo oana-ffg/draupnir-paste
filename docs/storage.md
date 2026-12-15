@@ -2,6 +2,8 @@
 
 Keep the SQLCipher database on internal storage. Its encrypted tables hold searchable history, the archive manifest, the cleanup queue and desktop storage paths. Use dedicated local folders for blobs and the optional archive. The app only opens individual files during an operation. Disconnecting an external drive leaves text history available. Operations needing absent files report an error or a `storage_unavailable` problem.
 
+After a detector upgrade, a missing or damaged HTML or RTF source keeps the clip private locally. Maintenance retries the masked rows when storage returns, up to 16 files and 2 MiB per pass or one larger file. Missing files keep their own mask without blocking later files. Only a positive detector finding withdraws synced copies.
+
 ## Offline attachment spool
 
 When the attachment folder is disconnected, new captures and incoming synced attachments can use `<db>.spool`, a directory beside the SQLCipher database. Append `.spool` to the complete database filename. Files are encrypted and authenticated with the normal attachment key and clip ID. They may be the only copies. The 512 MiB limit includes encryption overhead, staged repairs or replacements and files waiting for removal. A full spool refuses attachment captures with `storage_unavailable`. Incoming changes that cannot be stored wait for retry. Text remains available.

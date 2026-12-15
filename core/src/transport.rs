@@ -19,6 +19,8 @@ const MIN_RATE: u64 = 32 * 1024;
 const BASE_BUDGET: u64 = 60;
 const STALL: Duration = Duration::from_secs(30);
 const DEFAULT_RETRY: u64 = 30;
+/// A shell may persist this delay as a deadline, including for revocation.
+const MAX_RETRY: u64 = 3600;
 
 /// Whole-request time limit: a fixed allowance plus the transfer at MIN_RATE.
 fn budget(bytes: usize) -> Duration {
@@ -138,8 +140,11 @@ fn checked(reply: Reply) -> Result<Vec<u8>> {
             "unauthorized",
             "This device is no longer authorized to sync. It may have been revoked.",
         )),
-        429 => Err(coded("rate_limited", "The sync relay asked to slow down.")
-            .context(Throttled(reply.retry_after.unwrap_or(DEFAULT_RETRY)))),
+        429 => Err(
+            coded("rate_limited", "The sync relay asked to slow down.").context(Throttled(
+                reply.retry_after.unwrap_or(DEFAULT_RETRY).min(MAX_RETRY),
+            )),
+        ),
         500..=599 => Err(coded(
             "offline",
             format!("The sync relay is unavailable (HTTP {}).", reply.status),
@@ -632,11 +637,19 @@ impl Client {
         self.empty("receipt", json!({"items":items}))
     }
 
-    pub fn policy(&self, policy: &Policy) -> Result<()> {
-        self.empty(
+    pub fn policy(&self, policy: &Policy) -> Result<Option<Policy>> {
+        let reply = self.post(
             "policy",
-            json!({"days":policy.days,"at":policy.at,"nonce":policy.nonce,"mac":policy.mac}),
-        )
+            &json!({"days":policy.days,"at":policy.at,"nonce":policy.nonce,"mac":policy.mac}),
+            JSON_LIMIT,
+        )?;
+        if reply.status == 409 {
+            return serde_json::from_slice(&reply.body)
+                .map(Some)
+                .map_err(|_| invalid_response());
+        }
+        checked(reply)?;
+        Ok(None)
     }
 
     /// Store the account key check unless one exists. Returns the stored one.

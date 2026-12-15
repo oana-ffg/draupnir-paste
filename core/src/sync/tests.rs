@@ -102,7 +102,7 @@ struct State {
     policy: Option<Value>,
     keycheck: Option<String>,
     routes: Vec<String>,
-    throttle: bool,
+    throttle: Option<u64>,
     blob_status: Option<u16>,
 }
 
@@ -141,9 +141,9 @@ impl State {
     }
 
     fn handle(&mut self, route: &str, request: &Request<'_>) -> Reply {
-        if std::mem::take(&mut self.throttle) {
+        if let Some(seconds) = self.throttle.take() {
             return Reply {
-                retry_after: Some(7),
+                retry_after: Some(seconds),
                 ..status(429)
             };
         }
@@ -216,6 +216,16 @@ impl State {
                 status(204)
             }
             "/v2/policy" => {
+                if let Some(current) = &self.policy
+                    && current != &body
+                    && (current["at"].as_i64(), s(current, "nonce"))
+                        >= (body["at"].as_i64(), s(&body, "nonce"))
+                {
+                    return Reply {
+                        status: 409,
+                        ..reply(current.clone())
+                    };
+                }
                 self.policy = Some(body);
                 status(204)
             }
@@ -737,8 +747,8 @@ fn text(body: &str) -> Value {
 }
 
 impl Store {
-    fn next_upload(&self, root: &[u8; 32], skip: &[String]) -> Result<Option<Upload>> {
-        match self.prepare_next(root, skip)? {
+    fn next_upload(&self, root: &[u8; 32]) -> Result<Option<Upload>> {
+        match self.prepare_next(root)? {
             Preparation::Ready(upload) => Ok(Some(upload)),
             Preparation::Idle => Ok(None),
             Preparation::Deferred | Preparation::Expired { .. } => {
@@ -750,7 +760,7 @@ impl Store {
 
 /// An upload as the relay would deliver it, for engine-level tests.
 fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
-    let u = store.next_upload(root, &[])?.context("missing upload")?;
+    let u = store.next_upload(root)?.context("missing upload")?;
     let payload = match u.cipher {
         Some(cipher) => Payload::Data(cipher),
         None => Payload::Deleted(deletion_proof(root, &u.id, &u.nonce)),
@@ -858,12 +868,12 @@ fn expired_offline_pin_is_rekeyed_once_and_a_signed_delete_purges_the_whole_capt
             .prepare("SELECT 1 FROM imports WHERE origin='item'")?
             .exists([])?
     );
-    let recovered = db.next_upload(&root, &[])?.unwrap();
+    let recovered = db.next_upload(&root)?.unwrap();
     assert_eq!(recovered.id, new_id);
     assert_eq!(recovered.expected, None);
     assert!(recovered.retention.0, "a pinned clip is kept");
     db.finish_upload(&root, &recovered, true)?;
-    assert!(db.next_upload(&root, &[])?.is_none());
+    assert!(db.next_upload(&root)?.is_none());
     // A signed deletion of the old ID reaches its archived copy and the
     // replacement: both are one capture.
     let nonce = Uuid::new_v4().to_string();
@@ -899,7 +909,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     for db in [&mut left, &mut right] {
         db.native("edit", &json!({"id":id,"pinned":false,"label":"Board"}))?;
     }
-    let upload = left.next_upload(&root, &[])?.unwrap();
+    let upload = left.next_upload(&root)?.unwrap();
     left.finish_upload(&root, &upload, false)?;
     left.finish_upload(&root, &upload, false)?;
     let elected = next(&left, &root)?;
@@ -908,7 +918,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     right.receive(&root, elected)?;
     right.finish_snapshot(&root)?;
     right.finish_snapshot(&root)?;
-    let merged = right.next_upload(&root, &[])?.unwrap();
+    let merged = right.next_upload(&root)?.unwrap();
     assert_eq!(merged.expected, Some(nonce));
     assert_eq!(merged.id, new_id);
     assert!(merged.retention.0, "a labelled clip is kept");
@@ -940,7 +950,7 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
         2
     );
     assert!(a.vault("rescue", &local).is_err());
-    assert!(a.next_upload(&[1; 32], &[])?.is_none());
+    assert!(a.next_upload(&[1; 32])?.is_none());
     assert!(b.vault("vault", &local).is_err());
     assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
     Ok(())
@@ -1265,10 +1275,10 @@ fn a_policy_change_uploads_no_clip_and_cannot_unpin_an_offline_edit() -> Result<
     let id = ids(&a)[0].clone();
     b.receive(&root, next(&a, &root)?)?;
     b.set_days(10, true)?;
-    assert!(b.next_upload(&root, &[])?.is_none());
+    assert!(b.next_upload(&root)?.is_none());
     a.native("edit", &json!({"id":id,"pinned":true,"label":"Board"}))?;
     b.receive(&root, next(&a, &root)?)?;
-    assert!(b.next_upload(&root, &[])?.is_none());
+    assert!(b.next_upload(&root)?.is_none());
     assert_eq!(
         b.list(&json!({"label":"Board"}))?["items"][0]["pinned"],
         true
@@ -1282,7 +1292,7 @@ fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
     a.capture(&text("rounded"), Origin::Local)?;
     let created: i64 =
         a.db.query_row("SELECT created FROM clips", [], |r| r.get(0))?;
-    let (keep, anchor, grace) = a.next_upload(&[1; 32], &[])?.unwrap().retention;
+    let (keep, anchor, grace) = a.next_upload(&[1; 32])?.unwrap().retention;
     assert!(!keep);
     assert_eq!(anchor % DAY, 0);
     assert!((created..created + DAY).contains(&anchor));
@@ -1680,6 +1690,9 @@ fn only_an_authenticated_newer_policy_is_adopted() -> Result<()> {
     relay.state.borrow_mut().policy = Some(forged);
     b.sync()?;
     assert_eq!(b.store.borrow().days()?, 7);
+    // Observe the authenticated repair before editing it. Without this
+    // pull the two writes are concurrent and the nonce breaks their tie.
+    a.sync()?;
     // ...nor hand back an older one a device of the account set.
     a.native("retention", json!({"days":90}))?;
     a.sync()?;
@@ -1754,7 +1767,7 @@ fn a_lost_push_response_reapplies_the_version_that_replaced_it() -> Result<()> {
     a.sync()?;
     b.sync()?;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
-    let item = a.store.borrow().next_upload(&a.root(), &[])?.unwrap();
+    let item = a.store.borrow().next_upload(&a.root())?.unwrap();
     let session = Session::open(&*a, Config::parse(a.config.borrow().as_ref().unwrap())?)?;
     let pushed = session.client.push(
         &id,
@@ -2296,10 +2309,21 @@ fn earlier_credentials_and_account_binding_still_work() -> Result<()> {
 }
 
 #[test]
+fn throttling_never_asks_a_shell_to_wait_longer_than_an_hour() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    for (delay, expected) in [(7, 7), (3600, 3600), (3601, 3600), (u64::MAX, 3600)] {
+        relay.state.borrow_mut().throttle = Some(delay);
+        assert_eq!(a.sync_once()?["retryAfter"], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn throttling_and_clock_skew_are_reported_without_failing() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
-    relay.state.borrow_mut().throttle = true;
+    relay.state.borrow_mut().throttle = Some(7);
     let throttled = a.sync_once()?;
     assert_eq!(
         (throttled["more"].clone(), throttled["retryAfter"].clone()),
@@ -2579,6 +2603,8 @@ fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
     a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
     let due = a.store.borrow().receipts_due()?;
     let id = &due[0].0;
+    a.execute_sql("UPDATE archives SET receipt_after=1 WHERE id=?", [id]);
+    assert_eq!(a.store.borrow().receipts_due()?[0].0, due[1].0);
     std::fs::rename(
         archive.join(format!("{id}.clip")),
         a.dir.path().join("lost"),
@@ -2591,6 +2617,10 @@ fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
     assert!(!codes(&result).is_empty());
     assert!(relay.row(&due[1].0).unwrap().preserved);
     assert!(!relay.row(id).unwrap().preserved);
+    let start = now();
+    a.execute_sql("UPDATE archives SET receipt_after=0", []);
+    a.sync()?;
+    assert!(a.query::<i64>("SELECT max(receipt_after) FROM archives") >= start + 120);
     Ok(())
 }
 
@@ -2604,7 +2634,7 @@ fn health_overdue_survives_throttled_and_incomplete_polls_until_confirmed_clear(
     relay.advance(35 * DAY);
     let late = a.sync()?;
     assert!(codes(&late).contains(&"archive_overdue".into()));
-    relay.state.borrow_mut().throttle = true;
+    relay.state.borrow_mut().throttle = Some(7);
     let throttled = a.sync_once()?;
     assert_eq!(throttled["overdueSince"], late["overdueSince"]);
     assert!(codes(&throttled).contains(&"archive_overdue".into()));
@@ -2662,7 +2692,7 @@ fn health_skew_pauses_both_maintenance_and_incoming_expiry_until_corrected() -> 
     relay.advance(16 * DAY);
     relay.sweep();
     assert!(codes(&a.sync()?).contains(&"clock_skew".into()));
-    relay.state.borrow_mut().throttle = true;
+    relay.state.borrow_mut().throttle = Some(7);
     assert!(codes(&a.sync_once()?).contains(&"clock_skew".into()));
     a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
     assert!(a.has(&id) && a.has(&local));
@@ -2950,7 +2980,7 @@ fn probe_populated_v1_rescan_then_repeat_keeps_a_concurrent_pin() -> Result<()> 
             store.native("capture", &text("normal"))?;
         }
     }
-    let upload = store.next_upload(&root, &[])?.unwrap();
+    let upload = store.next_upload(&root)?.unwrap();
     assert!(upload.edit && upload.retention.0);
     assert_eq!(store.full(&id)?["pinned"], true);
     Ok(())
@@ -3181,5 +3211,624 @@ fn metadata_wrong_size_object_is_replaced_before_the_edit_is_acknowledged() -> R
     let item = b.store.borrow().full(&id)?;
     assert_eq!(item["data"], image["data"]);
     assert_eq!(item["label"], "Art");
+    Ok(())
+}
+
+#[test]
+fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let archive = b.dir.path().join("archive");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let html =
+        json!({"kind":"html","text":"important","source":"editor","data":b64(b"<b>important</b>")});
+    let id = a.capture(html);
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+    // Simulate v1->v2 upgrade (checked=0) on A while A's external blob drive is unplugged
+    // (or A's single attachment file is missing).
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    a.execute_sql("UPDATE clips SET checked=0 WHERE id=?", [&id]);
+    a.store(Store::reclassify)?;
+    assert!(a.query::<bool>("SELECT private FROM clips"));
+    assert!(a.query::<i64>("SELECT checked FROM clips") < store::DETECTOR);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM pending WHERE op='delete'"),
+        0
+    );
+    assert_eq!(
+        code_of(a.native("grant", json!({"id":id})).unwrap_err()),
+        "refused"
+    );
+    let nonce = relay.row(&id).unwrap().nonce;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    // A restore interrupted after inserting the active row can leave the
+    // pending dates from local expiry alongside a now-masked live clip.
+    a.execute_sql(
+        "UPDATE pending SET expired_created=1,expired_grace=0 WHERE id=?",
+        [&id],
+    );
+    assert!(a.store.borrow().next_pending()?.is_none());
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+    std::fs::rename(&away, &blobs)?;
+    let path = blobs.join(&id);
+    let sealed = std::fs::read(&path)?;
+    std::fs::write(&path, b"damaged")?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    a.sync()?;
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(a.query::<bool>("SELECT private FROM clips"));
+    std::fs::write(path, sealed)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.query::<bool>("SELECT private FROM clips"));
+    assert_eq!(a.query::<i64>("SELECT checked FROM clips"), store::DETECTOR);
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn unreadable_markup_blocks_local_sharing_but_readable_secrets_still_withdraw() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id =
+        a.capture(json!({"kind":"rtf","text":"readable","source":"app","data":b64(b"markup")}));
+    a.sync()?;
+    a.store(|s| s.archive_one(&id))?;
+    let path = a.store.borrow().blobs.join(&id);
+    std::fs::rename(path, a.dir.path().join("missing"))?;
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert!(a.store(|s| s.archive_one(&id)).is_err());
+    assert!(a.store(|s| s.receipts_due())?.is_empty());
+    assert_eq!(a.native("archiveSearch", json!({}))?["items"], json!([]));
+    a.execute_sql("UPDATE clips SET ocr='password: Huginn2026!'", []);
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<String>("SELECT op FROM pending"), "delete");
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().deleted);
+    Ok(())
+}
+
+#[test]
+fn vault_withdrawal_purges_lineage_even_after_relay_restore() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let a_archive = a.dir.path().join("archive");
+    let b_archive = b.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":a_archive})))?;
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b_archive})))?;
+    let id = a
+        .capture(json!({"kind":"text","text":"bank secret","created":now()-31*DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    // Both A and B archive X.
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    a.sync()?;
+    b.sync()?;
+    // Snapshot the relay before expiry so we can simulate a restore later.
+    let pre_expiry_row = relay.row(&id).unwrap();
+    relay.sweep();
+    // A offline-pins X -> reissues as Y (lineage(Y, X)) and uploads Y.
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let y = replacement_id(&a.root(), &id);
+    assert!(a.has(&y));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+    // Before B pulls Y, A withdraws Y (private repeat) and moves Y to the vault.
+    a.make_private(&y);
+    a.native("vaultMove", json!({"id":y}))?;
+    assert!(!a_archive.join(format!("{id}.clip")).exists());
+    a.sync()?;
+    b.sync()?;
+    for n in [&a, &b] {
+        assert_eq!(n.query::<i64>("SELECT count(*) FROM archives"), 0);
+        assert!(
+            n.store(|s| s.archive_restore(&id, archive::Reader::Owner))
+                .is_err()
+        );
+    }
+    {
+        let mut state = relay.state.borrow_mut();
+        state.epoch = "restored-epoch".into();
+        state.history.clear();
+        state.deletions.clear();
+        state.retired.clear();
+        state.operations.clear();
+        state.history.insert(id.clone(), pre_expiry_row);
+    }
+    a.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    c.sync()?;
+    assert!(!c.has(&id));
+    Ok(())
+}
+
+#[test]
+fn vault_withdrawal_reports_unplugged_archive_and_removes_file_on_reconnect() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id = a.capture(text("archived secret"));
+    a.sync()?;
+    a.store(|s| s.archive_one(&id))?;
+    let clip_file = archive.join(format!("{id}.clip"));
+    assert!(clip_file.exists());
+    // Demote manually like a_synced_clip_moved_to_the_vault_is_withdrawn_everywhere,
+    // except unplug the archive drive first.
+    a.execute_sql(
+        "UPDATE clips SET private=1,visible=0,syncable=0,hoardable=0 WHERE id=?",
+        [&id],
+    );
+    let unplugged = a.dir.path().join("unplugged_archive");
+    std::fs::rename(&archive, &unplugged)?;
+    let moved = a.native("vaultMove", json!({"id":id}))?;
+
+    assert!(codes(&moved).contains(&STORAGE.to_string()));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM garbage"), 1);
+    std::fs::rename(&unplugged, &archive)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!clip_file.exists());
+    Ok(())
+}
+
+#[test]
+fn forget_detaches_a_relay_expired_copy_still_in_local_history() -> Result<()> {
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    let b = Node::joined(&first, &a, "Laptop");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b.dir.path().join("archive")})))?;
+    let id = a.capture(
+        json!({"kind":"text","text":"account 1 secret note","created":now()-35*DAY,"source":"app"}),
+    );
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.sync()?;
+    // Relay expires clip on Account 1; B pulls expiry before B's hourly maintain runs.
+    relay_advance_and_sweep(&first);
+    b.sync()?;
+    // B still holds the clip in `clips`, but `retired()` deleted `versions(id)`.
+    assert!(b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM versions"), 0);
+    // B forgets Account 1 and joins Account 2.
+    b.call("forgetAccount", json!({}))?;
+    let second = Relay::new();
+    let c = Node::first(&second, "Account2Phone");
+    let mut b = Rc::try_unwrap(b).ok().unwrap();
+    b.relay = second.clone();
+    b.join(s(&c.call("pair", json!({}))?, "code"))?;
+    b.sync()?;
+    // User pins/edits or repeats the clip on B after joining the second account.
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    b.sync()?;
+    c.sync()?;
+
+    assert!(!c.has(&id));
+    assert!(second.row(&id).is_none());
+    assert!(b.has(&id));
+    Ok(())
+}
+
+fn relay_advance_and_sweep(relay: &Relay) {
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.state.borrow_mut().time = now();
+}
+
+#[test]
+fn declassified_history_archives_locally_without_sync_or_when_detached() -> Result<()> {
+    // Case A: Local-only (sync off) with archive configured.
+    let (root, mut store) = test_store();
+    store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+    let clip = json!({"kind":"text","text":"important note","source":"editor"});
+    let id = req(&store.native("capture", &clip)?, "id")?.to_owned();
+    // No account has ever been bound, so a private repeat needs no relay deletion.
+    let mut priv_clip = clip.clone();
+    priv_clip["private"] = json!(true);
+    store.native("capture", &priv_clip)?;
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM withdrawals", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    store.native("declassify", &json!({"id":id}))?;
+    store.db.execute("UPDATE clips SET created=0", [])?;
+    store.maintain(&json!({"syncEnabled":false}))?;
+
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM clips", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM archives", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+
+    // Case B: Detached withdrawn clip declassified after forgetAccount & joining Account 2.
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":a.dir.path().join("archive")})))?;
+    let id = a.capture(text("from account 1"));
+    a.sync()?;
+    a.make_private(&id);
+    a.sync()?;
+    a.call("forgetAccount", json!({}))?;
+    let second = Relay::new();
+    let c = Node::first(&second, "Phone");
+    let mut a = Rc::try_unwrap(a).ok().unwrap();
+    a.relay = second.clone();
+    a.join(s(&c.call("pair", json!({}))?, "code"))?;
+    a.native("declassify", json!({"id":id}))?;
+    a.sync()?;
+
+    a.execute_sql("UPDATE clips SET created=0", []);
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+
+    assert!(!a.has(&id));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+    let archived = a.query::<String>("SELECT id FROM archives");
+    assert_ne!(archived, id);
+    a.sync()?;
+    assert!(second.row(&archived).is_none());
+    a.store(|s| s.archive_restore(&archived, archive::Reader::Owner))?;
+    Ok(())
+}
+
+#[test]
+fn a_peer_deletion_retires_the_live_second_replacement_on_the_relay() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b.dir.path().join("archive")})))?;
+    let x = a.capture(
+        json!({"kind":"text","text":"should stay deleted","created":now()-35*DAY,"source":"app"}),
+    );
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.sync()?;
+    // Hop 1: X expires; A reissues as Y (lineage Y -> X).
+    relay_advance_and_sweep(&relay);
+    a.native("edit", json!({"id":x,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let y = replacement_id(&a.root(), &x);
+    assert!(relay.row(&y).is_some());
+    // Hop 2: A unpins Y, Y expires and its tombstone is pruned while B is offline.
+    a.native("edit", json!({"id":y,"pinned":false,"label":""}))?;
+    a.execute_sql(
+        "UPDATE clips SET created=?,grace=0 WHERE id=?",
+        params![now() - 35 * DAY, y],
+    );
+    a.sync()?;
+    relay.state.borrow_mut().history.get_mut(&y).unwrap().anchor =
+        Some(round_up_to_day(now() - 40 * DAY));
+    relay.state.borrow_mut().history.get_mut(&y).unwrap().grace = 0;
+    relay_advance_and_sweep(&relay);
+    relay.prune();
+    // A pins Y offline -> reissues as Z (lineage Z -> Y -> X).
+    a.native("edit", json!({"id":y,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let z = replacement_id(&a.root(), &y);
+    assert!(relay.row(&z).is_some());
+    // B (which archived X and never saw Y) manually deletes X from archive!
+    b.native("archiveDelete", json!({"id":x}))?;
+    b.sync()?;
+    // A pulls Deleted(X): only A knows the link from X to Z.
+    a.sync()?;
+    assert!(!a.has(&z));
+    assert!(relay.row(&z).unwrap().deleted);
+    // B syncs again and new device C joins: neither can recover the deleted clip.
+    b.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    c.sync()?;
+    assert!(!b.has(&z));
+    assert!(!c.has(&z));
+    Ok(())
+}
+
+#[test]
+fn journal_failure_before_creation_cannot_wedge_staging_or_spool_draining() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let id = a.capture(photo("spooled frame"));
+    std::fs::rename(&away, &blobs)?;
+    a.execute_sql("CREATE TRIGGER stop_claim BEFORE INSERT ON garbage BEGIN SELECT RAISE(ABORT,'journal unavailable'); END",[]);
+    assert!(
+        a.store(|s| s.maintain(&json!({"syncEnabled":false})))
+            .is_err()
+    );
+    let other = blobs.join(Uuid::new_v4().to_string());
+    assert!(
+        a.store(|s| archive::stage(&s.db, &other, b"encrypted"))
+            .is_err()
+    );
+    assert!(!blobs.join(&id).exists() && !other.exists());
+    a.execute_sql("DROP TRIGGER stop_claim", []);
+    // Interrupt immediately after exclusive creation, before ownership is confirmed.
+    a.execute_sql("CREATE TRIGGER stop_confirm BEFORE UPDATE OF creating ON garbage BEGIN SELECT RAISE(ABORT,'interrupted'); END",[]);
+    assert!(
+        a.store(|s| s.maintain(&json!({"syncEnabled":false})))
+            .is_err()
+    );
+    assert_eq!(std::fs::metadata(blobs.join(&id))?.len(), 0);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM garbage WHERE creating"),
+        1
+    );
+    a.execute_sql("DROP TRIGGER stop_confirm", []);
+    // A competing file that appeared after the absence check stays intact.
+    std::fs::write(&other, b"other owner")?;
+    a.execute_sql(
+        "INSERT INTO garbage(path,creating) VALUES(?,1)",
+        [archive::path_str(&other)?],
+    );
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert_eq!(std::fs::read(other)?, b"other owner");
+    assert_eq!(a.query::<i64>("SELECT spooled FROM clips"), 0);
+    assert_eq!(
+        a.store.borrow().full(&id)?["data"],
+        photo("spooled frame")["data"]
+    );
+    Ok(())
+}
+
+#[test]
+fn journal_drain_authenticates_the_spool_before_reserving() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let id = a.capture(photo("frame"));
+    std::fs::rename(&away, &blobs)?;
+    let spool = a.store(|s| store::spool(&s.db))?;
+    let path = spool.join(&id);
+    let mut broken = std::fs::read(&path)?;
+    broken[0] ^= 1;
+    std::fs::write(path, broken)?;
+    a.execute_sql("CREATE TRIGGER unexpected_claim BEFORE INSERT ON garbage BEGIN SELECT RAISE(ABORT,'unauthenticated reservation'); END",[]);
+    let status = a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(codes(&status).contains(&STORAGE.into()));
+    assert!(!blobs.join(id).exists());
+    Ok(())
+}
+
+#[test]
+fn legacy_pending_unpin_survives_expiry_without_overriding_concurrent_protection() -> Result<()> {
+    for concurrent in [false, true] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let id = a.capture(json!({"kind":"text","text":"old pinned","source":"app","pinned":true,"created":now()-52*DAY}));
+        a.sync()?;
+        b.sync()?;
+        // Simulate a v1-queued unpin (pending.edits IS NULL) before local expiry while sync is off.
+        b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+        b.execute_sql("UPDATE pending SET edits=NULL WHERE id=?", [&id]);
+        b.execute_sql(
+            "UPDATE clips SET grace=? WHERE id=?",
+            params![now() - 1, id],
+        );
+        b.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+
+        assert!(!b.has(&id));
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 1);
+        b.execute_sql("UPDATE versions SET content=NULL", []);
+        if concurrent {
+            a.native("edit", json!({"id":id,"pinned":true,"label":"New"}))?;
+            a.sync()?;
+        }
+        b.sync()?;
+        a.sync()?;
+        assert_eq!(relay.row(&id).unwrap().keep, concurrent);
+        assert_eq!(a.query::<bool>("SELECT pinned FROM clips"), concurrent);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn stuck_conflicts_back_off_and_allow_overdue_clear() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let ids = (0..UPLOADS)
+        .map(|i| a.capture(text(&format!("stuck {i}"))))
+        .collect::<Vec<_>>();
+    a.sync()?;
+    for id in &ids {
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        // Force permanent version conflict (expected mismatch that never resolves).
+        a.execute_sql(
+            "UPDATE versions SET nonce=? WHERE id=?",
+            params![Uuid::new_v4().to_string(), id],
+        );
+        a.execute_sql("UPDATE pending SET conflicts=3 WHERE id=?", [id]);
+    }
+    // Set an old overdueSince while relay currently reports none.
+    a.store(|s| s.put_setting("overdueSince", "12345"))?;
+    for attempt in 0..3 {
+        let before = relay.routes("/v2/push");
+        let res = a.sync_once()?;
+
+        assert_eq!(
+            relay.routes("/v2/push") - before,
+            if attempt == 0 { UPLOADS } else { 0 }
+        );
+        assert_eq!(res["more"], false);
+        assert!(codes(&res).contains(&"conflict".to_string()));
+        assert!(!codes(&res).contains(&"archive_overdue".to_string()));
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_object_repairs_only_from_an_already_applied_version() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let image = photo(&"frame ".repeat(7500));
+    let id = a.capture(image.clone());
+    a.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    // R2 loses the object; suppose A upgraded from v1 (content=NULL) or had a rescan after 410.
+    relay.state.borrow_mut().objects.remove(&key);
+    a.execute_sql("UPDATE versions SET content=NULL WHERE id=?", [&id]);
+    a.store(|s| s.rescan())?;
+    a.sync()?;
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM unapplied WHERE reason='missing_blob'"),
+        0
+    );
+    // A still has the intact local clip and attachment, and edits it to trigger repair.
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Keep"}))?;
+    a.sync()?;
+
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert!(relay.row(&id).unwrap().keep);
+    let b = Node::joined(&relay, &a, "Peer");
+    b.sync()?;
+    assert_eq!(b.store.borrow().full(&id)?["data"], image["data"]);
+    // No repair from a different local version, even after another rescan.
+    let mut state = relay.state.borrow_mut();
+    let row = state.history.get_mut(&id).unwrap();
+    row.nonce = Uuid::new_v4().to_string();
+    let lost = row.object.clone().unwrap();
+    state.objects.remove(&lost);
+    drop(state);
+    for _ in 0..2 {
+        a.store(|s| s.rescan())?;
+        assert_eq!(a.sync()?["quarantined"], 1);
+    }
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn rejected_policy_write_adopts_only_the_authenticated_winner() -> Result<()> {
+    for forged in [false, true] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        a.sync()?;
+        let nonce = Uuid::new_v4().to_string();
+        let at = now() + 100;
+        let mac = policy_mac(&a.root(), if forged { 1 } else { 0 }, at, &nonce);
+        relay.state.borrow_mut().policy = Some(json!({"days":0,"at":at,"nonce":nonce,"mac":mac}));
+        a.native("retention", json!({"days":1}))?;
+        let result = a.sync_once();
+        if forged {
+            assert!(result.is_err());
+            assert_eq!(a.store.borrow().days()?, 1);
+            assert!(a.store.borrow().setting("policyDirty")?.is_some());
+        } else {
+            result?;
+            assert_eq!(a.store.borrow().days()?, 0);
+            assert_eq!(relay.state.borrow().days(), Some(0));
+            assert!(a.store.borrow().setting("policyDirty")?.is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn receipt_repair_defers_while_storage_is_being_copied() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id = a.capture(text("needs repair"));
+    a.sync()?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    let file = archive.join(format!("{id}.clip"));
+    std::fs::write(&file, b"damaged")?;
+    // The move has just copied this version. Until the switch commits,
+    // repairing the source would leave the copy and digest out of sync.
+    let work = a.store.borrow().file_work.clone();
+    let copying = work.lock().unwrap();
+    a.sync()?;
+    assert!(std::fs::read(&file)? == b"damaged");
+    assert!(!relay.row(&id).unwrap().preserved);
+    assert_eq!(a.query::<i64>("SELECT receipt_after FROM archives"), 0);
+    drop(copying);
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    assert_ne!(std::fs::read(file)?, b"damaged");
+    Ok(())
+}
+
+#[test]
+fn retry_rekeys_are_bounded_and_back_off_individually() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.sync()?;
+    for n in 0..=UPLOADS {
+        let mut item = photo(&format!("piece {n}"));
+        let id = a.capture(item.clone());
+        item["private"] = json!(true);
+        a.native("capture", item)?;
+        a.native("declassify", json!({"id":id}))?;
+        std::fs::rename(a.store.borrow().blobs.join(&id), a.dir.path().join(&id))?;
+    }
+    let (batch, more) = a.store.borrow().reborn(false)?;
+    assert!(more);
+    assert_eq!(batch.len(), UPLOADS);
+    for id in &batch {
+        a.store(|s| s.try_rebirth(id))?;
+    }
+    let (remaining, more) = a.store.borrow().reborn(true)?;
+    assert!(!more);
+    assert_eq!(remaining.len(), 1);
+    assert!(!batch.contains(&remaining[0]));
+    let start = now();
+    a.execute_sql("UPDATE withdrawals SET retry_at=1", []);
+    a.store(|s| s.try_rebirth(&batch[0]))?;
+    assert!(a.query::<i64>("SELECT max(retry_at) FROM withdrawals") >= start + 120);
+    Ok(())
+}
+
+#[test]
+fn storage_drain_defers_a_file_larger_than_the_remaining_budget() -> Result<()> {
+    let a = Node::first(&Relay::new(), "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let mut ids = Vec::new();
+    for size in [1536, 2560] {
+        let q = json!({"kind":"png","source":"app"});
+        let capture = a.store(|s| s.capture_bytes(&q, Origin::Native, &vec![1; size * 1024]))?;
+        ids.push(req(&capture, "id")?.to_owned());
+    }
+    std::fs::rename(away, &blobs)?;
+    let maintain = || a.store(|s| s.maintain(&json!({"syncEnabled":false})));
+    assert_eq!(maintain()?["more"], true);
+    assert!(blobs.join(&ids[0]).exists() && !blobs.join(&ids[1]).exists());
+    maintain()?;
+    assert!(blobs.join(&ids[1]).exists());
     Ok(())
 }

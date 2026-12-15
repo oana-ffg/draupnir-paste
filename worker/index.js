@@ -255,9 +255,16 @@ async function receipt(DB, body) {
 async function policy(DB, { days, at, nonce, mac }) {
   requireThat(Number.isSafeInteger(days) && days >= 0 && days <= MAX_DAYS
     && Number.isSafeInteger(at) && at >= 0 && uuid(nonce) && key32(mac));
-  await DB.prepare("INSERT OR REPLACE INTO policy(id,days,at,nonce,mac) VALUES(1,?,?,?,?)")
-    .bind(days, at, nonce, mac).run();
-  return empty();
+  const [, stored] = await DB.batch([
+    DB.prepare(`INSERT INTO policy(id,days,at,nonce,mac) VALUES(1,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET days=excluded.days, at=excluded.at,
+        nonce=excluded.nonce, mac=excluded.mac
+      WHERE (excluded.at,excluded.nonce) > (policy.at,policy.nonce)`).bind(days, at, nonce, mac),
+    DB.prepare("SELECT days,at,nonce,mac FROM policy WHERE id=1"),
+  ]);
+  const current = stored.results[0];
+  return current.at === at && current.nonce === nonce && current.days === days && current.mac === mac
+    ? empty() : json(current, 409);
 }
 
 // A MAC under the account root that a joining device checks its root against.
@@ -442,14 +449,16 @@ export default {
         SELECT id, nonce, preserved, ${DUE} AS due_at FROM history WHERE ${EXPIRABLE})
       WHERE due_at <= ?1 - CASE WHEN preserved THEN 0 ELSE ?2 END
       ORDER BY due_at LIMIT 25`).bind(time, GRACE).all();
-    // An intervening metadata change (including a pin) invalidates the nonce.
+    // A pin changes the nonce. An intervening policy change does not,
+    // so the write must also check that the row is still due.
     const writes = doomed.results.map(({ id, nonce }) => DB.prepare(`
       INSERT INTO history(id,nonce,deleted_at)
-      SELECT id,?,? FROM history WHERE id=? AND nonce=?
+      SELECT id,?1,?2 FROM history WHERE id=?3 AND nonce=?4 AND ${EXPIRABLE}
+        AND ${DUE} <= ?2 - CASE WHEN preserved THEN 0 ELSE ?5 END
       ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce,
         deleted_at=excluded.deleted_at, expired=1, expires=0, keep=NULL, anchor=NULL, grace=0,
         preserved=0, cipher=NULL, metadata=NULL, object_key=NULL`)
-      .bind(crypto.randomUUID(), time, id, nonce));
+      .bind(crypto.randomUUID(), time, id, nonce, GRACE));
     const cutoff = time - TOMBSTONE_LIFETIME;
     writes.push(
       DB.prepare(`INSERT OR REPLACE INTO deletions(id,cursor,nonce,proof) SELECT id,cursor,nonce,proof
@@ -463,10 +472,11 @@ export default {
     await DB.batch(writes);
     // A PUT may start until its lease ends and run for a size-scaled time.
     // Collect only after a second full lease, so no upload finishes later.
+    // DELETE binds one parameter per object. Leave room below D1's 100.
     const garbage = await DB.prepare(`SELECT object_key FROM uploads
       WHERE deadline<=?1-?2-size/?3
       AND NOT EXISTS(SELECT 1 FROM history WHERE history.object_key=uploads.object_key)
-      ORDER BY deadline LIMIT 100`).bind(time, LEASE, MIN_RATE).all();
+      ORDER BY deadline LIMIT 50`).bind(time, LEASE, MIN_RATE).all();
     if (garbage.results.length) {
       const keys = garbage.results.map(row => row.object_key);
       await BLOBS.delete(keys);

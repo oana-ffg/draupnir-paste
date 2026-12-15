@@ -273,7 +273,7 @@ test("nothing expires before a device sets the policy, which then applies to eve
   await call("policy", policy(0), 204);
   await sweep();
   assert.equal((await call("pull", { cursor: before.cursor })).changes.length, 0);
-  const month = policy(30);
+  const month = { ...policy(30), at: time + 1 };
   await call("policy", month, 204);
   await sweep();
   const after = await call("pull", { cursor: before.cursor });
@@ -608,4 +608,50 @@ test("metadata edits keep exactly the current object, reset preservation and nev
   await sweep();
   assert.equal(await bucket.head(key), null);
   assert.equal((await call("pull", { cursor: 0 })).changes[0].metadata, null);
+});
+
+test("older or tied policy writes cannot replace a newer Never before a sweep", async t => {
+  const { call, sweep, db } = await fixture(t);
+  const old = text(today - 20 * DAY);
+  await call("push", old);
+  await db.prepare("UPDATE history SET received=0").run();
+  await call("receipt", { items: [{ id: old.id, nonce: old.nonce }] }, 204);
+  const [low, high] = [id(), id()].sort();
+  const winner = { ...policy(0), at: time + 100, nonce: high };
+  const tied = { ...policy(1), at: winner.at, nonce: low };
+  await call("policy", tied, 204);
+  await call("policy", winner, 204);
+  await call("policy", winner, 204);
+  assert.deepEqual(await call("policy", policy(1), 409), winner);
+  assert.deepEqual(await call("policy", tied, 409), winner);
+  await sweep();
+  assert.equal((await db.prepare("SELECT expired FROM history WHERE id=?").bind(old.id).first()).expired, 0);
+});
+
+test("the sweep rechecks retention when Never is committed after selection", async t => {
+  const { call, db, bucket } = await fixture(t);
+  const old = text(today - 20 * DAY);
+  await call("push", old);
+  await db.prepare("UPDATE history SET received=0").run();
+  await call("policy", policy(1), 204);
+  const { default: relay } = await import("../index.js");
+  await relay.scheduled(null, { BLOBS: bucket, DB: {
+    prepare: sql => db.prepare(sql),
+    async batch(writes) {
+      await call("policy", { ...policy(0), at: time + 1 }, 204);
+      return db.batch(writes);
+    },
+  } });
+  assert.equal((await db.prepare("SELECT expired FROM history WHERE id=?").bind(old.id).first()).expired, 0);
+});
+
+test("upload garbage collection limits each D1 delete to fifty keys", async t => {
+  const { db, owner, sweep } = await fixture(t);
+  await db.batch(Array.from({ length: 51 }, () =>
+    db.prepare("INSERT INTO uploads VALUES(?,?,?,?,?)").bind(id(), owner.device, id(), 256, 1)));
+  const remaining = () => db.prepare("SELECT count(*) AS n FROM uploads").first("n");
+  await sweep();
+  assert.equal(await remaining(), 1);
+  await sweep();
+  assert.equal(await remaining(), 0);
 });

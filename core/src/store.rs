@@ -148,7 +148,11 @@ pub(crate) fn read_attachment(
     key: &[u8; 32],
     id: &str,
 ) -> Result<Vec<u8>> {
-    let sealed = fs::read(attachment(db, blobs, id)?).map_err(|_| {
+    read_attachment_at(&attachment(db, blobs, id)?, key, id)
+}
+
+pub(super) fn read_attachment_at(path: &Path, key: &[u8; 32], id: &str) -> Result<Vec<u8>> {
+    let sealed = fs::read(path).map_err(|_| {
         coded(
             "storage_unavailable",
             "Attachment unavailable. Reconnect the drive that holds it.",
@@ -818,16 +822,10 @@ impl Store {
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
         let staged = if blob {
-            Some(self.stage_attachment(&id, clip.data).map_err(|error| {
-                if error.downcast_ref::<std::io::Error>().is_some() {
-                    coded(
-                        sync::STORAGE,
-                        "Could not save an attachment. Check storage access and available space.",
-                    )
-                } else {
-                    error
-                }
-            })?)
+            Some(
+                self.stage_attachment(&id, clip.data)
+                    .map_err(archive::write_error)?,
+            )
         } else {
             None
         };
@@ -959,7 +957,7 @@ impl Store {
             let tx = self.db.transaction()?;
             let demoted = tx
                 .prepare(
-                    "SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified",
+                    "SELECT id FROM clips WHERE digest=? AND (NOT private OR checked<0) AND NOT declassified",
                 )?
                 .query_map([digest], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1033,6 +1031,7 @@ impl Store {
             }
         }
         archive::replace(&self.db, &path, &encrypt(&self.key, data, id)?)
+            .map_err(archive::write_error)
     }
 
     /// The storage folders in use: those of the last committed `paths`,
@@ -1097,6 +1096,12 @@ impl Store {
         let kind: String = found(
             tx.query_row("SELECT kind FROM clips WHERE id=?", [id], |r| r.get(0)),
             "clip",
+        )?;
+        check(
+            !tx.prepare("SELECT 1 FROM clips WHERE id=? AND checked<0")?
+                .exists([id])?,
+            sync::STORAGE,
+            "Reconnect storage so the attachment can be checked first.",
         )?;
         let syncable = kind != "file";
         // Agent visibility is never widened after capture. The user can still
@@ -1182,9 +1187,15 @@ impl Store {
             s(item, "kind"),
             item,
         )?;
-        Store::withdraw(&tx, self.archive.as_deref(), id)?;
-        let paths =
-            archive::remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        let mut paths = Store::withdraw(&tx, self.archive.as_deref(), id)?;
+        paths.extend(archive::remove_clip(
+            &tx,
+            &self.blobs,
+            self.archive.as_deref(),
+            id,
+            false,
+            false,
+        )?);
         tx.commit()?;
         self.grants.remove(id);
         archive::remove_now(&self.db, &paths)
@@ -1374,6 +1385,20 @@ fn seal_entry(
         "INSERT INTO vault VALUES(?,?,?,?,?,?)",
         params![id, created, source, kind, boxed, epoch],
     )?;
+    Ok(())
+}
+
+/// Preserve a deletion's nonce across repeated or overlapping requests.
+pub(super) fn ensure_deletion(db: &Connection, id: &str) -> Result<()> {
+    if !db
+        .prepare(
+            "SELECT 1 FROM pending WHERE id=?1 AND op='delete'
+         UNION ALL SELECT 1 FROM tombstones WHERE id=?1 AND manual",
+        )?
+        .exists([id])?
+    {
+        queue_delete(db, id)?;
+    }
     Ok(())
 }
 
@@ -1778,6 +1803,18 @@ mod tests {
     }
 
     #[test]
+    fn storage_failed_duplicate_repair_reports_unavailable() -> Result<()> {
+        let (dir, mut db) = test_store();
+        let q = json!({"kind":"png","source":"app","data":b64(b"image")});
+        let captured = db.native("capture", &q)?;
+        let path = db.blobs.join(req(&captured, "id")?);
+        fs::rename(&path, dir.path().join("away"))?;
+        fs::create_dir(&path)?;
+        assert_eq!(failure(db.native("capture", &q)), sync::STORAGE);
+        Ok(())
+    }
+
+    #[test]
     fn a_repeat_repairs_a_missing_or_damaged_attachment() -> Result<()> {
         let (_t, mut db) = test_store();
         let bytes = b64(png(8, 8));
@@ -1839,8 +1876,8 @@ mod tests {
         let id = id.as_str().unwrap();
         db.native("edit", &json!({"id":id,"label":"Trips","pinned":true}))?;
         // OCR now finds a secret in the same image: the ordinary clip becomes
-        // private, its queued upload is dropped and its relay copy deleted. It
-        // never goes to the vault a second time.
+        // private. No account was ever bound so cancelling the put suffices.
+        // It never goes to the vault a second time.
         let again = db.native("capture", &image("password: Huginn2026!"))?;
         assert_eq!(again, json!({"id":id,"class":"private","duplicate":true}));
         assert_eq!(
@@ -1853,7 +1890,7 @@ mod tests {
         );
         assert_eq!(
             db.count("SELECT count(*) FROM pending WHERE op='delete'")?,
-            1
+            0
         );
         assert_eq!(db.count("SELECT count(*) FROM vault")?, 0);
         // An ordinary repeat never weakens it.

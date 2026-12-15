@@ -37,6 +37,17 @@ pub(super) fn storage_problem(waiting: i64) -> Value {
     )
 }
 
+/// Preserve database and busy failures, but classify file I/O uniformly.
+pub(super) fn write_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<std::io::Error>().is_some() && code_of(&error) == "error" {
+        return error.context(Coded {
+            code: sync::STORAGE,
+            message: "Could not write a file. Check storage access and available space.".into(),
+        });
+    }
+    error
+}
+
 pub(super) fn repaired_problem(repaired: usize) -> Value {
     problem(
         "archive_repaired",
@@ -63,14 +74,15 @@ pub(super) enum Preserved {
     Lost,
 }
 
-/// Archive files without a database row, found by listing the archive folder
-/// once per launch and after the archive moves.
+/// Progress through files awaiting indexing or reclassification.
 #[derive(Default)]
 pub(crate) struct Scan {
     /// Files still to index, or None before the folder was listed.
     unknown: Option<Vec<String>>,
     /// Files listed this launch that could not be read.
     unreadable: usize,
+    /// Last masked row tried this pass, including missing or damaged files.
+    masked_after: i64,
 }
 
 /// Who reads archive search results. Agents get visible text only, and their
@@ -146,32 +158,63 @@ struct Files {
     key: Zeroizing<[u8; 32]>,
 }
 
-fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
-    let blobs = store::dir(req(q, "blobs")?)?;
-    let archive = q["archive"]
-        .as_str()
-        .filter(|v| !v.is_empty())
-        .map(store::dir)
-        .transpose()?;
+/// Resolve aliases even when the last components have not been created.
+/// In particular, SQLite may omit the Windows verbatim prefix on db.path().
+fn prospective(path: &Path) -> Result<PathBuf> {
+    check(path.is_absolute(), "invalid", "absolute directory required")?;
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(base) => {
+                let tail = path.strip_prefix(ancestor)?;
+                check(
+                    !tail
+                        .components()
+                        .any(|c| c == std::path::Component::ParentDir),
+                    "invalid",
+                    "Cannot resolve a missing parent directory.",
+                )?;
+                return Ok(base.join(tail));
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(Coded {
+                    code: sync::STORAGE,
+                    message: "Cannot check storage folders. Check directory access.".into(),
+                }));
+            }
+        }
+    }
+    Err(coded(
+        sync::STORAGE,
+        "Storage is unavailable. Reconnect it.",
+    ))
+}
+
+fn directory_paths(q: &Value, spool: &Path) -> Result<(PathBuf, Option<PathBuf>)> {
+    let blobs = req(q, "blobs")?;
+    let archive = q["archive"].as_str().filter(|v| !v.is_empty());
+    let a = archive.map(|p| prospective(Path::new(p))).transpose()?;
+    check_storage_roots(spool, &prospective(Path::new(blobs))?, a.as_deref())?;
+    let blobs = store::dir(blobs)?;
+    let archive = archive.map(store::dir).transpose()?;
+    check_storage_roots(spool, &blobs, archive.as_deref())?;
     Ok((blobs, archive))
 }
 
-/// Both configured roots are canonical. Compare with the canonical spool
-/// too, since SQLite and the OS can spell the database folder differently.
-fn check_storage_roots(db: &Connection, blobs: &Path, archive: Option<&Path>) -> Result<()> {
-    let spool = store::spool(db)?;
-    let reserved = match fs::canonicalize(&spool) {
-        Ok(path) => path,
-        Err(e) if e.kind() == ErrorKind::NotFound => spool,
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(Coded {
-                code: sync::STORAGE,
-                message: "Cannot check the local attachment spool. Check directory access.".into(),
-            }));
-        }
+fn check_storage_roots(spool: &Path, blobs: &Path, archive: Option<&Path>) -> Result<()> {
+    let reserved = prospective(spool)?;
+    let inside = |path: &Path| {
+        let mut parts = path.components();
+        reserved.components().all(|c| {
+            parts.next().is_some_and(|p| {
+                p == c
+                    || (cfg!(any(windows, target_vendor = "apple"))
+                        && p.as_os_str().eq_ignore_ascii_case(c.as_os_str()))
+            })
+        })
     };
     check(
-        !blobs.starts_with(&reserved) && !archive.is_some_and(|path| path.starts_with(&reserved)),
+        !inside(blobs) && !archive.is_some_and(inside),
         "invalid",
         "The attachment spool is reserved.",
     )
@@ -205,26 +248,54 @@ fn claimed(db: &Connection, path: &Path) -> Result<bool> {
         .exists([path_str(path)?])?)
 }
 
-/// Claim a file only after exclusive creation proves it belongs to us.
-/// Before the journal commit a crash can leave at most an empty file.
-/// Never pre-journal a batch of destinations that may already exist.
+/// Record one destination before exclusive creation. Never journal an
+/// existing file. If interrupted before confirmation, cleanup may remove
+/// only an empty reservation, since writing cannot have started.
+fn ensure_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(coded(sync::STORAGE, "A destination file already exists.")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(write_error(error.into())),
+    }
+}
+
+fn begin_file(db: &Connection, path: &Path, claimed: bool, size: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO garbage(path,claimed,spooled,creating) VALUES(?,?,?,1)",
+        params![path_str(path)?, claimed, size],
+    )?;
+    Ok(())
+}
+
+fn confirm_file(db: &Connection, path: &Path, created: &std::io::Result<File>) -> Result<()> {
+    if created.is_ok() {
+        ensure!(
+            db.execute(
+                "UPDATE garbage SET creating=0 WHERE path=? AND creating",
+                [path_str(path)?]
+            )? == 1,
+            "lost file reservation"
+        );
+    } else {
+        // Lost the exclusive create, so no file at this path belongs to us.
+        retain(db, path)?;
+    }
+    Ok(())
+}
+
 fn reserve<S: Shared>(session: &Session<S>, path: &Path) -> Result<File> {
+    ensure_absent(path)?;
     session.with(|store| {
         let known = store
             .db
             .prepare("SELECT 1 FROM garbage WHERE path=?")?
             .exists([path_str(path)?])?;
-        check(!known, "busy", CLEANUP_BUSY)
+        check(!known, "busy", CLEANUP_BUSY)?;
+        begin_file(&store.db, path, true, 0)
     })?;
-    let file = create(path)?;
-    session.with(|store| {
-        store.db.execute(
-            "INSERT INTO garbage(path,claimed) VALUES(?,1)",
-            [path_str(path)?],
-        )?;
-        Ok(())
-    })?;
-    Ok(file)
+    let file = create(path);
+    session.with(|store| confirm_file(&store.db, path, &file))?;
+    file.map_err(|e| write_error(e.into()))
 }
 
 /// Leave a claimed file to cleanup.
@@ -277,13 +348,13 @@ pub(super) fn stage(db: &Connection, path: &Path, sealed: &[u8]) -> Result<i64> 
     } else {
         0
     };
-    let file = create(path)?;
-    db.execute(
-        "INSERT INTO garbage(path,spooled) VALUES(?,?)
-         ON CONFLICT(path) DO UPDATE SET spooled=excluded.spooled",
-        params![path_str(path)?, size],
-    )?;
-    fill(file, path, &[sealed])?;
+    ensure_absent(path)?;
+    // A previous unclaimed removal may already have removed this name.
+    retain(db, path)?;
+    begin_file(db, path, false, size)?;
+    let file = create(path);
+    confirm_file(db, path, &file)?;
+    fill(file?, path, &[sealed])?;
     Ok(size)
 }
 
@@ -343,16 +414,30 @@ fn drain<S: Shared>(session: &Session<S>) -> Result<bool> {
             .prepare(
                 "UPDATE garbage SET claimed=1 WHERE rowid IN
                    (SELECT rowid FROM garbage WHERE NOT claimed ORDER BY tried,rowid LIMIT ?)
-                 RETURNING path",
+                 RETURNING path,creating",
             )?
-            .query_map([DRAIN_BATCH], |r| r.get::<_, String>(0))?
+            .query_map([DRAIN_BATCH], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     let full = batch.len() as i64 == DRAIN_BATCH;
     let outcomes: Vec<(String, bool)> = batch
         .into_iter()
-        .map(|path| {
-            let removed = remove(Path::new(&path));
+        .map(|(path, creating)| {
+            // An unconfirmed reservation cannot own a nonempty file or link.
+            let removed = if creating {
+                match fs::symlink_metadata(&path) {
+                    Ok(m) if !m.is_file() || m.len() != 0 => true,
+                    Ok(_) => remove(Path::new(&path)),
+                    Err(error) => {
+                        error.kind() == ErrorKind::NotFound
+                            && Path::new(&path).parent().is_some_and(Path::is_dir)
+                    }
+                }
+            } else {
+                remove(Path::new(&path))
+            };
             (path, removed)
         })
         .collect();
@@ -395,9 +480,6 @@ fn drain_spool<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
     })?;
     let mut budget = ARCHIVE_BYTES;
     for id in ids.iter().take(ARCHIVE_FILES) {
-        if budget == 0 {
-            return Ok(true);
-        }
         let plan = session.with(|store| {
             let Some(size) = store
                 .db
@@ -428,14 +510,17 @@ fn drain_spool<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
         let Some((size, src, dest)) = plan else {
             continue;
         };
+        if budget != ARCHIVE_BYTES && size as u64 > budget {
+            return Ok(true);
+        }
         budget = budget.saturating_sub(size as u64);
         let mut created = false;
         let copy = (|| -> Result<()> {
-            let target = reserve(session, &dest)?;
-            created = true;
             let bytes = read_limited(File::open(&src)?, MAX_BLOB)?;
             ensure!(bytes.len() as i64 == size, "wrong attachment size");
             drop(Zeroizing::new(decrypt(&files.key, &bytes, id)?));
+            let target = reserve(session, &dest)?;
+            created = true;
             write_verified(&bytes, target, &dest)
         })();
         let copy = match copy {
@@ -622,7 +707,7 @@ pub(super) fn remove_clip(
                     &format!(
                         "UPDATE {table} SET (expired_created,expired_grace)=
                      (SELECT created,grace FROM clips WHERE id=?1)
-                     WHERE id=?1 AND op='put' AND edits!=0 AND (
+                     WHERE id=?1 AND op='put' AND coalesce(edits,1)!=0 AND (
                        EXISTS(SELECT 1 FROM versions WHERE id=?1) OR
                        EXISTS(SELECT 1 FROM detached WHERE id=?1))"
                     ),
@@ -894,7 +979,7 @@ fn write_copy(
 // Re-check skew even after a lock-free archive write. A concurrent sync
 // may have learned about the bad clock while maintenance was in progress.
 const DUE: &str = "NOT EXISTS(SELECT 1 FROM settings WHERE k='clockSkew')
-    AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
+    AND checked>=0 AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
     AND (NOT syncable OR NOT :sync
       OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
       OR (created<=:hold AND grace<=:grace_hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
@@ -956,9 +1041,23 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     let mut work = Work::default();
     work.more |= drain(&session)?;
     work.more |= drain_spool(&session, &files)?;
+    work.more |= recheck_markup(&session, &files)?;
     index_archive(&session, &files, &mut work)?;
     if days > 0 {
         if files.archive.is_some() {
+            let (rekeys, more) = session.with(|store| store.reborn(true))?;
+            work.more |= more;
+            for id in rekeys {
+                session.with(|store| store.try_rebirth(&id))?;
+            }
+            work.waiting += session.with(|store| {
+                Ok(store.db.query_row(
+                    "SELECT count(*) FROM withdrawals w JOIN clips c USING(id)
+                 WHERE c.syncable AND w.failures>0 AND (? OR c.spooled>0)",
+                    [store.blobs_ready()],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })?;
             mirror(&session, &files, &mut work)?;
         }
         let due = Due::new(time - days * DAY, time, sync_enabled);
@@ -1017,6 +1116,77 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     })
 }
 
+/// A detector upgrade can leave an entire drive of markup to verify.
+/// Retry one bounded pass, reading and classifying outside the history lock.
+/// A failed file stays masked and reported until a later pass can read it.
+fn recheck_markup<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
+    let online = session.with(|s| Ok(s.blobs_ready()))?;
+    let mut budget = Work::default();
+    loop {
+        // Fetch just one body at a time. A page of large plain-text
+        // fallbacks can alone exceed a mobile extension's memory budget.
+        let Some((row, id, kind, text, ocr, path)) = session.with(|s| {
+            let next =
+                s.db.query_row(
+                    "SELECT rowid,id,kind,text,ocr FROM clips
+                 WHERE checked<0 AND rowid>?1 AND (?2 OR spooled>0)
+                 ORDER BY rowid LIMIT 1",
+                    params![s.scan.masked_after, online],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((row, id, kind, text, ocr)) = next else {
+                s.scan.masked_after = 0;
+                return Ok(None);
+            };
+            let path = store::attachment(&s.db, &s.blobs, &id)?;
+            Ok(Some((row, id, kind, text, ocr, path)))
+        })?
+        else {
+            return Ok(false);
+        };
+        let size =
+            text.len() as u64 + ocr.len() as u64 + fs::metadata(&path).map_or(0, |m| m.len());
+        if !budget.afford(size) {
+            return Ok(true);
+        }
+        let verdict = match store::read_attachment_at(&path, &files.key, &id) {
+            Ok(data) => {
+                let data = Zeroizing::new(data);
+                Some((
+                    store::verdict(&kind, &text, &ocr, &data),
+                    store::digest(&kind, &text, &data),
+                ))
+            }
+            Err(error) if code_of(&error) == sync::STORAGE => None,
+            Err(error) => return Err(error),
+        };
+        session.with(|s| {
+            if let Some((class, digest)) = verdict {
+                let tx = s.db.transaction()?;
+                if tx.execute(
+                    "UPDATE clips SET digest=coalesce(digest,?1) WHERE id=?2 AND checked<0",
+                    params![digest, id],
+                )? == 1
+                {
+                    Store::apply_verdict(&tx, s.archive.as_deref(), &id, class)?;
+                }
+                tx.commit()?;
+            }
+            s.scan.masked_after = row;
+            Ok(())
+        })?;
+    }
+}
+
 /// Index archive files that search cannot find yet: items archived before
 /// the index existed and files without a row, such as those of a database
 /// restored from an older copy. Unreadable files are counted and skipped.
@@ -1046,10 +1216,8 @@ fn index_archive<S: Shared>(session: &Session<S>, files: &Files, work: &mut Work
                 }
             }
             drop(known);
-            store.scan = Scan {
-                unknown: Some(unknown),
-                unreadable: 0,
-            };
+            store.scan.unknown = Some(unknown);
+            store.scan.unreadable = 0;
             Ok(())
         })?;
     }
@@ -1184,11 +1352,14 @@ fn expire<S: Shared>(
         let limit = EXPIRE_BATCH as i64 + 1;
         let mut params = due.params();
         params.push((":limit", &limit));
+        params.push((":archiving",&archiving));
         let candidates = tx
             .prepare(&format!(
                 "SELECT id,hoardable,EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id),
                    archive_after>:now AS backing_off
-                 FROM clips WHERE {DUE} ORDER BY backing_off,created LIMIT :limit"
+                 FROM clips WHERE {DUE}
+                 AND NOT (:archiving AND syncable AND EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=clips.id))
+                 ORDER BY backing_off,created LIMIT :limit"
             ))?
             .query_map(&*params, |r| {
                 Ok((
@@ -1251,9 +1422,9 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         .file_work
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let (blobs, archive) = directory_paths(q)?;
+    let spool = session.with(|store| store::spool(&store.db))?;
+    let (blobs, archive) = directory_paths(q, &spool)?;
     session.with(|store| {
-        check_storage_roots(&store.db, &blobs, archive.as_deref())?;
         // Claims of an interrupted run; this one holds the file work lock.
         store
             .db
@@ -1266,7 +1437,7 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         let file = reserve(&session, &probe)?;
         let written = fill(file, &probe, &[]);
         session.with(|store| release(&store.db, &probe))?;
-        written?;
+        written.map_err(write_error)?;
     }
     clean(&session)?;
     let mut copied = HashSet::new();
@@ -1316,11 +1487,13 @@ fn clean<S: Shared>(session: &Session<S>) -> Result<()> {
             .db
             .query_row("SELECT count(*) FROM garbage", [], |r| r.get::<_, i64>(0))?)
     })?;
-    ensure!(
+    check(
         pending == 0,
-        "{pending} encrypted files await removal. Reconnect storage and check write access."
-    );
-    Ok(())
+        sync::STORAGE,
+        &format!(
+            "{pending} encrypted files await removal. Reconnect storage and check write access."
+        ),
+    )
 }
 
 /// Copy a file to its new name, flushed and verified on readback.
@@ -1394,12 +1567,14 @@ impl Store {
         } else {
             None
         };
-        let paths = match &saved {
-            Some(value) => serde_json::from_str(value)?,
-            None => directory_paths(q)?,
-        };
-        check_storage_roots(db, &paths.0, paths.1.as_deref())?;
-        if desktop && saved.is_none() {
+        let spool = store::spool(db)?;
+        if let Some(value) = saved {
+            let paths: (PathBuf, Option<PathBuf>) = serde_json::from_str(&value)?;
+            check_storage_roots(&spool, &paths.0, paths.1.as_deref())?;
+            return Ok(paths);
+        }
+        let paths = directory_paths(q, &spool)?;
+        if desktop {
             db.execute(
                 "INSERT INTO settings VALUES('paths',?)",
                 [serde_json::to_string(&paths)?],
@@ -1528,17 +1703,8 @@ impl Store {
                 purge,
                 publish,
             )?);
-            // Members already deleted, or being deleted, need nothing more.
-            if publish
-                && member != id
-                && !tx
-                    .prepare(
-                        "SELECT 1 FROM pending WHERE id=?1 AND op='delete'
-                         UNION ALL SELECT 1 FROM tombstones WHERE id=?1 AND manual",
-                    )?
-                    .exists([member])?
-            {
-                store::queue_delete(&tx, member)?;
+            if publish && member != id {
+                store::ensure_deletion(&tx, member)?;
             }
         }
         tx.commit()?;
@@ -1735,8 +1901,12 @@ impl Store {
 
     fn archive_digest(&self, id: &str) -> Result<String> {
         store::found(
-            self.db
-                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0)),
+            self.db.query_row(
+                "SELECT digest FROM archives WHERE id=?1 AND NOT EXISTS(
+                  SELECT 1 FROM clips WHERE id=?1 AND private)",
+                [id],
+                |r| r.get(0),
+            ),
             "archived item",
         )
     }
@@ -1767,6 +1937,7 @@ impl Store {
         let mut statement = self.db.prepare(&format!(
             "SELECT id,kind,text,ocr,created,device,source,label FROM archives
              WHERE indexed=1 AND {filter}
+             AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=archives.id AND private)
              AND (created,rowid) < (?2, coalesce((SELECT rowid FROM archives WHERE id=?3), 9223372036854775807))
              ORDER BY created DESC,rowid DESC"
         ))?;
@@ -1890,6 +2061,48 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn deferred_markup_checks_are_bounded_and_get_past_unreadable_files() -> Result<()> {
+        let (root, mut store) = test_store();
+        let mut ids = Vec::new();
+        for n in 0..=ARCHIVE_FILES {
+            let item=store.native("capture",&json!({"kind":"html","text":format!("entry {n}"),"source":"app","data":b64(format!("<b>{n}</b>"))}))?;
+            ids.push(req(&item, "id")?.to_owned());
+        }
+        let away = root.path().join("unplugged");
+        fs::rename(&store.blobs, &away)?;
+        store
+            .db
+            .execute("UPDATE clips SET checked=0,digest=NULL", [])?;
+        store.reclassify()?;
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        fs::rename(&away, &store.blobs)?;
+        let first = store.blobs.join(&ids[0]);
+        let missing = root.path().join("missing");
+        fs::rename(&first, &missing)?;
+        let waiting = |s: &Store| {
+            s.db.query_row(
+                "SELECT count(*) FROM clips WHERE checked<0 AND private",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(store.maintain(&unsynced())?["more"], true);
+        assert_eq!(waiting(&store)?, 2);
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        assert_eq!(waiting(&store)?, 1);
+        fs::rename(missing, first)?;
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        assert_eq!(waiting(&store)?, 0);
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM clips WHERE digest IS NULL")?
+                .exists([])?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn spool_is_reserved_at_open_and_on_path_changes() -> Result<()> {
         let home = tempfile::tempdir()?;
         let root = home.path();
@@ -1900,6 +2113,7 @@ mod tests {
             code_of(&Store::open(&options).err().context("unexpected open")?),
             "invalid"
         );
+        assert!(!spool.exists());
         options["blobs"] = json!(root.join("blobs"));
         let (mut store, _) = Store::open(&options)?;
         assert_eq!(
@@ -1919,6 +2133,37 @@ mod tests {
             "invalid"
         );
         assert_ne!(store.blobs, spool);
+        assert!(!spool.exists());
+        #[cfg(unix)]
+        {
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(root, &alias)?;
+            let other = root.join("unused");
+            let err = store
+                .paths(&json!({"blobs":other, "archive":alias.join("history.spool/rogue")}))
+                .unwrap_err();
+            assert_eq!(code_of(&err), "invalid");
+            assert!(!spool.exists() && !other.exists());
+            let moved = alias.join("valid");
+            store.paths(&json!({"blobs":moved}))?;
+            assert_eq!(store.storage()?["blobs"], json!(moved.canonicalize()?));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn storage_cleanup_and_creation_errors_report_unavailable() -> Result<()> {
+        let (root, mut store) = test_store();
+        let absent = root.path().join("unplugged");
+        let target = absent.join("image");
+        let shared = Mutex::new(&mut store);
+        let session = Session::new(&shared)?;
+        assert_eq!(
+            code_of(&reserve(&session, &target).unwrap_err()),
+            sync::STORAGE
+        );
+        session.with(|db| defer(&db.db, &target))?;
+        assert_eq!(code_of(&clean(&session).unwrap_err()), sync::STORAGE);
         Ok(())
     }
 
