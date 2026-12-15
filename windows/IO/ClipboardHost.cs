@@ -110,14 +110,22 @@ internal sealed class ClipboardHost : IDisposable
     // Replace the clipboard with formats owned by next. Clipboard thread, clipboard open. The
     // previous owner learns it is gone through WM_DESTROYCLIPBOARD inside EmptyClipboard; when
     // emptying fails nothing changed, the previous owner included.
-    private void Write(IEnumerable<(uint Format, byte[]? Data)> formats, Placed? next)
+    private void Write(IEnumerable<(uint Format, byte[]? Data)> formats, Placed? next, Action? check = null)
     {
+        check?.Invoke();
         try { system.Empty(); }
         catch (Win32Exception ex) { throw new ClipboardWriteException(emptied: false, ex); }
         system.Owner = next;
         try
         {
-            foreach (var (format, data) in formats) system.Set(format, data);
+            foreach (var (format, data) in formats)
+            {
+                check?.Invoke();
+                system.Set(format, data);
+            }
+            // Cancellation or expiry inside the last SetClipboardData still has to roll back
+            // under this open. Settlement itself is deliberately uncancellable.
+            check?.Invoke();
         }
         catch (Exception ex) { throw new ClipboardWriteException(emptied: true, ex); }
         finally
@@ -365,11 +373,14 @@ internal sealed class ClipboardHost : IDisposable
     // How a restored snapshot is owned: our own concealed copy comes back with its remaining time.
     private Placed Placement(ClipboardSnapshot prior) => prior.ConcealedUntil is { } expires ? new Copied(expires) : new Restored();
 
+    internal static PasteRefusedException CopyExpired() =>
+        new(PasteRefusal.Expired, "The copy expired before it could be placed on the clipboard.");
+
     // An explicit copy: a real copy, or a concealed one that stays out of clipboard history and
-    // clears itself after 60 seconds if it is still on the clipboard. With expected, the copy is
+    // clears itself after 60 seconds or at an earlier expiry. With expected, the copy is
     // made only if the clipboard has not changed since that sequence number, so it never replaces
     // a newer copy.
-    internal async Task CopyAsync(ClipboardData data, bool concealed, uint? expected, CancellationToken token)
+    internal async Task CopyAsync(ClipboardData data, bool concealed, uint? expected, CancellationToken token, DateTimeOffset? expires = null)
     {
         try
         {
@@ -377,25 +388,38 @@ internal sealed class ClipboardHost : IDisposable
             {
                 token.ThrowIfCancellationRequested();
                 if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
+                if (time.GetUtcNow() >= expires) throw CopyExpired();
                 if (expected is { } sequence && system.Sequence != sequence)
                     throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
                 var prior = Snapshot();
                 var transaction = Prepare(prior, new ClipboardData([]), concealed, 0);
                 try
                 {
-                    token.ThrowIfCancellationRequested();
-                    if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                    var expires = concealed ? time.GetUtcNow() + ConcealedLife : (DateTimeOffset?)null;
+                    var clearAt = expires;
+                    if (concealed)
+                    {
+                        var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
+                        if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
+                    }
+                    void Check()
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
+                        if (time.GetUtcNow() >= clearAt) throw CopyExpired();
+                    }
                     var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
-                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, transaction);
-                    var copy = new Copied(expires) { Generation = transaction.Generation };
+                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, transaction, Check);
+                    var copy = new Copied(clearAt) { Generation = transaction.Generation };
                     system.Owner = copy;
-                    if (expires is { } until) _ = ExpireAsync(copy, until);
+                    if (clearAt is { } until) _ = ExpireAsync(copy, until);
                 }
                 catch (ClipboardWriteException ex)
                 {
-                    failed(ex);
                     var cleanup = ex.Emptied ? RollBack(transaction) : SettleResult.Done;
+                    if (ex.InnerException is PasteRefusedException refused) throw refused.After(cleanup);
+                    if (ex.InnerException is OperationCanceledException && cleanup == SettleResult.Done)
+                        throw new OperationCanceledException("The copy was cancelled.", ex, token);
+                    failed(ex);
                     throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not copy the clip.", cleanup);
                 }
                 finally { transaction.Release(); }

@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using static Draupnir.Tests.Expect;
 
 namespace Draupnir.Tests;
@@ -11,6 +13,41 @@ internal sealed class ManualClock : TimeProvider
     public override DateTimeOffset GetUtcNow() => Now;
     public override long TimestampFrequency => TimeSpan.TicksPerSecond;
     public override long GetTimestamp() => Now.UtcTicks;
+
+    private readonly List<Alarm> timers = [];
+
+    public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+    {
+        var alarm = new Alarm(this, () => callback(state));
+        alarm.Change(dueTime, period);
+        timers.Add(alarm);
+        return alarm;
+    }
+
+    internal void AdvanceTo(DateTimeOffset now)
+    {
+        Now = now;
+        foreach (var alarm in timers.ToArray()) alarm.Fire(now);
+    }
+
+    private sealed class Alarm(ManualClock clock, Action callback) : ITimer
+    {
+        private DateTimeOffset? due;
+        public bool Change(TimeSpan delay, TimeSpan period)
+        {
+            if (period != Timeout.InfiniteTimeSpan) throw new NotSupportedException("Only one-shot timers are used here.");
+            due = delay == Timeout.InfiniteTimeSpan ? null : clock.Now + delay;
+            return true;
+        }
+
+        internal void Fire(DateTimeOffset now)
+        {
+            if (due <= now) { due = null; callback(); }
+        }
+
+        public void Dispose() => due = null;
+        public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+    }
 }
 
 internal static class ProblemsTests

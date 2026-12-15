@@ -117,6 +117,8 @@ internal static class WindowsTests
         try
         {
             await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, null, default);
+            await Reject<PasteRefusedException>(() => host.CopyAsync(Text("expired"), true, null, default, DateTimeOffset.UtcNow));
+            await Reject<OperationCanceledException>(() => host.CopyAsync(Text("cancelled"), false, null, new CancellationToken(true)));
             var prior = await host.SnapshotAsync(Budget, default);
             Check(prior.Unrestorable == null && Unicode(prior.Data) == "Draupnir test: previous clipboard", "a plain copy is restorable");
 

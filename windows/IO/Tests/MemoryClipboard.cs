@@ -18,7 +18,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal bool Busy, Excluded;
     internal int Empties;
     internal Func<int, uint, bool>? Fail;
-    internal Action? AfterPublish;
+    internal Action? AfterPublish, Closed;
     private uint requester;
     private int opening;
     private bool opened;
@@ -59,6 +59,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     {
         Check(opened, "balanced clipboard opens");
         opened = false;
+        Closed?.Invoke();
         return true;
     }
 

@@ -87,13 +87,18 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
         }
     }
 
-    // An explicit Copy. Takes ownership of payload.
-    internal async Task CopyAsync(ClipboardData payload, bool concealed, CancellationToken stop)
+    // An explicit Copy. Preparation can take seconds, so check the caller both before it
+    // starts and after it returns, even if a decoder completed despite cancellation.
+    internal async Task CopyAsync(Func<CancellationToken, Task<ClipboardData>> prepare, bool concealed,
+        CancellationToken stop, DateTimeOffset? expires = null)
     {
+        stop.ThrowIfCancellationRequested();
+        if (time.GetUtcNow() >= expires) throw ClipboardHost.CopyExpired();
+        var payload = await prepare(stop);
         try
         {
             await gate.WaitAsync(stop);
-            try { await clipboard.CopyAsync(payload, concealed, null, stop); }
+            try { await clipboard.CopyAsync(payload, concealed, null, stop, expires); }
             finally { gate.Release(); }
         }
         finally { payload.Wipe(); }

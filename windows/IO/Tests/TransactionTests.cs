@@ -10,6 +10,7 @@ namespace Draupnir.Tests;
 internal static class TransactionTests
 {
     private static ClipboardData Payload() => new([(13u, new byte[] { 2 }), (0xC123u, new byte[] { 4 })]);
+    private static Task<ClipboardData> PrepareCopy(CancellationToken _) => Task.FromResult(Payload());
     private static readonly PasteTimings Quick = new(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
 
     private sealed class Target(MemoryClipboard board) : IPasteTarget
@@ -64,6 +65,7 @@ internal static class TransactionTests
     {
         await Generations();
         await Faults();
+        await CopyLifetime();
         await Protection();
         await Rendering();
         await Cleanup();
@@ -110,12 +112,79 @@ internal static class TransactionTests
         Check(unexpected.Board.Text == 1, "an unexpected exception also restores");
         using var copy = new Fixture();
         copy.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
-        await Reject<PasteRefusedException>(() => copy.Flow.CopyAsync(Payload(), true, default));
+        await Reject<PasteRefusedException>(() => copy.Flow.CopyAsync(PrepareCopy, true, default));
         Check(copy.Board.Text == 1, "a failed explicit copy also rolls back");
         using var failed = new Fixture();
         failed.Board.Fail = (attempt, format) => attempt >= 2 && format == 13;
         Check((await failed.Run()).Status == "restore_failed" && failed.Board.Data.Count == 0 && failed.Failures == 2,
             "failure on both restoration attempts clears the partial write");
+    }
+
+    private static async Task CopyLifetime()
+    {
+        foreach (bool concealed in new[] { false, true })
+        {
+            using var f = new Fixture();
+            using var cancellation = new CancellationTokenSource();
+            f.Board.Fail = (attempt, format) =>
+            {
+                if (attempt == 1 && format == 0xC123) cancellation.Cancel();
+                return false;
+            };
+            await Reject<OperationCanceledException>(() => f.Flow.CopyAsync(PrepareCopy, concealed, cancellation.Token));
+            Check(f.Board.Text == 1 && f.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1,
+                "cancellation during the final format rolls back before close");
+            int writes = f.Board.Empties;
+            await Reject<OperationCanceledException>(() => f.Flow.CopyAsync(PrepareCopy, concealed, cancellation.Token));
+            Check(f.Board.Empties == writes, "pre-cancelled copies never empty the clipboard");
+        }
+        using var prepared = new Fixture();
+        using var source = new CancellationTokenSource();
+        var converted = Payload();
+        await Reject<OperationCanceledException>(() => prepared.Flow.CopyAsync(token =>
+        {
+            source.Cancel();
+            Check(token.IsCancellationRequested, "preparation sees cancellation");
+            return Task.FromResult(converted);
+        }, false, source.Token));
+        Check(prepared.Board.Empties == 0 && converted.Formats.Count == 0, "a late conversion is wiped without publishing");
+        var now = prepared.Clock.Now;
+        await Reject<PasteRefusedException>(() => prepared.Flow.CopyAsync(_ => throw new Exception("already expired"), true, default, now));
+        await Reject<PasteRefusedException>(() => prepared.Flow.CopyAsync(token =>
+        {
+            prepared.Clock.Now = now.AddSeconds(1);
+            return PrepareCopy(token);
+        }, true, default, now.AddSeconds(1)));
+        Check(prepared.Board.Empties == 0, "expiry at or before publication prevents even an empty");
+        prepared.Board.Fail = (attempt, format) =>
+        {
+            if (attempt == 1 && format == 13) prepared.Clock.Now = now.AddSeconds(2);
+            return false;
+        };
+        try
+        {
+            await prepared.Flow.CopyAsync(PrepareCopy, true, default, now.AddSeconds(2));
+            throw new Exception("expected an expired copy");
+        }
+        catch (PasteRefusedException ex)
+        {
+            Check(ex is { Reason: PasteRefusal.Expired, Cleanup: SettleResult.Done } && prepared.Board.Text == 1,
+                "expiry during Set rolls back the partial publication");
+        }
+        foreach (int seconds in new[] { 5, 120 })
+        {
+            using var timed = new Fixture();
+            var until = timed.Clock.Now.AddSeconds(Math.Min(seconds, 60));
+            await timed.Flow.CopyAsync(PrepareCopy, true, default, timed.Clock.Now.AddSeconds(seconds));
+            Check((await timed.Snapshot()).ConcealedUntil == until, "the earlier of the pairing deadline and one minute wins");
+            var cleared = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            timed.Board.Closed = () => { if (timed.Board.Data.Count == 0) cleared.TrySetResult(); };
+            timed.Clock.AdvanceTo(until.AddTicks(-1));
+            Check(timed.Board.Text == 2, "the copy remains available before expiry");
+            timed.Clock.AdvanceTo(until);
+            await cleared.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Check(timed.Board.Data.Count == 0, "the expiry timer clears the copy itself");
+        }
     }
 
     private static async Task Protection()
@@ -145,7 +214,7 @@ internal static class TransactionTests
         f.Board.Data[17] = [17];
         await f.Run();
         Check(f.Board.Data[8]![0] == 8 && f.Board.Data[17]![0] == 17, "both bitmap encodings survive");
-        await f.Flow.CopyAsync(Payload(), true, default);
+        await f.Flow.CopyAsync(PrepareCopy, true, default);
         var expires = (await f.Snapshot()).ConcealedUntil;
         f.Clock.Now += TimeSpan.FromSeconds(5);
         await f.Run();
@@ -196,14 +265,14 @@ internal static class TransactionTests
         repeated.Board.Fail = null;
         Check((await repeated.Snapshot()).Unrestorable == null && repeated.Board.Text == 1, "retry owns the partial placement");
         using var locked = new Fixture();
-        await locked.Flow.CopyAsync(Payload(), true, default);
+        await locked.Flow.CopyAsync(PrepareCopy, true, default);
         locked.Board.Busy = true;
         await locked.Host.RevokeAsync();
         locked.Board.Busy = false;
         Check((await locked.Snapshot()).Data.Formats.Count == 0, "a lock retries clearing a timed copy");
-        await locked.Flow.CopyAsync(Payload(), true, default);
+        await locked.Flow.CopyAsync(PrepareCopy, true, default);
         locked.Board.Fail = (_, format) => format == 0;
-        await Reject<PasteRefusedException>(() => locked.Flow.CopyAsync(Payload(), false, default));
+        await Reject<PasteRefusedException>(() => locked.Flow.CopyAsync(PrepareCopy, false, default));
         locked.Board.Fail = null;
         await locked.Host.RevokeAsync();
         Check(locked.Board.Data.Count == 0, "a failed empty cannot detach the previous timed owner");

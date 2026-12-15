@@ -100,21 +100,22 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         else App.Notice("Paste requested. Check the destination.");
     });
 
-    // An explicit Copy: a real copy that other clipboard tools see.
-    internal Task CopyAsync(Content content) => CopyAsync(content, false);
+    // Capture the session before scheduling preparation. A lock, caller cancellation or
+    // shutdown invalidates the entire operation, including the final clipboard write.
+    internal Task CopyAsync(Content content, CancellationToken token = default) =>
+        CopyAsync(content, false, token, null);
 
-    // A Copy of Vault, Private or other secret content: kept out of clipboard history and cleared
-    // after 60 seconds if it is still on the clipboard.
-    internal Task CopyConcealedAsync(Content content) => CopyAsync(content, true);
+    internal Task CopyConcealedAsync(Content content, CancellationToken token = default, DateTimeOffset? expires = null) =>
+        CopyAsync(content, true, token, expires);
 
-    private Task CopyAsync(Content content, bool concealed)
+    private Task CopyAsync(Content content, bool concealed, CancellationToken token, DateTimeOffset? expires)
     {
         var current = session.Token;
         return Task.Run(async () =>
         {
-            using var request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, current);
-            await flow.CopyAsync(await PayloadAsync(content, request.Token), concealed, request.Token);
-        });
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, current, token);
+            await flow.CopyAsync(ct => PayloadAsync(content, ct), concealed, request.Token, expires);
+        }, token);
     }
 
     public Task AuditAsync(Guid id, string outcome, string? code) =>
