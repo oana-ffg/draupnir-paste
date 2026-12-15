@@ -8,6 +8,34 @@ namespace Draupnir.Bridge;
 
 internal static class ShelfCommandTests
 {
+    private static async Task PreviewAsync()
+    {
+        var cache = new PreviewCache<string>(2);
+        int reads = 0;
+        bool hidden = false;
+        Task<string?> Fetch() { reads++; return Task.FromResult<string?>("pixels"); }
+        Task<bool> Private() => Task.FromResult(hidden);
+        Task<string?> Read(string id) => cache.ReadAsync(id, Private, Fetch, default);
+        Require(await Read("a") == "pixels" && await Read("a") == "pixels" && reads == 1, "Cached decode is reused");
+        hidden = true;
+        Require(await Read("a") == null, "Reclassification masks cached bytes");
+        hidden = false;
+        await Read("a");
+        await Read("b");
+        await Read("c");
+        await Read("a");
+        Require(reads == 5, "Private and evicted data were discarded");
+        try { await cache.ReadAsync("a", () => throw new System.IO.IOException(), Fetch, default); throw new Exception("Stale preview"); }
+        catch (System.IO.IOException) { Require(await Read("a") == "pixels" && reads == 6, "Transient failures drop the cache and retry"); }
+        using var stop = new System.Threading.CancellationTokenSource();
+        var pending = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = cache.ReadAsync("late", Private, () => pending.Task, stop.Token);
+        stop.Cancel();
+        pending.SetResult("pixels");
+        try { await started; throw new Exception("Late image painted"); }
+        catch (OperationCanceledException) { Require(stop.IsCancellationRequested, "Hidden shelf cancelled"); }
+    }
+
     internal static async Task RunAsync()
     {
         var choice = new UnrestorableChoice("one", "plain", "app#5", 31, 100, 8, 77, false);
@@ -30,6 +58,7 @@ internal static class ShelfCommandTests
             ShelfView.HandlesDelete(false, false), "Held Delete cannot continue onto cards after erasing text");
         Require(!ShelfView.HandlesUndo(true, true) && ShelfView.HandlesUndo(true, false), "The editor gets its own undo");
 
+        await PreviewAsync();
         var all = Enumerable.Range(0, 100).Select(i => new ShelfItem(i.ToString(), 100 - i, default)).ToList();
         var shelf = new ShelfList();
         shelf.Reset(all.Take(80));

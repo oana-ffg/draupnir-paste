@@ -28,9 +28,11 @@ internal partial class Drawer : Window
     private const int MaxThumbnailSide = 512;
     private readonly ShelfList shelf = new();
     private readonly List<(Pane Pane, string? Board)> tabs = [];
-    private readonly Dictionary<string, BitmapSource> thumbnails = [];
+    private readonly PreviewCache<BitmapSource> thumbnails = new(24);
+    private readonly HashSet<string> painted = [];
+    private (int Version, int Start, int End)? previewRange;
     private readonly Dictionary<string, Brush> deviceColors = [];
-    private readonly HashSet<string> previewFailures = [], revealed = [];
+    private readonly HashSet<string> revealed = [];
     private readonly SessionBoundary session = new(TimeProvider.System);
     private readonly Observer observers;
     internal CancellationToken Session => session.Token;
@@ -81,7 +83,16 @@ internal partial class Drawer : Window
         }
         lockTimer.Tick += (_, _) => { if (!session.UseVault(renew: false)) LockVault(); };
         undoTimer.Tick += (_, _) => CommitDelete();
-        Deactivated += (_, _) => { if (!Modal.Active) Dismiss(); };
+        Deactivated += (_, _) =>
+        {
+            if (!Modal.Active) Dismiss();
+            else
+            {
+                foreach (var item in shelf.Items.Where(item => revealed.Contains(item.Id))) SetBody(item.Id, Body(item));
+                revealed.Clear();
+                confirmUnrestorable = null;
+            }
+        };
         observers = new(() =>
         {
             SystemEvents.SessionSwitch += SessionSwitched;
@@ -300,6 +311,7 @@ internal partial class Drawer : Window
         Hide();
         shelf.Clear();
         thumbnails.Clear();
+        painted.Clear();
         revealed.Clear();
         Shelf.Children.Clear();
         Tabs.Children.Clear();
@@ -616,6 +628,9 @@ internal partial class Drawer : Window
 
     private void Render()
     {
+        previewRange = null;
+        painted.Clear();
+        revealed.Clear();
         Shelf.Children.Clear();
         for (int i = 0; i < shelf.Items.Count; i++) Shelf.Children.Add(Card(shelf.Items[i], i));
     }
@@ -752,6 +767,7 @@ internal partial class Drawer : Window
 
     private void ViewportScrolled(object sender, ScrollChangedEventArgs e)
     {
+        if (view.Ready) Run(() => ThumbnailsAsync(revision));
         if (e.ExtentWidth > 0 && e.HorizontalOffset + e.ViewportWidth >= e.ExtentWidth - 600) Run(LoadMoreAsync);
     }
 
@@ -813,8 +829,7 @@ internal partial class Drawer : Window
                 : $"{row.Text("op")}  ·  {CardText.Outcome(row)}\n{row.Text("item")}");
         if (row.Flag("private")) return BodyText(CardText.PrivateMask(row.Text("kind"), row.Text("text")));
         if (!CardText.IsImage(row.Text("kind"))) return BodyText(row.Text("text"));
-        if (thumbnails.TryGetValue(item.Id, out var image)) return new Image { Source = image, Stretch = Stretch.Uniform };
-        return BodyText(row.Text("text") is { Length: > 0 } text ? text : "Image");
+        return BodyText("Image");
     }
 
     private static TextBlock BodyText(string text) => new()
@@ -835,42 +850,69 @@ internal partial class Drawer : Window
         }
     }
 
-    // Load stored previews of image clips once per opening. An image that arrived without one (from
-    // another device) gets one made and stored once; one that fails is not retried until restart.
+    // Keep decoded images only around the viewport. The cache and the visual
+    // tree are bounded independently. A later view retries transient failures.
     private async Task ThumbnailsAsync(int version)
     {
-        if (pane is not (Pane.All or Pane.Pinned or Pane.Board or Pane.Staged)) return;
-        foreach (var item in shelf.Items.ToList())
+        if (!view.Ready || version != revision || pane is Pane.Vault or Pane.Archive or Pane.Activity) return;
+        const double stride = 232; // card width and right margin
+        int start = Math.Max(0, (int)(Viewport.HorizontalOffset / stride) - 2);
+        int end = Math.Min(shelf.Items.Count, start + Math.Min(24, (int)Math.Ceiling(Width / stride) + 5));
+        var range = (version, start, end);
+        if (range == previewRange) return;
+        previewRange = range;
+        var visible = shelf.Items.Skip(start).Take(end - start).ToList();
+        foreach (var item in shelf.Items.Where(item => revealed.Contains(item.Id) && !visible.Contains(item)))
         {
-            if (!CardText.IsImage(item.Row.Text("kind")) || item.Row.Flag("private") || thumbnails.ContainsKey(item.Id) ||
-                previewFailures.Contains(item.Id))
-                continue;
+            revealed.Remove(item.Id);
+            SetBody(item.Id, Body(item));
+        }
+        foreach (string id in painted.Where(id => visible.All(item => item.Id != id)).ToList())
+        {
+            painted.Remove(id);
+            SetBody(id, BodyText("Image"));
+        }
+        var token = view.Token;
+        foreach (var item in visible)
+        {
+            if (previewRange != range || token.IsCancellationRequested) return;
+            if (!CardText.IsImage(item.Row.Text("kind")) || item.Row.Flag("private") || painted.Contains(item.Id)) continue;
             try
             {
-                var data = item.Row.Flag("thumb")
-                    ? (await Core.CallAsync(new { op = "thumbnail", id = item.Id })).GetProperty("data").GetBytesFromBase64()
-                    : await CreatePreviewAsync(item.Id);
-                if (version != revision) return;
-                if (data == null) continue;
-                var image = Decode(data);
-                thumbnails[item.Id] = image;
+                async Task<bool> Private() => (await Core.CallAsync(new { op = "privacy", id = item.Id }, token)).GetProperty("private").GetBoolean();
+                async Task<BitmapSource?> Fetch()
+                {
+                    if (!item.Row.Flag("thumb"))
+                    {
+                        byte[]? preview = await CreatePreviewAsync(item.Id, token);
+                        if (preview == null || await Private()) return null;
+                        return Decode(preview);
+                    }
+                    var result = await Core.CallAsync(new { op = "thumbnail", id = item.Id }, token);
+                    return result.GetProperty("private").GetBoolean() ? null : Decode(result.GetProperty("data").GetBytesFromBase64());
+                }
+                var image = await thumbnails.ReadAsync(item.Id, Private, Fetch, token);
+                if (previewRange != range || !Current(item, version)) return;
+                if (image == null) { SetBody(item.Id, BodyText("Preview unavailable")); continue; }
+                painted.Add(item.Id);
                 SetBody(item.Id, new Image { Source = image, Stretch = Stretch.Uniform });
             }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
             catch (Exception ex) when (ex is CoreException or IOException or InvalidDataException or NotSupportedException or FileFormatException)
             {
-                previewFailures.Add(item.Id);
                 if (version != revision) return;
-                Status.Text = "A preview could not be shown. " + ex.Message;
+                SetBody(item.Id, BodyText("Preview unavailable"));
+                Status.Text = "A preview could not be shown. Press F5 to retry. " + ex.Message;
             }
         }
     }
 
-    // Null when no preview fits the 96 KiB limit.
-    private static async Task<byte[]?> CreatePreviewAsync(string id)
+    private static async Task<byte[]?> CreatePreviewAsync(string id, CancellationToken token)
     {
-        var clip = Draupnir.Content.FromItem((await Core.CallAsync(new { op = "get", id })).GetProperty("item"));
-        var preview = await ImageWorker.PreviewAsync(clip, DesktopIO.WorkerFailed, CancellationToken.None);
-        if (preview != null) await Core.CallAsync(new { op = "setThumbnail", id, data = preview });
+        var item = (await Core.CallAsync(new { op = "get", id }, token)).GetProperty("item");
+        if (item.GetProperty("private").GetBoolean()) return null;
+        var preview = await ImageWorker.PreviewAsync(Draupnir.Content.FromItem(item), DesktopIO.WorkerFailed, token);
+        if (preview != null) await Core.CallAsync(new { op = "setThumbnail", id, data = preview }, token);
         return preview;
     }
 
@@ -983,6 +1025,7 @@ internal partial class Drawer : Window
         Render();
         Highlight(scroll: true);
         Empty.Text = shelf.Items.Count == 0 ? "No items here" : "";
+        Run(() => ThumbnailsAsync(revision));
         Status.Text = "Undo for 5 seconds. Closing, switching tabs or deleting another item commits now.";
         Undo.Visibility = Visibility.Visible;
         undoTimer.Start();
@@ -1070,11 +1113,22 @@ internal partial class Drawer : Window
     {
         EnsureExcluded();
         int version = revision;
-        var token = Session;
-        var full = (await Core.CallAsync(new { op = "get", id = item.Id }, token)).GetProperty("item");
-        if (!IsVisible || version != revision || token.IsCancellationRequested) return;
+        using var request = CancellationTokenSource.CreateLinkedTokenSource(Session, view.Token);
+        var full = (await Core.CallAsync(new { op = "get", id = item.Id }, request.Token)).GetProperty("item");
+        if (!full.GetProperty("private").GetBoolean()) { Refresh(); return; }
+        UIElement body;
+        if (CardText.IsImage(full.Text("kind")))
+        {
+            var data = await ImageWorker.PreviewAsync(Draupnir.Content.FromItem(full), DesktopIO.WorkerFailed, request.Token);
+            if (data == null) throw new InvalidDataException("A protected preview could not be prepared.");
+            try { body = new Image { Source = Decode(data), Stretch = Stretch.Uniform }; }
+            finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(data); }
+        }
+        else body = BodyText(full.Text("text"));
+        if (!Current(item, version) || !Modal.Foreground(this) || request.IsCancellationRequested) return;
+        EnsureExcluded();
         revealed.Add(item.Id);
-        SetBody(item.Id, BodyText(full.Text("text")));
+        SetBody(item.Id, body);
     }
 
     private Task HideAsync(ShelfItem item)

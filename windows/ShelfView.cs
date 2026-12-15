@@ -70,3 +70,31 @@ internal sealed record ShelfPages(List<ShelfItem> Items, bool Exhausted, object?
     internal static object? Cursor(IReadOnlyList<ShelfItem> raw) =>
         raw.Count == 0 ? null : new { created = raw[^1].Created, id = raw[^1].Id };
 }
+
+// UI-owned. The lookup never exposes a cache hit until the current privacy
+// flag is known. A miss gets both fields from a single core snapshot.
+internal sealed class PreviewCache<T>(int limit) where T : class
+{
+    private readonly Dictionary<string, T> cache = [];
+    private readonly SemaphoreSlim decoder = new(1, 1);
+
+    internal void Clear() => cache.Clear();
+
+    internal async Task<T?> ReadAsync(string id, Func<Task<bool>> isPrivate, Func<Task<T?>> fetch, CancellationToken token)
+    {
+        await decoder.WaitAsync(token);
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            T? image;
+            if (cache.Remove(id, out var cached)) image = await isPrivate() ? null : cached;
+            else image = await fetch();
+            token.ThrowIfCancellationRequested();
+            if (image == null) return null;
+            if (cache.Count == limit) cache.Remove(cache.Keys.First());
+            cache[id] = image;
+            return image;
+        }
+        finally { decoder.Release(); }
+    }
+}
