@@ -186,7 +186,13 @@ enum Paste {
         }
         let code: Code
         let message: String
-        var errorDescription: String? { message }
+        /// Nothing was pasted, but the clipboard no longer holds what it held
+        /// before: undoing the write failed, or a confirmed paste had already
+        /// given up the unrestorable previous content.
+        var previousLost = false
+        var errorDescription: String? {
+            previousLost ? message + " The previous clipboard could not be put back." : message
+        }
         init(_ code: Code, _ message: String) {
             self.code = code
             self.message = message
@@ -207,23 +213,45 @@ enum Paste {
         let delivered: Bool?
     }
 
-    /// A new clipboard item carrying Draupnir's transaction marker and `markers`.
-    private static func item(markers: [NSPasteboard.PasteboardType]) -> NSPasteboardItem? {
-        let item = NSPasteboardItem()
-        guard item.setString(UUID().uuidString, forType: .transaction),
+    /// A clipboard generation Draupnir produced during a paste. Generations
+    /// made by anyone else are never reported.
+    enum Change: Equatable {
+        /// Draupnir's own write or clear, which is not a copy.
+        case own(Int)
+        /// The previous clipboard, written back verbatim as this generation.
+        case restored(Int, from: Int)
+    }
+
+    private static let changedMessage = "The clipboard changed while the paste was prepared. Nothing was pasted."
+
+    /// A new clipboard item carrying a fresh transaction ID and `markers`.
+    private static func item(markers: [NSPasteboard.PasteboardType]) -> (item: NSPasteboardItem, transaction: String)? {
+        let item = NSPasteboardItem(), transaction = UUID().uuidString
+        guard item.setString(transaction, forType: .transaction),
               markers.allSatisfy({ item.setData(Data(), forType: $0) }) else { return nil }
-        return item
+        return (item, transaction)
+    }
+
+    /// A real copy of `content`: every flavour written at once, so nothing lazy outlives Draupnir.
+    private static func copyItem(_ content: PasteContent, concealed: Bool) throws -> (item: NSPasteboardItem, transaction: String) {
+        guard let written = item(markers: concealed ? [.concealed] : []),
+              content.flavors.allSatisfy({ flavor in flavor.data().map { written.item.setData($0, forType: flavor.type) } ?? true })
+        else { throw Abort(.invalid, "This item cannot be copied.") }
+        return written
+    }
+
+    /// Whether the clipboard is still exactly Draupnir's write.
+    private static func owns(_ board: NSPasteboard, _ generation: Int, _ transaction: String) -> Bool {
+        board.changeCount == generation && board.string(forType: .transaction) == transaction
     }
 
     /// An explicit copy by the user. A real copy: only the transaction marker,
     /// so Draupnir does not capture it again, plus the password-manager marker
     /// for concealed content. Returns the clipboard's change count.
     static func copy(_ content: PasteContent, concealed: Bool, to board: NSPasteboard) throws -> Int {
-        guard let item = item(markers: concealed ? [.concealed] : []),
-              content.flavors.allSatisfy({ flavor in flavor.data().map { item.setData($0, forType: flavor.type) } ?? true })
-        else { throw Abort(.invalid, "This item cannot be copied.") }
+        let written = try copyItem(content, concealed: concealed)
         let count = board.prepareForNewContents(with: [.currentHostOnly])
-        guard board.writeObjects([item]), board.changeCount == count else {
+        guard board.writeObjects([written.item]), board.changeCount == count else {
             throw Abort(.clipboardChanged, "The clipboard changed during the copy.")
         }
         return count
@@ -245,13 +273,15 @@ enum Paste {
     ///   put back (a human confirmed it). Ordinary content then stays on the
     ///   clipboard as a plain copy; concealed content is cleared after delivery.
     /// - `concealed`: secret content, marked concealed and never left behind.
-    /// - `restored`: receives every change count Draupnir itself produced, so
-    ///   the clipboard watcher does not capture them.
+    /// - `verify`: the target check. It may block, so ownership of the
+    ///   clipboard is checked after it, immediately before `send`.
+    /// - `changed`: every generation Draupnir itself produced, so the
+    ///   clipboard watcher does not capture them.
     static func transaction(_ board: NSPasteboard, content: PasteContent, concealed: Bool,
                             prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool,
                             deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
                             connected: () -> Bool, verify: () -> Bool, send: () -> Void,
-                            restored: (Int) -> Void) throws -> Outcome {
+                            changed: (Change) -> Void) throws -> Outcome {
         let snapshot = prepared.flatMap { $0.changeCount == board.changeCount ? $0 : nil } ?? ClipboardSnapshot.take(board)
         if let reason = snapshot.unrestorable, !allowUnrestorable {
             throw reason == .noAccess
@@ -265,57 +295,77 @@ enum Paste {
             guard connected() else { throw Abort(.disconnected, "The agent disconnected.") }
             guard DispatchTime.now() < deadline else { throw Abort(.expired, "The paste request expired.") }
         }
-        try ready()
-        guard board.changeCount == snapshot.changeCount else {
-            throw Abort(.clipboardChanged, "The clipboard changed while the paste was prepared. Nothing was pasted.")
+        // Everything that can fail is prepared before the clipboard is touched.
+        let delivery = PasteDelivery(content)
+        let written: (item: NSPasteboardItem, transaction: String)
+        let keep = snapshot.unrestorable != nil && !concealed
+        if keep {
+            // Confirmed over an unrestorable clipboard: the clip stays as a plain copy.
+            written = try copyItem(content, concealed: false)
+        } else {
+            guard let lazy = item(markers: [.transient, .injected] + (concealed ? [.concealed] : [])),
+                  lazy.item.setDataProvider(delivery, forTypes: delivery.types)
+            else { throw Abort(.error, "Could not prepare the clipboard. Nothing was pasted.") }
+            written = lazy
         }
-        if case .failure = snapshot.contents, !concealed {
-            // Confirmed over an unrestorable clipboard: leave the clip as a plain copy.
-            let own = try copy(content, concealed: false, to: board)
-            restored(own)
+        try ready()
+        guard board.changeCount == snapshot.changeCount else { throw Abort(.clipboardChanged, changedMessage) }
+
+        let own = board.prepareForNewContents(with: [.currentHostOnly])
+        changed(.own(own))
+        /// Undo the write before anything was sent, and say when that failed.
+        func undo(_ abort: Abort) -> Abort {
+            var abort = abort
+            if keep {
+                abort.previousLost = true // Confirmed: the clip stays, the previous content is gone.
+            } else {
+                abort.previousLost = [.restoreFailed, .cleared].contains(putBack(snapshot, on: board, over: own, changed: changed))
+            }
+            return abort
+        }
+        guard board.writeObjects([written.item]), board.changeCount == own else {
+            if board.changeCount != own { throw Abort(.clipboardChanged, changedMessage) }
+            throw undo(Abort(.error, "Could not write to the clipboard. Nothing was pasted."))
+        }
+        do { try ready() } catch let abort as Abort { throw undo(abort) }
+        // After the last check that can block: a newer copy stays and is never pasted.
+        guard owns(board, own, written.transaction) else { throw Abort(.clipboardChanged, changedMessage) }
+        if keep {
             send()
             return Outcome(status: .kept, delivered: nil)
-        }
-
-        let delivery = PasteDelivery(content)
-        var markers: [NSPasteboard.PasteboardType] = [.transient, .injected]
-        if concealed { markers.append(.concealed) }
-        let own = board.prepareForNewContents(with: [.currentHostOnly])
-        restored(own)
-        /// Undo the write unless another copy has replaced it.
-        func undo() {
-            if board.changeCount == own { putBack(snapshot, on: board, concealed: concealed, restored: restored) }
-        }
-        guard let item = item(markers: markers), item.setDataProvider(delivery, forTypes: delivery.types),
-              board.writeObjects([item]), board.changeCount == own else {
-            undo()
-            throw Abort(.error, "Could not write to the clipboard. Nothing was pasted.")
-        }
-        do { try ready() } catch {
-            undo()
-            throw error
         }
         delivery.arm()
         send()
         let delivered = delivery.waitForDelivery(timing)
-        guard board.changeCount == own else { return Outcome(status: .superseded, delivered: delivered) }
-        return Outcome(status: putBack(snapshot, on: board, concealed: concealed, restored: restored), delivered: delivered)
+        return Outcome(status: putBack(snapshot, on: board, over: own, changed: changed), delivered: delivered)
     }
 
-    /// Restore the snapshot, retrying the write once. Concealed content that
-    /// cannot be replaced by the previous clipboard is cleared instead.
-    @discardableResult
-    private static func putBack(_ snapshot: ClipboardSnapshot, on board: NSPasteboard, concealed: Bool,
-                                restored: (Int) -> Void) -> Outcome.Status {
-        defer { restored(board.changeCount) }
-        guard case .success(let items) = snapshot.contents else {
-            board.clearContents()
-            return .cleared
+    /// Restore the snapshot over Draupnir's write `own`. A write that failed
+    /// while Draupnir still owns the clipboard is retried once; a newer copy
+    /// ends it. Draupnir's write is never left behind: content over an
+    /// unrestorable clipboard is cleared instead, and so is a write the
+    /// snapshot could not replace.
+    private static func putBack(_ snapshot: ClipboardSnapshot, on board: NSPasteboard, over own: Int,
+                                changed: (Change) -> Void) -> Outcome.Status {
+        func clearOwn() -> Bool {
+            guard let cleared = clear(board, ifStill: own) else { return false }
+            changed(.own(cleared))
+            return true
         }
-        if ClipboardSnapshot.write(items, to: board) != nil || ClipboardSnapshot.write(items, to: board) != nil {
-            return .restored
+        guard case .success(let items) = snapshot.contents else { return clearOwn() ? .cleared : .superseded }
+        var owner = own
+        for _ in 0..<2 {
+            switch ClipboardSnapshot.write(items, to: board, over: owner, produced: { changed(.own($0)) }) {
+            case .written(let count):
+                changed(.restored(count, from: snapshot.changeCount))
+                return .restored
+            case .superseded:
+                return .superseded
+            case .failed(let count):
+                owner = count
+            }
         }
-        if concealed { board.clearContents() }
+        if owner == own && !clearOwn() { return .superseded }
         return .restoreFailed
     }
 }

@@ -119,7 +119,11 @@ final class MacIO {
         }, send: {
             down.postToPid(before.pid)
             up.postToPid(before.pid)
-        }, restored: { self.watcher.own($0) })
+        }, changed: { change in
+            switch change {
+            case .own(let count), .restored(let count, _): self.watcher.own(count)
+            }
+        })
     }
 
     private func handle(_ data: Data, deadline: DispatchTime, connected: () -> Bool) throws -> Data {
@@ -153,8 +157,17 @@ final class MacIO {
             result = ["ok": true, "status": outcome.status.rawValue,
                       "delivery": outcome.delivered == true ? "delivered" : "not_requested"]
         } catch let abort as Paste.Abort {
-            if abort.code == .disconnected { throw AgentSocket.Failure.connection }
-            result = ["ok": false, "status": "aborted", "code": abort.code.rawValue, "error": abort.message]
+            if abort.code == .disconnected {
+                // Nobody is left to tell: the user must learn that the clipboard changed.
+                if abort.previousLost {
+                    agentProblem("An agent paste was cancelled, and the previous clipboard could not be put back.")
+                }
+                throw AgentSocket.Failure.connection
+            }
+            var refusal: [String: Any] = ["ok": false, "status": "aborted", "code": abort.code.rawValue,
+                                          "error": abort.errorDescription ?? abort.message]
+            if abort.previousLost { refusal["clipboard"] = "not_restored" }
+            result = refusal
         }
         return try JSONSerialization.data(withJSONObject: result)
     }

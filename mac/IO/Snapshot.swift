@@ -127,20 +127,37 @@ struct ClipboardSnapshot {
         return items
     }
 
-    /// Put the snapshot back, kept to this Mac. Returns the new change count,
-    /// or nil when the write failed. Builds fresh items on every call: an item
-    /// that was written once cannot be written again.
-    static func write(_ items: [[Flavor]], to board: NSPasteboard) -> Int? {
-        let count = board.prepareForNewContents(with: [.currentHostOnly])
+    /// What writing a snapshot back did.
+    enum WriteResult: Equatable {
+        /// Written as this generation, which Draupnir still owns.
+        case written(Int)
+        /// Another copy replaced Draupnir's: there is nothing of Draupnir's left to undo or retry.
+        case superseded
+        /// The write failed while Draupnir still owns this generation, which may be empty or partly written.
+        case failed(owner: Int)
+    }
+
+    /// Put the snapshot back over generation `owner`, kept to this Mac. Fresh
+    /// items are built before anything is cleared (an item written once cannot
+    /// be written again), and ownership is checked immediately before the
+    /// clear. `produced` receives the generation the clear creates. Between
+    /// that check and the clear another app can still copy: no pasteboard
+    /// operation compares and swaps.
+    static func write(_ items: [[Flavor]], to board: NSPasteboard, over owner: Int,
+                      produced: (Int) -> Void) -> WriteResult {
         var objects: [NSPasteboardItem] = []
         for flavors in items {
             let item = NSPasteboardItem()
-            for flavor in flavors {
-                guard item.setData(flavor.data, forType: flavor.type) else { return nil }
+            for flavor in flavors where !item.setData(flavor.data, forType: flavor.type) {
+                return .failed(owner: owner)
             }
             objects.append(item)
         }
-        guard objects.isEmpty || board.writeObjects(objects), board.changeCount == count else { return nil }
-        return count
+        guard board.changeCount == owner else { return .superseded }
+        let count = board.prepareForNewContents(with: [.currentHostOnly])
+        produced(count)
+        let written = objects.isEmpty || board.writeObjects(objects)
+        guard board.changeCount == count else { return .superseded }
+        return written ? .written(count) : .failed(owner: count)
     }
 }

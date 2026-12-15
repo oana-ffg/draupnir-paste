@@ -87,7 +87,7 @@ struct IOTests {
     private static func restored(_ snapshot: ClipboardSnapshot) throws -> [[String: Data]] {
         guard case .success(let items) = snapshot.contents else { throw Check(line: #line) }
         let copy = board()
-        try check(ClipboardSnapshot.write(items, to: copy) == copy.changeCount)
+        try check(ClipboardSnapshot.write(items, to: copy, over: copy.changeCount) { _ in } == .written(copy.changeCount))
         return contents(copy)
     }
 
@@ -185,11 +185,30 @@ struct IOTests {
     }
     fileprivate static let readerArgument = "--draupnir-test-read-pasteboard"
 
+    fileprivate static let writerArgument = "--draupnir-test-write-pasteboard"
+
     private static func readerIfNeeded() {
-        guard CommandLine.arguments.count == 3, CommandLine.arguments[1] == readerArgument else { return }
-        let board = NSPasteboard(name: .init(CommandLine.arguments[2]))
-        FileHandle.standardOutput.write(Data((board.string(forType: .string) ?? "<nothing>").utf8))
-        exit(0)
+        let arguments = CommandLine.arguments
+        if arguments.count == 3, arguments[1] == readerArgument {
+            let board = NSPasteboard(name: .init(arguments[2]))
+            FileHandle.standardOutput.write(Data((board.string(forType: .string) ?? "<nothing>").utf8))
+            exit(0)
+        }
+        if arguments.count == 4, arguments[1] == writerArgument {
+            let board = NSPasteboard(name: .init(arguments[2]))
+            board.clearContents()
+            exit(board.setString(arguments[3], forType: .string) ? 0 : 1)
+        }
+    }
+
+    /// A copy made by another process, as a user's copy in another app is.
+    private static func copyElsewhere(_ board: NSPasteboard, _ text: String) {
+        let process = Process()
+        process.executableURL = Bundle.main.executableURL
+        process.arguments = [writerArgument, board.name.rawValue, text]
+        guard (try? process.run()) != nil else { fatalError("Could not start the writer process.") }
+        process.waitUntilExit()
+        precondition(process.terminationStatus == 0, "The writer process could not copy.")
     }
 
     private static func transaction(_ board: NSPasteboard, text: String = "pasted", concealed: Bool = false,
@@ -197,13 +216,23 @@ struct IOTests {
                                     timing: PasteDelivery.Timing = unread,
                                     deadline: DispatchTime = .now() + 5, connected: @escaping () -> Bool = { true },
                                     verify: @escaping () -> Bool = { true },
+                                    changed: @escaping (Paste.Change) -> Void = { _ in },
                                     send: @escaping () -> Void) throws -> Paste.Outcome {
         try offMain {
             try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), concealed: concealed,
                                   prepared: prepared, allowUnrestorable: allowUnrestorable, deadline: deadline,
-                                  timing: timing, connected: connected, verify: verify, send: send,
-                                  restored: { precondition(board.changeCount >= $0) })
+                                  timing: timing, connected: connected, verify: verify, send: send, changed: changed)
         }
+    }
+
+    /// The refusal `work` throws.
+    private static func abort(line: Int = #line, _ work: () throws -> Any) throws -> Paste.Abort {
+        do {
+            _ = try work()
+        } catch let abort as Paste.Abort {
+            return abort
+        }
+        throw Check(line: line)
     }
 
     private static func pasteTests() throws {
@@ -235,6 +264,30 @@ struct IOTests {
         }
         try check(outcome.status == .superseded && board.string(forType: .string) == "new copy")
 
+        // A copy made during the last target check is never pasted: ownership
+        // is checked after it, immediately before the keystroke.
+        try write(board, original)
+        var checks = 0
+        try expect(.clipboardChanged) {
+            try transaction(board, verify: {
+                checks += 1
+                if checks == 2 { copyElsewhere(board, "unrelated") }
+                return true
+            }) { fatalError("Sent with an unrelated copy on the clipboard.") }
+        }
+        try check(board.string(forType: .string) == "unrelated")
+
+        // A copy made while the clipboard is put back wins: no retry, no clear,
+        // and only Draupnir's own generations are reported.
+        try write(board, original)
+        var changes: [Paste.Change] = []
+        outcome = try transaction(board, changed: { change in
+            changes.append(change)
+            if changes.count == 2 { copyElsewhere(board, "new user copy") } // The restore's own clear.
+        }) {}
+        try check(outcome.status == .superseded && board.string(forType: .string) == "new user copy")
+        try check(changes.count == 2 && changes.allSatisfy { if case .own(let count) = $0 { return count < board.changeCount }; return false })
+
         // A concealed paste is marked concealed while it is on the clipboard.
         try write(board, original)
         var marked = false
@@ -249,7 +302,7 @@ struct IOTests {
         // Refusals before anything is sent leave the clipboard as it was.
         try expect(.targetMismatch) { try transaction(board, verify: { false }) { fatalError("Sent to a changed target.") } }
         try intact()
-        var checks = 0
+        checks = 0
         try expect(.targetMismatch) {
             try transaction(board, verify: { checks += 1; return checks == 1 }) { fatalError("Sent after the target changed.") }
         }
@@ -278,6 +331,20 @@ struct IOTests {
         outcome = try transaction(board, prepared: snapshot, allowUnrestorable: true) {}
         try check(outcome == Paste.Outcome(status: .kept, delivered: nil))
         try check(board.string(forType: .string) == "pasted" && board.types?.contains(.transient) == false)
+        // The confirmed fallback checks the target again after writing, and sees a copy made meanwhile.
+        for (race, code) in [(false, Paste.Abort.Code.targetMismatch), (true, .clipboardChanged)] {
+            try lazy(board, gone)
+            snapshot = ClipboardSnapshot.take(board, access: .allowed)
+            checks = 0
+            let refused = try abort {
+                try transaction(board, prepared: snapshot, allowUnrestorable: true, verify: {
+                    checks += 1
+                    if checks == 2 && race { copyElsewhere(board, "racing copy") }
+                    return checks == 1 || race
+                }) { fatalError("Sent without checking the target again.") }
+            }
+            try check(refused.code == code && refused.previousLost == !race)
+        }
         try lazy(board, gone)
         snapshot = ClipboardSnapshot.take(board, access: .allowed)
         outcome = try transaction(board, concealed: true, prepared: snapshot, allowUnrestorable: true, timing: read) {
@@ -296,9 +363,19 @@ struct IOTests {
         try write(board, original)
         outcome = try transaction(board, prepared: broken(), timing: read) { reader = try? Reader(board) }
         try check(outcome == Paste.Outcome(status: .restoreFailed, delivered: true) && (try reader?.text()) == "pasted")
+        try check(board.pasteboardItems?.isEmpty == true) // The paste is never left behind.
         try write(board, original)
         outcome = try transaction(board, concealed: true, prepared: broken()) {}
-        try check(outcome.status == .restoreFailed && board.string(forType: .string) == nil)
+        try check(outcome.status == .restoreFailed && board.pasteboardItems?.isEmpty == true)
+        // A failed undo before sending is reported with the refusal.
+        try write(board, original)
+        checks = 0
+        let undone = try abort {
+            try transaction(board, prepared: broken(), verify: { checks += 1; return checks == 1 }) {
+                fatalError("Sent after the target changed.")
+            }
+        }
+        try check(undone.code == .targetMismatch && undone.previousLost && board.pasteboardItems?.isEmpty == true)
     }
 
     // MARK: Content, keys and targets
@@ -651,7 +728,7 @@ struct IOTests {
                             precondition(disconnected.wait(timeout: deadline) == .success)
                         }
                         return true
-                    }, send: { fatalError("Disconnected peer triggered a paste.") }, restored: { _ in })
+                    }, send: { fatalError("Disconnected peer triggered a paste.") }, changed: { _ in })
                 } catch let abort as Paste.Abort where abort.code == .disconnected {
                     try check(board.string(forType: .string) == "original")
                     aborted.signal()
