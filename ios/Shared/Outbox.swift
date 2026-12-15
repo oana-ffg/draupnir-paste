@@ -15,11 +15,20 @@ struct Outbox: Sendable {
         case share = "Share Sheet"
         case paste = "Paste"
     }
-    struct Header: Codable {
+    /// Authenticated with the share. Shares written before versioning
+    /// (format 1) have neither `version` nor `generation`: their verdict was
+    /// never recorded, so they import as private clips.
+    struct Header: Codable, Sendable {
+        let version: Int?
         let source: Source
         let kind: Kind
         let created: Int64
+        /// The local pairing generation when the write began, or nil when the
+        /// extension could not read it. Shares whose generation is not the
+        /// current one are held for review instead of imported.
+        let generation: String?
     }
+    static let version = 2
 
     let directory: URL
     let key: SymmetricKey
@@ -28,13 +37,41 @@ struct Outbox: Sendable {
     /// The extension may still be writing a newer partial file.
     static let partialLifetime: TimeInterval = 3600
 
+    /// The pairing generation lives next to the shares, where the extension
+    /// can read it. The app replaces it before every pairing change.
+    private var generationFile: URL { directory.appending(path: "generation") }
+
+    /// The current pairing generation, or nil before the app first set one.
+    func generation() throws -> String? {
+        guard FileManager.default.fileExists(atPath: generationFile.path) else { return nil }
+        let value = String(decoding: try Data(contentsOf: generationFile), as: UTF8.self)
+        guard value.utf8.count == 32, value.allSatisfy(\.isHexDigit) else {
+            throw Problem("The sharing setup is damaged. Open Draupnir to repair it.")
+        }
+        return value
+    }
+
+    /// Start a new pairing generation. Shares begun before it are held.
+    func rotateGeneration() throws {
+        let value = SymmetricKey(size: .bits128).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
+        try Data(value.utf8).write(to: generationFile, options: [.atomic, .completeFileProtection])
+    }
+
+    /// Set a generation on first use, keeping an existing one.
+    func ensureGeneration() throws {
+        if try generation() == nil { try rotateGeneration() }
+    }
+
     func entries() throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "share" }
     }
 
-    func discard(_ selected: [URL]) throws {
-        for url in try entries() where selected.contains(url) {
+    static func id(of url: URL) -> String { url.deletingPathExtension().lastPathComponent }
+
+    /// Remove exactly the shares with these IDs.
+    func discard(_ ids: Set<String>) throws {
+        for url in try entries() where ids.contains(Self.id(of: url)) {
             try FileManager.default.removeItem(at: url)
         }
     }
@@ -53,7 +90,7 @@ struct Outbox: Sendable {
         }
     }
 
-    func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
+    func enqueue(_ input: InputStream, kind: Kind, source: Source, generation: String?) throws {
         let id = UUID().uuidString
         let temporary = directory.appending(path: id + ".partial")
         let final = directory.appending(path: id + ".share")
@@ -69,7 +106,8 @@ struct Outbox: Sendable {
                 try file.write(contentsOf: combined)
                 index += 1
             }
-            let header = Header(source: source, kind: kind, created: Int64(Date.now.timeIntervalSince1970))
+            let header = Header(version: Self.version, source: source, kind: kind,
+                                created: Int64(Date.now.timeIntervalSince1970), generation: generation)
             try write(JSONEncoder().encode(header))
             input.open()
             defer { input.close() }
@@ -99,31 +137,70 @@ struct Outbox: Sendable {
         }
     }
 
+    /// Only the authenticated header, for listing shares that wait.
+    func header(_ url: URL) throws -> Header {
+        var frames = try Frames(url, outbox: self)
+        let header = try frames.header()
+        try frames.close()
+        return header
+    }
+
     func read(_ url: URL) throws -> (Header, Data) {
-        let id = url.deletingPathExtension().lastPathComponent
-        let file = try FileHandle(forReadingFrom: url)
-        var index = 0
-        func next() throws -> Data {
-            guard let length = try file.read(upToCount: 4), length.count == 4 else { throw invalid }
-            let count = Int(length.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
-            guard (28...(frameSize + 28)).contains(count),
-                  let data = try file.read(upToCount: count), data.count == count else { throw invalid }
-            let box = try AES.GCM.SealedBox(combined: data)
-            let opened = try AES.GCM.open(box, using: key, authenticating: aad(id, index))
-            index += 1
-            return opened
-        }
-        let header = try JSONDecoder().decode(Header.self, from: next())
+        var frames = try Frames(url, outbox: self)
+        let header = try frames.header()
         var bytes = Data()
         while true {
-            let chunk = try next()
+            let chunk = try frames.next()
             if chunk.isEmpty { break }
             guard bytes.count + chunk.count <= header.kind.limit else { throw invalid }
             bytes.append(chunk)
         }
-        guard !bytes.isEmpty, try file.read(upToCount: 1) == nil else { throw invalid }
-        try file.close()
+        guard !bytes.isEmpty, try frames.atEnd() else { throw invalid }
+        try frames.close()
         return (header, bytes)
+    }
+
+    /// Reads and authenticates one share's frames in order.
+    private struct Frames {
+        let file: FileHandle
+        let id: String
+        let outbox: Outbox
+        var index = 0
+
+        init(_ url: URL, outbox: Outbox) throws {
+            file = try FileHandle(forReadingFrom: url)
+            id = Outbox.id(of: url)
+            self.outbox = outbox
+        }
+
+        mutating func next() throws -> Data {
+            guard let length = try file.read(upToCount: 4), length.count == 4 else { throw outbox.invalid }
+            let count = Int(length.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian })
+            guard (28...(outbox.frameSize + 28)).contains(count),
+                  let data = try file.read(upToCount: count), data.count == count else { throw outbox.invalid }
+            let box = try AES.GCM.SealedBox(combined: data)
+            let opened = try AES.GCM.open(box, using: outbox.key, authenticating: outbox.aad(id, index))
+            index += 1
+            return opened
+        }
+
+        mutating func header() throws -> Header {
+            let header = try JSONDecoder().decode(Header.self, from: next())
+            switch header.version {
+            case nil:
+                guard header.generation == nil else { throw outbox.invalid }
+            case Outbox.version?:
+                break
+            case let version? where version > Outbox.version:
+                throw Problem("This share was saved by a newer version of Draupnir. Update Draupnir to import it.")
+            default:
+                throw outbox.invalid
+            }
+            return header
+        }
+
+        func atEnd() throws -> Bool { try file.read(upToCount: 1) == nil }
+        func close() throws { try file.close() }
     }
 
     /// A message for people. Only Draupnir's own messages are shown; system

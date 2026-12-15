@@ -23,22 +23,14 @@ enum ImageCapture {
     private static let unreadable = Problem("The image is damaged or in a format Draupnir cannot read.")
     private static let tooLarge = Problem("The image is too large to keep, even reduced.")
 
-    /// A share ready for `capture`.
-    struct Prepared {
+    /// An image ready for `capture`.
+    struct Prepared: Sendable {
         let kind: String
         let data: Data
         let thumbnail: Data
         /// The recognised text, or nil when recognition failed. Unchecked
         /// images are stored as private clips.
         let text: String?
-
-        var fields: [String: Any] {
-            var fields: [String: Any] = [
-                "kind": kind, "data": data.base64EncodedString(), "thumb": thumbnail.base64EncodedString()
-            ]
-            if let text { fields["ocr"] = text } else { fields["private"] = true }
-            return fields
-        }
     }
 
     /// The primary image of a file, with its size checked before decoding.
@@ -68,15 +60,6 @@ enum ImageCapture {
 
         var single: Bool { CGImageSourceGetCount(image) == 1 }
 
-        /// Location in EXIF or XMP.
-        var located: Bool {
-            if properties[kCGImagePropertyGPSDictionary] != nil { return true }
-            guard let metadata = CGImageSourceCopyMetadataAtIndex(image, index, nil) else { return false }
-            return [kCGImagePropertyGPSLatitude, kCGImagePropertyGPSLongitude].contains { key in
-                CGImageMetadataCopyTagMatchingImageProperty(metadata, kCGImagePropertyGPSDictionary, key) != nil
-            }
-        }
-
         /// Decoded upright, with the longest side at most `side`. The result
         /// carries no metadata.
         func render(side: Int) throws -> CGImage {
@@ -92,19 +75,23 @@ enum ImageCapture {
         }
     }
 
-    /// Check and convert a shared image. PNG, WebP and JPEG keep their bytes
-    /// when they fit and carry no location (a JPEG's location is removed
-    /// without re-encoding). HEIC and HEIF become JPEG, and anything over
-    /// 24 MP or 25 MiB is downscaled. Text is recognised on a rendition of at
-    /// most 2560 px.
-    static func prepare(_ data: Data, recognize: (CGImage) throws -> String = recognize) throws -> Prepared {
+    /// Conversions use a smaller working raster than the 24 MP storage
+    /// limit. Keep a normal 4032 × 3024 photo at native resolution.
+    private static let workingPixels = 12_500_000
+
+    /// JPEG gets an orientation-only metadata copy. Other formats are
+    /// encoded from upright pixels. Never decide that metadata is safe
+    /// merely because a particular GPS tag is absent.
+    static func prepare(_ data: Data, recognize: (CGImage) throws -> String) throws -> Prepared {
         guard data.count <= Outbox.Kind.image.limit else { throw tooLarge }
+        try StillImage.check(data)
         let source = try Source(data, maxPixels: maxInputPixels)
+        guard source.single || source.type.conforms(to: .heif) || source.type.conforms(to: .heic)
+        else { throw Problem("Choose a still image.") }
         let photo = [UTType.jpeg, .heic, .heif].contains { source.type.conforms(to: $0) }
         guard photo || [UTType.png, .webP].contains(where: { source.type.conforms(to: $0) })
         else { throw Problem(Input.unsupported) }
-        let (kind, stored) = try store(data, source, photo: photo)
-        let rendition = try source.render(side: min(recognitionSide, max(source.width, source.height)))
+        let (kind, stored, rendition) = try store(data, source, photo: photo)
         let text: String?
         do {
             let recognized = try recognize(rendition)
@@ -113,20 +100,15 @@ enum ImageCapture {
             // The image is kept as a private clip: its text was never checked.
             text = nil
         }
-        return Prepared(kind: kind, data: stored, thumbnail: try thumbnail(source), text: text)
+        return Prepared(kind: kind, data: stored, thumbnail: try thumbnail(rendition), text: text)
     }
 
-    private static func store(_ data: Data, _ source: Source, photo: Bool) throws -> (String, Data) {
-        let fits = source.single && source.width * source.height <= maxPixels && data.count <= maxBytes
-        if fits, !source.located {
-            if source.type.conforms(to: .png) { return ("png", data) }
-            if source.type.conforms(to: .webP) { return ("webp", data) }
-            if source.type.conforms(to: .jpeg) { return ("jpeg", data) }
-        }
-        if fits, source.type.conforms(to: .jpeg) {
+    private static func store(_ data: Data, _ source: Source, photo: Bool) throws -> (String, Data, CGImage) {
+        if source.single, source.width * source.height <= maxPixels, data.count <= maxBytes,
+           source.type.conforms(to: .jpeg) {
             let stripped = try withoutLocation(source)
-            if stripped.count <= maxBytes, try !Source(stripped, maxPixels: maxPixels).located {
-                return ("jpeg", stripped)
+            if stripped.count <= maxBytes {
+                return ("jpeg", stripped, try source.render(side: min(recognitionSide, max(source.width, source.height))))
             }
         }
         return try convert(source, photo: photo)
@@ -151,24 +133,43 @@ enum ImageCapture {
 
     /// Re-encode upright and without metadata: photos as JPEG, pictures as
     /// PNG, falling back to JPEG and then smaller until the result fits.
-    private static func convert(_ source: Source, photo: Bool) throws -> (String, Data) {
+    private static func convert(_ source: Source, photo: Bool) throws -> (String, Data, CGImage) {
         let pixels = source.width * source.height
         var side = max(source.width, source.height)
-        if pixels > maxPixels {
-            // One row of slack for the decoder's rounding of the shorter side.
-            side = Int(Double(side) * (Double(maxPixels - side) / Double(pixels)).squareRoot())
+        if pixels > workingPixels {
+            side = Int(Double(side) * (Double(workingPixels - side) / Double(pixels)).squareRoot())
         }
         for _ in 0..<4 {
-            let image = try source.render(side: side)
-            if !photo {
-                let png = try encode(image, as: .png)
-                if png.count <= maxBytes { return ("png", png) }
+            let result: (String, Data, CGImage)? = try autoreleasepool {
+                let image = try source.render(side: side)
+                if !photo {
+                    let png = try encode(image, as: .png)
+                    if png.count <= maxBytes { return ("png", png, try scaled(image, to: recognitionSide)) }
+                }
+                let jpeg = try encode(opaque(image), as: .jpeg, quality: 0.9)
+                guard jpeg.count <= maxBytes else { return nil }
+                return ("jpeg", jpeg, try scaled(image, to: recognitionSide))
             }
-            let jpeg = try encode(opaque(image), as: .jpeg, quality: 0.9)
-            if jpeg.count <= maxBytes { return ("jpeg", jpeg) }
-            side = side * 7 / 10
+            if let result { return result }
+            side = max(1, side * 7 / 10)
         }
         throw tooLarge
+    }
+
+    /// Reuse the decoded pixels for OCR and every preview attempt.
+    private static func scaled(_ image: CGImage, to side: Int) throws -> CGImage {
+        let longest = max(image.width, image.height)
+        guard longest > side else { return image }
+        let width = max(1, image.width * side / longest)
+        let height = max(1, image.height * side / longest)
+        guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw unreadable }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        guard let result = context.makeImage() else { throw unreadable }
+        return result
     }
 
     private static func encode(_ image: CGImage, as type: UTType, quality: Double? = nil) throws -> Data {
@@ -198,11 +199,13 @@ enum ImageCapture {
 
     /// A preview of at most 512 px per side and 96 KiB: PNG when it fits,
     /// otherwise JPEG, smaller until it fits.
-    private static func thumbnail(_ source: Source) throws -> Data {
-        let png = try encode(source.render(side: thumbnailSide), as: .png)
+    private static func thumbnail(_ image: CGImage) throws -> Data {
+        let preview = try scaled(image, to: thumbnailSide)
+        let png = try encode(preview, as: .png)
         if png.count <= thumbnailBytes { return png }
+        let flat = try opaque(preview)
         for (side, quality) in [(thumbnailSide, 0.75), (thumbnailSide, 0.5), (thumbnailSide / 2, 0.5)] {
-            let jpeg = try encode(opaque(source.render(side: side)), as: .jpeg, quality: quality)
+            let jpeg = try encode(scaled(flat, to: side), as: .jpeg, quality: quality)
             if jpeg.count <= thumbnailBytes { return jpeg }
         }
         throw Problem("Cannot make a preview of this image.")
@@ -210,7 +213,7 @@ enum ImageCapture {
 
     /// A preview for an image that has none yet, such as one from another device.
     static func thumbnail(original data: Data) throws -> Data {
-        try thumbnail(Source(data, maxPixels: maxInputPixels))
+        try thumbnail(Source(data, maxPixels: maxInputPixels).render(side: thumbnailSide))
     }
 
     /// A stored preview, decoded for display after checking it is no larger
@@ -220,6 +223,16 @@ enum ImageCapture {
         let source = try Source(data, maxPixels: thumbnailSide * thumbnailSide)
         guard source.width <= thumbnailSide, source.height <= thumbnailSide else { throw tooLarge }
         return try source.render(side: thumbnailSide)
+    }
+
+    /// Detail uses the full stored raster. Validate remotely supplied size
+    /// before asking ImageIO to allocate it.
+    static func display(_ data: Data) throws -> CGImage {
+        guard data.count <= maxBytes else { throw tooLarge }
+        try StillImage.check(data)
+        let source = try Source(data, maxPixels: maxPixels)
+        guard source.single else { throw Problem("This image has multiple frames and cannot be reviewed as a still.") }
+        return try source.render(side: max(source.width, source.height))
     }
 
     static func recognize(_ image: CGImage) throws -> String {

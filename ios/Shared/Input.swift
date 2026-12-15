@@ -20,34 +20,69 @@ enum Input {
         return nil
     }
 
-    /// The provider's file may disappear as soon as its completion callback returns.
-    /// Stream it inside the callback, without ever constructing a UIImage.
-    static func enqueue(_ provider: NSItemProvider, outbox: Outbox, source: Outbox.Source) async throws {
+    nonisolated static func boundedText(_ text: NSString, kind: Outbox.Kind) throws -> Data {
+        guard text.length <= kind.limit, text.lengthOfBytes(using: String.Encoding.utf8.rawValue) <= kind.limit
+        else { throw Problem("Text can be shared up to 1 MiB.") }
+        guard let data = text.data(using: String.Encoding.utf8.rawValue) else { throw Problem("Invalid text encoding.") }
+        return data
+    }
+
+    private nonisolated static func readText(_ url: URL, type: UTType) throws -> Data {
+        let file = try FileHandle(forReadingFrom: url)
+        let limit = Outbox.Kind.text.limit
+        // UTF-16 may need two source bytes per ASCII character, plus a BOM.
+        let utf16 = type == .utf16PlainText || type == .utf16ExternalPlainText
+        let capacity = utf16 ? 2 * limit + 2 : limit
+        var data = Data()
+        while data.count <= capacity, let chunk = try file.read(upToCount: capacity + 1 - data.count), !chunk.isEmpty {
+            data.append(chunk)
+        }
+        try file.close()
+        guard data.count <= capacity else { throw Problem("Text can be shared up to 1 MiB.") }
+        let encoding: String.Encoding = type == .utf16PlainText ? .utf16LittleEndian : utf16 ? .utf16 : .utf8
+        guard let text = NSString(data: data, encoding: encoding.rawValue) else { throw Problem("Invalid text encoding.") }
+        return try boundedText(text, kind: .text)
+    }
+
+    /// The provider's file may disappear as soon as its callback returns.
+    private static func enqueue(_ provider: NSItemProvider, outbox: Outbox, source: Outbox.Source,
+                                generation: String?) async throws {
         let unreadable = Problem("Cannot read this attachment.")
-        let image = try imageType(in: provider.registeredContentTypes)
+        let types = provider.registeredContentTypes
+        let image = try imageType(in: types)
+        let link = image == nil && provider.canLoadObject(ofClass: NSURL.self)
+        let file = image ?? (link ? nil : types.first { $0.conforms(to: .plainText) })
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            if let image {
-                provider.loadInPlaceFileRepresentation(forTypeIdentifier: image.identifier) { url, _, error in
+            if let file {
+                provider.loadInPlaceFileRepresentation(forTypeIdentifier: file.identifier) { url, _, error in
                     continuation.resume(with: Result {
-                        guard error == nil, let url, url.isFileURL,
-                              let stream = InputStream(url: url) else { throw unreadable }
+                        guard error == nil, let url, url.isFileURL else { throw unreadable }
                         let scoped = url.startAccessingSecurityScopedResource()
                         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                        try outbox.enqueue(stream, kind: .image, source: source)
+                        if image != nil {
+                            try StillImage.check(url)
+                            guard let stream = InputStream(url: url) else { throw unreadable }
+                            try outbox.enqueue(stream, kind: .image, source: source, generation: generation)
+                        } else {
+                            let data = try readText(url, type: file)
+                            try outbox.enqueue(InputStream(data: data), kind: .text, source: source, generation: generation)
+                        }
                     })
                 }
-            } else if provider.canLoadObject(ofClass: NSURL.self) {
+            } else if link {
                 provider.loadObject(ofClass: NSURL.self) { object, error in
                     continuation.resume(with: Result {
-                        guard error == nil, let url = object as? URL, !url.isFileURL else { throw unreadable }
-                        try outbox.enqueue(InputStream(data: Data(url.absoluteString.utf8)), kind: .url, source: source)
+                        guard error == nil, let url = object as? NSURL, !url.isFileURL, let link = url.absoluteString else { throw unreadable }
+                        let data = try boundedText(link as NSString, kind: .url)
+                        try outbox.enqueue(InputStream(data: data), kind: .url, source: source, generation: generation)
                     })
                 }
             } else if provider.canLoadObject(ofClass: NSString.self) {
                 provider.loadObject(ofClass: NSString.self) { object, error in
                     continuation.resume(with: Result {
-                        guard error == nil, let text = object as? String else { throw unreadable }
-                        try outbox.enqueue(InputStream(data: Data(text.utf8)), kind: .text, source: source)
+                        guard error == nil, let text = object as? NSString else { throw unreadable }
+                        let data = try boundedText(text, kind: .text)
+                        try outbox.enqueue(InputStream(data: data), kind: .text, source: source, generation: generation)
                     })
                 }
             } else {
@@ -56,23 +91,32 @@ enum Input {
         }
     }
 
-    /// Save each attachment separately, so one refused item does not lose the
-    /// others. Returns how many were saved and the first refusal's reason.
-    static func enqueue(_ providers: [NSItemProvider], outbox: Outbox,
-                        source: Outbox.Source) async -> (saved: Int, refusal: String?) {
-        guard (1...limit).contains(providers.count) else {
-            return (0, "Share 1 to \(limit) items at once.")
-        }
-        var saved = 0
+    struct Receipt {
+        /// One-based positions in the original selection, without filenames.
+        var queued: [Int] = []
         var refusal: String?
-        for provider in providers {
+        var saved: Int { queued.count }
+        var committed: Bool { !queued.isEmpty }
+    }
+
+    /// Snapshot one generation before asking any provider for its content.
+    /// A slow provider must never adopt the account of a later pairing.
+    static func enqueue(_ providers: [NSItemProvider], outbox: Outbox, source: Outbox.Source) async -> Receipt {
+        guard (1...limit).contains(providers.count) else {
+            return Receipt(refusal: "Share 1 to \(limit) items at once.")
+        }
+        let generation: String?
+        do { generation = try outbox.generation() }
+        catch { return Receipt(refusal: Outbox.describe(error)) }
+        var result = Receipt()
+        for (index, provider) in providers.enumerated() {
             do {
-                try await enqueue(provider, outbox: outbox, source: source)
-                saved += 1
+                try await enqueue(provider, outbox: outbox, source: source, generation: generation)
+                result.queued.append(index + 1)
             } catch {
-                refusal = refusal ?? Outbox.describe(error)
+                if result.refusal == nil { result.refusal = Outbox.describe(error) }
             }
         }
-        return (saved, refusal)
+        return result
     }
 }
