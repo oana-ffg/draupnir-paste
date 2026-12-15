@@ -45,6 +45,8 @@ struct Tests {
         try await scannerDelivery(directory)
         try await pausedDeviceRetry(directory)
         try await unlockWhileActive(directory)
+        try await dismissedFirstLoad(directory)
+        try await supersededFirstLoad(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)

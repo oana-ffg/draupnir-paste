@@ -93,12 +93,11 @@ private struct HistoryView: View {
                             .font(.subheadline.bold()).foregroundStyle(.orange).padding(.horizontal)
                     }
                 }
-                if model.listVisible || !model.ready {
-                    history
-                } else if model.failure != nil {
+                switch model.phase {
+                case .unavailable, .visible: history
+                case .loadFailed:
                     Button("Retry history") { Task { await model.load() } }.frame(maxHeight: .infinity)
-                } else {
-                    ProgressView().frame(maxHeight: .infinity)
+                case .loading: ProgressView().frame(maxHeight: .infinity)
                 }
                 HStack {
                     Label(model.syncState, systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")

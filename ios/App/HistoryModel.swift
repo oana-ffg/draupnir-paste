@@ -11,10 +11,12 @@ final class HistoryModel: ObservableObject {
     }
     @Published private(set) var labels: [String] = []
     @Published private(set) var clips: [Clip] = []
-    @Published private(set) var ready = false
+    enum Phase { case unavailable, loading, loadFailed, visible }
+    @Published private(set) var phase: Phase = .unavailable
+    var ready: Bool { phase != .unavailable }
+    var listVisible: Bool { phase == .visible }
     @Published private(set) var unlockRevision = 0
     @Published private(set) var hasMore = false
-    @Published private(set) var listVisible = false
     @Published private(set) var sync = SyncCoordinator.Status()
     @Published private(set) var syncing = false
     @Published private(set) var configuring = false
@@ -65,7 +67,10 @@ final class HistoryModel: ObservableObject {
     func activate() async {
         guard services.system.protectedDataAvailable else { endVisit(); return }
         active = true
-        if gate.becameActive() || !startupComplete {
+        let newVisit = gate.becameActive()
+        if !newVisit && ready {
+            if !listVisible { await load() }
+        } else if newVisit || !startupComplete {
             startupComplete = false
             await refresh(userInitiated: true)
             if active && !Task.isCancelled { startupComplete = true }
@@ -100,8 +105,7 @@ final class HistoryModel: ObservableObject {
         // Discard both the displayed page and the pager's copy. Invalidate
         // a read suspended over lock, even if its query hasn't changed.
         generation += 1
-        ready = false
-        listVisible = false
+        phase = .unavailable
         clips = []
         labels = []
         pager = Pager()
@@ -195,7 +199,7 @@ final class HistoryModel: ObservableObject {
         guard valid(visit) else { return }
         await importShares()
         guard valid(visit) else { return }
-        ready = true
+        if !ready { phase = .loading }
         await load()
         if userInitiated { await coordinator.resume() }
         show(await coordinator.current())
@@ -247,6 +251,12 @@ final class HistoryModel: ObservableObject {
         guard ready, let visit = gate.current, valid(visit) else { return }
         generation += 1
         let request = generation
+        // Only the latest request owns the first page. A cancelled or
+        // superseded read must leave either a replacement or a retry.
+        if !listVisible { phase = .loading }
+        defer {
+            if request == generation && phase == .loading { phase = .loadFailed }
+        }
         let search = query
         let filter = board
         let continuing = shown?.query == search && shown?.board == filter
@@ -274,7 +284,7 @@ final class HistoryModel: ObservableObject {
             }
             clips = pager.clips
             hasMore = pager.more
-            listVisible = true
+            phase = .visible
         } catch {
             if current() { failure = "History could not be read. " + readable(error) }
         }
