@@ -45,6 +45,8 @@ func verifyDrawerModel() throws {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let row = ActivityRows.audit(["created": now.timeIntervalSince1970 - 120, "op": "grant", "agent": "",
                                   "purpose": "", "item": "abc", "outcome": ""], now: now)
+    let denied = ActivityRows.audit(["op": "paste-once", "outcome": "ok", "delivery": "refused", "code": "expired"], now: now)
+    try expect(denied.last?.contains("expired") == true)
     try expect(row.count == ActivityRows.auditColumns.count && row[1] == "Draupnir" && row[2] == "grant" && row[5] == "Running")
     try expect(ActivityRows.audit(["agent": "claude", "outcome": "ok"], now: now)[1...] == ["claude", "", "", "", "OK"])
     try expect(ActivityRows.audit(["outcome": "refused"], now: now)[5] == "refused")
@@ -190,6 +192,8 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     let locked = Drawer(app)
     locked.show([], labels: [], locked: true)
     guard let lockedContent = locked.contentView else { throw Failure("Missing drawer content") }
+    let lengths = descendants(lockedContent).compactMap { $0 as? NSPopUpButton }.first { $0.titleOfSelectedItem == "24" }
+    try expect(lengths?.itemTitles == (12...128).map(String.init))
     try expect(descendants(lockedContent).contains { ($0 as? NSButton)?.title == "Unlock…" })
     try expect(descendants(lockedContent).compactMap { ($0 as? NSTextField)?.stringValue }.contains("The Sensitive Vault is empty."))
     locked.hide()

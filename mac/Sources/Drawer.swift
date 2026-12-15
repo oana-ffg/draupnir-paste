@@ -110,7 +110,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             guard let self else { return }; self.hide(); self.app.showSettings()
         }
         let header = row([label("◎  Draupnir", 20, .gold, .bold), search, pause, settings])
-        length.addItems(withTitles: ["16", "20", "24", "32", "48", "64"])
+        length.addItems(withTitles: (12...128).map(String.init))
         length.selectItem(withTitle: "24")
         let generate = ActionButton("Generate Password", symbol: "key") { [weak self] in self?.generate() }
         [length, generate, label("Local only • expires after 30 days", 12, .muted)].forEach(passwordBar.addArrangedSubview)
@@ -302,9 +302,11 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             let count = try Core.call(["op": "vaultSummary"])["count"] as? Int ?? 0
             return (labels, count, try Drawer.content(tab, query: query, before: page?.before, limit: limit, keys: keys,
                                                       vault: vaultKeys, session: session))
-        }) { [weak self] result in
+        }) { [weak self, weak app] result in
+            app?.vaultResult(result, context: session)
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
+            if let session, self.app.vault.context !== session { self.reload(); return }
             self.makeKeyAndOrderFront(nil)
             do {
                 let (labels, count, content) = try result.get()
@@ -328,7 +330,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                     self.footer.stringValue = self.footerText()
                 }
             } catch {
-                if session != nil { self.app.vaultFailed(error) }
                 self.updateTabs()
                 self.footer.stringValue = error.localizedDescription
             }
@@ -357,7 +358,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         guard isVisible, let loadedTop else { return }
         let version = generation, tab = selectedTab, query = search.stringValue, limit = pageSize
         let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys, vault = app.vaultKeys
-        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, keys: keys, vault: vault, session: session) }) { [weak self] result in
+        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, keys: keys, vault: vault, session: session) }) { [weak self, weak app] result in
+            app?.vaultResult(result, context: session)
             guard let self, self.generation == version, self.isVisible else { return }
             do {
                 if case .clips(let items, _, _) = try result.get() { self.showArrivals(loadedTop.arrivals(in: items)) }
@@ -520,11 +522,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             Core.background({
                 if let context { return try Core.vault("reveal", id: id, keys: keys, vault: vault, context: context).item() }
                 return try Core.call(["op": "get", "id": id, "mode": mode]).item()
-            }) { [weak self] result in
+            }) { [weak self, weak app = self.app] result in
+                app?.vaultResult(result, context: context)
                 guard let self, version == self.generation, self.isVisible else { return }
                 self.modal = false
+                if let context, self.app.vault.context !== context { self.reload(); return }
                 do { then(try result.get()) } catch {
-                    if context != nil { self.app.vaultFailed(error) }
                     self.footer.stringValue = error.localizedDescription
                 }
             }
@@ -609,9 +612,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// pasted or copied from its card for as long as the session lasts.
     private func generate() {
         let size = Int(length.titleOfSelectedItem ?? "") ?? 24
-        withVault("Generate a password") { [weak self] _ in
+        withVault("Generate a password") { [weak self] context in
             Core.background({ try Core.call(["op": "generate", "length": size]).required("id") }) { [weak self] result in
-                guard let self else { return }
+                guard let self, self.app.vault.context === context, self.isVisible else { return }
                 do {
                     self.anchors = []
                     self.selectedID = try result.get()
@@ -681,10 +684,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let id = item.string("id"), keys = app.profile.keys, vault = app.vaultKeys
         withVault("Move a Sensitive Vault entry to history") { [weak self] context in
             self?.modal = true
-            Core.background({ try Core.vault("rescue", id: id, keys: keys, vault: vault, context: context) }) { [weak self] result in
+            Core.background({ try Core.vault("rescue", id: id, keys: keys, vault: vault, context: context) }) { [weak self, weak app = self?.app] result in
                 self?.modal = false
-                if case .failure(let error) = result { self?.app.vaultFailed(error) }
-                self?.app.changed(result)
+                app?.vaultResult(result, context: context)
+                app?.changed(result)
             }
         }
     }

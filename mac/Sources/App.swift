@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import CryptoKit
+import LocalAuthentication
 import Sparkle
 
 final class HotKey {
@@ -364,7 +365,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The keys the vault is bound to; nil while it is unavailable.
-    private(set) var vaultKeys: VaultKeys?
+    private(set) var vaultKeys: VaultKeys? {
+        didSet { if let vaultKeys { selectedKeys = vaultKeys } }
+    }
+    private var selectedKeys: VaultKeys?
+    private var resettingVault = false
 
     /// The Sensitive Vault became unavailable (with the reason) or ready (nil).
     private func vaultChanged(reason: String?) {
@@ -375,7 +380,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A vault operation found the private key missing or wrong. The vault
     /// stays unavailable from now on, also after a restart, until it is reset.
-    func vaultDamaged(_ damage: VaultKeyDamage) {
+    private func vaultDamaged(_ damage: VaultKeyDamage) {
+        guard vaultKeys?.tag == damage.tag else { return }
         vault.end()
         vaultKeys = nil
         preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
@@ -384,13 +390,17 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// A vault operation failed. Keychain and Secure Enclave failures end the
     /// session, so the next use asks again; a missing or wrong key is damage.
-    func vaultFailed(_ error: Error) {
+    func vaultResult<T>(_ result: Result<T, Error>, context: LAContext?) {
+        guard let context, case .failure(let error) = result else { return }
         if let damage = error as? VaultKeyDamage { return vaultDamaged(damage) }
-        if error.coreCode == nil { vault.end() }
+        if error.coreCode == nil, vault.context === context { vault.end() }
     }
 
     /// Discard the vault's entries and give it new keys, after saying what is lost and authenticating.
     private func resetVault() {
+        guard !resettingVault else { return }
+        resettingVault = true
+        let started = locks
         Core.background({ try Core.call(["op": "vaultSummary"]) }) { [weak self] result in
             guard let self else { return }
             let entries: String
@@ -400,12 +410,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The count is only for the warning; the reset itself does not depend on it.
             case .success(nil), .failure: entries = "all its entries"
             }
-            guard confirm("Reset the Sensitive Vault?",
+            guard started == locks, confirm("Reset the Sensitive Vault?",
                           "This deletes \(entries) on this Mac; they cannot be recovered. If this Mac’s Keychain was "
                           + "restored from a backup, or the problem may be temporary, quit and reopen Draupnir instead.",
-                          action: "Reset") else { return }
-            let keys = profile.keys, usesEnclave = profile.enclave != nil
-            authenticate("Reset the Sensitive Vault") { [weak self] context in
+                          action: "Reset"), started == locks else { resettingVault = false; return }
+            let keys = profile.keys, usesEnclave = profile.enclave != nil, active = selectedKeys
+            authenticate("Reset the Sensitive Vault", cancelled: { [weak self] in self?.resettingVault = false }) { [weak self] context in
+                guard let self, self.locks == started else { self?.resettingVault = false; return }
+                self.vault.end()
                 Core.background({
                     var enclave: (() throws -> Startup.EnclaveKey)?
                     if #available(macOS 26, *), usesEnclave {
@@ -415,9 +427,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          decapsulate: { try key.decapsulate($0) })
                         }
                     }
-                    return try Startup.resetVault(store: keys, context: context, enclave: enclave)
+                    return try Startup.resetVault(store: keys, context: context, enclave: enclave, active: active)
                 }) { [weak self] result in
                     guard let self else { return }
+                    self.resettingVault = false
                     do {
                         let reset = try result.get()
                         self.vaultKeys = reset.keys

@@ -133,6 +133,15 @@ enum Core {
             encoded = try vault.privateKey(keys, context: context)
         } catch let damage as VaultKeyDamage {
             // Disable deposits on this queue, even if the drawer has gone away.
+            let slots: VaultSlots
+            do { slots = try VaultSlots.read(keys) }
+            catch {
+                try call(["op": "vaultDisable"])
+                throw damage
+            }
+            if slots.current != vault.slot && slots.resetting != vault.slot {
+                throw CoreError(.stale, "The Sensitive Vault was reset.")
+            }
             try call(["op": "vaultDisable"])
             throw damage
         }

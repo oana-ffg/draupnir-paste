@@ -65,11 +65,12 @@ enum Startup {
         let slots = try VaultSlots.read(store)
         if let next = slots.resetting {
             if let publicKey = try store.read(next.publicKey), try store.find(next.privateKey)?.tag == VaultKeys.tag(publicKey) {
-                return .resuming(VaultKeys(slot: next, publicKey: publicKey))
+                let keys = VaultKeys(slot: next, publicKey: publicKey)
+                guard !damaged.contains(keys.tag) else { throw VaultKeyDamage(.mismatched, tag: keys.tag) }
+                return .resuming(keys)
             }
-            // The reset stopped before its keys were complete, so the core never saw them.
-            try next.discard(store)
-            try VaultSlots(current: slots.current).write(store)
+            // A key can also disappear *after* the switch. Try the old slot,
+            // but discard nothing until the core confirms its binding.
         }
         let slot = slots.current
         guard let publicKey = try store.read(slot.publicKey) else {
@@ -146,15 +147,22 @@ enum Startup {
         let ready = opened.string("vault") == "ready"
         var problems = Problems.parse(opened)
         reason = ready ? nil : reason ?? opened.string("vaultReason")
-        if case .resuming(let keys) = vault {
-            if ready {
-                do { try VaultSlots.finish(keys.slot, profile.keys) } catch {
-                    problems.append(.init(code: "error", message: "The Sensitive Vault was reset, but its old keys could not be "
-                                          + "removed from the Keychain. Draupnir tries again at the next launch. \(error.localizedDescription)"))
+        if ready, let chosen, exists {
+            // The core verified the binding. Retry even after a crash between
+            // selecting the new slot and removing the keys it replaced.
+            do {
+                let slots = try VaultSlots.read(profile.keys)
+                if slots.resetting != nil {
+                    try VaultSlots.finish(chosen.slot, profile.keys)
+                } else if try chosen.slot.other.exists(profile.keys) {
+                    try chosen.slot.other.discard(profile.keys)
                 }
-            } else {
-                reason = "Resetting the Sensitive Vault did not finish. \(reason ?? "")"
+            } catch {
+                problems.append(.init(code: "error", message: "Could not finish Sensitive Vault key cleanup. "
+                                      + "Draupnir tries again at the next launch. \(error.localizedDescription)"))
             }
+        } else if case .resuming = vault {
+            reason = "Resetting the Sensitive Vault did not finish. \(reason ?? "")"
         }
         return Opened(vault: ready ? chosen : nil, vaultReason: reason, problems: problems)
     }
@@ -192,14 +200,21 @@ enum Startup {
     /// The new keys go into the slot not in use, complete, before the core
     /// switches to them; the old slot stays until it has (`VaultSlots`).
     /// A vault protected by the Secure Enclave is never reset without it.
-    static func resetVault(store: KeyStore, context: LAContext, enclave: (() throws -> EnclaveKey)?) throws -> Reset {
-        let slots = try VaultSlots.read(store)
+    static func resetVault(store: KeyStore, context: LAContext, enclave: (() throws -> EnclaveKey)?,
+                           active: VaultKeys? = nil) throws -> Reset {
+        var slots = try VaultSlots.read(store)
+        if let active, slots.current != active.slot {
+            guard slots.resetting == active.slot, try store.read(active.slot.publicKey) == active.publicKey else {
+                throw Failure("Vault keys changed. Reopen Draupnir before resetting.")
+            }
+            try VaultSlots.finish(active.slot, store)
+            slots = VaultSlots(current: active.slot)
+        }
         if enclave == nil, try store.find(slots.current.enclave) != nil {
             throw Failure("This Sensitive Vault is protected by the Secure Enclave, which is unavailable right now. Try again later.")
         }
         let next = slots.current.other
         try next.discard(store)
-        try VaultSlots(current: slots.current, resetting: next).write(store)
         var request: JSON = ["op": "vaultResetChallenge"]
         let recipient = try enclave?()
         if let key = recipient {
@@ -220,6 +235,7 @@ enum Startup {
         // Prove possession of the saved private key with the same authenticated context.
         var encoded = try keys.privateKey(store, context: context)
         defer { encoded.resetBytes(in: encoded.indices) }
+        try VaultSlots(current: slots.current, resetting: next).write(store)
         // On failure the record still names the new slot: the next launch
         // opens with it if the core switched after all, and otherwise says
         // the reset did not finish.

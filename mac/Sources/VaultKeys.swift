@@ -15,6 +15,10 @@ enum VaultSlot: String {
     var enclave: Keychain.Account { self == .a ? .vaultEnclave : .vaultEnclaveB }
     var other: VaultSlot { self == .a ? .b : .a }
 
+    func exists(_ store: KeyStore) throws -> Bool {
+        try [privateKey, publicKey, enclave].contains { try store.find($0) != nil }
+    }
+
     /// Remove this slot's keys.
     func discard(_ store: KeyStore) throws {
         for account in [privateKey, publicKey, enclave] { try store.delete(account) }
