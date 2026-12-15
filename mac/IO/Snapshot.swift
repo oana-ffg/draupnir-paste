@@ -22,10 +22,21 @@ enum ClipboardAccess {
     }
 }
 
+/// Draupnir's own concealed copy, cleared when it expires if it is still on
+/// the clipboard. A paste that puts it back passes on the remaining lifetime.
+struct ConcealedCopy: Equatable {
+    let transaction: String
+    /// The clipboard generation that holds it.
+    var generation: Int
+    let expires: Date
+}
+
 /// The clipboard as it was before a paste, so it can be put back. Each flavour
 /// is judged by whether it can be restored, never by its type name: anything
-/// readable within the budgets is kept verbatim, including other apps' markers,
-/// so a restored password stays concealed.
+/// readable within the budgets is kept verbatim, including other apps'
+/// markers. Content another app protects (`Clipboard.protected`, or flagged
+/// not to be saved) is unrestorable: its owner's cleanup cannot be recreated,
+/// and it must never come back without its marker.
 struct ClipboardSnapshot {
     struct Flavor {
         let type: NSPasteboard.PasteboardType
@@ -42,6 +53,8 @@ struct ClipboardSnapshot {
         case tooSlow
         /// Paste from Other Apps is not set to Allow for Draupnir.
         case noAccess
+        /// Another app marked it concealed, transient or not to be saved.
+        case protected
 
         var explanation: String {
             switch self {
@@ -50,6 +63,7 @@ struct ClipboardSnapshot {
             case .tooLarge: return "more than 64 MB of data"
             case .tooSlow: return "data that took too long to read"
             case .noAccess: return "content Draupnir is not allowed to read"
+            case .protected: return "a password or other content another app marked as private or temporary"
             }
         }
     }
@@ -66,50 +80,96 @@ struct ClipboardSnapshot {
 
     let changeCount: Int
     let contents: Result<[[Flavor]], Unrestorable>
+    /// Set when the clipboard is Draupnir's own concealed copy.
+    let concealedCopy: ConcealedCopy?
+
+    init(changeCount: Int, contents: Result<[[Flavor]], Unrestorable>, concealedCopy: ConcealedCopy? = nil) {
+        self.changeCount = changeCount
+        self.contents = contents
+        self.concealedCopy = concealedCopy
+    }
 
     var unrestorable: Unrestorable? {
         if case .failure(let reason) = contents { return reason }
         return nil
     }
 
-    /// Read every restorable flavour. Call on the pasteboard queue.
-    static func take(_ board: NSPasteboard, access: ClipboardAccess? = nil,
+    /// Read every restorable flavour. Call on the pasteboard queue. `own` is
+    /// Draupnir's current concealed copy, which may be put back while it is
+    /// still on the clipboard.
+    static func take(_ board: NSPasteboard, access: ClipboardAccess? = nil, own: ConcealedCopy? = nil,
                      byteBudget: Int = byteBudget, timeBudget: TimeInterval = timeBudget) -> Self {
         let changeCount = board.changeCount
         guard (access ?? .of(board)) == .allowed else { return Self(changeCount: changeCount, contents: .failure(.noAccess)) }
-        return Self(changeCount: changeCount, contents: Result {
-            try read(board, byteBudget: byteBudget, timeBudget: timeBudget)
-        }.mapError { $0 as? Unrestorable ?? .providerGone })
+        let current = own.flatMap { $0.generation == changeCount ? $0 : nil }
+        var isOwn = false
+        let contents = Result {
+            try read(board, own: current, isOwn: &isOwn, byteBudget: byteBudget, timeBudget: timeBudget)
+        }.mapError { $0 as? Unrestorable ?? .providerGone }
+        return Self(changeCount: changeCount, contents: contents, concealedCopy: isOwn ? current : nil)
     }
 
-    private static func read(_ board: NSPasteboard, byteBudget: Int, timeBudget: TimeInterval) throws -> [[Flavor]] {
-        var reference: Pasteboard?
-        guard PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr, let reference else {
-            throw Unrestorable.providerGone
-        }
-        PasteboardSynchronize(reference)
+    private typealias Listing = [(id: PasteboardItemID, flavors: [(name: String, flags: PasteboardFlavorFlags)])]
+
+    /// Every item's flavours and their flags, without reading any data.
+    private static func list(_ reference: Pasteboard) throws -> Listing {
         var count = 0
         guard PasteboardGetItemCount(reference, &count) == noErr else { throw Unrestorable.providerGone }
-        let started = DispatchTime.now()
-        var remaining = byteBudget
-        var items: [[Flavor]] = []
-        for index in 0..<count {
+        return try (0..<count).map { index in
             var id: PasteboardItemID?
             var list: CFArray?
             guard PasteboardGetItemIdentifier(reference, index + 1, &id) == noErr, let id,
                   PasteboardCopyItemFlavors(reference, id, &list) == noErr, let names = list as? [String]
             else { throw Unrestorable.providerGone }
-            var flavors: [Flavor] = []
-            for name in names {
+            return (id, try names.map { name in
                 var flags = PasteboardFlavorFlags()
                 guard PasteboardGetItemFlavorFlags(reference, id, name as CFString, &flags) == noErr else {
                     throw Unrestorable.providerGone
                 }
-                // Checked first: plain AppKit text advertises a translated
-                // flavour flagged SystemTranslated and Promised (0x300).
-                if flags.contains(.systemTranslated) { continue }
-                // Not meant to outlive the sender or to be saved.
-                if flags.contains(.senderOnly) || flags.contains(.notSaved) { continue }
+                return (name, flags)
+            })
+        }
+    }
+
+    /// Whether a flavour is a protection marker. Plain AppKit text advertises a
+    /// translated flavour flagged SystemTranslated and Promised (0x300); macOS
+    /// makes those itself, so their flags say nothing about the copy.
+    private static func protects(_ flavor: (name: String, flags: PasteboardFlavorFlags)) -> Bool {
+        !flavor.flags.contains(.systemTranslated)
+            && (flavor.flags.contains(.notSaved) || Clipboard.protected.contains(.init(flavor.name)))
+    }
+
+    /// Whether protected content is exactly Draupnir's own concealed copy `own`.
+    private static func isOwn(_ listing: Listing, _ own: ConcealedCopy?, in reference: Pasteboard) -> Bool {
+        guard let own, listing.count == 1, let item = listing.first,
+              item.flavors.filter(protects).map(\.name) == [NSPasteboard.PasteboardType.concealed.rawValue] else { return false }
+        var data: CFData?
+        guard PasteboardCopyItemFlavorData(reference, item.id, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
+                                           &data) == noErr, let data else { return false }
+        return String(data: data as Data, encoding: .utf8) == own.transaction
+    }
+
+    private static func read(_ board: NSPasteboard, own: ConcealedCopy?, isOwn ownCopy: inout Bool,
+                             byteBudget: Int, timeBudget: TimeInterval) throws -> [[Flavor]] {
+        var reference: Pasteboard?
+        guard PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr, let reference else {
+            throw Unrestorable.providerGone
+        }
+        PasteboardSynchronize(reference)
+        let listing = try list(reference)
+        // Before any data is read, so a protected copy's provider is never asked.
+        if listing.contains(where: { $0.flavors.contains(where: protects) }) {
+            guard isOwn(listing, own, in: reference) else { throw Unrestorable.protected }
+            ownCopy = true
+        }
+        let started = DispatchTime.now()
+        var remaining = byteBudget
+        var items: [[Flavor]] = []
+        for (id, listed) in listing {
+            var flavors: [Flavor] = []
+            for (name, flags) in listed {
+                // Made by macOS itself, or meant only for the app that wrote it.
+                if flags.contains(.systemTranslated) || flags.contains(.senderOnly) { continue }
                 if flags.contains(.promised) || promiseTypes.contains(name) { throw Unrestorable.promise }
                 // AppKit's lazy providers carry no flag: only a read tells whether they still answer.
                 var data: CFData?

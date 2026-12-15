@@ -15,16 +15,20 @@ final class MacIO {
         return .init(bundle: app?.bundleIdentifier, name: app?.localizedName)
     }, fullscreen: { PasteTarget.current()?.fullscreen == true }, ocr: OCR.text(in:), deliver: capture)
     private let capture: (ClipboardWatcher.Event) -> Void
-    static let concealedSeconds: TimeInterval = 60
+    /// How long a concealed copy stays on the clipboard.
+    private let concealedLifetime: TimeInterval
+    /// Draupnir's concealed copy still waiting to be cleared. Only on `boardQueue`.
+    private var concealedCopy: ConcealedCopy?
 
     /// `capture` receives capture requests on a background queue, in copy
     /// order, and skips and access changes on the pasteboard queue.
     init(board: NSPasteboard, agent: @escaping (Data) -> Data, capture: @escaping (ClipboardWatcher.Event) -> Void,
-         agentProblem: @escaping (String) -> Void) {
+         agentProblem: @escaping (String) -> Void, concealedLifetime: TimeInterval = 60) {
         self.board = board
         self.agent = agent
         self.capture = capture
         self.agentProblem = agentProblem
+        self.concealedLifetime = concealedLifetime
     }
 
     func configure(_ options: ClipboardWatcher.Options) {
@@ -47,11 +51,28 @@ final class MacIO {
         timer.resume()
     }
 
+    /// Stop capture and agents, and clear a concealed copy still on the clipboard.
     func stop() {
         timer?.cancel()
         timer = nil
         server = nil
-        boardQueue.sync { watcher.options.paused = true }
+        boardQueue.sync {
+            watcher.options.paused = true
+            clearConcealedCopy()
+        }
+    }
+
+    /// Clear Draupnir's concealed copy now if it is still on the clipboard:
+    /// when the screen locks or the Mac sleeps. Returns once it is done.
+    func clearConcealed() {
+        boardQueue.sync { clearConcealedCopy() }
+    }
+
+    /// Call on the pasteboard queue.
+    private func clearConcealedCopy() {
+        defer { concealedCopy = nil }
+        guard let copy = concealedCopy, let cleared = Paste.clear(board, ifStill: copy.generation) else { return }
+        watcher.own(cleared)
     }
 
     func target() -> String? { PasteTarget.current()?.name }
@@ -60,21 +81,25 @@ final class MacIO {
     /// is still up, so an unrestorable clipboard can be explained inline.
     func preflight(completion: @escaping (ClipboardSnapshot) -> Void) {
         boardQueue.async {
-            let snapshot = ClipboardSnapshot.take(self.board)
+            let snapshot = ClipboardSnapshot.take(self.board, own: self.concealedCopy)
             DispatchQueue.main.async { completion(snapshot) }
         }
     }
 
     /// An explicit copy from the drawer. Concealed content is cleared after
-    /// 60 seconds if it is still on the clipboard.
+    /// `concealedLifetime` if it is still on the clipboard, also when a paste
+    /// put it back meanwhile. The deadline is wall-clock time, so time asleep counts.
     func copy(item: [String: Any], concealed: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
         boardQueue.async {
             let result = Result {
-                let count = try Paste.copy(PasteContent(item), concealed: concealed, to: self.board)
-                self.watcher.own(count)
+                let copied = try Paste.copy(PasteContent(item), concealed: concealed, to: self.board)
+                self.watcher.own(copied.generation)
                 guard concealed else { return }
-                self.boardQueue.asyncAfter(deadline: .now() + MacIO.concealedSeconds) {
-                    if let cleared = Paste.clear(self.board, ifStill: count) { self.watcher.own(cleared) }
+                self.concealedCopy = ConcealedCopy(transaction: copied.transaction, generation: copied.generation,
+                                                   expires: Date() + self.concealedLifetime)
+                self.boardQueue.asyncAfter(wallDeadline: .now() + self.concealedLifetime) {
+                    guard self.concealedCopy?.transaction == copied.transaction else { return }
+                    self.clearConcealedCopy()
                 }
             }
             DispatchQueue.main.async { completion(result) }
@@ -112,7 +137,7 @@ final class MacIO {
         else { throw Paste.Abort(.error, "Could not prepare the paste keystroke.") }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        return try Paste.transaction(board, content: content, protection: protection, prepared: prepared,
+        return try Paste.transaction(board, content: content, protection: protection, prepared: prepared, own: concealedCopy,
                                      allowUnrestorable: allowUnrestorable, deadline: deadline,
                                      connected: connected, verify: {
             guard let current = PasteTarget.current() else { return false }
@@ -122,7 +147,12 @@ final class MacIO {
             up.postToPid(before.pid)
         }, changed: { change in
             switch change {
-            case .own(let count), .restored(let count, _): self.watcher.own(count)
+            case .own(let count):
+                self.watcher.own(count)
+            case .restored(let count, let previous):
+                self.watcher.own(count)
+                // The restored concealed copy keeps its original expiry.
+                if self.concealedCopy?.generation == previous { self.concealedCopy?.generation = count }
             }
         })
     }

@@ -57,10 +57,23 @@ struct IOTests {
     /// An app's lazy provider: supplies its data, or never does (the app quit).
     private final class Provider: NSObject, NSPasteboardItemDataProvider {
         let value: String?
+        private(set) var requests = 0
         init(_ value: String?) { self.value = value }
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            requests += 1
             if let value { item.setString(value, forType: type) }
         }
+    }
+
+    /// Text with a concealed marker flagged not-to-be-saved, as some password managers write it through Carbon.
+    private static func notSavedConcealed(_ board: NSPasteboard) throws {
+        var reference: Pasteboard?
+        try check(PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr)
+        guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
+        try check(PasteboardClear(reference) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData, []) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
+                                          .notSaved) == noErr)
     }
     private static func lazy(_ board: NSPasteboard, _ provider: Provider) throws {
         let item = NSPasteboardItem()
@@ -100,7 +113,6 @@ struct IOTests {
             [chromium],
             [[("public.rtf", text("{\\rtf1 rich}")), ("com.apple.flat-rtfd", Data([0, 1, 2])),
               ("public.utf8-plain-text", text("rich"))]],
-            [[("public.utf8-plain-text", text("hunter2")), ("org.nspasteboard.ConcealedType", Data())]],
             [[("public.utf8-plain-text", text("from the phone")), ("com.apple.is-remote-clipboard", Data())]],
             [[("public.utf8-plain-text", text("first"))], [("public.utf8-plain-text", text("second"))]]
         ]
@@ -117,7 +129,8 @@ struct IOTests {
 
         // Draupnir's own explicit copy is a real copy and can be put back.
         let copied = try Paste.copy(PasteContent(["kind": "text", "text": "explicit copy"]), concealed: false, to: board)
-        try check(board.changeCount == copied && board.string(forType: .string) == "explicit copy")
+        try check(board.changeCount == copied.generation && board.string(forType: .string) == "explicit copy")
+        try check(board.string(forType: .transaction) == copied.transaction)
         let types = Set(board.types ?? [])
         try check(types.contains(.transaction) && !types.contains(.transient) && !types.contains(.injected)
                   && !types.contains(.concealed))
@@ -128,6 +141,29 @@ struct IOTests {
         try write(board, [[("public.utf8-plain-text", text("newer"))]])
         try check(Paste.clear(board, ifStill: concealed) == nil && board.string(forType: .string) == "newer")
         try check(Paste.clear(board, ifStill: board.changeCount) != nil && board.string(forType: .string) == nil)
+
+        // Another app's concealed, transient or not-to-be-saved copy is refused
+        // before any of its data is read: its owner's cleanup cannot be recreated.
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword",
+                       "de.petermaurer.TransientPasteboardType", "net.antelle.keeweb"] {
+            let provider = Provider("hunter2")
+            let item = NSPasteboardItem()
+            try check(item.setDataProvider(provider, forTypes: [.string]) && item.setData(Data(), forType: .init(marker)))
+            board.clearContents()
+            try check(board.writeObjects([item]))
+            try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .protected && provider.requests == 0)
+        }
+        try notSavedConcealed(board)
+        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .protected)
+
+        // Draupnir's own concealed copy is restorable while it is current and tracked.
+        let secret = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
+        let own = ConcealedCopy(transaction: secret.transaction, generation: secret.generation, expires: .now + 60)
+        let ownSnapshot = ClipboardSnapshot.take(board, access: .allowed, own: own)
+        try check(ownSnapshot.unrestorable == nil && ownSnapshot.concealedCopy == own)
+        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .protected)
+        let stale = ConcealedCopy(transaction: UUID().uuidString, generation: secret.generation, expires: .now + 60)
+        try check(ClipboardSnapshot.take(board, access: .allowed, own: stale).unrestorable == .protected)
 
         // An app's lazy provider counts only by whether it still answers.
         let answering = Provider("lazy text")
@@ -212,7 +248,7 @@ struct IOTests {
     }
 
     private static func transaction(_ board: NSPasteboard, text: String = "pasted", protection: Paste.Protection = .ordinary,
-                                    prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool = false,
+                                    prepared: ClipboardSnapshot? = nil, own: ConcealedCopy? = nil, allowUnrestorable: Bool = false,
                                     timing: PasteDelivery.Timing = unread,
                                     deadline: DispatchTime = .now() + 5, connected: @escaping () -> Bool = { true },
                                     verify: @escaping () -> Bool = { true },
@@ -220,7 +256,7 @@ struct IOTests {
                                     send: @escaping () -> Void) throws -> Paste.Outcome {
         try offMain {
             try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), protection: protection,
-                                  prepared: prepared, allowUnrestorable: allowUnrestorable, deadline: deadline,
+                                  prepared: prepared, own: own, allowUnrestorable: allowUnrestorable, deadline: deadline,
                                   timing: timing, connected: connected, verify: verify, send: send, changed: changed)
         }
     }
@@ -383,6 +419,32 @@ struct IOTests {
             try transaction(board, prepared: ClipboardSnapshot.take(board, access: .denied)) { fatalError("Sent without access.") }
         }
 
+        // Concealed content whose marker cannot be recreated is never put back as plain text.
+        try notSavedConcealed(board)
+        try expect(.unrestorable) { try transaction(board) { fatalError("Sent over another app's secret.") } }
+        try check(board.string(forType: .string) == "hunter2" && board.types?.contains(.concealed) == true)
+        outcome = try transaction(board, allowUnrestorable: true) {}
+        try check(outcome.status == .kept && board.string(forType: .string) == "pasted")
+
+        // Draupnir's own concealed copy comes back concealed with its remaining
+        // lifetime, and never after it expired.
+        for expired in [false, true] {
+            let copied = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
+            let own = ConcealedCopy(transaction: copied.transaction, generation: copied.generation,
+                                    expires: expired ? .now + 0.2 : .now + 60)
+            var transferred: Int?
+            outcome = try transaction(board, own: own, changed: { change in
+                if case .restored(let count, from: copied.generation) = change { transferred = count }
+            }) { if expired { Thread.sleep(forTimeInterval: 0.3) } }
+            try check(outcome.status == .restored)
+            if expired {
+                try check(transferred == nil && board.pasteboardItems?.isEmpty == true)
+            } else {
+                try check(transferred == board.changeCount && board.string(forType: .string) == "password"
+                          && board.string(forType: .transaction) == copied.transaction && board.types?.contains(.concealed) == true)
+            }
+        }
+
         // A failed restore after sending is reported, never as a refusal, and a
         // concealed paste is not left behind.
         let broken = { ClipboardSnapshot(changeCount: board.changeCount,
@@ -403,6 +465,37 @@ struct IOTests {
             }
         }
         try check(undone.code == .targetMismatch && undone.previousLost && board.pasteboardItems?.isEmpty == true)
+    }
+
+    // MARK: Concealed copies
+
+    private static func concealedCopyTests() throws {
+        let board = board()
+        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) },
+                       concealedLifetime: 0.3)
+        func copy(_ text: String) throws {
+            var result: Result<Void, Error>?
+            io.copy(item: ["kind": "text", "text": text], concealed: true) { result = $0 }
+            while result == nil { RunLoop.main.run(until: .now + 0.01) }
+            try result?.get()
+            try check(board.string(forType: .string) == text && board.types?.contains(.concealed) == true)
+        }
+        // Cleared when its time is up.
+        try copy("expires")
+        let until = Date.now + 5
+        while board.pasteboardItems?.isEmpty == false, Date.now < until { RunLoop.main.run(until: .now + 0.02) }
+        try check(board.pasteboardItems?.isEmpty == true)
+        // Lock, sleep and quit clear it at once; a newer copy is left alone.
+        try copy("locked")
+        io.clearConcealed()
+        try check(board.pasteboardItems?.isEmpty == true)
+        try copy("replaced")
+        copyElsewhere(board, "newer")
+        io.clearConcealed()
+        try check(board.string(forType: .string) == "newer")
+        try copy("quitting")
+        io.stop()
+        try check(board.pasteboardItems?.isEmpty == true)
     }
 
     // MARK: Content, keys and targets
@@ -817,6 +910,7 @@ struct IOTests {
         do {
             try snapshotTests()
             try pasteTests()
+            try concealedCopyTests()
             try contentTests()
             try keyTests()
             try targetTests()

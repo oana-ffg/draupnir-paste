@@ -257,16 +257,22 @@ enum Paste {
         board.changeCount == generation && board.string(forType: .transaction) == transaction
     }
 
+    /// The clipboard generation an explicit copy produced, and its transaction ID.
+    struct Copied {
+        let generation: Int
+        let transaction: String
+    }
+
     /// An explicit copy by the user. A real copy: only the transaction marker,
     /// so Draupnir does not capture it again, plus the password-manager marker
-    /// for concealed content. Returns the clipboard's change count.
-    static func copy(_ content: PasteContent, concealed: Bool, to board: NSPasteboard) throws -> Int {
+    /// for concealed content.
+    static func copy(_ content: PasteContent, concealed: Bool, to board: NSPasteboard) throws -> Copied {
         let written = try copyItem(content, concealed: concealed)
         let count = board.prepareForNewContents(with: [.currentHostOnly])
         guard board.writeObjects([written.item]), board.changeCount == count else {
             throw Abort(.clipboardChanged, "The clipboard changed during the copy.")
         }
-        return count
+        return Copied(generation: count, transaction: written.transaction)
     }
 
     /// Clear concealed content that is still the clipboard's current contents.
@@ -281,6 +287,8 @@ enum Paste {
     ///
     /// - `prepared`: a snapshot taken earlier (the drawer's preflight); retaken
     ///   if the clipboard changed since.
+    /// - `own`: Draupnir's current concealed copy, which is put back with its
+    ///   remaining lifetime, and cleared instead once it has expired.
     /// - `allowUnrestorable`: paste even when the previous clipboard cannot be
     ///   put back (a human confirmed it). Ordinary content then stays on the
     ///   clipboard as a plain copy; concealed content is cleared after delivery.
@@ -290,11 +298,12 @@ enum Paste {
     /// - `changed`: every generation Draupnir itself produced, so the
     ///   clipboard watcher does not capture them.
     static func transaction(_ board: NSPasteboard, content: PasteContent, protection: Protection,
-                            prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool,
+                            prepared: ClipboardSnapshot? = nil, own: ConcealedCopy? = nil, allowUnrestorable: Bool,
                             deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
                             connected: () -> Bool, verify: () -> Bool, send: () -> Void,
                             changed: (Change) -> Void) throws -> Outcome {
-        let snapshot = prepared.flatMap { $0.changeCount == board.changeCount ? $0 : nil } ?? ClipboardSnapshot.take(board)
+        let snapshot = prepared.flatMap { $0.changeCount == board.changeCount ? $0 : nil }
+            ?? ClipboardSnapshot.take(board, own: own)
         if let reason = snapshot.unrestorable, !allowUnrestorable {
             throw reason == .noAccess
                 ? Abort(.permissionRequired, "Draupnir may not read the clipboard, so it cannot put it back. "
@@ -360,7 +369,9 @@ enum Paste {
     /// while Draupnir still owns the clipboard is retried once; a newer copy
     /// ends it. Draupnir's write is never left behind: content over an
     /// unrestorable clipboard is cleared instead, and so is a write the
-    /// snapshot could not replace.
+    /// snapshot could not replace. Draupnir's own concealed copy is never put
+    /// back after it expired: it is cleared as its timer would have, which
+    /// counts as restored.
     private static func putBack(_ snapshot: ClipboardSnapshot, on board: NSPasteboard, over own: Int,
                                 changed: (Change) -> Void) -> Outcome.Status {
         func clearOwn() -> Bool {
@@ -369,6 +380,7 @@ enum Paste {
             return true
         }
         guard case .success(let items) = snapshot.contents else { return clearOwn() ? .cleared : .superseded }
+        if let copy = snapshot.concealedCopy, copy.expires <= Date() { return clearOwn() ? .restored : .superseded }
         var owner = own
         for _ in 0..<2 {
             switch ClipboardSnapshot.write(items, to: board, over: owner, produced: { changed(.own($0)) }) {
