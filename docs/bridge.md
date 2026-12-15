@@ -59,8 +59,10 @@ Require OS authentication before reading the private key. Prefer `draupnir_vault
 - `generate {length?}` (12–128, default 24) → `{id}`; the password goes straight into the vault.
 - `forget {id}` → `{}`. `vaultMove {id}` → `{id, problems}` moves a private clip into the vault; its 30 days start now. A copy that reached the relay is withdrawn from every device and archive by a signed deletion, and this device's archived copy goes too. The entry, the withdrawal and the removal from history happen together or not at all; `problems` reports files that cannot be removed yet, like `delete`.
 - `vaultSummary {}` → `{count, newest?}` without any key, for the vault tab badge.
-- `vaultReset {publicKey, vaultMLKEM768?}` → `{}` deletes every vault entry and epoch key and binds the new keys. Authenticate the user first.
-- While the vault is unavailable, every operation in this section except `forget`, `vaultSummary` and `vaultReset` fails with `vault_unavailable`, and secrets are captured as private clips.
+- A reset deletes every vault entry and epoch key and binds new keys. Authenticate the user first. It takes two calls, so the core only binds keys the caller proves it holds:
+  1. `vaultResetChallenge {vaultMLKEM768?}` → `{id, encapsulation?}`. Pass the new enclave key's Base64 ML-KEM-768 public key on the Mac (`invalid` when malformed, and when omitted for a vault that already has an enclave key). `encapsulation` is present exactly when the key was passed: decapsulate the 1088-byte ciphertext with the new enclave key, as for `vaultChallenge`. A new challenge replaces the previous one; each is valid for five minutes.
+  2. `draupnir_vault("vaultReset", id, newPrivateKey, entryKey)` → `{}`, with the 32-byte Curve25519 private key of the new pair from `keypair` and the decapsulated 32 bytes as `entryKey` (null without an enclave key). The public key is derived from the private key. The JSON form `vaultReset {id, privateKey}` works only without an enclave key. Any attempt uses the challenge up: `invalid` for an unknown, used or expired `id`, `unauthorized` for a wrong or missing `entryKey`; nothing is deleted then.
+- While the vault is unavailable, every operation in this section except `forget`, `vaultSummary`, `vaultResetChallenge` and `vaultReset` fails with `vault_unavailable`, and secrets are captured as private clips.
 
 ## Agents (GUI side)
 

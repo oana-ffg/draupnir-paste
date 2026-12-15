@@ -37,6 +37,7 @@ pub(crate) struct Store {
     pub grants: std::collections::HashMap<String, i64>,
     pub replies: agent::Replies,
     pub stages: agent::Stages,
+    pub reset: Option<vault::Reset>,
     pub scan: archive::Scan,
     /// Held by maintenance and storage moves, whose file work runs without
     /// the history lock; identifies this opened history across their steps.
@@ -467,7 +468,10 @@ impl Store {
             .as_str()
             .map(key)
             .transpose()
-            .and_then(|public| Ok((public, vault::bind(&db, public, q.get("vaultMLKEM768"))?)));
+            .and_then(|public| {
+                let kem = vault::kem_bytes(q.get("vaultMLKEM768"))?;
+                Ok((public, vault::bind(&db, public, kem.as_deref())?))
+            });
         let (public, kem, reason) = match binding {
             Ok((Some(public), kem)) => (Some(public), kem, None),
             Ok((None, _)) => (
@@ -490,6 +494,7 @@ impl Store {
             grants: Default::default(),
             replies: Default::default(),
             stages: Default::default(),
+            reset: None,
             scan: Default::default(),
             file_work: Default::default(),
         };
@@ -945,20 +950,6 @@ impl Store {
         Ok(summary)
     }
 
-    /// Discard every vault entry and bind new keys. The shell authenticates the user first.
-    pub fn vault_reset(&mut self, q: &Value) -> Result<Value> {
-        let public = key(req(q, "publicKey")?)?;
-        let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM vault", [])?;
-        tx.execute("DELETE FROM epochs", [])?;
-        tx.execute("DELETE FROM settings WHERE k='public'", [])?;
-        let kem = vault::bind(&tx, Some(public), q.get("vaultMLKEM768"))?;
-        tx.commit()?;
-        self.public = Some(public);
-        self.kem = kem;
-        Ok(json!({}))
-    }
-
     pub fn generate(&mut self, q: &Value) -> Result<Value> {
         let length = q["length"].as_u64().unwrap_or(24);
         check(
@@ -1038,10 +1029,13 @@ impl Store {
         entry: Option<&[u8; 32]>,
     ) -> Result<Value> {
         check(
-            matches!(op, "vault" | "reveal" | "rescue"),
+            matches!(op, "vault" | "reveal" | "rescue" | "vaultReset"),
             "invalid",
             "invalid vault operation",
         )?;
+        if op == "vaultReset" {
+            return self.vault_reset(id, private, entry);
+        }
         let public = self.vault_ready()?;
         let secret = crypto_box::SecretKey::from(*private);
         check(
@@ -1617,7 +1611,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_reset_discards_entries_and_binds_new_keys() -> Result<()> {
+    fn a_vault_reset_needs_the_new_private_key_and_binds_it() -> Result<()> {
         let t = tempfile::tempdir()?;
         let old = pair();
         let mut options = json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test",
@@ -1629,14 +1623,49 @@ mod tests {
         options["publicKey"] = new["publicKey"].clone();
         let (mut db, opened) = Store::open(&options)?;
         assert_eq!(opened["vault"], "unavailable");
+        // The former request named a public key only; any key, even an
+        // unusable one, destroyed the entries.
+        let unusable = json!({"publicKey":b64([0u8; 32])});
+        assert_eq!(failure(db.native("vaultReset", &unusable)), "invalid");
+        // Without a current challenge nothing happens.
+        let reset = |db: &mut Store, id: &Value, private: &Value| {
+            db.native("vaultReset", &json!({"id":id,"privateKey":private}))
+        };
+        assert_eq!(
+            failure(reset(&mut db, &json!("none"), &new["privateKey"])),
+            "invalid"
+        );
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        assert!(challenge.get("encapsulation").is_none());
+        assert_eq!(
+            failure(reset(&mut db, &json!("other"), &new["privateKey"])),
+            "invalid"
+        );
+        // A challenge is used up by any attempt.
+        assert_eq!(
+            failure(reset(&mut db, &challenge["id"], &new["privateKey"])),
+            "invalid"
+        );
         assert_eq!(db.vault_summary()?["count"], 1);
-        assert_eq!(failure(db.vault_reset(&json!({}))), "invalid");
-        db.native("vaultReset", &json!({"publicKey":new["publicKey"]}))?;
+        let invalid_kem = json!({"vaultMLKEM768":b64([0u8; 32])});
+        assert_eq!(
+            failure(db.native("vaultResetChallenge", &invalid_kem)),
+            "invalid"
+        );
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        db.reset.as_mut().unwrap().expire();
+        assert_eq!(
+            failure(reset(&mut db, &challenge["id"], &new["privateKey"])),
+            "invalid"
+        );
+        assert_eq!(db.vault_summary()?["count"], 1);
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        reset(&mut db, &challenge["id"], &new["privateKey"])?;
         assert_eq!(db.vault_summary()?, json!({"count":0}));
         assert_eq!(db.count("SELECT count(*) FROM epochs")?, 0);
         let generated = db.native("generate", &json!({}))?;
         let access = json!({"privateKey":new["privateKey"],"id":generated["id"]});
-        db.vault("reveal", &access)?;
+        db.native("reveal", &access)?;
         drop(db);
         let (_, opened) = Store::open(&options)?;
         assert_eq!(opened, json!({"vault":"ready"}));

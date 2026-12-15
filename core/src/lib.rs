@@ -142,11 +142,11 @@ impl Store {
             }
             "generate" => self.generate(q),
             "vaultChallenge" => self.vault_challenge(req(q, "id")?),
-            "vault" | "reveal" | "rescue" => self.vault(op, q),
+            "vault" | "reveal" | "rescue" | "vaultReset" => self.vault(op, q),
             "forget" => self.forget(req(q, "id")?),
             "vaultMove" => self.vault_move(req(q, "id")?),
             "vaultSummary" => self.vault_summary(),
-            "vaultReset" => self.vault_reset(q),
+            "vaultResetChallenge" => self.vault_reset_challenge(q),
             _ => Err(coded("invalid", "unknown operation")),
         }
     }
