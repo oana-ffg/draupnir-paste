@@ -891,7 +891,11 @@ final class SearchEditor: NSTextView {
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let selected = selectedRange().length > 0
         switch event.keyCode {
-        case 51, 117: return true
+        case 51:
+            // Search has focus on every open. Only a fresh ⌘⌫ in an empty
+            // field can delete a card. Holding it to clear a query cannot.
+            return modifiers != .command || event.isARepeat || selected || !string.isEmpty
+        case 117: return true
         case 123...126: return selected || !modifiers.isEmpty
         case 36, 76: return !modifiers.isEmpty
         default:

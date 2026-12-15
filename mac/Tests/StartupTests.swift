@@ -86,6 +86,7 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     try run("missingPrivateKey", in: "missing")
     try run("damagedWhileRunning", in: "runtime")
     if #available(macOS 26, *) { try run("runtimeEnclave", in: "hybrid") }
+    try run("archiveLifecycle", in: "archiving")
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
@@ -115,6 +116,36 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(try Core.unlock("reveal", id: id, encoded: encoded, entry: nil).item().string("text").count == 16)
     }
     switch scenario {
+    case "archiveLifecycle":
+        _ = try open()
+        let root = directory.appending(path: "archive")
+        let current = try StorageLocations.read()
+        let configured = StorageLocations(blobs: current.blobs, archive: root.path)
+        try expect(try configured.apply(replacing: current).isEmpty)
+        let ids = try (1...3).map { number in
+            try Core.call(["op": "capture", "kind": "text", "text": "Archive fixture \(number)",
+                           "created": 1000 + number, "source": "Test"]).required("id")
+        }
+        try Core.call(["op": "vaultDisable"])
+        let privateID = try Core.call(["op": "capture", "kind": "text", "text": syntheticSecret,
+                                       "created": 1004, "source": "Test"]).required("id")
+        try Core.call(["op": "declassify", "id": privateID])
+        try Core.call(["op": "maintain", "syncEnabled": false])
+        let first = try ArchiveIndex.search(query: "fixture", before: nil, limit: 2)
+        try expect(first.more && first.items.map { $0.string("id") } == [ids[2], ids[1]])
+        let next = try ArchiveIndex.search(query: "fixture", before: ["created": 1002, "id": ids[1]], limit: 2)
+        try expect(!next.more && next.items.map { $0.string("id") } == [ids[0]])
+        try expect(try ArchiveIndex.restore(privateID).string("class") == "private")
+        try expect(try ArchiveIndex.restore(ids[0]).string("class") == "ordinary")
+        let offline = directory.appending(path: "offline")
+        try FileManager.default.moveItem(at: root, to: offline)
+        let disconnected = try ArchiveIndex.search(query: "fixture", before: nil, limit: 4)
+        try expect(disconnected.items.count == 3 && disconnected.problems.contains { $0.code == "storage_unavailable" })
+        try expect(failure { try ArchiveIndex.restore(ids[1]) }?.coreCode == .storageUnavailable)
+        try expect(try ArchiveIndex.delete(ids[1]).contains { $0.code == "storage_unavailable" })
+        try FileManager.default.moveItem(at: offline, to: root)
+        try expect(Problems.parse(try Core.call(["op": "maintain", "syncEnabled": false])).isEmpty)
+        try expect(failure { try ArchiveIndex.restore(ids[1]) }?.coreCode == .notFound)
     case "missingPrivateKey":
         // A public key without its private key: secrets are kept as Private, never deposited.
         keychain.items[.vaultPublic] = try Core.call(["op": "keypair"]).required("publicKey")

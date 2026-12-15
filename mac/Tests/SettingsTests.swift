@@ -93,7 +93,13 @@ func verifyCommandLineTool(_ workspace: URL) throws {
 /// The Problems list tops Settings, with each problem's action, and the
 /// saved shortcut falls back to the preset number earlier versions stored.
 func verifySettingsWindow(_ workspace: URL) throws {
-    let app = App(profile: testProfile(workspace))
+    var registered = 0, suspended = 0
+    let hotkey = HotKey(register: { _ in
+        registered += 1
+        guard let ref = EventHotKeyRef(bitPattern: registered) else { throw Failure("Invalid hotkey reference") }
+        return ref
+    }, unregister: { _ in suspended += 1 })
+    let app = App(profile: testProfile(workspace), hotkey: hotkey)
     app.profile.preferences.set(3, .shortcut)
     try expect(app.shortcut == Shortcut.preset(3))
     app.profile.preferences.set(Shortcut(keyCode: kVK_ANSI_K, modifiers: cmdKey).saved, .hotkey)
@@ -115,6 +121,19 @@ func verifySettingsWindow(_ workspace: URL) throws {
     try expect(fixed)
     app.problems.clear(.capture)
     try expect(!shows("A synthetic problem.") && settings.frame.height < 760)
+
+    guard let record = descendants(content).compactMap({ $0 as? NSButton }).first(where: { $0.title == "Record Shortcut…" })
+    else { throw Failure("Missing shortcut recorder") }
+    app.registerShortcut()
+    record.performClick(nil)
+    try expect(registered == 1 && suspended == 1 && hotkey.registered == nil)
+    app.lock()
+    settings.cancelRecording()
+    try expect(registered == 2 && suspended == 1 && hotkey.registered != nil)
+    record.performClick(nil)
+    settings.close()
+    settings.cancelRecording()
+    try expect(registered == 3 && suspended == 2 && hotkey.registered != nil)
 }
 
 /// Settings keeps a usable size while the device list and the Problems list

@@ -138,10 +138,10 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     func visible(_ title: String) -> Bool {
         descendants(content).contains { ($0 as? NSButton)?.title == title && !$0.isHiddenOrHasHiddenAncestor }
     }
-    func command(_ key: String, _ keyCode: UInt16) throws {
+    func command(_ key: String, _ keyCode: UInt16, repeated: Bool = false) throws {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
                                            windowNumber: drawer.windowNumber, context: nil, characters: key,
-                                           charactersIgnoringModifiers: key, isARepeat: false, keyCode: keyCode)
+                                           charactersIgnoringModifiers: key, isARepeat: repeated, keyCode: keyCode)
         else { throw Failure("Cannot make a key event") }
         drawer.sendEvent(event)
     }
@@ -204,11 +204,18 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     drawer.show(ids.enumerated().map { ["id": $1, "kind": "text", "text": "Undo check", "created": 100 - $0, "source": "Test"] },
                 labels: [])
     try expect(selection() == ids[0])
+    search.stringValue = ""
+    try expect(drawer.makeFirstResponder(search))
+    try command("\u{7f}", 51, repeated: true)
+    try expect(app.deletions.pending == nil)
     try command("\u{7f}", 51)
     try expect(cards().map { $0.clip.string("id") } == Array(ids.dropFirst()))
     try expect(selection() == ids[1])
     try expect(visible("Undo"))
     try expect(cards().first?.number == 1)
+    // The field still owns undo for its earlier edits. After editing ends,
+    // undo applies to the card.
+    try expect(drawer.makeFirstResponder(nil))
     try command("z", 6)
     try expect(cards().count == 3 && selection() == ids[0] && !visible("Undo"))
     try expect(try Core.call(["op": "get", "id": ids[0]]).item().string("id") == ids[0])

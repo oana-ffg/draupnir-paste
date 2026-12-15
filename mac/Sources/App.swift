@@ -84,8 +84,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return problems
     }()
 
-    init(profile: Profile) {
+    init(profile: Profile, hotkey: HotKey? = nil) {
         self.profile = profile
+        super.init()
+        if let hotkey { self.hotkey = hotkey }
     }
 
     func toggleDrawer() {
