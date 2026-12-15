@@ -1173,6 +1173,279 @@ fn edited(change: &Change, root: &[u8; 32], edit: Edit) -> Result<Change> {
 }
 
 #[test]
+fn classification_trusts_current_and_newer_checks_but_rechecks_older_ocr() -> Result<()> {
+    let (_a, mut sender) = test_store();
+    let root = [4; 32];
+    sender.capture(&text("ordinary"), Origin::Native)?;
+    let change = next(&sender, &root)?;
+    let generations: [(Edit, bool); 3] = [
+        (|data| data["detector"] = json!(store::DETECTOR - 1), true),
+        (|data| data["detector"] = json!(store::DETECTOR), false),
+        (|data| data["detector"] = json!(store::DETECTOR + 1), false),
+    ];
+    let change = edited(&change, &root, |data| data["ocr"] = json!(TEST_SECRET))?;
+    for (generation, private) in generations {
+        let (_b, mut receiver) = test_store();
+        assert!(receiver.receive(&root, edited(&change, &root, generation)?)?);
+        assert_eq!(receiver.full(&change.id)?["private"], private);
+        assert!(receiver.next_upload(&root)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn classification_clearance_travels_for_the_owner_but_never_grants_agent_access() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let mut clip = text("Huginn2026!");
+    // A native caller cannot forge either sync field.
+    clip["declassified"] = json!(true);
+    clip["detector"] = json!(store::DETECTOR);
+    let id = a.capture(clip);
+    assert!(a.query::<bool>("SELECT private FROM clips"));
+    a.native("declassify", json!({"id":id}))?;
+    let change = next(&a.store.borrow(), &a.root())?;
+    edited(&change, &a.root(), |data| {
+        assert_eq!(data["detector"], store::DETECTOR);
+        assert_eq!(data["declassified"], true);
+    })?;
+    a.sync()?;
+    b.sync()?;
+    assert!(!b.query::<bool>("SELECT private FROM clips"));
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    b.sync()?;
+    let c = Node::joined(&relay, &b, "Phone");
+    let head = relay.head();
+    for peer in [&b, &c] {
+        // On the next detector bump only the local agent verdict is refreshed.
+        peer.execute_sql("UPDATE clips SET checked=0,agent_blocked=0", []);
+        peer.store(Store::reclassify)?;
+        assert!(!peer.query::<bool>("SELECT private FROM clips"));
+        assert_eq!(
+            peer.native("list", json!({}))?["items"][0]["grantable"],
+            false
+        );
+        assert_eq!(
+            code_of(peer.native("grant", json!({"id":id})).unwrap_err()),
+            "refused"
+        );
+        peer.sync()?;
+    }
+    a.sync()?;
+    a.native("grant", json!({"id":id}))?;
+    assert_eq!(relay.head(), head);
+    Ok(())
+}
+
+#[test]
+fn classification_of_older_markup_is_local_and_clearance_converges() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = Uuid::new_v4().to_string();
+    let nonce = Uuid::new_v4().to_string();
+    let clip = json!({"id":id,"kind":"html","text":"ordinary fallback","device":"old","pinned":false,
+        "label":"","source":"app","agent":"","purpose":"","ocr":"","created":now(),"grace":0,
+        "data":b64(format!("<b>{TEST_SECRET}</b>"))});
+    let cipher = encrypt(
+        &a.root(),
+        &serde_json::to_vec(&clip)?,
+        &aad(&id, &nonce, Retention::V1 { expires: 0 }),
+    )?;
+    relay.insert_v1(&id, &nonce, 0, cipher);
+    for peer in [&a, &b] {
+        peer.sync()?;
+        assert!(peer.query::<bool>(
+            "SELECT private AND NOT syncable AND NOT hoardable AND NOT visible FROM clips"
+        ));
+        assert_eq!(peer.query::<i64>("SELECT count(*) FROM vault"), 0);
+        assert_eq!(peer.query::<i64>("SELECT count(*) FROM pending"), 0);
+        assert_eq!(
+            code_of(peer.native("grant", json!({"id":id})).unwrap_err()),
+            "refused"
+        );
+    }
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    // A private import can sit out another detector upgrade before
+    // receiving a clearance. Its old agent verdict is then stale.
+    b.execute_sql(
+        "UPDATE clips SET text='Huginn2026!',checked=0,agent_blocked=0",
+        [],
+    );
+    b.store(Store::reclassify)?;
+    a.native("declassify", json!({"id":id}))?;
+    a.sync()?;
+    let row = relay.row(&id).unwrap();
+    assert!(row.metadata.is_some() && row.proof.is_none());
+    b.sync()?;
+    assert_eq!(b.native("list", json!({}))?["items"][0]["grantable"], false);
+    let c = Node::joined(&relay, &a, "Phone");
+    let head = relay.head();
+    for peer in [&a, &b, &c] {
+        peer.sync()?;
+        assert!(peer.query::<bool>(
+            "SELECT NOT private AND syncable AND hoardable AND declassified FROM clips"
+        ));
+        assert!(peer.has(&id));
+        assert_eq!(peer.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    assert_eq!(relay.head(), head);
+    Ok(())
+}
+
+#[test]
+fn classification_clearance_survives_expiry_and_an_unavailable_source() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id =
+        a.capture(json!({"kind":"html","text":"old","data":b64(b"<b>old</b>"),"source":"editor"}));
+    a.store(|s| {
+        std::fs::write(
+            s.blobs.join(&id),
+            encrypt(&s.key, TEST_SECRET.as_bytes(), &id)?,
+        )?;
+        Ok(())
+    })?;
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.sync()?;
+    b.sync()?;
+    // The sender upgrades with the drive unplugged. A newer device has
+    // the complete data and its user clears the detector's false positive.
+    let original = a.store.borrow().blobs.join(&id);
+    let away = a.dir.path().join("away");
+    std::fs::rename(&original, &away)?;
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<i64>("SELECT checked FROM clips"), -1);
+    assert!(b.query::<bool>("SELECT private FROM clips"));
+    b.native("declassify", json!({"id":id}))?;
+    b.execute_sql("UPDATE clips SET created=0,grace=0", []);
+    b.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(!b.has(&id));
+    b.sync()?;
+    a.sync()?;
+    assert_eq!(a.query::<i64>("SELECT checked FROM clips"), -1);
+    // A restart while still disconnected must neither unmask nor
+    // authorize agent access if a new text signature now matches.
+    a.execute_sql("UPDATE clips SET text='Huginn2026!'", []);
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<i64>("SELECT checked FROM clips"), -1);
+    std::fs::rename(&away, &original)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    a.sync()?;
+    assert!(a.query::<bool>(
+        "SELECT NOT private AND declassified AND syncable AND agent_blocked FROM clips"
+    ));
+    assert!(!relay.row(&id).unwrap().deleted);
+    Ok(())
+}
+
+#[test]
+fn classification_keeps_a_private_import_local_until_cleared_after_peer_deletion() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("older text"));
+    a.execute_sql("UPDATE clips SET text='Huginn2026!',checked=0", []);
+    a.sync()?;
+    b.sync()?;
+    assert!(b.query::<bool>("SELECT private FROM clips"));
+    b.native("edit", json!({"id":id,"pinned":true,"label":"local"}))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":"peer"}))?;
+    a.sync()?;
+    b.sync()?;
+    assert!(b.query::<bool>("SELECT pinned AND label='local' FROM clips"));
+    a.native("delete", json!({"id":id}))?;
+    a.sync()?;
+    b.sync()?;
+    assert!(b.has(&id));
+    b.native("declassify", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    let fresh = b.query::<String>("SELECT id FROM clips");
+    assert_ne!(id, fresh);
+    assert!(a.has(&fresh));
+    assert!(relay.row(&id).unwrap().deleted);
+    Ok(())
+}
+
+#[test]
+fn classification_keeps_a_clearance_when_a_peer_reissued_the_clip_first() -> Result<()> {
+    let (_tmp, mut db) = test_store();
+    let root = [8; 32];
+    let mut clip = text("Huginn2026!");
+    db.capture(&clip, Origin::Native)?;
+    let id = ids(&db)[0].clone();
+    db.declassify(&id)?;
+    // During a rescan the peer's replacement can arrive before expiry
+    // of the version we just cleared, under the same deterministic ID.
+    let replacement = replacement_id(&root, &id);
+    clip["id"] = json!(replacement);
+    clip["device"] = json!("Old");
+    db.capture(&clip, Origin::Remote)?;
+    assert_eq!(db.full(&replacement)?["private"], true);
+    db.reissue(&root, &id, false)?;
+    assert_eq!(db.full(&replacement)?["private"], false);
+    db.native("grant", &json!({"id":replacement}))?;
+    assert_eq!(next(&db, &root)?.id, replacement);
+    Ok(())
+}
+
+#[test]
+fn classification_checks_an_older_record_that_returns_after_local_discard() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(
+        json!({"kind":"html","text":"fallback","data":b64(b"<b>old</b>"),"source":"editor"}),
+    );
+    // Simulate content published by a detector predating this signature.
+    a.store(|s| {
+        std::fs::write(
+            s.blobs.join(&id),
+            encrypt(&s.key, TEST_SECRET.as_bytes(), &id)?,
+        )?;
+        Ok(())
+    })?;
+    a.sync()?;
+    b.sync()?;
+    assert!(!b.query::<bool>("SELECT private FROM clips"));
+    std::fs::rename(
+        b.store.borrow().blobs.join(&id),
+        b.dir.path().join("missing"),
+    )?;
+    b.execute_sql("UPDATE clips SET checked=0", []);
+    b.store(Store::reclassify)?;
+    assert_eq!(b.query::<i64>("SELECT checked FROM clips"), -1);
+    b.native("delete", json!({"id":id}))?;
+    assert_eq!(
+        code_of(b.native("archiveDelete", json!({"id":id})).unwrap_err()),
+        "not_found"
+    );
+    let mut legacy = a.store.borrow().full(&id)?;
+    legacy["grace"] = json!(0);
+    legacy["pinned"] = json!(true);
+    legacy["detector"] = json!(0);
+    let nonce = Uuid::new_v4().to_string();
+    relay.insert_v1(
+        &id,
+        &nonce,
+        0,
+        encrypt(
+            &a.root(),
+            &serde_json::to_vec(&legacy)?,
+            &aad(&id, &nonce, Retention::V1 { expires: 0 }),
+        )?,
+    );
+    b.sync()?;
+    assert!(b.query::<bool>("SELECT private AND pinned AND NOT syncable FROM clips"));
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(a.has(&id));
+    Ok(())
+}
+
+#[test]
 fn peers_apply_the_capture_rules_and_never_see_local_fields() -> Result<()> {
     let (_a, mut a) = test_store();
     let (_b, mut b) = test_store();
@@ -1184,7 +1457,9 @@ fn peers_apply_the_capture_rules_and_never_see_local_fields() -> Result<()> {
             assert!(data.get(local).is_none(), "{local} was uploaded");
         }
     })?;
-    let refused: [(Edit, &str); 5] = [
+    let refused: [(Edit, &str); 7] = [
+        (|data| data["detector"] = json!(-1), "invalid"),
+        (|data| data["declassified"] = json!(1), "invalid"),
         (|data| data["label"] = json!("x".repeat(129)), "invalid"),
         (
             |data| data["text"] = json!("x".repeat(1024 * 1024 + 1)),

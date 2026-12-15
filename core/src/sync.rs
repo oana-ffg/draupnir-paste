@@ -238,6 +238,10 @@ fn validate_clip(data: &Value, id: &str, retention: Retention) -> Result<()> {
     let valid = kind != "file"
         && s(data, "id") == id
         && data.get("importId").is_none()
+        && data
+            .get("detector")
+            .is_none_or(|v| v.as_i64().is_some_and(|n| n >= 0))
+        && data.get("declassified").is_none_or(Value::is_boolean)
         && data.get("data").is_none_or(Value::is_string)
         && ["text", "ocr", "purpose", "agent", "source"]
             .iter()
@@ -300,6 +304,8 @@ impl Content {
 #[derive(Serialize, Deserialize)]
 struct Metadata {
     content: Content,
+    #[serde(default)]
+    declassified: bool,
     pinned: bool,
     label: String,
     created: i64,
@@ -332,7 +338,12 @@ impl Metadata {
         Ok(meta)
     }
     fn fields(&self) -> Value {
-        json!({"pinned":self.pinned,"label":self.label,"created":self.created,"grace":self.grace})
+        let mut fields = json!({"pinned":self.pinned,"label":self.label,"created":self.created,"grace":self.grace});
+        // Metadata may add a clearance, never revoke one in the base.
+        if self.declassified {
+            fields["declassified"] = json!(true);
+        }
+        fields
     }
 }
 
@@ -608,6 +619,32 @@ impl Store {
         Ok(())
     }
 
+    /// The owner cleared this same immutable content. A local decision
+    /// outranks a peer's for agent access. Never lift a storage mask or
+    /// authorize a withdrawn ID.
+    fn apply_clearance(db: &rusqlite::Connection, id: &str, clearance: i64) -> Result<()> {
+        let changed = db.execute(
+            "UPDATE clips SET declassified=?2,private=checked<0,syncable=1,hoardable=checked>=0
+             WHERE id=?1 AND (remote OR syncable) AND declassified NOT IN (?2,?3)
+             AND NOT EXISTS(SELECT 1 FROM withdrawals WHERE id=?1)",
+            params![id, clearance, store::CLEARED_HERE],
+        )?;
+        if changed != 0 && clearance == store::CLEARED_ON_PEER {
+            // While private this row could have skipped a detector upgrade.
+            let blocked = db.query_row("SELECT kind,text FROM clips WHERE id=?", [id], |row| {
+                Ok(store::block_peer_text(
+                    row.get_ref(0)?.as_str()?,
+                    row.get_ref(1)?.as_str()?,
+                ))
+            })?;
+            db.execute(
+                "UPDATE clips SET agent_blocked=? WHERE id=?",
+                params![blocked, id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Publish a local edit of an ID the relay expired under the account-keyed
     /// replacement ID, so devices doing the same offline converge. The edit
     /// keeps its intent: only the fields it changed override a replacement a
@@ -619,10 +656,10 @@ impl Store {
             self.delete_remote(id, true)?;
             return self.republish_deletion(id);
         }
-        let edits: i64 = self.db.query_row(
-            "SELECT coalesce(edits,?2) FROM pending WHERE id=?1",
+        let (edits, clearance): (i64, i64) = self.db.query_row(
+            "SELECT coalesce(edits,?2),declassified FROM pending JOIN clips USING(id) WHERE id=?1",
             params![id, store::EDIT_LEGACY],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let exists = self.has_clip(&new_id)?;
         if blob {
@@ -654,6 +691,9 @@ impl Store {
                 )? == 1,
                 "replacement content mismatch"
             );
+            if clearance != 0 {
+                Self::apply_clearance(&tx, &new_id, clearance)?;
+            }
             if blob {
                 store::retire_attachment(&tx, &self.blobs, id)?;
             }
@@ -1182,8 +1222,7 @@ impl Store {
         let remaining = self
             .db
             .query_row(
-                "SELECT CASE WHEN v.nonce=?2 AND coalesce(p.edits,?4)&?4 THEN ?3
-                             ELSE coalesce(p.edits,0) END,
+                "SELECT coalesce(p.edits,0) | CASE WHEN v.nonce=?2 AND coalesce(p.edits,?4)&?4 THEN ?3 ELSE 0 END,
                     p.expired_created,p.expired_grace FROM pending p LEFT JOIN versions v USING(id)
                  WHERE p.id=?1 AND p.op='put' AND p.expired_created IS NOT NULL",
                 params![id, nonce, store::EDIT_ALL, store::EDIT_LEGACY],
@@ -1197,6 +1236,9 @@ impl Store {
             )
             .optional()?;
         if let Some((edits, created, grace)) = remaining {
+            if edits & store::EDIT_CLEARED != 0 {
+                value["declassified"] = json!(true);
+            }
             if edits & store::EDIT_PIN != 0 {
                 value["pinned"] = json!(false);
             }
@@ -1237,22 +1279,35 @@ impl Store {
         let content = self.content(id)?;
         let value = if content.is_some() {
             // The common case needs neither the attachment drive nor a
-            // large text fetch. An expired edit has just the dates left.
-            self.db.query_row("SELECT coalesce(c.pinned,0),coalesce(c.label,''),coalesce(c.created,p.expired_created),coalesce(c.grace,p.expired_grace)
-                FROM pending p LEFT JOIN clips c USING(id) WHERE p.id=?",[id],|r|Ok(json!({
-                    "pinned":r.get::<_,bool>(0)?,"label":r.get::<_,String>(1)?,
-                    "created":r.get::<_,i64>(2)?,"grace":r.get::<_,i64>(3)?
-                })))?
+            // large text fetch. Expiry retains dates and owner clearance.
+            self.db.query_row(
+                "SELECT coalesce(c.pinned,0),coalesce(c.label,''),
+                        coalesce(c.created,p.expired_created),coalesce(c.grace,p.expired_grace),
+                        coalesce(c.declassified,p.edits&?2,0)!=0
+                 FROM pending p LEFT JOIN clips c USING(id) WHERE p.id=?1",
+                params![id, store::EDIT_CLEARED],
+                |r| {
+                    Ok(json!({
+                        "pinned":r.get::<_,bool>(0)?,"label":r.get::<_,String>(1)?,
+                        "created":r.get::<_,i64>(2)?,"grace":r.get::<_,i64>(3)?,
+                        "declassified":r.get::<_,bool>(4)?
+                    }))
+                },
+            )?
         } else {
             let mut value = self.full(id)?;
             let object = value.as_object_mut().context("invalid clip")?;
             for local in LOCAL_FIELDS {
                 object.remove(local);
             }
-            let grace: i64 =
-                self.db
-                    .query_row("SELECT grace FROM clips WHERE id=?", [id], |r| r.get(0))?;
+            let (grace, checked, cleared): (i64, i64, bool) = self.db.query_row(
+                "SELECT grace,checked,declassified!=0 FROM clips WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
             value["grace"] = json!(grace);
+            value["detector"] = json!(checked);
+            value["declassified"] = json!(cleared);
             let replaces: Option<String> = self
                 .db
                 .query_row("SELECT replaces FROM lineage WHERE id=?", [id], |r| {
@@ -1292,6 +1347,7 @@ impl Store {
         let (cipher, content) = if let Some(content) = content {
             let metadata = Metadata {
                 content,
+                declassified: value["declassified"] == true,
                 pinned: value["pinned"].as_bool().context("missing pin")?,
                 label: s(value, "label").into(),
                 created: value["created"].as_i64().context("missing date")?,
@@ -1502,6 +1558,14 @@ impl Store {
             if member != id {
                 store::ensure_deletion(&tx, member)?;
             }
+            // The proof retires this ID even if a newer detector kept
+            // the received clip privately. A later owner clearance must
+            // publish a fresh ID without ever reviving the deleted one.
+            tx.execute(
+                "INSERT OR IGNORE INTO withdrawals(id)
+                 SELECT id FROM clips WHERE id=? AND remote AND private AND NOT syncable",
+                [member],
+            )?;
             tx.execute("DELETE FROM versions WHERE id=?", [member])?;
             tx.execute(
                 "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
@@ -1559,6 +1623,17 @@ impl Store {
         let exists = self.has_clip(id)?;
         if !exists && self.has_clip(&replacement_id(root, id))? {
             return Ok(());
+        }
+        // Keep local pins and labels on a private copy. Remember the
+        // latest nonce so a later clearance can build on it.
+        if exists
+            && data["declassified"] != true
+            && self
+                .db
+                .prepare("SELECT 1 FROM clips WHERE id=? AND private AND NOT syncable")?
+                .exists([id])?
+        {
+            return self.record_version(id, nonce, &content);
         }
         let remote_pinned = data["pinned"].as_bool().unwrap_or(false);
         let remote_label = s(&data, "label").to_owned();
@@ -1630,6 +1705,9 @@ impl Store {
             (remote_pinned, remote_label.clone(), remote_grace)
         };
         let tx = self.db.transaction()?;
+        if exists && data["declassified"] == true {
+            Self::apply_clearance(&tx, id, store::CLEARED_ON_PEER)?;
+        }
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=?3,created=max(created,?4) WHERE id=?5",
             params![pinned, label, grace, remote_created, id],

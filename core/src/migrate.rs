@@ -319,11 +319,17 @@ impl Store {
         id: &str,
         class: policy::Class,
     ) -> Result<()> {
-        if class != policy::Class::Ordinary {
+        // A peer may have sent an owner clearance while this source
+        // was offline. Authenticate the bytes before lifting its mask.
+        if class != policy::Class::Ordinary
+            && !db
+                .prepare("SELECT 1 FROM clips WHERE id=? AND declassified")?
+                .exists([id])?
+        {
             Self::withdraw(db, archive, id)?;
         }
         db.execute(
-            "UPDATE clips SET checked=?, agent_blocked=0,
+            "UPDATE clips SET checked=?, agent_blocked=CASE WHEN declassified THEN agent_blocked ELSE 0 END,
              private=CASE WHEN checked<0 AND NOT EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=clips.id)
                           THEN 0 ELSE private END,
              hoardable=CASE WHEN checked<0 THEN syncable ELSE hoardable END WHERE id=?",
@@ -341,12 +347,17 @@ impl Store {
             let rows = self
                 .db
                 .prepare(
-                    "SELECT rowid,id,kind,text,ocr,blob FROM clips
-                 WHERE checked<?1 AND (NOT private OR checked<0) AND NOT declassified
+                    "SELECT rowid,id,kind,text,ocr,blob,declassified,checked<0 FROM clips
+                 WHERE checked<?1 AND (NOT private OR checked<0) AND declassified!=?4
                  AND rowid>?2 ORDER BY rowid LIMIT ?3",
                 )?
                 .query_map(
-                    params![store::DETECTOR, after, RECLASSIFY_BATCH as i64],
+                    params![
+                        store::DETECTOR,
+                        after,
+                        RECLASSIFY_BATCH as i64,
+                        store::CLEARED_HERE
+                    ],
                     |r| {
                         Ok((
                             r.get::<_, i64>(0)?,
@@ -355,14 +366,31 @@ impl Store {
                             r.get::<_, String>(3)?,
                             r.get::<_, String>(4)?,
                             r.get::<_, bool>(5)?,
+                            r.get::<_, i64>(6)?,
+                            r.get::<_, bool>(7)?,
                         ))
                     },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let tx = self.db.transaction()?;
-            for (row, id, kind, text, ocr, blob) in &rows {
+            for (row, id, kind, text, ocr, blob, clearance, masked) in &rows {
                 after = *row;
-                let mut class = store::verdict(kind, text, ocr, &[]);
+                let mut class = if *clearance == store::CLEARED_ON_PEER {
+                    // The owner's choice holds, but sharing text with
+                    // agents still needs this device's current verdict.
+                    tx.execute(
+                        "UPDATE clips SET checked=CASE WHEN checked<0 THEN checked ELSE ?1 END,
+                            agent_blocked=?2 WHERE id=?3",
+                        params![store::DETECTOR, store::block_peer_text(kind, text), id],
+                    )?;
+                    if !masked {
+                        continue;
+                    }
+                    // A previously masked attachment must still authenticate.
+                    policy::Class::Ordinary
+                } else {
+                    store::verdict(kind, text, ocr, &[])
+                };
                 if class == policy::Class::Ordinary
                     && *blob
                     && matches!(kind.as_str(), "html" | "rtf")
