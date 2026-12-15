@@ -118,7 +118,6 @@ internal sealed class App : Application
             tray = new TrayIcon(drawer);
             Problems.Changed += () => Current.Dispatcher.InvokeAsync(() => tray?.Update());
             Problems.Announce += problem => Current.Dispatcher.InvokeAsync(() => tray?.Balloon(problem.Text, warning: true));
-            CheckCliPath();
             var review = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             review.Tick += (_, _) => Problems.Review();
             review.Start();
@@ -183,6 +182,7 @@ internal sealed class App : Application
             SettingsWindow.CloseForRecovery();
             if (account != null) account.Changed -= AccountChanged;
             account = null;
+            Problems.Attach(null);
             string? aside;
             try { aside = fresh ? store.MoveAside(DateTime.Now, SecureFolder.Create) : store.ResumeMove(); }
             catch (Exception ex) when (ProfileError(ex))
@@ -191,7 +191,13 @@ internal sealed class App : Application
                 drawer.RegisterShortcut();
                 return;
             }
-            if (aside != null) Notice("The old profile was moved to " + aside + ".");
+            if (aside != null)
+            {
+                foreach (var problem in Problems.Current) Problems.Clear(problem.Key);
+                Notice("The old profile was moved to " + aside + ".");
+            }
+            Problems.Attach(store.Incidents);
+            CheckCliPath();
             try
             {
                 store.MigrateLegacy();
@@ -283,8 +289,11 @@ internal sealed class App : Application
         syncTimer.Stop();
         wake.Clear();
         sync.Reset();
-        Problems.Clear(SyncProblem);
-        Problems.ReportGroup("sync", []);
+        if (!Account.Active)
+        {
+            if (!Account.Revoked) Problems.Clear(SyncProblem);
+            Problems.ReportGroup("sync", []);
+        }
         SyncStatus = "Off";
         if (Account.Interrupted)
             Problems.Report("account", CoreCode.StorageUnavailable,

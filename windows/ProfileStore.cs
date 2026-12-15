@@ -115,6 +115,7 @@ internal sealed class ProfileStore
         Keys = new(Path.Combine(root, "keys.dat"), protector, [Legacy + ".migrated"], LegacyKeys);
     }
 
+    internal DurableFile Incidents => new(Path.Combine(root, "incidents.dat"), protector);
     internal DurableFile Accounts => new(Path.Combine(root, "accounts.dat"), protector);
     internal KeyStore Keys { get; }
     internal string Root => root;

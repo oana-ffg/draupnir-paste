@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace Draupnir;
@@ -36,6 +39,69 @@ internal sealed class Problems(TimeProvider clock)
     private readonly Dictionary<string, int> tallies = [];
     private readonly HashSet<string> announced = [];
 
+    private DurableFile? journal;
+    private const string JournalProblem = "incident-store";
+    private sealed record Incident(string Key, string Code, string Message, DateTimeOffset Since, string? Failure, int Count, bool Announced);
+
+    // Restore data, never delegates or commands. Producers replace the temporary
+    // dismissal with their live action when they recheck the condition.
+    internal void Attach(DurableFile? file)
+    {
+        lock (gate)
+        {
+            journal = file;
+            if (file == null) return;
+            try
+            {
+                if (File.Exists(file.Current))
+                {
+                    var existing = file.Read(file.Current, bytes => JsonSerializer.Deserialize<Incident[]>(bytes)!);
+                    if (existing == null || existing.Any(item => item == null || string.IsNullOrEmpty(item.Key) ||
+                        string.IsNullOrEmpty(item.Code) || item.Message == null))
+                        throw new InvalidDataException("The saved problems are damaged.");
+                    foreach (var item in existing)
+                    {
+                        if (items.Any(p => p.Key == item.Key)) continue;
+                        items.Add(new(item.Key, item.Code, item.Message, Dismiss(item.Key), item.Since, item.Failure));
+                        if (item.Count > 0) tallies[item.Key] = item.Count;
+                        if (item.Announced) announced.Add(item.Key);
+                    }
+                }
+                Persist();
+            }
+            catch (Exception ex) when (StorageFailure(ex))
+            {
+                journal = null;
+                StorageError(ex);
+            }
+        }
+        Changed?.Invoke();
+    }
+
+    private static bool StorageFailure(Exception error) => error is IOException or UnauthorizedAccessException or
+        CryptographicException or JsonException or InvalidDataException;
+
+    private void StorageError(Exception ex)
+    {
+        items.RemoveAll(item => item.Key == JournalProblem);
+        items.Add(new(JournalProblem, CoreCode.StorageUnavailable,
+            "Problems might not survive restart. Check the data folder. " + ex.Message, null, clock.GetUtcNow()));
+    }
+
+    private void Persist()
+    {
+        if (journal == null) return;
+        try
+        {
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(items.Where(item => item.Key != JournalProblem).Select(item =>
+                new Incident(item.Key, item.Code, item.Message, item.Since, item.Failure, tallies.GetValueOrDefault(item.Key), announced.Contains(item.Key))));
+            try { journal.Write(data, keepBackup: false); }
+            finally { CryptographicOperations.ZeroMemory(data); }
+            items.RemoveAll(item => item.Key == JournalProblem);
+        }
+        catch (Exception ex) when (StorageFailure(ex)) { StorageError(ex); }
+    }
+
     internal event Action? Changed;
     internal event Action<Problem>? Announce;
 
@@ -53,10 +119,20 @@ internal sealed class Problems(TimeProvider clock)
             else
             {
                 var existing = items[index];
-                if (existing.Code == code && existing.Message == message && existing.Action?.Label == action?.Label) return;
-                // A condition that continues keeps its start time, so delayed announcements still fire.
-                items[index] = existing with { Code = code, Message = message, Action = action, Failure = null };
+                if (existing.Code != code)
+                {
+                    announced.Remove(key);
+                    tallies.Remove(key);
+                    items[index] = new(key, code, message, action, clock.GetUtcNow());
+                }
+                else
+                {
+                    if (existing.Message == message && existing.Action?.Label == action?.Label) return;
+                    items[index] = existing with { Message = message, Action = action,
+                        Failure = existing.Message == message ? existing.Failure : null };
+                }
             }
+            Persist();
         }
         Changed?.Invoke();
         Review();
@@ -102,6 +178,7 @@ internal sealed class Problems(TimeProvider clock)
     internal async Task RunAsync(Problem problem)
     {
         if (problem.Action == null) return;
+        lock (gate) if (!items.Contains(problem)) return;
         try { await problem.Action.Run(); }
         catch (OperationCanceledException)
         {
@@ -111,9 +188,10 @@ internal sealed class Problems(TimeProvider clock)
         {
             lock (gate)
             {
-                int index = items.FindIndex(item => item.Key == problem.Key);
+                int index = items.IndexOf(problem);
                 if (index < 0) return;
                 items[index] = items[index] with { Failure = $"{problem.Action.Label} failed: {ex.Message}" };
+                Persist();
             }
             Changed?.Invoke();
         }
@@ -126,6 +204,7 @@ internal sealed class Problems(TimeProvider clock)
             tallies.Remove(key);
             announced.Remove(key);
             if (items.RemoveAll(problem => problem.Key == key) == 0) return;
+            Persist();
         }
         Changed?.Invoke();
     }
@@ -140,6 +219,7 @@ internal sealed class Problems(TimeProvider clock)
             due = items.Where(problem => !announced.Contains(problem.Key) &&
                 NotifyAfter(problem.Code) is TimeSpan delay && now - problem.Since >= delay).ToList();
             foreach (var problem in due) announced.Add(problem.Key);
+            if (due.Count != 0) Persist();
         }
         foreach (var problem in due) Announce?.Invoke(problem);
     }

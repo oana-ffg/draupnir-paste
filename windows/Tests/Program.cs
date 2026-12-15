@@ -20,6 +20,7 @@ switch (args)
 {
     case []:
         await SessionTests.RunAsync();
+        await IncidentTests.RunAsync();
         RecoveryTests.Run();
         ShortcutTests.Run();
         await AccountTests.RunAsync();
