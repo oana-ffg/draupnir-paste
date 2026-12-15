@@ -16,9 +16,13 @@ mod windows;
 
 const MAX_FRAME: u64 = 1024 * 1024;
 const MAX_TEXT: u64 = 64 * 1024;
-/// How long the app has to answer, connection setup included. The app refuses
-/// a request that reaches it later, so a timeout never runs it unseen.
-const TIMEOUT: Duration = Duration::from_secs(5);
+/// Connection setup and the last instant at which the app may act.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// After the request deadline allow for delivery (2 s to ask + 1 s reading),
+/// the server's 500 ms reply write, and 1.5 s for restore, audit and scheduling.
+const REPLY_GRACE: Duration = Duration::from_secs(3)
+    .saturating_add(Duration::from_millis(500))
+    .saturating_add(Duration::from_millis(1500));
 
 /// Exit statuses. Anything but `UNKNOWN` tells the agent what happened.
 const NOT_DONE: u8 = 1;
@@ -239,15 +243,24 @@ impl Exchange {
             .map_err(Failure::Unknown)
     }
 
-    /// Wait for the exchange until `deadline`, then settle what is known.
+    /// Connection setup gets only the request budget. Once sending starts,
+    /// allow time to learn the result even if the request has expired.
     fn finish(&self, deadline: Instant) -> Result<Value, Failure> {
         let progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut progress, _) = self
+        let (progress, _) = self
             .changed
             .wait_timeout_while(
                 progress,
                 deadline.saturating_duration_since(Instant::now()),
-                |progress| matches!(progress, Progress::Connecting | Progress::Sending),
+                |progress| matches!(progress, Progress::Connecting),
+            )
+            .unwrap_or_else(PoisonError::into_inner);
+        let (mut progress, _) = self
+            .changed
+            .wait_timeout_while(
+                progress,
+                (deadline + REPLY_GRACE).saturating_duration_since(Instant::now()),
+                |progress| matches!(progress, Progress::Sending),
             )
             .unwrap_or_else(PoisonError::into_inner);
         match std::mem::replace(&mut *progress, Progress::Abandoned) {
@@ -263,8 +276,7 @@ impl Exchange {
     }
 }
 
-/// Send one request and wait at most `timeout` for its reply. A blocked
-/// connect or synchronous pipe write cannot extend the wait.
+/// Send once. A blocked connect or synchronous write cannot extend either deadline.
 fn exchange<S: Read + Write>(
     mut q: Value,
     timeout: Duration,
@@ -328,7 +340,7 @@ fn report(
         if reply["delivery"] == "not_requested" {
             writeln!(
                 err,
-                "draupnir: warning: the target app never requested the pasted text. Check the destination."
+                "draupnir: warning: no request for the pasted text was observed after arming. Check the destination."
             )?;
         }
         return Ok(0);
@@ -361,11 +373,11 @@ fn main() -> ExitCode {
     };
     let request = q["requestId"].as_str().unwrap_or_default().to_owned();
     #[cfg(unix)]
-    let outcome = exchange(q, TIMEOUT, unix::connect);
+    let outcome = exchange(q, REQUEST_TIMEOUT, unix::connect);
     #[cfg(windows)]
     let outcome = {
-        let deadline = Instant::now() + TIMEOUT;
-        exchange(q, TIMEOUT, move || windows::connect(deadline))
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        exchange(q, REQUEST_TIMEOUT, move || windows::connect(deadline))
     };
     match report(
         outcome,
@@ -497,6 +509,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn refusal_after_request_expiry_is_a_definite_outcome() {
+        use std::os::unix::net::UnixStream;
+        let (client, server) = UnixStream::pair().unwrap();
+        let app = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(&server).read_line(&mut line).unwrap();
+            let q: Value = serde_json::from_str(&line).unwrap();
+            let expires = UNIX_EPOCH + Duration::from_millis(q["deadline"].as_u64().unwrap());
+            // Only answer once the wire deadline has passed.
+            let (_tx, rx) = std::sync::mpsc::channel::<()>();
+            let remaining = expires
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            assert_eq!(
+                rx.recv_timeout(remaining + Duration::from_millis(10)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+            (&server).write_all(b"{\"ok\":false,\"status\":\"aborted\",\"code\":\"expired\",\"error\":\"expired\"}\n")
+        });
+        let result = exchange(
+            json!({"op":"paste-once"}),
+            Duration::from_millis(200),
+            move || Ok(client),
+        );
+        let written = app.join().unwrap();
+        assert_eq!(status(result).0, NOT_DONE);
+        written.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_timeout_reports_whether_anything_was_sent() {
         use std::os::unix::net::UnixStream;
         let q = json!({"op":"config","agent":"dev","requestId":"id"});
@@ -509,7 +552,7 @@ mod tests {
             serde_json::from_str::<Value>(&line).unwrap()
         });
         assert_eq!(
-            exchange(q.clone(), TIMEOUT, move || Ok(client)).unwrap(),
+            exchange(q.clone(), REQUEST_TIMEOUT, move || Ok(client)).unwrap(),
             json!({"ok":true})
         );
         let received = app.join().unwrap();

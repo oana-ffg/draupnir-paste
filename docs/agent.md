@@ -19,7 +19,7 @@ For a paste, use `draupnir target --agent review` while the intended window is f
 
 ## Results and exit statuses
 
-The CLI prints the reply as one JSON object on stdout and diagnostics on stderr. Each request gets a fresh `requestId` and a deadline five seconds ahead, which also covers connection setup. The app refuses a request that reaches it after its deadline, and the CLI never resends a request.
+The CLI prints the reply as one JSON object on stdout and diagnostics on stderr. Each request gets a fresh `requestId` and a deadline five seconds ahead, which also covers connection setup. The app refuses a request that reaches it after its deadline. Once sending starts, the CLI waits up to ten seconds total for the result, including delivery, clipboard restoration and the reply. The extra time does not extend the request deadline. The CLI never resends a request.
 
 | exit | meaning |
 | --- | --- |
