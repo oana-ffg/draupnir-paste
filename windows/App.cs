@@ -541,9 +541,9 @@ internal sealed class App : Application
         drawer.LockVault();
         Keys? next;
         try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner, drawer.Session)); }
-        catch (IOException)
+        catch (VaultCommitUncertainException ex)
         {
-            await VaultLostAsync("The key change may be incomplete. Restart to check the saved generations.");
+            await VaultLostAsync(ex.Message);
             throw;
         }
         if (next == null) return;
@@ -569,10 +569,11 @@ internal sealed class App : Application
     // The steps of a vault setup or reset against the core, Windows Hello and dialogs.
     private sealed class VaultSetup(Window? owner, CancellationToken token) : IVaultSetup
     {
-        public async Task<long> CountAsync() => (await Core.CallAsync(new { op = "vaultSummary" })).Number("count");
+        public async Task<long> CountAsync() => (await Core.CallAsync(new { op = "vaultSummary" }, token)).GetProperty("count").GetInt64();
 
         public bool Confirm(VaultPlan plan)
         {
+            token.ThrowIfCancellationRequested();
             string entries = plan.Entries == 1 ? "its 1 entry" : $"its {plan.Entries} entries";
             string message = plan.State switch
             {
@@ -589,7 +590,7 @@ internal sealed class App : Application
         public Task<WrappedKey> WrapAsync(VaultKey key)
         {
             token.ThrowIfCancellationRequested();
-            return VaultLock.WrapAsync(key.Bytes, owner);
+            return VaultLock.WrapAsync(key.Bytes, owner, token);
         }
 
         public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key) =>

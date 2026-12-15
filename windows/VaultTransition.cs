@@ -26,6 +26,11 @@ internal sealed class VaultChangedException(long entries)
     internal long Entries { get; } = entries;
 }
 
+// This failure requires a binding read on restart. A pre-commit staging
+// failure, by contrast, must leave the existing vault usable.
+internal sealed class VaultCommitUncertainException(Exception inner)
+    : System.IO.IOException("The vault key change may be incomplete. Restart Draupnir to check the saved generations. " + inner.Message, inner);
+
 // What a setup or reset would replace. Destructive: an existing binding or any entry is lost.
 internal sealed record VaultPlan(VaultState State, long Entries)
 {
@@ -91,7 +96,9 @@ internal sealed class VaultTransition(KeyStore store)
                     if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused);
                     throw;
                 }
-                store.Promote(staged, next);
+                catch (Exception ex) { throw new VaultCommitUncertainException(ex); }
+                try { store.Promote(staged, next); }
+                catch (Exception ex) { throw new VaultCommitUncertainException(ex); }
                 if (current.Vault?.HelloId is Guid old) setup.DeleteProviderKey(old);
                 return next;
             }

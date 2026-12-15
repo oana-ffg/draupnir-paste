@@ -208,7 +208,11 @@ internal static class Core
 
     // List, reveal or rescue vault entries through the native entry point, which keeps
     // the private key out of JSON. Pass an empty id to list.
-    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() => Vault(operation, id, key));
+    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key, CancellationToken token = default) => Serialized(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        return Vault(operation, id, key);
+    });
 
     private static unsafe JsonElement Vault(string operation, string id, VaultKey key) => key.Use(bytes =>
     {

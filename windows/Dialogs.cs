@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Threading;
 using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Windows;
@@ -180,9 +181,9 @@ internal static class Dialogs
 
     // The first device's ID and enrollment fingerprint, for the Worker's enroll command. Neither is a
     // secret; the fingerprint is a digest of the bearer token, which is never shown.
-    internal static void Enrollment(Window? owner, DesktopIO io, string id, string digest)
+    internal static void Enrollment(Window? owner, DesktopIO io, string id, string digest, CancellationToken session)
     {
-        var (dialog, stack) = Dialog(owner, "Operator enrollment");
+        var (dialog, stack) = Dialog(owner, "Operator enrollment", sensitive: false);
         stack.Children.Add(new TextBlock
         {
             Text = "On your Worker, run npm run enroll -- followed by the device ID below. Supply the enrollment fingerprint on standard input, then turn on sync.",
@@ -190,13 +191,16 @@ internal static class Dialogs
         });
         stack.Children.Add(new TextBox { Text = id, IsReadOnly = true, Margin = new Thickness(0, 12, 0, 12) });
         stack.Children.Add(new TextBox { Text = digest, IsReadOnly = true, Margin = new Thickness(0, 0, 0, 12) });
-        stack.Children.Add(CopyButton(io, digest, "Copy enrollment fingerprint"));
-        Modal.Show(dialog);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session);
+        var copy = CopyButton(io, digest, "Copy enrollment fingerprint", lifetime.Token);
+        stack.Children.Add(copy);
+        try { session.ThrowIfCancellationRequested(); Modal.Show(dialog); }
+        finally { lifetime.Cancel(); copy.Tag = null; }
     }
 
     // A one-time pairing code as a QR code only (never as selectable text), with the time left
     // until it expires. Copy puts it on the clipboard concealed, cleared after 60 seconds.
-    internal static void Pairing(Window? owner, DesktopIO io, string code, DateTimeOffset expires)
+    internal static void Pairing(Window? owner, DesktopIO io, string code, DateTimeOffset expires, CancellationToken session)
     {
         var (dialog, stack) = Dialog(owner, "Pair another device");
         stack.Children.Add(new TextBlock
@@ -207,7 +211,9 @@ internal static class Dialogs
         });
         var picture = new Image { Source = QrCode(code), Height = 360, Margin = new Thickness(0, 12, 0, 12) };
         var left = new TextBlock { Margin = new Thickness(0, 0, 0, 12) };
-        var copy = CopyButton(io, code, "Copy pairing code", expires);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session);
+        using var close = session.Register(() => dialog.Dispatcher.InvokeAsync(() => { if (dialog.IsVisible) dialog.Close(); }));
+        var copy = CopyButton(io, code, "Copy pairing code", lifetime.Token, expires);
         code = "";
         stack.Children.Add(picture);
         stack.Children.Add(left);
@@ -216,6 +222,7 @@ internal static class Dialogs
         void Clear()
         {
             timer.Stop();
+            lifetime.Cancel();
             picture.Source = null;
             copy.Tag = null;
             copy.IsEnabled = false;
@@ -235,7 +242,7 @@ internal static class Dialogs
         timer.Tick += (_, _) => Tick();
         timer.Start();
         Tick();
-        try { Modal.Show(dialog); }
+        try { session.ThrowIfCancellationRequested(); Modal.Show(dialog); }
         finally { Clear(); }
     }
 
@@ -258,7 +265,7 @@ internal static class Dialogs
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    private static Button CopyButton(DesktopIO io, string value, string label, DateTimeOffset? expires = null)
+    private static Button CopyButton(DesktopIO io, string value, string label, CancellationToken token, DateTimeOffset? expires = null)
     {
         var copy = new Button { Content = label, Tag = value, Padding = new Thickness(8) };
         copy.Click += async (_, _) =>
@@ -266,7 +273,8 @@ internal static class Dialogs
             try
             {
                 if (copy.Tag is not string text || expires <= DateTimeOffset.UtcNow) return;
-                await io.CopyConcealedAsync(new Content("text", text), expires: expires);
+                await io.CopyConcealedAsync(new Content("text", text), token, expires);
+                if (token.IsCancellationRequested) return;
                 copy.Content = expires == null ? "Copied. It clears from the clipboard in 60 seconds." :
                     "Copied. It clears in 60 seconds or when the code expires, whichever comes first.";
             }

@@ -19,10 +19,11 @@ internal static class VaultLock
     private delegate void PasswordUse(ReadOnlySpan<char> password);
 
     // Wrap a new vault private key. Enrolment authenticates the user.
-    internal static async Task<WrappedKey> WrapAsync(byte[] secret, Window? owner)
+    internal static async Task<WrappedKey> WrapAsync(byte[] secret, Window? owner, System.Threading.CancellationToken token)
     {
         nint handle = Dialogs.Handle(owner);
         var availability = await UserConsentVerifier.CheckAvailabilityAsync();
+        token.ThrowIfCancellationRequested();
         switch (availability)
         {
             case UserConsentVerifierAvailability.Available:
@@ -31,6 +32,7 @@ internal static class VaultLock
                 UserConsentVerifierAvailability.NotConfiguredForUser:
                 if (!Dialogs.Confirm(owner, "Windows Hello isn't set up. Protect the Sensitive Vault with your Windows sign-in password instead?"))
                     throw new OperationCanceledException();
+                token.ThrowIfCancellationRequested();
                 return await Modal.PromptAsync(() => WrapWithPassword(secret, handle));
             default:
                 throw new InvalidOperationException($"Windows Hello is unavailable ({availability}).");

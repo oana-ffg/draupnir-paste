@@ -169,7 +169,7 @@ internal static class VaultTransitionTests
         var store = new ProfileStore(root, protector);
         var keys = store.Keys.Create(Fixtures.WithVault(Fixtures.HistoryOnly()));
         var setup = new Setup(1) { Fail = new IOException("Synthetic stop.") };
-        Check(await Catch(new VaultTransition(store.Keys).RunAsync(keys, VaultState.Ready, setup)) is IOException, "the stop surfaces");
+        Check(await Catch(new VaultTransition(store.Keys).RunAsync(keys, VaultState.Ready, setup)) is VaultCommitUncertainException { InnerException: IOException }, "a failure after binding triggers reconciliation");
         Check(setup.Deleted.Count == 0, "no Windows Hello key is deleted when the outcome is unknown");
         var selection = await store.Keys.SelectAsync(Fixtures.Database(keys.Key, setup.Bound));
         Check(selection.Fit == KeyFit.Fits && selection.Keys!.Vault!.HelloId == setup.Created && selection.Source!.Contains(".staged-", StringComparison.Ordinal),

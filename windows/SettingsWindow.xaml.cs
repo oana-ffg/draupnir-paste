@@ -565,14 +565,14 @@ internal partial class SettingsWindow : Window
         await AuthenticateAsync();
         await App.Account.EnrollAsync(url, join: false, generation, command);
         command.ThrowIfCancellationRequested();
-        Dialogs.Enrollment(this, Desktop, Current.DeviceId!, Current.EnrollmentDigest!);
+        Dialogs.Enrollment(this, Desktop, Current.DeviceId!, Current.EnrollmentDigest!, command);
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
     private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
     {
         if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
-            Dialogs.Enrollment(this, Desktop, id, digest);
+            Dialogs.Enrollment(this, Desktop, id, digest, command);
         return Task.CompletedTask;
     });
 
@@ -609,7 +609,8 @@ internal partial class SettingsWindow : Window
         await AuthenticateAsync();
         var result = await App.Account.RequestAsync("pair", generation, session: command);
         command.ThrowIfCancellationRequested();
-        Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")));
+        Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")), command);
+        command.ThrowIfCancellationRequested();
         await LoadDevicesAsync();
     });
 

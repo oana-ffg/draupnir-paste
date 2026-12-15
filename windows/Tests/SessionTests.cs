@@ -65,6 +65,9 @@ internal static class SessionTests
         Require(await work == 1 && key.Bytes.All(b => b == 0), "Last lease wipes the key");
         using var stop = new CancellationTokenSource();
         stop.Cancel();
+        using var obsolete = new VaultKey();
+        try { await Core.VaultAsync("rescue", "stale", obsolete, stop.Token); throw new Exception("Stale rescue executed"); }
+        catch (OperationCanceledException) { Require(stop.IsCancellationRequested, "Cancelled before using the vault key"); }
         try { await Core.CallAsync(new { op = "generate" }, stop.Token); throw new Exception("Queued generation executed"); }
         catch (OperationCanceledException) { Require(stop.IsCancellationRequested, "Stale work refused before native dispatch"); }
     }

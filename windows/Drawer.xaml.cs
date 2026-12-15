@@ -737,7 +737,7 @@ internal partial class Drawer : Window
         }
         if (pane == Pane.Vault)
         {
-            var rows = await Core.VaultAsync("vault", "", vaultKey ?? throw new InvalidOperationException("The vault is locked."));
+            var rows = await Core.VaultAsync("vault", "", vaultKey ?? throw new InvalidOperationException("The vault is locked."), Session);
             return rows.GetProperty("items").EnumerateArray().Select(ShelfItem.From).ToList();
         }
         var slots = (await Core.CallAsync(new { op = "slots" })).GetProperty("items").EnumerateArray();
@@ -996,7 +996,7 @@ internal partial class Drawer : Window
     // No confirmation; the answer shows inline.
     private async Task SendToAgentAsync(string id)
     {
-        try { await Core.CallAsync(new { op = "grant", id }); }
+        try { await Core.CallAsync(new { op = "grant", id }, Session); }
         catch (CoreException ex) when (ex.Code == CoreCode.Refused)
         {
             Status.Text = "This clip looks like a secret, so agents cannot be given it.";
@@ -1140,15 +1140,16 @@ internal partial class Drawer : Window
 
     private async Task DeclassifyAsync(string id)
     {
+        var token = Session;
         if (!Dialogs.Confirm(this, "Keep this as ordinary history? It syncs to your other devices. Agents can read it only if you send it to them.")) return;
-        await Core.CallAsync(new { op = "declassify", id });
+        await Core.CallAsync(new { op = "declassify", id }, token);
         await ChangedAsync();
     }
 
     private async Task MoveToVaultAsync(string id)
     {
         if (!App.VaultReady) throw new InvalidOperationException("Set up the Sensitive Vault first, from the tray menu or Settings.");
-        await Core.CallAsync(new { op = "vaultMove", id });
+        await Core.CallAsync(new { op = "vaultMove", id }, Session);
         await ChangedAsync();
         Status.Text = "Moved to the Sensitive Vault.";
     }
@@ -1156,23 +1157,24 @@ internal partial class Drawer : Window
     private async Task RescueAsync(string id)
     {
         if (!session.UseVault()) { LockVault(); return; }
+        var token = Session;
         if (!Dialogs.Confirm(this, "Move this item to ordinary history, including any enabled sync and agent access?")) return;
         var key = vaultKey ?? throw new InvalidOperationException("The vault is locked. Open the Vault tab again.");
-        await Core.VaultAsync("rescue", id, key);
+        await Core.VaultAsync("rescue", id, key, token);
         await ChangedAsync();
     }
 
     // The clip's content and whether it must stay out of clipboard history and screen readers.
-    private async Task<(Content Content, bool Concealed)> FetchContentAsync(ShelfItem item, string mode)
+    private async Task<(Content Content, bool Concealed)> FetchContentAsync(ShelfItem item, string mode, CancellationToken token)
     {
         if (!Current(item, revision)) throw new OperationCanceledException();
         if (pane == Pane.Vault)
         {
             if (!session.UseVault()) { LockVault(); throw new OperationCanceledException(); }
             var key = vaultKey ?? throw new InvalidOperationException("The vault is locked. Open the Vault tab again.");
-            return (Draupnir.Content.FromItem((await Core.VaultAsync("reveal", item.Id, key)).GetProperty("item")), true);
+            return (Draupnir.Content.FromItem((await Core.VaultAsync("reveal", item.Id, key, token)).GetProperty("item")), true);
         }
-        var reply = await Core.CallAsync(new { op = "get", id = item.Id, mode });
+        var reply = await Core.CallAsync(new { op = "get", id = item.Id, mode }, token);
         var current = reply.GetProperty("item");
         if (current.Text("id") != item.Id) throw new InvalidDataException("This clip changed. Refresh the shelf.");
         return (Draupnir.Content.FromItem(current), current.GetProperty("private").GetBoolean() || item.Row.Flag("private"));
@@ -1188,7 +1190,7 @@ internal partial class Drawer : Window
         using var request = CancellationTokenSource.CreateLinkedTokenSource(Session, view.Token);
         try
         {
-            var (content, concealed) = await FetchContentAsync(item, "original");
+            var (content, concealed) = await FetchContentAsync(item, "original", request.Token);
             request.Token.ThrowIfCancellationRequested();
             if (concealed) await Desktop.CopyConcealedAsync(content, request.Token);
             else await Desktop.CopyAsync(content, request.Token);
@@ -1209,7 +1211,7 @@ internal partial class Drawer : Window
             var intent = Desktop.Intent();
             using var request = CancellationTokenSource.CreateLinkedTokenSource(intent.Session, Session);
             intent = intent with { Session = request.Token };
-            var (content, concealed) = await FetchContentAsync(item, mode);
+            var (content, concealed) = await FetchContentAsync(item, mode, request.Token);
             if (version != revision || request.IsCancellationRequested) return;
             var choice = new UnrestorableChoice(item.Id, mode, target?.Id ?? "", target?.Pid ?? 0,
                 target?.Started ?? 0, intent.Generation, intent.Sequence, concealed);
