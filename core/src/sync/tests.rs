@@ -3089,3 +3089,31 @@ fn retry_a_missing_reissue_after_pruning_or_expiry_during_push() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn spool_budget_includes_rekeys_before_the_row_moves() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    std::fs::rename(&blobs, a.dir.path().join("unplugged"))?;
+    let id = a.capture(photo("frame"));
+    let other = a.capture(photo("second"));
+    let destination = Uuid::new_v4().to_string();
+    let used = || a.store(|s| store::spool_used(&s.db));
+    let before = used()?;
+    let key = || a.store(|s| s.copy_attachment(&id, &destination));
+    a.execute_sql(
+        "UPDATE clips SET spooled=? WHERE id=?",
+        params![store::SPOOL_LIMIT - 45, &other],
+    );
+    assert_eq!(code_of(key().unwrap_err()), STORAGE);
+    assert_eq!(used()?, store::SPOOL_LIMIT);
+    a.execute_sql("UPDATE clips SET spooled=46 WHERE id=?", [&other]);
+    key()?;
+    // A crash between writing and moving the row leaves a charged file.
+    assert_eq!(used()?, before + 45);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(used()?, before);
+    assert_eq!(a.store.borrow().full(&id)?["data"], b64(b"frame"));
+    Ok(())
+}

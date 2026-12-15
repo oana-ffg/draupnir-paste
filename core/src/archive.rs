@@ -234,25 +234,43 @@ pub(super) fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a new file while holding the lock: one attachment of a capture.
-pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+/// Charge any new encrypted attachment before writing its first byte,
+/// including temporary repairs and rekeys. Until the row switches, the
+/// original and the staged file both consume space.
+pub(super) fn stage(db: &Connection, path: &Path, sealed: &[u8]) -> Result<i64> {
     check(!claimed(db, path)?, "busy", CLEANUP_BUSY)?;
+    let size = if path.parent() == Some(store::spool(db)?.as_path()) {
+        let size = sealed.len() as i64;
+        check(
+            store::spool_used(db)? <= store::SPOOL_LIMIT - size,
+            sync::STORAGE,
+            "The local attachment spool is full. Reconnect storage.",
+        )?;
+        size
+    } else {
+        0
+    };
     let file = create(path)?;
-    defer(db, path)?;
-    fill(file, path, parts)
+    db.execute(
+        "INSERT INTO garbage(path,spooled) VALUES(?,?)
+         ON CONFLICT(path) DO UPDATE SET spooled=excluded.spooled",
+        params![path_str(path)?, size],
+    )?;
+    fill(file, path, &[sealed])?;
+    Ok(size)
 }
 
 /// Replace a file's content while holding the lock: written beside it and
 /// renamed over it, so a crash leaves the old or the new file whole and at
 /// most a journalled leftover.
-pub(super) fn replace(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+pub(super) fn replace(db: &Connection, path: &Path, sealed: &[u8]) -> Result<()> {
     let name = path.file_name().context("storage path has no name")?;
     let written = path.with_file_name(format!(
         "{}.{}",
         name.to_string_lossy(),
         uuid::Uuid::new_v4()
     ));
-    stage(db, &written, parts)?;
+    stage(db, &written, sealed)?;
     fs::rename(&written, path)?;
     sync_dir(path)?;
     retain(db, &written)

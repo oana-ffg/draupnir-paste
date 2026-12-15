@@ -4,7 +4,7 @@ Keep the SQLCipher database on internal storage. Its encrypted tables hold searc
 
 ## Offline attachment spool
 
-When the attachment folder is disconnected, new captures and incoming synced attachments can use `<db>.spool`, a directory beside the SQLCipher database. Append `.spool` to the complete database filename. Files are encrypted and authenticated with the normal attachment key and clip ID. They may be the only copies. The 512 MiB limit includes encryption overhead and files waiting for removal. A full spool refuses attachment captures with `storage_unavailable`. Incoming changes that cannot be stored wait for retry. Text remains available.
+When the attachment folder is disconnected, new captures and incoming synced attachments can use `<db>.spool`, a directory beside the SQLCipher database. Append `.spool` to the complete database filename. Files are encrypted and authenticated with the normal attachment key and clip ID. They may be the only copies. The 512 MiB limit includes encryption overhead, staged repairs or replacements and files waiting for removal. A full spool refuses attachment captures with `storage_unavailable`. Incoming changes that cannot be stored wait for retry. Text remains available.
 
 `maintain` reports the ongoing `storage_unavailable` problem while files wait. After reconnection it drains the spool in bounded batches. It authenticates each source, flushes the destination and checks its contents on readback before switching the database reference and scheduling removal of the local file. A failed copy stays in the spool. A `paths` change affects the destination of future drains.
 

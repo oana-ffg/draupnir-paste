@@ -121,16 +121,9 @@ pub(super) fn spool_used(db: &Connection) -> Result<i64> {
 impl Store {
     fn stage_attachment(&self, id: &str, data: &[u8]) -> Result<(PathBuf, i64)> {
         let sealed = encrypt(&self.key, data, id)?;
-        let mut size = 0;
         let path = if self.blobs_ready() {
             self.blobs.join(id)
         } else {
-            size = sealed.len() as i64;
-            check(
-                spool_used(&self.db)? <= SPOOL_LIMIT - size,
-                sync::STORAGE,
-                "The local attachment spool is full. Reconnect storage.",
-            )?;
             let root = spool(&self.db)?;
             if !root.exists() {
                 fs::create_dir(&root)?;
@@ -143,13 +136,7 @@ impl Store {
             )?;
             root.join(id)
         };
-        archive::stage(&self.db, &path, &[&sealed])?;
-        if size != 0 {
-            self.db.execute(
-                "UPDATE garbage SET spooled=? WHERE path=?",
-                params![size, archive::path_str(&path)?],
-            )?;
-        }
+        let size = archive::stage(&self.db, &path, &sealed)?;
         Ok((path, size))
     }
 }
@@ -1029,18 +1016,22 @@ impl Store {
         if !path.parent().is_some_and(Path::is_dir) {
             return Ok(());
         }
-        if let Ok(stored) = read_attachment(&self.db, &self.blobs, &self.key, id) {
-            let stored = Zeroizing::new(stored);
-            let (kind, text): (String, String) =
-                self.db
-                    .query_row("SELECT kind,text FROM clips WHERE id=?", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-            if digest(&kind, &text, &stored) == *expected {
-                return Ok(());
+        match read_attachment(&self.db, &self.blobs, &self.key, id) {
+            Err(error) if code_of(&error) == sync::STORAGE => {}
+            Err(error) => return Err(error),
+            Ok(stored) => {
+                let stored = Zeroizing::new(stored);
+                let (kind, text): (String, String) =
+                    self.db
+                        .query_row("SELECT kind,text FROM clips WHERE id=?", [id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                if digest(&kind, &text, &stored) == *expected {
+                    return Ok(());
+                }
             }
         }
-        archive::replace(&self.db, &path, &[&encrypt(&self.key, data, id)?])
+        archive::replace(&self.db, &path, &encrypt(&self.key, data, id)?)
     }
 
     /// The storage folders in use: those of the last committed `paths`,

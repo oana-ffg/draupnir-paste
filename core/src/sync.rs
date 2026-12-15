@@ -554,12 +554,18 @@ impl Store {
 
     /// Write `id`'s attachment again, encrypted for `new_id`.
     fn copy_attachment(&self, id: &str, new_id: &str) -> Result<()> {
-        let bytes = store::read_attachment(&self.db, &self.blobs, &self.key, id)?;
+        let bytes = Zeroizing::new(store::read_attachment(
+            &self.db,
+            &self.blobs,
+            &self.key,
+            id,
+        )?);
         archive::stage(
             &self.db,
             &store::attachment(&self.db, &self.blobs, id)?.with_file_name(new_id),
-            &[&encrypt(&self.key, &bytes, new_id)?],
-        )
+            &encrypt(&self.key, &bytes, new_id)?,
+        )?;
+        Ok(())
     }
 
     /// Give a clip a new ID, moving its attachment. Commits with `tx`'s other
