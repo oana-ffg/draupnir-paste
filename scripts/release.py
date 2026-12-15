@@ -30,7 +30,7 @@ APP_NAME = "Draupnir Paste"
 MANIFEST = "release-manifest.json"
 NOTICES = "THIRD_PARTY_NOTICES.txt"
 # Texts every distributed app carries byte for byte as committed.
-SHIPPED_TEXTS = (NOTICES,)
+SHIPPED_TEXTS = (NOTICES, "LICENSE")
 PACKAGE_ID = "Draupnir.Paste"
 WINDOWS_CHANNEL = "win"
 WINDOWS_FEED = f"releases.{WINDOWS_CHANNEL}.json"

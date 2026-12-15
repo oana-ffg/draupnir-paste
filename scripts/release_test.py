@@ -533,6 +533,7 @@ class ReleaseChecks(unittest.TestCase):
                 (resources / text).write_text("stale\n")
                 with self.assertRaisesRegex(SystemExit, f"{text} differs"):
                     release.check_mac_candidate(app, info, "0.2.0", key, self.root)
+                (resources / text).write_text(f"committed {text}\n")
                 (resources / text).unlink()
                 with self.assertRaisesRegex(SystemExit, f"{text} differs"):
                     release.check_mac_candidate(app, info, "0.2.0", key, self.root)

@@ -4,9 +4,9 @@
 
 ## Continuous integration
 
-- Rust runs `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and the tests on Linux, Windows and macOS, so platform-only code is linted too. [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler; `rust-version` in [Cargo.toml](../Cargo.toml) matches it. [global.json](../global.json) pins the .NET SDK band, and C# warnings are errors. [install-xcodegen.sh](../scripts/install-xcodegen.sh) installs a checksum-verified XcodeGen. NASM, Sparkle and the OCR package and models are checksum-verified as well.
+- Rust runs `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and the tests on Linux, Windows and macOS, so platform-only code is linted too. [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler; `rust-version` in [Cargo.toml](../Cargo.toml) matches it. [global.json](../global.json) pins the exact .NET SDK (see [Third-party notices](#third-party-notices)), and C# warnings are errors. [install-xcodegen.sh](../scripts/install-xcodegen.sh) installs a checksum-verified XcodeGen. NASM, Sparkle and the OCR package and models are checksum-verified as well.
 - `python3 scripts/release.py versions` checks that every version copy agrees (see [Versions](#versions)). `python3 scripts/release_test.py` tests the release checks with throwaway keys.
-- `python3 scripts/notices.py --check` fails when [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt) no longer matches the shipped dependencies. After changing Cargo.lock, a NuGet package, Velopack or Sparkle, run `mac/sparkle.sh` once (from any directory, it installs Sparkle into `mac/build/Sparkle`) and then `python3 scripts/notices.py`, and commit the result. The script takes every licence text from the packages themselves. A package that ships none needs its upstream licence file, pinned by commit and SHA-256, in the script's `UPSTREAM` table. The macOS, iOS and Windows apps bundle the file.
+- `python3 scripts/notices.py --check` (macOS job) fails when [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt) no longer matches the shipped dependencies, and `--check-publish` (Windows job, after packaging) fails when a published file or a crate in Velopack's programs has no notice. `python3 scripts/notices_test.py` tests the publish check. See [Third-party notices](#third-party-notices).
 
 ## Testing builds
 
@@ -14,7 +14,7 @@ Open the Actions run for the reviewed commit and check **all** job results. Arti
 
 | Artifact | Contents and limits |
 | --- | --- |
-| `windows-rust-x64` | Rust DLL and CLI. Keep them together with the matching desktop build. |
+| `windows-rust-x64` | Rust DLL and CLI with the licence and notices. Keep them together with the matching desktop build. |
 | `windows-x64` | Unsigned Velopack setup, portable app and update files. Install setup to test updates. The CI package has no signed identity MSIX. |
 | `macos-arm64` | Apple silicon app with ad hoc signatures and bundled `Contents/Helpers/draupnir`. Suitable for isolated developer tests. It lacks distribution entitlements and notarization. |
 | `ios-unsigned` | Device app with embedded Share extension. Installing it requires matching provisioning and signing for both targets and their App Group. |
@@ -82,6 +82,25 @@ diff <(mac/build/Sparkle/bin/generate_keys --account draupnir-paste-mac -p) asse
 
 Repeat with `windows` for the other key. `release.py draft` repeats the comparison for both keys before it signs anything.
 
+## Third-party notices
+
+Every app and release artifact carries the project's MIT [LICENSE](../LICENSE) and [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt), byte for byte as committed; `release.py draft` refuses a candidate whose copies differ. [notices.py](../scripts/notices.py) generates the notices from what ships:
+
+- the crates of the core and CLI for each shipped target (Cargo.lock);
+- the Windows app's NuGet packages, and the two SDK packs its framework-dependent publish includes: the apphost, which becomes `Draupnir.Paste.exe`, and the Windows SDK projection, `Microsoft.Windows.SDK.NET.dll` and `WinRT.Runtime.dll`;
+- Velopack's `Setup.exe`, `Update.exe` and launcher stub, which vpk copies into every Windows release: the crates of Velopack's lock file at the commit the restored Velopack package names, and Microsoft's WebView2 loader, which `webview2-com-sys` links statically;
+- Sparkle.
+
+The file starts with an index of every component and the platforms it ships on. Licence texts come from the packages. A package without one needs its upstream file, pinned by commit and SHA-256, in `UPSTREAM`, or a committed copy in `LOCAL`. After changing Cargo.lock, a NuGet package, Velopack, Sparkle or the .NET SDK, run `mac/sparkle.sh` once (from any directory, it installs Sparkle into `mac/build/Sparkle`), then `python3 scripts/notices.py`, and commit the result. The script checks out Velopack's Rust workspace sparsely under `target/notices/`.
+
+The apphost and Windows SDK projection versions follow the SDK, so [global.json](../global.json) pins it exactly (`rollForward: disable`). Install that SDK to build; raise it deliberately and regenerate the notices.
+
+`--check-publish` maps every file of `windows/bin/publish` to a `deps.json` library or to a known source in `PUBLISH_FILES`, and every crate path in Velopack's programs to a component. Each must be listed for Windows. An unknown file fails the check.
+
+**Terms that apply beyond attribution.** The Windows SDK projection is redistributable under the [Windows SDK licence](../scripts/licenses/windows-sdk.txt) (it is on Microsoft's [REDIST list](https://learn.microsoft.com/en-us/legal/windows-sdk/redist) for apps that call WinRT APIs). That licence also requires the program to add significant primary functionality and display a valid copyright notice; the app executable carries the project copyright in its file properties, and `LICENSE` ships beside it. It requires distributors and end users to agree to terms that protect the SDK files at least as much as that licence. It requires indemnifying Microsoft for claims related to the distribution or use of the program, and running only on Microsoft operating systems. Microsoft's notices must stay unaltered. The MIT licence alone does not bind end users to such terms; the owner decides how to meet that requirement.
+
+**Not covered yet.** Rust binaries also contain the Rust standard library and its dependencies (MIT or Apache-2.0), such as `rustc-demangle`, which `--check-publish` therefore exempts in Velopack's programs. Their notices are not in the file. The pinned toolchain ships them as `share/doc/rust/COPYRIGHT-library.html` (1.5 MB of HTML).
+
 ## Desktop release
 
 1. Configure the GitHub environment `release-signing` with a required release reviewer and restrict it to main. With a single maintainer, GitHub lets you approve your own run, so the approval records intent rather than a second review. The local signing key and the typed confirmation are the real gate. Keep all private signing material in the local macOS Keychain. Use a Developer ID Application identity, its matching Developer ID provisioning profile, and a saved `notarytool` Keychain profile. Configure `MAC_SIGNING_IDENTITY` with the full identity name, `MAC_PROVISIONING_PROFILE` with the path to the profile outside the checkout, and `NOTARY_PROFILE` with the saved profile name. These variables contain references only.
@@ -101,10 +120,10 @@ Repeat with `windows` for the other key. `release.py draft` repeats the comparis
 5. On a clean checkout of that exact commit, run `python3 scripts/release.py draft "$RUN_ID"` with `RUN_ID` set to the numeric Actions run ID. Before asking you to type the tag, the script checks:
    - the version copies agree, no release, draft or tag exists for the version, and the build number exceeds that of every published stable release (each must be tagged `vX.Y.Z`), not only the one GitHub marks latest;
    - GitHub's SHA-256 digests of both artifacts;
-   - the macOS candidate's version, build number and `SUPublicEDKey`, Sparkle's mandatory signature settings, and that its bundled notices are the committed bytes;
+   - the macOS candidate's version, build number and `SUPublicEDKey`, Sparkle's mandatory signature settings, and that its bundled notices and `LICENSE` are the committed bytes;
    - that the Windows candidate holds exactly the files `vpk` writes: `releases.win.json`, one `Draupnir.Paste-X.Y.Z-full.nupkg`, `Draupnir.Paste-win-Setup.exe` and `Draupnir.Paste-win-Portable.zip`, plus Velopack's unpublished `assets.win.json` and legacy `RELEASES`;
    - that `releases.win.json` lists only that package, as `Draupnir.Paste`, the release version, type `Full`, its exact file name, size, SHA-1 and SHA-256;
-   - that the package is a well-formed archive with safe, unique entry names and exactly one manifest, `Draupnir.Paste.nuspec`, whose id, version, channel, main executable and runtime match, and that its installed copy `lib/app/sq.version` is identical. The app assembly must carry exactly one `UpdatePublicKey` attribute holding the committed Windows key, and the bundled notices must be the committed bytes;
+   - that the package is a well-formed archive with safe, unique entry names and exactly one manifest, `Draupnir.Paste.nuspec`, whose id, version, channel, main executable and runtime match, and that its installed copy `lib/app/sq.version` is identical. The app assembly must carry exactly one `UpdatePublicKey` attribute holding the committed Windows key, and the bundled notices and `LICENSE` must be the committed bytes;
    - that `Setup.exe` carries exactly that package where Velopack's bundle header points, and that the portable ZIP holds the package's files in Velopack's portable layout;
    - that both Keychain keys equal the committed public keys.
 
