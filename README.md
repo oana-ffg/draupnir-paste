@@ -56,11 +56,15 @@ The CLI ships inside the app:
 | macOS | `/Applications/Draupnir.app/Contents/Helpers/draupnir` |
 | Windows | `%LOCALAPPDATA%\Draupnir.Paste\current\draupnir.exe` |
 
-On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, replaces only an earlier link, and says when the folder is not on `PATH`. By hand:
+On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, replaces only an earlier link, and says when the folder is not on `PATH`. By hand, with the same rule:
 
 ```sh
 mkdir -p ~/.local/bin
-ln -sf /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
+if [ -e ~/.local/bin/draupnir ] && [ ! -L ~/.local/bin/draupnir ]; then
+  echo "~/.local/bin/draupnir exists and is not a link; remove it first" >&2
+else
+  ln -sfn /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
+fi
 ```
 
 On Windows, setup adds the stable `current` directory to your user `PATH` on first install, and uninstalling removes it; open a new terminal afterwards. Updates leave `PATH` alone, so a directory you removed stays removed; **Add CLI to PATH** in Settings › General adds it again. The portable build leaves `PATH` alone; add its `current` directory yourself.
@@ -86,7 +90,7 @@ Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels
 
 - Right-click for plain text, markup removal, pinning and labels. Pinned and labeled clips outlive normal retention.
 - Settings controls capture, excluded apps, storage, retention and optional sync. History defaults to 30 days. Set zero for indefinite ordinary history.
-- The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. Possible secrets that do not go to the Vault stay on this device only, masked, until you mark them **Not a secret** or move them to the Vault. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
+- The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. Possible secrets that do not go to the Vault stay masked and on this device only until you mark them **Not a secret** or move them to the Vault. Like other history, they expire with the retention setting unless pinned or labeled. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
 - Agent slots hold text, including concealed secrets, in memory for 15 minutes. A staged clip intentionally goes into regular history. See [CLI usage and permissions](docs/agent.md).
 
 ## Security model

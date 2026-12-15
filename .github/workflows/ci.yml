@@ -199,6 +199,8 @@ jobs:
       - run: scripts/install-xcodegen.sh "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: rustup target add aarch64-apple-ios
       - run: ios/prepare.sh
+      # The other jobs lint the host targets; this lints the core as the iOS app compiles it.
+      - run: cargo clippy --locked --release --package draupnir-paste-core --target aarch64-apple-ios --all-targets -- -D warnings
       - run: ios/test.sh
       - name: Build app and Share extension for device without signing
         run: |
