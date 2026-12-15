@@ -16,7 +16,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal readonly List<uint> Reads = [];
     internal readonly List<(int Opening, uint Format)> Writes = [];
     internal bool Busy, Excluded;
-    internal int Empties;
+    internal int Empties, FailedPosts;
     internal Func<int, uint, bool>? Fail;
     internal Action? AfterPublish, Closed;
     private uint requester;
@@ -39,6 +39,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     public Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
+        if (FailedPosts > 0) { FailedPosts--; throw new Win32Exception(1816); }
         var result = body();
         if (Owner is ClipboardHost.Offer && AfterPublish is { } callback)
         {
