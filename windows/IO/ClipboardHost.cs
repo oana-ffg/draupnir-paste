@@ -140,10 +140,11 @@ internal sealed class ClipboardHost : IDisposable
         }
         catch (Win32Exception ex)
         {
-            placement.Unverified = true;
-            // Another writer can grow the list between CountClipboardFormats and
-            // GetUpdatedClipboardFormats. Refuse input just as for a newer copy.
+            // The format list can grow between CountClipboardFormats and
+            // GetUpdatedClipboardFormats. Warn only if our item was amended.
             const int ErrorInsufficientBuffer = 122;
+            if (ex.NativeErrorCode == ErrorInsufficientBuffer && Held(placement)) ReportChange(placement);
+            else placement.Unverified = true;
             if (ex.NativeErrorCode != ErrorInsufficientBuffer) failed(ex);
         }
     }

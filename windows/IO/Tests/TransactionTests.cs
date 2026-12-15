@@ -148,20 +148,53 @@ internal static class TransactionTests
 
     private static async Task FormatQueryRace()
     {
-        foreach (int error in new[] { 122, 5 })
+        static void FailQuery(MemoryClipboard board, int error, bool replaced = false)
         {
-            using var f = new Fixture();
-            f.Board.QueriedFormats = () =>
+            board.QueriedFormats = () =>
             {
-                f.Board.QueriedFormats = null;
-                if (error == 122) f.Board.Amend(0xC456, 3);
+                board.QueriedFormats = null;
+                if (replaced) board.Foreign(9);
+                else if (error == 122) board.Amend(0xC456, 3);
                 throw new Win32Exception(error);
             };
-            await Reject<PasteRefusedException>(() => f.Run());
-            Check(!f.Target.Sent && f.Board.Text == 1 && f.Board.Empties == 2, "an uncertain format list never authorizes input");
-            Check(f.Failures == (error == 122 ? 0 : 1) && f.Problems.Current.Count == 0,
-                "a growing format list is contention and other native failures are reported once");
         }
+
+        using var paste = new Fixture();
+        FailQuery(paste.Board, 122);
+        await Reject<PasteRefusedException>(() => paste.Run());
+        Check(!paste.Target.Sent && paste.Board.Text == 1 && paste.Failures == 0 &&
+            paste.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+            "a growing format list on our placement warns once and restores without a native error");
+
+        using var copy = new Fixture();
+        FailQuery(copy.Board, 122);
+        await copy.Host.CopyAsync(Payload(), true, null, default);
+        var warning = copy.Problems.Current.Single();
+        Check(copy.Board.Text == 2 && warning.Key == ClipboardHost.RestoreProblem, "a concealed copy warns at close");
+        await warning.Action!.Run().Bounded("dismiss change before expiry");
+        await ExpireCopyAsync(copy);
+        Check(copy.Board.Data.Count == 0 && copy.Failures == 0 && copy.Problems.Current.Count == 0,
+            "expiry clears the concealed copy without repeating a dismissed warning");
+
+        using var newer = new Fixture();
+        FailQuery(newer.Board, 122, replaced: true);
+        await Reject<PasteRefusedException>(() => newer.Run());
+        Check(!newer.Target.Sent && newer.Board.Text == 9 && newer.Failures == 0 && newer.Problems.Current.Count == 0,
+            "a new owner during the format query wins without a warning");
+
+        using var error = new Fixture();
+        FailQuery(error.Board, 5);
+        await Reject<PasteRefusedException>(() => error.Run());
+        Check(!error.Target.Sent && error.Board.Text == 1 && error.Failures == 1 && error.Problems.Current.Count == 0,
+            "other native errors block input and are reported once");
+    }
+
+    private static async Task ExpireCopyAsync(Fixture copy)
+    {
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        copy.Board.Closed = () => closed.TrySetResult();
+        copy.Clock.AdvanceTo(copy.Clock.Now + ClipboardHost.ConcealedLife);
+        await closed.Task.Bounded("concealed expiry after synthesis mismatch");
     }
 
     private static async Task SynthesisMismatch()
@@ -203,13 +236,7 @@ internal static class TransactionTests
                 Check(copy.Board.Text == 2, "the concealed bytes were placed");
                 if (cleanup == "quit") copy.Host.Dispose();
                 else if (cleanup == "lock") await copy.Host.RevokeAsync();
-                else
-                {
-                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    copy.Board.Closed = () => closed.TrySetResult();
-                    copy.Clock.AdvanceTo(copy.Clock.Now + ClipboardHost.ConcealedLife);
-                    await closed.Task.Bounded("concealed expiry after synthesis mismatch");
-                }
+                else await ExpireCopyAsync(copy);
                 Check(copy.Board.Data.Count == 0 && copy.Problems.Current.Single().Key == ClipboardHost.RestoreProblem &&
                     copy.Failures == 0, $"{cleanup} withdraws a mismatched concealed copy and reports once");
             }
