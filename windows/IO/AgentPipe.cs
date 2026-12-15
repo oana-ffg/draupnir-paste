@@ -111,7 +111,8 @@ internal sealed class AgentPipe : IDisposable
         {
             var attributes = new SecurityAttributes { Size = Marshal.SizeOf<SecurityAttributes>(), Descriptor = descriptor };
             // PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE; PIPE_REJECT_REMOTE_CLIENTS.
-            var handle = CreateNamedPipeW(@"\\.\pipe\" + name, 0x40080003, 0x08, 1, 8192, 8192, 5000, ref attributes);
+            var handle = CreateNamedPipeW(@"\\.\pipe\" + name, 0x40080003, 0x08, 1,
+                AgentConnection.BufferSize, AgentConnection.BufferSize, 5000, ref attributes);
             if (handle.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
             return new NamedPipeServerStream(PipeDirection.InOut, true, false, handle);
         }

@@ -358,14 +358,28 @@ internal static class PasteTests
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
     }
 
+    private static NamedPipeServerStream TestPipe(string name) =>
+        new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
+            AgentConnection.BufferSize, AgentConnection.BufferSize);
+
     private static async Task HeldConnectionsAsync()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // The five-argument constructor requests 0/0. Report the actual quotas
+            // on this Windows version without depending on them for any exchange.
+            using var defaults = new NamedPipeServerStream(Guid.NewGuid().ToString("N"), PipeDirection.InOut,
+                1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            Console.WriteLine($"[portable] Default pipe buffers in={defaults.InBufferSize} out={defaults.OutBufferSize}, " +
+                $"agent requests {AgentConnection.BufferSize} each way");
+        }
+
         foreach (var op in new[] { "paste-once", "target", "slot.put", "slot.get", "slot.delete", "stage" })
         {
             var sessions = new DesktopSessions();
             using var stop = new CancellationTokenSource();
             string name = Guid.NewGuid().ToString("N");
-            using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var pipe = TestPipe(name);
             int dispatches = 0, changes = 0;
             var desktop = new Desktop { Session = sessions.Agent, Querying = () => dispatches++ };
             void Transition(bool leaving)
@@ -393,14 +407,20 @@ internal static class PasteTests
                 if (op is "paste-once" or "stage" or "slot.put") frame["text"] = "a note";
                 if (op is "paste-once" or "stage" or "slot.put" or "slot.delete") frame["purpose"] = "session check";
                 if (op == "paste-once") frame["target"] = desktop.Foreground;
-                await client.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(frame));
-                // The server starts the read synchronously. Withhold the terminator until the boundary.
+                // Exercise backpressure even on platforms with large socket buffers.
+                if (op == "stage") frame["text"] = new string('x', Framing.Limit / 2);
+                // Even an overlapped write can need a reader before it completes.
+                // Withhold the terminator so the request cannot dispatch until the boundary.
                 var serving = connection.ServeAsync(Answer);
-                Check(!serving.IsCompleted, "the incomplete request is still in flight");
-                duringRead?.Invoke();
-                await client.WriteAsync("\n"u8.ToArray());
                 string raw;
-                try { raw = await Framing.ReadLineAsync(client, default).WaitAsync(TimeSpan.FromSeconds(3)); }
+                try
+                {
+                    await client.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(frame)).AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+                    Check(!serving.IsCompleted, "the incomplete request is still in flight");
+                    duringRead?.Invoke();
+                    await client.WriteAsync("\n"u8.ToArray());
+                    raw = await Framing.ReadLineAsync(client, default).WaitAsync(TimeSpan.FromSeconds(3));
+                }
                 finally
                 {
                     client.Dispose();
@@ -484,7 +504,7 @@ internal static class PasteTests
         using var idle = new CancellationTokenSource();
         using var fresh = new CancellationTokenSource();
         string name = Guid.NewGuid().ToString("N");
-        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var pipe = TestPipe(name);
         var rearmed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var accepting = AgentConnection.AcceptAsync(pipe, () =>
         {

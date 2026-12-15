@@ -14,6 +14,8 @@ internal readonly record struct AgentRequest(string Line, CancellationToken Sess
 
 internal sealed class AgentConnection(NamedPipeServerStream pipe, CancellationToken session, CancellationToken stop)
 {
+    internal const int BufferSize = 8192;
+
     internal static async Task<AgentConnection> AcceptAsync(NamedPipeServerStream pipe,
         Func<CancellationToken> currentSession, CancellationToken stop)
     {
