@@ -82,7 +82,7 @@ internal sealed class AgentPipe : IDisposable
                 request = await Framing.ReadLineAsync(pipe, reading.Token);
             }
             using var watching = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            var peer = pipe.ReadAsync(new byte[1].AsMemory(), watching.Token).AsTask();
+            var peer = AgentConnection.ObserveAsync(pipe.ReadAsync(new byte[1].AsMemory(), watching.Token).AsTask());
             try
             {
                 string reply = await AgentConnection.RespondAsync(peer, token => AnswerAsync(request, token), stop.Token);
@@ -91,20 +91,13 @@ internal sealed class AgentPipe : IDisposable
                 watching.CancelAfter(Transfer);
                 await Framing.WriteLineAsync(pipe, reply, watching.Token);
                 // DisconnectNamedPipe discards unread data: wait until the client closes its end.
-                if (await peer != 0) throw new InvalidDataException("An agent sent more than one request on a connection.");
+                AgentConnection.CheckClose(await peer);
             }
             finally
             {
                 // A read from this connection must never consume the next client's request.
                 watching.Cancel();
-                if (!peer.IsCompleted)
-                {
-                    try { await peer; }
-                    catch (OperationCanceledException) when (watching.IsCancellationRequested)
-                    {
-                        // This connection's read has stopped.
-                    }
-                }
+                await peer;
             }
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { Failed("An agent connection timed out."); }
@@ -149,8 +142,8 @@ internal sealed class AgentPipe : IDisposable
     {
         if (stop.IsCancellationRequested) return;
         stop.Cancel();
-        if (!listener.Wait(TimeSpan.FromSeconds(3)))
-            problems.Report(Problem, CoreCode.Error, "The agent endpoint did not stop in time. Restart Draupnir if agents cannot connect.",
+        if (!listener.Wait(TimeSpan.FromSeconds(7)))
+            problems.Report(Problem, CoreCode.Error, "The agent endpoint did not stop in time. A paste outcome may be missing from Activity. Check the destination before retrying.",
                 problems.Dismiss(Problem));
     }
 

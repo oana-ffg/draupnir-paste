@@ -315,11 +315,16 @@ internal static class WindowsTests
 
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var audited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var listener = new AgentPipe(name, async (_, token) =>
         {
             started.SetResult();
             try { await Task.Delay(Timeout.Infinite, token); }
-            finally { if (token.IsCancellationRequested) cancelled.SetResult(); }
+            finally
+            {
+                if (token.IsCancellationRequested) cancelled.SetResult();
+                await audited.Task;
+            }
             return "unexpected";
         }, problems);
         using (var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous))
@@ -329,5 +334,8 @@ internal static class WindowsTests
             await started.Task.WaitAsync(Budget);
         }
         await cancelled.Task.WaitAsync(Budget);
+        audited.SetResult();
+        listener.Dispose();
+        Check(problems.Current.All(item => item.Key != AgentPipe.Problem), "the listener stopped after joining the responder");
     }
 }

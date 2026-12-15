@@ -85,10 +85,12 @@ internal static class PasteTests
         internal bool FailAudit, Reported;
         internal bool Requested = true;
         internal int Attempts, Activity;
-        public Task AuditAsync(Guid id, string outcome, string? code)
+        internal Func<Task>? BeforeAudit;
+        public async Task AuditAsync(Guid id, string outcome, string? code)
         {
+            if (BeforeAudit != null) await BeforeAudit();
             Reports.Add((id, outcome, code));
-            return FailAudit ? Task.FromException(new IOException("audit unavailable")) : Task.CompletedTask;
+            if (FailAudit) throw new IOException("audit unavailable");
         }
         public void AuditFailed(Exception error) => Reported = error is IOException;
         public uint ClipboardSequence => 1;
@@ -282,7 +284,7 @@ internal static class PasteTests
         var disconnected = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var began = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var connection = AgentConnection.RespondAsync(disconnected.Task, async token =>
+        var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(disconnected.Task), async token =>
         {
             began.SetResult();
             try { return await blocked.Task.WaitAsync(token); }
@@ -292,14 +294,43 @@ internal static class PasteTests
         disconnected.SetResult(0);
         await Reject<EndOfStreamException>(() => connection);
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        var stalled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var broken = await AgentConnection.ObserveAsync(Task.FromException<int>(new IOException("already closed")));
+        Check(broken == PeerEnd.Broken, "a completed peer fault is observed without rethrowing during cleanup");
+        Throws<InvalidDataException>(() => AgentConnection.CheckClose(PeerEnd.ExtraInput), "a second request is rejected");
+        foreach (bool stopping in new[] { false, true })
+            await DisconnectDuringApprovalAsync(stopping);
         using var shutdown = new CancellationTokenSource();
-        var waiting = AgentConnection.RespondAsync(new TaskCompletionSource<int>().Task, _ => stalled.Task, shutdown.Token);
         shutdown.Cancel();
-        await Reject<OperationCanceledException>(() => waiting);
-        stalled.SetResult("late");
         await Reject<OperationCanceledException>(() => AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
+    }
+
+    private static async Task DisconnectDuringApprovalAsync(bool stopping)
+    {
+        var peer = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approval = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var auditing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = new CancellationTokenSource();
+        var desktop = new Desktop { BeforeAudit = () => { auditing.SetResult(); return commit.Task; } };
+        var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(peer.Task), async token =>
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            return await AgentBroker.RespondAsync(Request("paste-once"), _ => approval.Task, desktop,
+                () => { }, () => { }, TimeProvider.System, token);
+        }, stop.Token);
+        if (stopping) stop.Cancel();
+        else peer.SetException(new IOException("broken pipe"));
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        approval.SetResult(Inject);
+        await auditing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        bool held = !connection.IsCompleted;
+        commit.SetResult();
+        if (stopping) await Reject<OperationCanceledException>(() => connection);
+        else await Reject<IOException>(() => connection);
+        Check(held && desktop.Attempts == 0 && desktop.Reports.Single() == (Audit, "refused", CoreCode.Refused),
+            "the connection must join an approved request and its final audit on disconnect or shutdown");
     }
 
     private sealed class ObservedStream(byte[] data) : MemoryStream(data)
