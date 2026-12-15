@@ -130,3 +130,29 @@ extension Tests {
         _ = try store.open(initialize: false)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func firstSharingKey(_ root: URL) async throws {
+        let folder = try folder(root.appending(path: "first-outbox"))
+        let keys = MemoryPairing()
+        let winningKey = Data(repeating: 3, count: 32)
+        // Another creator won after our last read. Never use our losing key.
+        let store = OutboxStore(directory: { folder }, read: { try keys.read() }, create: {
+            try keys.save(winningKey)
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecDuplicateItem))
+        })
+        let first = try store.open(initialize: true)
+        let generation = try first.generation()
+        let second = try store.open(initialize: true)
+        expect(try generation != nil && second.generation() == generation)
+        try first.enqueue(InputStream(data: Data("early paste".utf8)), kind: .text, source: .paste)
+        let queued = try second.entries()[0]
+        expect(try second.read(queued).0.generation == generation)
+        let rig = try ModelRig(root)
+        try rig.calls.reply("capture", ["id": "early", "class": "ordinary"])
+        let model = rig.model(sharing: store)
+        await model.activate()
+        expect(try second.entries().isEmpty && model.waiting.held.isEmpty && model.ready)
+    }
+}

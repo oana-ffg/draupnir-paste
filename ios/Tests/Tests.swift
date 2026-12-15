@@ -40,6 +40,7 @@ struct Tests {
         try await backgroundOpen(directory)
         try await clearHistoryOnLock(directory)
         try await boundedRelayPause(directory)
+        try await firstSharingKey(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)

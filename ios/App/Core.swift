@@ -422,9 +422,15 @@ actor Core {
         return try await drain()
     }
 
+    /// Serialize setup with pairing changes and resets. The extension
+    /// only reads the key and generation. It never creates either one.
+    func openOutbox() throws -> Outbox {
+        try outbox.open(initialize: true)
+    }
+
     /// Remove exactly these waiting shares.
     func discard(_ ids: Set<String>) throws {
-        try outbox.open(initialize: true).discard(ids)
+        try openOutbox().discard(ids)
         var attempts = try attemptCounts()
         for id in ids { attempts[id] = nil }
         try preferences.encode(attempts, forKey: Self.attemptsKey)
@@ -446,7 +452,7 @@ actor Core {
     }
 
     private nonisolated func importPass(skipping previous: [WaitingShare]) async throws -> ImportReport {
-        let outbox = try outbox.open(initialize: true)
+        let outbox = try await openOutbox()
         var report = ImportReport()
         do { try Outbox.removeStalePartials(in: outbox.directory) }
         catch { report.cleanup = Outbox.describe(error) }

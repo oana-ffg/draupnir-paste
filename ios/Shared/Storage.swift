@@ -24,7 +24,7 @@ enum Storage {
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         else { throw Problem("The Draupnir App Group is unavailable.") }
         return try folder(container, name: "Outbox")
-    }, read: { try Secret.outbox.read() }, create: { try Secret.outbox.key(create: true) })
+    }, read: { try Secret.outbox.read() }, create: { try Secret.outbox.readOrCreateKey() })
 }
 
 struct OutboxKeyMissing: Error, Hashable {
@@ -47,7 +47,14 @@ struct OutboxStore: Sendable {
             try Outbox.removeStalePartials(in: directory)
             let files = try encrypted(in: directory)
             guard files.isEmpty else { throw OutboxKeyMissing(files: files) }
-            key = try create()
+            do { key = try create() }
+            catch let error as NSError where error.domain == NSOSStatusErrorDomain
+                && error.code == Int(errSecDuplicateItem) {
+                guard let existing = try read() else {
+                    throw Problem("The new sharing key could not be read. Check storage and retry.")
+                }
+                key = existing
+            }
         }
         guard key.count == 32 else { throw Problem("Invalid encryption key. Data was preserved.") }
         let outbox = Outbox(directory: directory, key: SymmetricKey(data: key))
@@ -111,6 +118,9 @@ enum Secret: String {
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         query[kSecValueData as String] = bytes
         let status = SecItemAdd(query as CFDictionary, nil)
+        if self == .outbox && status == errSecDuplicateItem {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
         guard status == errSecSuccess
         else { throw Problem("Cannot save the Draupnir Keychain item (\(status)).") }
     }
@@ -121,12 +131,11 @@ enum Secret: String {
         else { throw Problem("Cannot remove the Draupnir Keychain item (\(status)).") }
     }
 
-    func key(create allowed: Bool) throws -> Data {
+    func readOrCreateKey() throws -> Data {
         if let bytes = try read() {
             guard bytes.count == 32 else { throw Problem("Invalid encryption key. Data was preserved.") }
             return bytes
         }
-        guard allowed else { throw Problem("Key unavailable. Open Draupnir to set up or check storage.") }
         let bytes = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         try create(bytes)
         return bytes

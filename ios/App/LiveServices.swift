@@ -14,7 +14,7 @@ extension Services {
         clock: SystemTime(),
         outbox: Storage.outbox,
         history: HistoryStore(directory: { try Storage.folder(.applicationSupportDirectory, name: "Draupnir") },
-                              read: { try Secret.history.read() }, create: { try Secret.history.key(create: true) }),
+                              read: { try Secret.history.read() }, create: { try Secret.history.readOrCreateKey() }),
         recognize: ImageCapture.recognize,
         authenticator: { DeviceOwner() },
         pasteboard: GeneralPasteboard(),

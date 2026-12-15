@@ -274,7 +274,7 @@ final class HistoryModel: ObservableObject {
 
     func paste(_ providers: [NSItemProvider]) async {
         do {
-            let outbox = try services.outbox.open(initialize: true)
+            let outbox = try await core.openOutbox()
             let result = await Input.enqueue(providers, outbox: outbox, source: .paste)
             if let refusal = result.refusal { failure = "Queued \(result.saved) of \(providers.count). \(refusal)" }
         } catch { failure = Outbox.describe(error) }
