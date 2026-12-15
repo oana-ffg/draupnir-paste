@@ -19,7 +19,7 @@ internal enum PasteRefusal
     NoTarget,
     // An agent request reached its deadline.
     Expired,
-    // The paste was cancelled after publication, before input.
+    // The paste was cancelled before input, including a clipboard shutdown.
     Cancelled,
     // The clipboard changed after its snapshot was taken: a newer copy is never replaced.
     ClipboardChanged,

@@ -150,10 +150,31 @@ internal sealed class ClipboardHost : IDisposable
         ? []
         : Markers(offer: false).Concat(prior.Data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data)));
 
+    // A stopped queue rejects work before it starts. Once Empty succeeds, Write wraps
+    // failures for rollback. Settlement has its own failure path and must still run at quit.
+    private async Task<T> OpenForPasteAsync<T>(Func<T> body, TimeSpan budget, CancellationToken token)
+    {
+        try
+        {
+            return await LockedAsync(() =>
+            {
+                CheckRunning();
+                return body();
+            }, budget, token);
+        }
+        catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
+        catch (ClipboardStoppedException ex) { throw new PasteRefusedException(PasteRefusal.Cancelled, ex.Message); }
+    }
+
+    private void CheckRunning()
+    {
+        if (closing) throw new PasteRefusedException(PasteRefusal.Cancelled, "Draupnir is closing.");
+    }
+
     // The clipboard before a paste, read under one opening that also settles any pending cleanup
     // first. Sequence is the clipboard's sequence number after reading, which a paste checks
     // again under the opening that writes the offer.
-    internal Task<ClipboardSnapshot> SnapshotAsync(TimeSpan budget, CancellationToken token, uint? expected = null) => LockedAsync(() =>
+    internal Task<ClipboardSnapshot> SnapshotAsync(TimeSpan budget, CancellationToken token, uint? expected = null) => OpenForPasteAsync(() =>
     {
         if (expected is { } sequence && sequence != system.Sequence) throw ClipboardChanged();
         if (!ResolvePending()) throw new ClipboardBusyException();
@@ -219,30 +240,21 @@ internal sealed class ClipboardHost : IDisposable
     // Offer the payload with delayed rendering, under one opening that first checks the request is
     // still wanted and that the clipboard is still the snapshot. A failed write is rolled back to
     // the snapshot before the clipboard is released.
-    internal async Task PublishAsync(Offer offer, DateTimeOffset deadline, CancellationToken token)
+    internal Task PublishAsync(Offer offer, DateTimeOffset deadline, CancellationToken token) => OpenForPasteAsync(() =>
     {
-        try
+        if (time.GetUtcNow() >= deadline) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
+        if (system.Sequence != offer.Prior.Sequence || system.OwnerWindow != offer.Prior.OwnerWindow) throw ClipboardChanged();
+        var formats = Markers(offer: true).Concat(offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)null)));
+        try { Write(formats, offer); }
+        catch (ClipboardWriteException ex)
         {
-            await LockedAsync(() =>
-            {
-                token.ThrowIfCancellationRequested();
-                if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                if (time.GetUtcNow() >= deadline) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
-                if (system.Sequence != offer.Prior.Sequence || system.OwnerWindow != offer.Prior.OwnerWindow) throw ClipboardChanged();
-                var formats = Markers(offer: true).Concat(offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)null)));
-                try { Write(formats, offer); }
-                catch (ClipboardWriteException ex)
-                {
-                    failed(ex);
-                    offer.Invalidated = true;
-                    var cleanup = ex.Emptied ? RollBack(offer) : SettleResult.Done;
-                    throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not write to the clipboard. Nothing was pasted.").After(cleanup);
-                }
-                return true;
-            }, CopyBudget, token);
+            failed(ex);
+            offer.Invalidated = true;
+            var cleanup = ex.Emptied ? RollBack(offer) : SettleResult.Done;
+            throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not write to the clipboard. Nothing was pasted.").After(cleanup);
         }
-        catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
-    }
+        return true;
+    }, CopyBudget, token);
 
     private static PasteRefusedException ClipboardChanged() =>
         new(PasteRefusal.ClipboardChanged, "The clipboard changed during preparation. Nothing was pasted or copied.");
@@ -374,57 +386,51 @@ internal sealed class ClipboardHost : IDisposable
 
     // Explicit Copy replaces the clipboard without asking its owner to render anything.
     // Only the automatic fallback (expected supplied) requires a restorable snapshot.
-    internal async Task CopyAsync(ClipboardData data, bool concealed, uint? expected, CancellationToken token, DateTimeOffset? expires = null)
+    internal Task CopyAsync(ClipboardData data, bool concealed, uint? expected, CancellationToken token,
+        DateTimeOffset? expires = null) => OpenForPasteAsync(() =>
     {
+        var clearAt = expires;
+        void Check()
+        {
+            token.ThrowIfCancellationRequested();
+            CheckRunning();
+            if (time.GetUtcNow() >= clearAt) throw CopyExpired();
+        }
+        Check();
+        Offer? fallback = null;
+        if (expected is { } sequence)
+        {
+            if (system.Sequence != sequence)
+                throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
+            var prior = Snapshot();
+            if (prior.Unrestorable != null) throw UnsafeFallback();
+            fallback = Prepare(prior, new ClipboardData([]), concealed);
+        }
+
+        if (concealed)
+        {
+            var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
+            if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
+        }
+        var copy = new Copied(clearAt, Session);
         try
         {
-            await LockedAsync(() =>
-            {
-                var clearAt = expires;
-                void Check()
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                    if (time.GetUtcNow() >= clearAt) throw CopyExpired();
-                }
-                Check();
-                Offer? fallback = null;
-                if (expected is { } sequence)
-                {
-                    if (system.Sequence != sequence)
-                        throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
-                    var prior = Snapshot();
-                    if (prior.Unrestorable != null) throw UnsafeFallback();
-                    fallback = Prepare(prior, new ClipboardData([]), concealed);
-                }
-
-                if (concealed)
-                {
-                    var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
-                    if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
-                }
-                var copy = new Copied(clearAt, Session);
-                try
-                {
-                    var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
-                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, copy, Check);
-                    if (clearAt is { } until) _ = ExpireAsync(copy, until);
-                }
-                catch (ClipboardWriteException ex)
-                {
-                    var cleanup = ex.Emptied ? UndoCopy(copy, fallback) : SettleResult.Done;
-                    if (ex.InnerException is PasteRefusedException refused) throw refused.After(cleanup);
-                    if (ex.InnerException is OperationCanceledException && cleanup == SettleResult.Done)
-                        throw new OperationCanceledException("The copy was cancelled.", ex, token);
-                    failed(ex);
-                    throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not copy the clip.", cleanup);
-                }
-                finally { fallback?.Release(); }
-                return true;
-            }, CopyBudget, token);
+            var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
+            Write(concealed ? Markers(offer: false).Concat(formats) : formats, copy, Check);
+            if (clearAt is { } until) _ = ExpireAsync(copy, until);
         }
-        catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
-    }
+        catch (ClipboardWriteException ex)
+        {
+            var cleanup = ex.Emptied ? UndoCopy(copy, fallback) : SettleResult.Done;
+            if (ex.InnerException is PasteRefusedException refused) throw refused.After(cleanup);
+            if (ex.InnerException is OperationCanceledException && cleanup == SettleResult.Done)
+                throw new OperationCanceledException("The copy was cancelled.", ex, token);
+            failed(ex);
+            throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not copy the clip.", cleanup);
+        }
+        finally { fallback?.Release(); }
+        return true;
+    }, CopyBudget, token);
 
     // Clipboard thread, still under the write open. The failed placement owns any partial data.
     private SettleResult UndoCopy(Copied copy, Offer? fallback)

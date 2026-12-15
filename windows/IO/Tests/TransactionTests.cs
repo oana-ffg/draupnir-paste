@@ -13,7 +13,7 @@ internal static class TransactionTests
     private static Task<ClipboardData> PrepareCopy(CancellationToken _) => Task.FromResult(Payload());
     private static readonly PasteTimings Quick = new(TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
 
-    private sealed class Target(MemoryClipboard board) : IPasteTarget
+    internal sealed class Target(MemoryClipboard board) : IPasteTarget
     {
         internal Action? Focus, Prepared, VerifyAction, BeforeSend, AfterSend;
         internal bool Higher, Sent;
@@ -35,7 +35,7 @@ internal static class TransactionTests
         }
     }
 
-    private sealed class Fixture : IDisposable
+    internal sealed class Fixture : IDisposable
     {
         internal readonly MemoryClipboard Board = new();
         internal readonly ManualClock Clock = new();
@@ -74,6 +74,49 @@ internal static class TransactionTests
         await Fallback();
         await DestructivePaste();
         await InterruptedOffer();
+        await StoppedClipboardAsync();
+    }
+
+    private static async Task StoppedClipboardAsync()
+    {
+        foreach (bool elevated in new[] { false, true })
+        {
+            using var f = new Fixture();
+            f.Target.Higher = elevated;
+            try
+            {
+                await f.Flow.PasteAsync(f.Target, Payload(), true, null, f.Board.Sequence,
+                    () => { f.Host.BeginShutdown(); return Task.CompletedTask; }, default);
+                throw new Exception("paste or fallback during shutdown");
+            }
+            catch (PasteRefusedException ex)
+            {
+                Check(ex.Code == CoreCode.Refused && ex.Cleanup == null && f.Board.Empties == 0 &&
+                    f.Board.Text == 1 && !f.Target.Sent, "closing before a human paste or fallback does not write");
+            }
+        }
+        using var fallback = new Fixture();
+        fallback.Target.Higher = true;
+        fallback.Board.Fail = (attempt, format) =>
+        {
+            if (attempt == 1 && format == 13) fallback.Host.BeginShutdown();
+            return false;
+        };
+        try
+        {
+            await fallback.Flow.PasteAsync(fallback.Target, Payload(), true, null, fallback.Board.Sequence, () => Task.CompletedTask, default);
+            throw new Exception("fallback while closing");
+        }
+        catch (PasteRefusedException ex)
+        {
+            Check(ex.Code == CoreCode.Refused && ex.Cleanup == SettleResult.Done && fallback.Board.Text == 1 &&
+                fallback.Board.Empties == 2, "shutdown during fallback rolls back the partial copy");
+        }
+
+        using var delivered = new Fixture();
+        delivered.Target.AfterSend = () => delivered.Board.Stopped = true;
+        Check(await delivered.Run() is { Delivered: true, Status: "restore_failed" } && delivered.Target.Received == 2,
+            "a pump failure after input cannot turn delivery into a refusal");
     }
 
     private static async Task InterruptedOffer()

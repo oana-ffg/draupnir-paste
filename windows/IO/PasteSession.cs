@@ -126,7 +126,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
                     if (!await clipboard.ArmAsync(offer, token))
                         throw offer.ReadEarly
                             ? new PasteRefusedException(PasteRefusal.Intercepted, "Another app requested the clipboard before the paste.")
-                            : Changed();
+                            : Changed(offer);
                     Ready(offer, target, deadline, token);
                     bool released = target.SendPaste();
                     sent = true;
@@ -151,6 +151,11 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
                 }
             }
             catch (PasteRefusedException ex) when (!sent) { throw ex.After(cleanup); }
+            catch (ClipboardStoppedException ex) when (!sent)
+            {
+                // Publication succeeded, but the window stopped before it could arm the offer.
+                throw new PasteRefusedException(PasteRefusal.Cancelled, ex.Message, cleanup);
+            }
             catch (OperationCanceledException) when (!sent && cleanup == SettleResult.Cleared)
             {
                 throw new PasteRefusedException(PasteRefusal.Cancelled, "The paste was cancelled.", cleanup);
@@ -177,9 +182,10 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
         target.Verify();
         token.ThrowIfCancellationRequested();
         if (time.GetUtcNow() >= deadline) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
-        if (!clipboard.Current(offer)) throw Changed();
+        if (!clipboard.Current(offer)) throw Changed(offer);
     }
 
-    private static PasteRefusedException Changed() =>
-        new(PasteRefusal.ClipboardChanged, "The clipboard changed while the paste was prepared. Nothing was pasted.");
+    private static PasteRefusedException Changed(ClipboardHost.Offer offer) => offer.Revoked
+        ? new(PasteRefusal.Cancelled, "The paste was cancelled.")
+        : new(PasteRefusal.ClipboardChanged, "The clipboard changed while the paste was prepared. Nothing was pasted.");
 }
