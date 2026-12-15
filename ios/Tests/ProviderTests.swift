@@ -59,3 +59,35 @@ extension Tests {
         reject { _ = try ImageCapture.prepare(webp) { _ in "" } }
     }
 }
+
+extension Tests {
+    @MainActor
+    static func textFiles(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let note = rig.outbox.directory.appending(path: "note.txt")
+        let plain = "Text from Files"
+        try Data(plain.utf8).write(to: note)
+        let both = NSItemProvider(contentsOf: note)!
+        both.registerFileRepresentation(for: .utf8PlainText, openInPlace: true) { done in
+            done(note, true, nil)
+            return nil
+        }
+        let text = "café"
+        let little = text.data(using: .utf16LittleEndian)!
+        let big = text.data(using: .utf16BigEndian)!
+        var inputs = [both]
+        for data in [little, Data([255, 254]) + little, Data([254, 255]) + big] {
+            let path = rig.outbox.directory.appending(path: UUID().uuidString)
+            try data.write(to: path)
+            let provider = NSItemProvider()
+            provider.registerFileRepresentation(for: .utf16PlainText, openInPlace: true) { done in
+                done(path, true, nil)
+                return nil
+            }
+            inputs.append(provider)
+        }
+        let receipt = await Input.enqueue(inputs, outbox: rig.outbox, source: .share)
+        let decoded = try rig.outbox.entries().map { String(decoding: try rig.outbox.read($0).1, as: UTF8.self) }
+        expect(receipt.saved == 4 && decoded.sorted() == [plain, text, text, text].sorted(), "Decoded \(decoded)")
+    }
+}
