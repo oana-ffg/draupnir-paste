@@ -205,22 +205,30 @@ enum Readable {
     No(&'static str, &'static str),
 }
 
-/// Check the exact text that would be disclosed, never the truncated preview.
+/// SQLite can get the UTF-8 byte length from the record header. Only agent
+/// reads select the full text, and then only under the size limit.
+pub(super) fn read_fields() -> String {
+    format!(
+        "octet_length(text),declassified OR (checked={} AND NOT agent_blocked)",
+        store::DETECTOR
+    )
+}
+
 pub(super) fn read_rule(
     kind: &str,
-    text: &str,
+    bytes: i64,
     private: bool,
-    declassified: bool,
+    cleared: bool,
 ) -> std::result::Result<(), (&'static str, &'static str)> {
     if private {
         Err(("refused", "private clips are never shared with agents"))
     } else if !store::READABLE.contains(&kind) {
         Err(("refused", "only text can be shared"))
-    } else if text.is_empty() {
+    } else if bytes == 0 {
         Err(("refused", "this clip has no text to share"))
-    } else if text.len() > MAX_HISTORY_TEXT as usize {
+    } else if bytes > MAX_HISTORY_TEXT {
         Err(("too_large", "text over 128 KiB cannot be shared"))
-    } else if !declassified && policy::classify(text) != Class::Ordinary {
+    } else if !cleared {
         Err((
             "refused",
             "this clip may contain a secret; mark it not a secret first",
@@ -606,21 +614,23 @@ impl Store {
     /// The user's "Not a secret" overrides the detector; it never widens
     /// recency visibility, so such a clip reaches agents only by a grant.
     fn readable(&self, id: &str) -> Result<Readable> {
+        let sql=format!("SELECT created,kind,private,{},CASE WHEN octet_length(text)<=?2 AND NOT private THEN text END
+                         FROM clips WHERE id=?1", read_fields());
         let result = self
             .db
-            .query_row(
-                "SELECT created,kind,text,private,declassified FROM clips WHERE id=?",
-                [id],
-                |row| {
-                    let text = row.get_ref(2)?.as_str()?;
-                    Ok(
-                        match read_rule(row.get_ref(1)?.as_str()?, text, row.get(3)?, row.get(4)?) {
-                            Ok(()) => Readable::Yes(row.get(0)?, Zeroizing::new(text.to_owned())),
-                            Err((code, message)) => Readable::No(code, message),
-                        },
-                    )
-                },
-            )
+            .query_row(&sql, params![id, MAX_HISTORY_TEXT], |row| {
+                Ok(
+                    match read_rule(
+                        row.get_ref(1)?.as_str()?,
+                        row.get(3)?,
+                        row.get(2)?,
+                        row.get(4)?,
+                    ) {
+                        Ok(()) => Readable::Yes(row.get(0)?, Zeroizing::new(row.get(5)?)),
+                        Err((code, message)) => Readable::No(code, message),
+                    },
+                )
+            })
             .optional()?;
         Ok(result.unwrap_or(Readable::No("not_found", "clip not found")))
     }
@@ -1276,6 +1286,37 @@ mod tests {
         assert_eq!(
             failure(call(&mut store, json!({"op":"get","agent":"dev","id":id}))),
             "not_found"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn grantability_is_generation_bound_and_uses_utf8_bytes() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let bytes = "é ".repeat(44_000);
+        let id = db.native(
+            "capture",
+            &json!({"kind":"text","text":bytes,"source":"app"}),
+        )?["id"]
+            .clone();
+        assert_eq!(db.list(&json!({}))?["items"][0]["grantable"], false);
+        assert_eq!(failure(db.native("grant", &json!({"id":id}))), "too_large");
+        let safe = db.native(
+            "capture",
+            &json!({"kind":"text","text":"ordinary","source":"app"}),
+        )?["id"]
+            .clone();
+        db.db.execute("UPDATE clips SET checked=0", [])?;
+        assert_eq!(db.list(&json!({}))?["items"][0]["grantable"], false);
+        assert_eq!(failure(db.native("grant", &json!({"id":safe}))), "refused");
+        db.reclassify()?;
+        assert_eq!(db.list(&json!({}))?["items"][0]["grantable"], true);
+        let remote = json!({"kind":"text","text":"Huginn2026!","source":"app","device":"peer","id":uuid::Uuid::new_v4().to_string()});
+        db.capture(&remote, Origin::Remote)?;
+        assert_eq!(db.list(&json!({}))?["items"][0]["grantable"], false);
+        assert_eq!(
+            failure(db.native("grant", &json!({"id":remote["id"]}))),
+            "refused"
         );
         Ok(())
     }

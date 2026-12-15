@@ -14,7 +14,7 @@ pub(crate) const KINDS: &[&str] = &[
 ];
 /// Kinds whose plain text agents may receive. Rich text arrives as its plain fallback.
 pub(crate) const READABLE: &[&str] = &["text", "url", "color", "html", "rtf"];
-const MAX_DATA: usize = 25 * 1024 * 1024;
+pub(super) const MAX_DATA: usize = 25 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_LABEL: usize = 128;
 /// 9999-12-31T23:59:59Z, the latest date a peer accepts.
@@ -251,10 +251,8 @@ struct Clip<'a> {
     kind: &'a str,
     text: &'a str,
     ocr: &'a str,
-    /// Decoded content, which may be a secret on its way to the vault.
-    data: Zeroizing<Vec<u8>>,
-    /// `data` as the caller encoded it, for a vault deposit without re-encoding.
-    encoded: &'a str,
+    /// Borrowed from a wiped JSON decode or directly from a native caller.
+    data: &'a [u8],
     source: &'a str,
     label: &'a str,
     pinned: bool,
@@ -276,7 +274,7 @@ struct Clip<'a> {
 }
 
 impl<'a> Clip<'a> {
-    fn parse(q: &'a Value, origin: Origin) -> Result<Self> {
+    fn parse(q: &'a Value, origin: Origin, data: &'a [u8]) -> Result<Self> {
         let created = match origin {
             Origin::Native | Origin::Remote => match q.get("created") {
                 None | Some(Value::Null) => now(),
@@ -321,8 +319,7 @@ impl<'a> Clip<'a> {
             kind: req(q, "kind")?,
             text: s(q, "text"),
             ocr: s(q, "ocr"),
-            data: Zeroizing::new(decode(s(q, "data"))?),
-            encoded: s(q, "data"),
+            data,
             source: s(q, "source"),
             label: s(q, "label"),
             pinned,
@@ -340,7 +337,7 @@ impl<'a> Clip<'a> {
             clip.kind,
             clip.text,
             clip.ocr,
-            &clip.data,
+            clip.data,
             clip.label,
             clip.source,
             clip.created,
@@ -363,7 +360,7 @@ impl<'a> Clip<'a> {
                 } else {
                     Class::Ordinary
                 };
-                verdict(self.kind, self.text, self.ocr, &self.data).max(floor)
+                verdict(self.kind, self.text, self.ocr, self.data).max(floor)
             }
         }
     }
@@ -560,8 +557,9 @@ impl Store {
             ),
         };
         let (created, anchor) = before(q)?;
+        let read_fields = agent::read_fields();
         let sql = format!(
-            "SELECT {FIELDS},text,declassified FROM clips WHERE {board} AND {filter}
+            "SELECT {FIELDS},{read_fields} FROM clips WHERE {board} AND {filter}
              AND (created,ord) < (?4, coalesce((SELECT ord FROM clips WHERE id=?5), 9223372036854775807))
              ORDER BY created DESC,ord DESC LIMIT ?3"
         );
@@ -570,11 +568,10 @@ impl Store {
             .prepare(&sql)?
             .query_map(params![label, term, limit, created, anchor], |row| {
                 let mut value = item(row)?;
-                let text = row.get_ref(13)?.as_str()?;
                 value["grantable"] = json!(
                     agent::read_rule(
                         s(&value, "kind"),
-                        text,
+                        row.get(13)?,
                         value["private"] == true,
                         row.get(14)?
                     )
@@ -672,13 +669,24 @@ impl Store {
 
     /// The class `capture` would give, without storing anything.
     pub(crate) fn capture_class(&self, q: &Value, origin: Origin) -> Result<&'static str> {
-        let clip = Clip::parse(q, origin)?;
+        let bytes = Zeroizing::new(decode(s(q, "data"))?);
+        let clip = Clip::parse(q, origin, &bytes)?;
         let class = clip.class(origin);
         Ok(self.placement(&clip, class, origin).class())
     }
 
     pub fn capture(&mut self, q: &Value, origin: Origin) -> Result<Value> {
-        let clip = Clip::parse(q, origin)?;
+        let bytes = Zeroizing::new(decode(s(q, "data"))?);
+        self.capture_bytes(q, origin, &bytes)
+    }
+
+    pub(super) fn capture_bytes(
+        &mut self,
+        q: &Value,
+        origin: Origin,
+        data: &[u8],
+    ) -> Result<Value> {
+        let clip = Clip::parse(q, origin, data)?;
         let class = clip.class(origin);
         self.store(clip, class, origin)
     }
@@ -706,7 +714,7 @@ impl Store {
                 Origin::Restore => clip.visible_before,
                 Origin::Remote | Origin::Rescue => false,
             };
-        let digest = digest(clip.kind, clip.text, &clip.data);
+        let digest = digest(clip.kind, clip.text, clip.data);
         // Only the clipboard repeats itself. A labelled or pinned capture is a
         // deliberate prefill, and a stage is attributed to its agent.
         if origin == Origin::Native
@@ -719,7 +727,8 @@ impl Store {
         if placement == Placement::Vault {
             let id = uuid::Uuid::new_v4().to_string();
             let mut item = json!({"kind":clip.kind,"text":clip.text,"ocr":clip.ocr,
-                "data":clip.encoded,"source":clip.source});
+                "source":clip.source});
+            item["data"] = Value::String(b64(clip.data));
             let stored = self.deposit_import(
                 &id,
                 clip.created,
@@ -743,7 +752,7 @@ impl Store {
             archive::stage(
                 &self.db,
                 &self.blobs.join(&id),
-                &[&encrypt(&self.key, &clip.data, &id)?],
+                &[&encrypt(&self.key, clip.data, &id)?],
             )?;
         }
         // An import keeps its original date for display and ordering, but its
@@ -752,11 +761,16 @@ impl Store {
             days if days > 0 && !clip.import.is_empty() => now() + days * DAY,
             _ => 0,
         };
+        // Remote history keeps the sender's placement. Independently check
+        // the immutable text locally before making it available to agents.
+        let agent_blocked = origin == Origin::Remote
+            && READABLE.contains(&clip.kind)
+            && policy::classify(clip.text) != Class::Ordinary;
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,ord)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,agent_blocked,ord)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
             params![
                 id,
                 clip.kind,
@@ -780,7 +794,7 @@ impl Store {
                 origin == Origin::Rescue,
                 grace,
                 if visible { now() } else { 0 },
-                DETECTOR
+                DETECTOR,agent_blocked
             ],
         )?;
         if blob {
@@ -859,7 +873,7 @@ impl Store {
             return Ok(None);
         };
         if blob {
-            self.repair_attachment(&id, digest, &clip.data)?;
+            self.repair_attachment(&id, digest, clip.data)?;
         }
         let tx = self.db.transaction()?;
         // Every copy of the content the user has not declared harmless.
@@ -960,6 +974,25 @@ impl Store {
             "thumbnail",
         )?;
         Ok(json!({"data":b64(data),"private":private}))
+    }
+
+    pub(super) fn attachment_snapshot(&self, id: &str) -> Result<(Value, Vec<u8>)> {
+        let (kind, private, blob): (String, bool, bool) = found(
+            self.db.query_row(
+                "SELECT kind,private,blob FROM clips WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ),
+            "clip",
+        )?;
+        check(blob, "invalid", "This clip has no attachment.")?;
+        let data = read_attachment(&self.blobs, &self.key, id).map_err(|error| {
+            error.context(Coded {
+                code: "storage_unavailable",
+                message: "The attachment could not be read or verified.".into(),
+            })
+        })?;
+        Ok((json!({"id":id,"kind":kind,"private":private}), data))
     }
 
     pub fn privacy(&self, id: &str) -> Result<Value> {
@@ -1301,7 +1334,12 @@ mod tests {
     impl Store {
         /// Capture with a forced verdict, whatever the detector decides.
         fn capture_as(&mut self, q: &Value, class: Class) -> Result<Value> {
-            self.store(Clip::parse(q, Origin::Native)?, class, Origin::Native)
+            let bytes = Zeroizing::new(decode(s(q, "data"))?);
+            self.store(
+                Clip::parse(q, Origin::Native, &bytes)?,
+                class,
+                Origin::Native,
+            )
         }
         fn count(&self, sql: &str) -> Result<i64> {
             Ok(self.db.query_row(sql, [], |r| r.get(0))?)

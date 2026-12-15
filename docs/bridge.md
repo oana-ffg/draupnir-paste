@@ -56,6 +56,14 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
 - `thumbnail {id}` → `{data, private}` or `not_found`. The current privacy flag and data come from one snapshot. On a cache hit call `privacy {id}` → `{private}` or `not_found` before displaying anything. Mask private previews and discard cached data on failure. `setThumbnail {id, data}` → `{}`; generate one lazily for clips that arrived by sync.
 - `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. A private clip that was withdrawn after it synced syncs under a new ID (see [sync](sync.md)). It stays hidden from agent history; use `grant` to share it.
 
+## Native attachment buffers
+
+The JSON operations remain available. Native callers can instead use the additive functions in [draupnir.h](../core/draupnir.h). Both functions return the usual owned JSON reply (release it with `draupnir_free`). Strings are NUL-terminated UTF-8. These functions are never exposed to agents.
+
+- `draupnir_capture_bytes(request, data, length)` borrows a capture request including `op:"capture"` and a separate contiguous buffer of 1 byte through 25 MiB for the call. Omit the JSON `data` field. The caller owns and clears the input. The capture rules and reply are unchanged. A missing buffer, zero length or competing JSON data is `invalid`. Oversize is `too_large`.
+- `draupnir_get_bytes(id, out)` takes the clip ID itself and a writable `DraupnirBytes`. Success returns `{id, kind, private}` and the matching raw attachment in `out.data` with `out.length` bytes. Check privacy before display. An absent clip gives `not_found`, a clip without an attachment gives `invalid`, an unreadable or damaged attachment gives `storage_unavailable`. Null arguments or malformed UTF-8 give `invalid`. Failure leaves a supplied output empty.
+- Keep a single owner of the unmodified output. After all readers finish, call `draupnir_bytes_free(out)` to wipe the buffer, release it and reset the fields to NULL and zero. This also works for an empty result. Never reuse the output before freeing it.
+
 ## Sensitive Vault
 
 Require OS authentication before reading the private key. Prefer `draupnir_vault(operation, id, privateKey, entryKey)`, which keeps raw keys out of JSON; the JSON forms below take `privateKey` as Base64. Secrets never appear in logs, settings, errors, the CLI or paste previews.
