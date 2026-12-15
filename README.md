@@ -12,8 +12,8 @@ Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels
 
 - Right-click for plain text, markup removal, pinning and labels. Pinned and labeled clips outlive normal retention.
 - Settings controls capture, excluded apps, storage, retention and optional sync. History defaults to 30 days. Set zero for indefinite ordinary history.
-- The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
-- Agent slots hold ordinary text in memory for 15 minutes. A staged clip intentionally goes into regular history. See [CLI usage and permissions](docs/agent.md).
+- The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. Possible secrets that do not go to the Vault stay on this device only, masked, until you mark them **Not a secret** or move them to the Vault. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
+- Agent slots hold text, including concealed secrets, in memory for 15 minutes. A staged clip intentionally goes into regular history. See [CLI usage and permissions](docs/agent.md).
 
 ## Build and test
 

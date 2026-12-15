@@ -1,13 +1,94 @@
-# Native bridge v1
-Link target/[target-triple/]release/libdraupnir_paste_core.a (Windows draupnir_paste_core.dll, cdecl). See core/draupnir.h. JSON object in, JSON object out, UTF-8, call draupnir_free once. Success {"ok":true,...fields}, failures {"ok":false,"error":"..."}. Serialize off UI thread. All byte fields standard padded Base64, keys 32 random bytes, times Unix seconds. Commands use op field. Unlisted fields optional. IDs strings.
+# Native bridge v2
 
-## Native calls only (draupnir_call)
-* open {db,blobs,archive?,key,device,publicKey?,vaultMLKEM768?} absolute paths, key from OS secure storage. archive absent = no archive. device is friendly local label. Desktop first run call keypair (no args) -> {privateKey,publicKey} BEFORE open, store privateKey OS user-presence protected, publicKey ordinary. Never replace missing keys on existing install. iOS omits publicKey and keeps flagged shares in its encrypted outbox for review. No CLI unlock.
-* capture {kind,text?,data?,source,ocr?,importId?} -> {id?,sensitive:bool,ignored?:bool}. kind text/url/color/file/png/webp/html/rtf, text is plain fallback or local path(s), data Base64 for images/HTML/RTF. Supply OCR with capture (before saving), importId stable for dedup. Native shell handles ignored markers/denylist, OCR, debounce and capture pause.
-* list {query?,board?,limit?,offset?} -> {items:[{id,kind,text,device,source,created,pinned,label,agent,purpose,remote}]} newest first, preview text <=512 chars, limit default 50. board omitted/all, pinned, staged, or exact label. boards -> {labels:[string]}. get {id,mode?} -> {item:{same fields,full text,data?}}. mode original (default), plain, strip. Don't fetch full images until needed.
-* edit {id,pinned:bool,label:string}, delete {id}, grant {id} (15 min agent access to text), audit -> {items:[{created,op,agent,purpose}]}. retention {days?:number} -> {days:number}, omit to read, 0 never. maintain {} -> {warning?:string}, run hourly. paths {blobs,archive?} validates and switches storage (see storage docs).
-* generate {length?:number} -> {id} stored directly, no plaintext. vault {privateKey} -> {items:[{id,created,source,kind}]} ; reveal {privateKey,id} -> {item:{kind,text,data?}} ; rescue {privateKey,id} -> {id} (false positives only); forget {id}. Require OS auth before privateKey read. No secret in logs, settings, error messages, CLI, or paste preview.
-* On Mac, call `checkVaultEnrollment {db,key,publicKey}` before creating a missing Secure Enclave key for existing storage. This read-only check rejects a missing key on an already upgraded database. The optional `vaultMLKEM768` field carries a Base64-encoded 1184-byte ML-KEM public key. For an individual Mac vault item, request `vaultChallenge {id}`. An `encapsulation` response contains the Base64-encoded 1088-byte ciphertext for the Secure Enclave. With user presence, decapsulate and pass the resulting 32-byte key alongside the Curve25519 private key to `draupnir_vault`. Use a null entry key for listing metadata and for older entries without an encapsulation. Agent IPC accepts neither vault operations nor challenges. The `config` response contains only a boolean for this capability.
-* Sync bridge separately documented.
+Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupnir_paste_core.dll`, cdecl). See [core/draupnir.h](../core/draupnir.h). Every call takes one UTF-8 JSON object and returns one, which the caller releases once with `draupnir_free`. Call off the UI thread; calls are serialized inside the core.
+
+## Conventions
+
+- Requests name the operation in `op`. Unlisted fields are optional. IDs are strings.
+- Byte fields are standard padded Base64. Keys are 32 random bytes. Times are Unix seconds, except the agent `deadline` (Unix milliseconds).
+- Success is `{"ok":true, ...fields}`. Failure is `{"ok":false,"error":<message>,"code":<code>}`. Branch on `code`; show `error` to people. Messages never contain clip content or file paths.
+- Operations that can degrade return `problems: [{code, message}]`. Keep each problem visible until a later reply of the same operation no longer contains it.
+
+| code | meaning |
+| --- | --- |
+| `error` | unclassified failure; the outcome of a change is unknown |
+| `invalid` | malformed request, unknown operation or field value |
+| `too_large` | a size limit was exceeded |
+| `not_found` | the clip, slot, vault entry or thumbnail does not exist |
+| `refused` | content policy, a missing grant, or an action that may not be repeated |
+| `rate_limited` | too many requests or slots; retry later |
+| `expired` | an agent request arrived after its deadline; nothing ran |
+| `busy`, `offline`, `unauthorized`, `account_mismatch`, `invalid_pairing` | sync and key failures; `unauthorized` also means a rejected vault key |
+| `storage_unavailable` | a database backup, attachment or archive file cannot be read or written |
+| `vault_unavailable` | the Sensitive Vault is not ready on this device |
+| `newer_schema` | the history was written by a newer Draupnir; update the app |
+
+## Opening history
+
+- `keypair {}` → `{privateKey, publicKey}`. Desktop first run only, before `open`. Store `privateKey` behind OS user presence and `publicKey` as ordinary data. Never replace missing keys for an existing install.
+- `checkVaultEnrollment {db, key, publicKey}` → `{}`. Mac only, read-only, before creating a missing Secure Enclave key for existing storage. Fails with `vault_unavailable` when the database is already bound to an enclave key or another public key.
+- `open {db, blobs, archive?, key, device, publicKey?, vaultMLKEM768?}` → `{vault: "ready"|"unavailable", vaultReason?, problems?}`. Paths are absolute. `key` comes from OS secure storage. Omit `archive` to disable the archive. `device` is a friendly local label. `vaultMLKEM768` is the Base64 1184-byte ML-KEM-768 public key of the Mac's Secure Enclave key. Take the single-instance lock before calling `open`.
+  - Opening upgrades the schema after copying the database to `<db>.before-v<N>-upgrade`; copies older than seven days are removed later. A failed copy fails `open` with `storage_unavailable`; a newer schema fails with `newer_schema`.
+  - The vault never blocks history. When its keys cannot be bound (no `publicKey`, as on iOS, a different key, or a missing enclave key), `open` succeeds with `vault:"unavailable"` and a `vaultReason` to show as a persistent problem with a **Reset Sensitive Vault…** action.
+  - `problems` reports attachments that cannot be read yet (for example an unplugged drive) and upgrade backups that cannot be removed.
+
+## History
+
+- `capture {kind, text?, data?, source, ocr?, importId?, label?, pinned?, created?, thumb?}` → `{id?, class, duplicate?}`.
+  - `kind` is `text`, `url`, `color`, `file`, `png`, `webp`, `jpeg`, `html` or `rtf`. `text` is the plain fallback or local path(s); `data` holds image, HTML or RTF bytes. Supply OCR with the capture. Shells handle excluded apps, concealed markers, debounce and the capture pause.
+  - Limits, identical to what peers accept: `data` up to 25 MiB; `text` plus `ocr` up to 1 MiB; `label` up to 128 bytes and not credential-like (`refused`); `created` from 0 to 9999-12-31, later dates are clamped to now; `source` required. Images need `data`; only images, HTML and RTF carry `data`.
+  - `class` is `ordinary` (regular history), `private` (possible secret: kept on this device, masked, never synced, archived or shown to agents) or `secret` (stored in the vault; `id` is the vault ID). A secret becomes `private` instead when the vault is unavailable, or when the capture is labelled, pinned or older than the vault's 30 days. Nothing is dropped.
+  - `importId` makes an import idempotent: a repeat replies `{class, duplicate:true}` without `id`. Imports keep their `label`, `pinned` and `created`.
+  - A capture identical in kind, text and data to an existing clip of the same class inserts nothing and replies `{id:<existing>, class, duplicate:true}`. The existing clip moves to the top (and syncs again) unless it is pinned or labelled. A labelled or pinned capture always creates its own clip.
+  - `thumb` is a Base64 PNG or JPEG preview of at most 96 KiB and 512 px per side. It is stored encrypted in the database, never synced, and deleted with its clip.
+- `list {query?, board?, limit?, before?}` → `{items:[{id, kind, text, device, source, created, pinned, label, agent, purpose, remote, private, thumb}]}`, newest first, previews up to 512 characters, `limit` 1–200 (default 50). `board` is `all` (default), `pinned`, `staged`, `private` or a label. For the next page pass `before:{created, id}` of the last item; if that item was deleted meanwhile, the page restarts at its second, so drop items already shown. Private clips appear only on the `private` board and in `all` without a query; show them masked with **Not a secret** and **Move to Vault**.
+- `boards {}` → `{labels:[string]}` (labels of non-private clips).
+- `get {id, mode?}` → `{item:{...list fields, full text, ocr, data?}}`. `mode` is `original` (default), `plain` or `strip`. Fetch full images only when needed.
+- `edit {id, pinned, label}` → `{}`. `delete {id}` → `{}`.
+- `thumbnail {id}` → `{data}` or `not_found`. `setThumbnail {id, data}` → `{}`; generate one lazily for clips that arrived by sync.
+- `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. It stays hidden from agent history; use `grant` to share it.
+
+## Sensitive Vault
+
+Require OS authentication before reading the private key. Prefer `draupnir_vault(operation, id, privateKey, entryKey)`, which keeps raw keys out of JSON; the JSON forms below take `privateKey` as Base64. Secrets never appear in logs, settings, errors, the CLI or paste previews.
+
+- `vault {privateKey}` → `{items:[{id, created, source, kind}]}`. `reveal {privateKey, id}` → `{item:{kind, text, ocr?, data?, source?}}`. `rescue {privateKey, id}` → the capture reply of the clip moved back to history (generated passwords are `refused`). A wrong key fails with `unauthorized`.
+- `vaultChallenge {id}` → `{encapsulation?}`. When present, decapsulate the 1088-byte ciphertext in the Secure Enclave with user presence and pass the 32-byte result as `entryKey`. Pass a null entry key for listing and for entries without an encapsulation.
+- `generate {length?}` (12–128, default 24) → `{id}`; the password goes straight into the vault.
+- `forget {id}` → `{}`. `vaultMove {id}` → `{id}` moves a private clip into the vault; its 30 days start now.
+- `vaultSummary {}` → `{count, newest?}` without any key, for the vault tab badge.
+- `vaultReset {publicKey, vaultMLKEM768?}` → `{}` deletes every vault entry and epoch key and binds the new keys. Authenticate the user first.
+- While the vault is unavailable, every operation in this section except `forget`, `vaultSummary` and `vaultReset` fails with `vault_unavailable`, and secrets are captured as private clips.
+
+## Agents (GUI side)
+
+- `slots {}` → `{items:[{agent, name, purpose, created, expires, bytes, concealed}]}`. Never shows contents. Show concealed slots without previews.
+- `audit {}` → `{items:[{created, op, agent, purpose, item, outcome}]}`, newest 100. `item` is a clip ID, slot name or comma-joined IDs; `outcome` is `ok` or a failure code, empty while a request runs. Rows with an empty `agent` are actions taken in the app (`grant`, `grantArchive`, `revokeGrants`). Display all fields as untrusted plain text. `maintain` removes rows older than 90 days.
+- `grant {id}` → `{}` shares one text clip with agents for 15 minutes. Private clips, images, files and text that looks like a secret are `refused`.
+- `grantArchive {}` → `{}` allows agent archive search and restore for 15 minutes. `revokeGrants {}` → `{}` withdraws every grant. Grants also end when the app exits.
+
+## Storage and maintenance
+
+- `maintain {syncEnabled}` → `{problems, more?}`. Run hourly, including offline. Work is bounded per call; when `more` is true, call again soon.
+- `retention {days?}` → `{days}`; omit `days` to read, 0 keeps ordinary history indefinitely.
+- `paths {blobs, archive?}` validates and switches storage. See [storage](storage.md).
+
+## Sync
+
+Blocking network calls; keep credentials in the OS key store and never log replies. See [sync](sync.md) for the pairing flow.
+
+- `bootstrap {url}` → `{config, deviceId, digest}`. `pair {config}` → `{config, deviceId}`. `join {config}` → `{deviceId}`.
+- `sync {config}` → `{more, problems, quarantined, overdueSince?, serverTime}`. Run when the drawer opens, about 2 s after a local change and every 60 s; continue soon while `more` is true.
+- `devices {config}` → `{items:[{id, label, created, lastSeen, current}]}`. `revoke {config, deviceId}` → `{}`, including this device. `forgetAccount {}` → `{}` drops the local account binding so the device can be paired again; local clips stay.
+
+## Archive
+
+- `archiveSearch {query?, limit?, before?}` → `{items:[{id, kind, text, created, device, source, label}]}`.
+- `archiveRestore {id}` → `{id}` restores into active history under current classification. `archiveDelete {id}` → `{}` also deletes it on every synced device.
+
 ## Desktop IPC
-Mac ~/Library/Application Support/Draupnir/agent.sock (dir 0700, socket 0600), Windows named pipe Draupnir.Paste.v1.<user SID> (CurrentUserOnly). One newline-terminated JSON request and response per connection, 1 MiB max, timeout 5s. Route untrusted requests ONLY to draupnir_agent. Never forward to draupnir_call. If and only if top-level reply has "inject":true, native shell consumes {target,text}, performs guarded paste and returns only {"ok":true,"status":"restored","delivery":"delivery_unverified"} or {"ok":false,"status":"aborted","error":"..."} to client. target = exact bundle ID on Mac / executable name Windows + "#" + numeric window ID (CGWindowID or decimal HWND). Shell supplies target discovery via IPC op "target" -> {ok:true,target:string} for foreground only. Verify immediately before sending. No arbitrary path reads.
+
+Mac `~/Library/Application Support/Draupnir/agent.sock` (directory 0700, socket 0600); Windows named pipe `Draupnir.Paste.v1.<user SID>` (current user only). One newline-terminated JSON request and reply per connection, 1 MiB maximum. Route every request except `target` only to `draupnir_agent`; never forward to `draupnir_call`. The [CLI](agent.md) documents the agent operations.
+
+- `target` is answered by the shell: `{"ok":true,"target":"<application>#<window>"}` for the foreground window only (exact bundle ID on Mac, executable name on Windows, then the numeric CGWindowID or decimal HWND).
+- If and only if the core's reply has `"inject":true`, the shell takes `text` and `target`, verifies the window immediately before sending and performs a guarded paste. When `concealed` is true, treat the text as a secret: mark the pasteboard entry concealed, never show or log it, and keep it out of history. Reply to the client with `{"ok":true,"status":"restored"|"superseded"|"restore_failed","delivery":"delivered"|"not_requested"}` or, when nothing was pasted, `{"ok":false,"status":"aborted","code":<code>,"error":<message>}`. Never return the `inject` reply itself.
