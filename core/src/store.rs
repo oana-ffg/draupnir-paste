@@ -695,21 +695,18 @@ impl Store {
         Ok(value)
     }
     pub fn get(&self, id: &str, mode: &str) -> Result<Value> {
-        let mut value = self.full(id)?;
-        match mode {
+        let value = match mode {
             "plain" | "strip" => {
+                let (mut value, _) = self.metadata(id)?;
                 if mode == "strip" {
                     value["text"] = json!(policy::strip(s(&value, "text"))?);
                 }
                 value["kind"] = json!("text");
                 value
-                    .as_object_mut()
-                    .context("invalid clip")?
-                    .remove("data");
             }
-            "original" | "" => {}
+            "original" | "" => self.full(id)?,
             _ => return Err(coded("invalid", "invalid paste mode")),
-        }
+        };
         Ok(json!({"item":value}))
     }
     pub fn edit(&mut self, q: &Value) -> Result<Value> {
@@ -1439,6 +1436,29 @@ mod tests {
         fn count(&self, sql: &str) -> Result<i64> {
             Ok(self.db.query_row(sql, [], |r| r.get(0))?)
         }
+    }
+
+    #[test]
+    fn text_modes_use_the_fallback_even_when_markup_storage_is_offline() -> Result<()> {
+        for (kind, bytes) in [("html", "<b>hello</b>"), ("rtf", r"{\rtf1 hello}")] {
+            let (root, mut db) = test_store();
+            let clip = db.native(
+                "capture",
+                &json!({"kind":kind,"text":"**hello**","source":"editor","data":b64(bytes)}),
+            )?;
+            let id = req(&clip, "id")?;
+            assert_eq!(db.get(id, "original")?["item"]["data"], b64(bytes));
+            std::fs::rename(&db.blobs, root.path().join("offline"))?;
+            assert_eq!(failure(db.get(id, "original")), "storage_unavailable");
+            for (mode, expected) in [("plain", "**hello**"), ("strip", "hello")] {
+                let item = &db.get(id, mode)?["item"];
+                assert_eq!(item["id"], id);
+                assert_eq!(item["kind"], "text");
+                assert_eq!(item["text"], expected);
+                assert!(item.get("data").is_none());
+            }
+        }
+        Ok(())
     }
 
     fn failure(result: Result<Value>) -> &'static str {
