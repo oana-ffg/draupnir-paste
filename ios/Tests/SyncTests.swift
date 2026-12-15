@@ -389,3 +389,26 @@ extension Tests {
         expect(reports.all == [entry])
     }
 }
+
+extension Tests {
+    @MainActor
+    static func backgroundOpen(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let history = try folder(root.appending(path: "background-history"))
+        try Data([1]).write(to: history.appending(path: "history.db"))
+        let model = rig.model(storage: HistoryStore(directory: { history }, read: { nil },
+                                                   create: { fatalError("Missing key replaced") }))
+        expect(!(await model.backgroundRefresh()))
+        await model.activate()
+        expect(model.problems.all.map(\.code) == ["history_key_missing"])
+        expect(!model.problems.all.flatMap(\.actions).contains(.retryImports))
+        let transient = try ModelRig(root)
+        _ = try await transient.paired()
+        transient.calls.fail("open", .storageUnavailable)
+        let background = transient.model()
+        expect(!(await background.backgroundRefresh()))
+        expect(transient.phone.refreshes == 1)
+        await background.activate()
+        expect(background.ready && background.problems.all.isEmpty)
+    }
+}

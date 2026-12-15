@@ -37,6 +37,7 @@ struct Tests {
         try await lostSharingKey(directory)
         try await deferredDeletion(directory)
         try await textFiles(directory)
+        try await backgroundOpen(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)

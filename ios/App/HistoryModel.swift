@@ -123,7 +123,7 @@ final class HistoryModel: ObservableObject {
         var syncFailed = false
         do {
             if !active && services.system.protectedDataAvailable {
-                if let opened = try await core.open() { problems.set(.history, opened) }
+                guard await openHistory(background: true) else { return false }
                 show(await coordinator.load())
             }
             try await RefreshCycle.run(
@@ -141,16 +141,12 @@ final class HistoryModel: ObservableObject {
             return !Task.isCancelled && !syncFailed && waiting.failed.isEmpty && waiting.cleanup == nil
         } catch is CancellationError { return false }
         catch {
-            problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                   message: "Background import failed. " + readable(error),
-                                                   actions: [.retryImports])])
+            reportImportFailure(error)
             return false
         }
     }
 
-    /// Open history, import shares, reload and sync. When the user asks
-    /// (pull to refresh, returning to Draupnir), reset transient backoff only.
-    func refresh(userInitiated: Bool = false) async {
+    private func openHistory(background: Bool) async -> Bool {
         do {
             // Nil: history was already open and nothing was checked again.
             if let opened = try await core.open() { problems.set(.history, opened) }
@@ -158,16 +154,26 @@ final class HistoryModel: ObservableObject {
             problems.set(.history, [Problems.Entry(code: "history_key_missing",
                 message: "The key for this encrypted history is missing. Try opening it again before starting fresh.",
                 actions: [.setHistoryAside])])
-            return
+            return false
         } catch where SyncSchedule.code(of: error) == .newerSchema {
             problems.set(.history, [Problems.Entry(code: CoreError.Code.newerSchema.rawValue,
                 message: "A newer Draupnir wrote this history. Update the app to open it.")])
-            return
+            return false
         } catch {
             problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                    message: "History could not be opened. " + readable(error))])
-            return
+            // Sync consent isn't known before open. A share may also
+            // need another chance even when sync is off.
+            if background { await scheduleRefresh() }
+            return false
         }
+        return true
+    }
+
+    /// Open history, import shares, reload and sync. When the user asks
+    /// (pull to refresh, returning to Draupnir), reset transient backoff only.
+    func refresh(userInitiated: Bool = false) async {
+        guard await openHistory(background: false) else { return }
         show(await coordinator.load())
         guard !Task.isCancelled else { return }
         ready = true
@@ -273,13 +279,16 @@ final class HistoryModel: ObservableObject {
     private func imported(_ work: () async throws -> ImportReport) async {
         do { await record(try await work()) }
         catch is CancellationError { return }
-        catch let missing as OutboxKeyMissing {
+        catch { reportImportFailure(error) }
+    }
+
+    private func reportImportFailure(_ error: Error) {
+        if let missing = error as? OutboxKeyMissing {
             waiting = ImportReport()
             problems.set(.imports, [Problems.Entry(code: "outbox_key_missing",
                 message: "The key for the encrypted sharing queue is missing. Retry before discarding unreadable shares.",
                 actions: [.retryImports, .resetSharing(missing)])])
-        }
-        catch {
+        } else {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                    message: "Shares could not be imported. " + readable(error),
                                                    actions: [.retryImports])])
