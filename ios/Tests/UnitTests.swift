@@ -22,7 +22,7 @@ extension Tests {
         let generation = try outbox.generation()
         try outbox.ensureGeneration()
         expect(try generation != nil && outbox.generation() == generation)
-        try outbox.rotateGeneration()
+        try Outbox.rotateGeneration(in: directory)
         expect(try outbox.generation() != generation)
 
         // Headers this version cannot vouch for are refused.
@@ -72,7 +72,7 @@ extension Tests {
         try Data([1]).write(to: fresh)
         try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-2 * 3600)],
                                               ofItemAtPath: stale.path)
-        try outbox.removeStalePartials()
+        try Outbox.removeStalePartials(in: directory)
         expect(!FileManager.default.fileExists(atPath: stale.path))
         expect(try FileManager.default.fileExists(atPath: fresh.path) && outbox.entries().count == 3)
     }
@@ -303,12 +303,6 @@ extension Tests {
                      located: properties[kCGImagePropertyGPSDictionary] != nil || tagged)
     }
 
-    /// The decoded pixels of an image.
-    static func pixels(_ data: Data) -> Data {
-        let source = CGImageSourceCreateWithData(data as CFData, nil)!
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)!.dataProvider!.data! as Data
-    }
-
     static func checkStored(_ prepared: ImageCapture.Prepared) {
         let stored = facts(prepared.data)
         expect(prepared.data.count <= ImageCapture.maxBytes)
@@ -321,6 +315,31 @@ extension Tests {
     }
 
     static func images() throws {
+        // A camera's EXIF thumbnail can show pixels outside the crop.
+        // A Motion Photo can also carry a video after the JPEG ends.
+        let original = try encode(gradient(width: 128, height: 80), as: .jpeg)
+        let uncropped = Data("Synthetic uncropped content".utf8)
+        let motion = Data("Synthetic motion trailer".utf8)
+        var thumb = try encode(solid(width: 16, height: 16), as: .jpeg)
+        thumb.insert(contentsOf: Data([255, 254, 0, UInt8(uncropped.count + 2)]) + uncropped, at: 2)
+        // Little-endian TIFF. IFD0 has orientation 1, IFD1 at offset 26
+        // contains JPEG compression, offset (68) and byte count tags.
+        var exif = Data("Exif\0\0II".utf8)
+        exif += Data([42,0,8,0,0,0, 1,0, 18,1,3,0,1,0,0,0,1,0,0,0, 26,0,0,0,
+                      3,0, 3,1,3,0,1,0,0,0,6,0,0,0, 1,2,4,0,1,0,0,0,68,0,0,0,
+                      2,2,4,0,1,0,0,0])
+        exif += withUnsafeBytes(of: UInt32(thumb.count).littleEndian) { Data($0) }
+        exif += Data(count: 4) + thumb
+        let length = withUnsafeBytes(of: UInt16(exif.count + 2).bigEndian) { Data($0) }
+        var photo = original
+        photo.insert(contentsOf: Data([255, 225]) + length + exif, at: 2)
+        photo += motion
+        let still = try ImageCapture.prepare(photo) { _ in "" }
+        let leaked = [uncropped, motion].map { still.data.contains($0) || still.thumbnail.contains($0) }
+        expect(leaked == [false, false], "Embedded thumbnail and trailer leaks: \(leaked)")
+        expect(still.data.suffix(2) == Data([255, 217]))
+        expect(try ImageCapture.prepare(original) { _ in "" }.data == still.data)
+
         let marker = "Fictional Lane"
         let tagged = try encode(gradient(width: 128, height: 80), as: .jpeg, properties: [
             kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCCity: marker, kCGImagePropertyIPTCSubLocation: marker],
@@ -329,8 +348,7 @@ extension Tests {
         expect(!facts(tagged).located && tagged.contains(Data(marker.utf8)))
         let scrubbed = try ImageCapture.prepare(tagged) { _ in "" }
         expect(!scrubbed.data.contains(Data(marker.utf8)), "IPTC location survived")
-        expect(pixels(scrubbed.data) == pixels(tagged))
-        expect(properties(scrubbed.data)[kCGImagePropertyOrientation] as? Int == 6)
+        expect(facts(scrubbed.data).width == 80 && facts(scrubbed.data).height == 128)
 
         let xmp = Data(("http://ns.adobe.com/xap/1.0/\0"
             + "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
@@ -365,8 +383,7 @@ extension Tests {
         expect(recognised == [400] && converted.text == "")
         checkStored(converted)
 
-        // A JPEG loses its location and other metadata without being
-        // re-encoded: its pixels and orientation stay as they were.
+        // Rotation is baked into the raster. No source metadata survives.
         let jpeg = try encode(gradient(width: 640, height: 480), as: .jpeg, properties: [
             kCGImagePropertyGPSDictionary: location, kCGImagePropertyOrientation: 6,
             kCGImagePropertyExifDictionary: [kCGImagePropertyExifDateTimeOriginal: "2026:01:02 03:04:05"],
@@ -376,12 +393,11 @@ extension Tests {
         let stripped = try ImageCapture.prepare(jpeg) { _ in "" }
         expect(stripped.kind == "jpeg" && stripped.data != jpeg)
         checkStored(stripped)
-        expect(pixels(stripped.data) == pixels(jpeg))
+        expect(facts(stripped.data).width == 480 && facts(stripped.data).height == 640)
         let kept = properties(stripped.data)
-        expect(kept[kCGImagePropertyOrientation] as? Int == 6)
-        expect(kept[kCGImagePropertyExifDictionary] == nil && kept[kCGImagePropertyIPTCDictionary] == nil)
+        expect((kept[kCGImagePropertyOrientation] as? Int ?? 1) == 1)
+        expect(!stripped.data.contains(Data("2026:01:02 03:04:05".utf8)) && kept[kCGImagePropertyIPTCDictionary] == nil)
         let plain = try encode(gradient(width: 64, height: 48), as: .jpeg)
-        expect(try pixels(ImageCapture.prepare(plain) { _ in "" }.data) == pixels(plain))
 
         // A picture with location is re-encoded as PNG without it.
         let png = try encode(gradient(width: 300, height: 300), as: .png, properties: [kCGImagePropertyGPSDictionary: location])

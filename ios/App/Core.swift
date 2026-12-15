@@ -244,13 +244,13 @@ actor Core {
 
     let bridge: Bridge
     private let preferences: any Preferences
-    private let outbox: @Sendable () throws -> Outbox
+    private let outbox: OutboxStore
     private let history: HistoryStore
     private let recognize: @Sendable (CGImage) throws -> String
     private var opened = false
 
     init(bridge: Bridge, preferences: any Preferences,
-         outbox: @escaping @Sendable () throws -> Outbox,
+         outbox: OutboxStore,
          history: HistoryStore,
          recognize: @escaping @Sendable (CGImage) throws -> String) {
         self.bridge = bridge
@@ -366,8 +366,12 @@ actor Core {
     func drain() async throws -> ImportReport {
         let id = UUID()
         return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { waiter in
+            try await withCheckedThrowingContinuation { waiter in
+                // Check at registration, on the same actor as abandon().
+                guard !Task.isCancelled else {
+                    waiter.resume(throwing: CancellationError())
+                    return
+                }
                 next[id] = waiter
                 if running == nil { startPass(skipping: []) }
             }
@@ -418,9 +422,15 @@ actor Core {
         return try await drain()
     }
 
+    /// Serialize setup with pairing changes and resets. The extension
+    /// only reads the key and generation. It never creates either one.
+    func openOutbox() throws -> Outbox {
+        try outbox.open(initialize: true)
+    }
+
     /// Remove exactly these waiting shares.
     func discard(_ ids: Set<String>) throws {
-        try outbox().discard(ids)
+        try openOutbox().discard(ids)
         var attempts = try attemptCounts()
         for id in ids { attempts[id] = nil }
         try preferences.encode(attempts, forKey: Self.attemptsKey)
@@ -431,13 +441,20 @@ actor Core {
     /// instead of joining the next account's history. It runs between
     /// captures, which check the generation on this actor.
     func beginPairingChange() throws {
-        try outbox().rotateGeneration()
+        try Outbox.rotateGeneration(in: outbox.directory())
+    }
+
+    func resetSharing(_ confirmed: OutboxKeyMissing) throws {
+        try outbox.reset(confirmed)
+        approved.removeAll()
+        retries.removeAll()
+        preferences.set(nil, forKey: Self.attemptsKey)
     }
 
     private nonisolated func importPass(skipping previous: [WaitingShare]) async throws -> ImportReport {
-        let outbox = try outbox()
+        let outbox = try await openOutbox()
         var report = ImportReport()
-        do { try outbox.removeStalePartials() }
+        do { try Outbox.removeStalePartials(in: outbox.directory) }
         catch { report.cleanup = Outbox.describe(error) }
         let skipped = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
         for url in try outbox.entries() {
@@ -538,13 +555,14 @@ actor Core {
         if let fence, try fence != outbox.generation() { return .held }
         struct Captured: Decodable { let id: String?; let `class`: String; let duplicate: Bool? }
         let captured = try bridge.call("capture", capture.fields, attachment: capture.data, as: Captured.self)
-        approved.remove(Outbox.id(of: url))
         // Replaying the same import ID only completes cleanup. A duplicate
         // with an ID reconciled the existing clip and reports its new class.
         let replay = captured.duplicate == true && captured.id == nil
         var cleanup: String?
-        do { try FileManager.default.removeItem(at: url) }
-        catch { cleanup = "A share reached history but its encrypted copy still needs cleanup. Retry the import." }
+        do {
+            try FileManager.default.removeItem(at: url)
+            approved.remove(Outbox.id(of: url))
+        } catch { cleanup = "A share reached history but its encrypted copy still needs cleanup. Retry the import." }
         return .captured(replay ? nil : captured.class, cleanup: cleanup)
     }
 

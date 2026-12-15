@@ -12,7 +12,9 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var labels: [String] = []
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var ready = false
+    @Published private(set) var unlockRevision = 0
     @Published private(set) var hasMore = false
+    @Published private(set) var listVisible = false
     @Published private(set) var sync = SyncCoordinator.Status()
     @Published private(set) var syncing = false
     @Published private(set) var configuring = false
@@ -42,8 +44,10 @@ final class HistoryModel: ObservableObject {
     private var shown: (query: String, board: Board)?
     private let coordinator: SyncCoordinator
     private var maintaining = false
+    private var deletionRevision = 0
     private var nextMaintenance = Date.distantPast
     private var active = false
+    private var startupComplete = false
     private var copying = false
     private var inspecting = false
     private let gate: PrivacyGate
@@ -61,7 +65,11 @@ final class HistoryModel: ObservableObject {
     func activate() async {
         guard services.system.protectedDataAvailable else { endVisit(); return }
         active = true
-        if gate.becameActive() { await refresh(userInitiated: true) }
+        if gate.becameActive() || !startupComplete {
+            startupComplete = false
+            await refresh(userInitiated: true)
+            if active && !Task.isCancelled { startupComplete = true }
+        }
     }
 
     func run() async {
@@ -89,11 +97,26 @@ final class HistoryModel: ObservableObject {
         active = false
         gate.end()
         detail = nil
+        // Discard both the displayed page and the pager's copy. Invalidate
+        // a read suspended over lock, even if its query hasn't changed.
+        generation += 1
+        ready = false
+        listVisible = false
+        clips = []
+        labels = []
+        pager = Pager()
+        shown = nil
+        hasMore = false
+        Task { await thumbnails.clear() }
     }
 
-    func protectedDataLost() {
-        endVisit()
-        Task { await thumbnails.clear() }
+    func protectedDataLost() { endVisit() }
+
+    /// The scene can already be active when data protection lifts. Restart
+    /// its foreground task only if activation hasn't succeeded in the meantime.
+    func protectedDataBecameAvailable() {
+        guard !active, services.system.protectedDataAvailable else { return }
+        unlockRevision += 1
     }
 
     /// iOS would not register or schedule background refresh.
@@ -117,7 +140,7 @@ final class HistoryModel: ObservableObject {
         var syncFailed = false
         do {
             if !active && services.system.protectedDataAvailable {
-                if let opened = try await core.open() { problems.set(.history, opened) }
+                guard await openHistory(background: true) else { return false }
                 show(await coordinator.load())
             }
             try await RefreshCycle.run(
@@ -135,36 +158,44 @@ final class HistoryModel: ObservableObject {
             return !Task.isCancelled && !syncFailed && waiting.failed.isEmpty && waiting.cleanup == nil
         } catch is CancellationError { return false }
         catch {
-            problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                   message: "Background import failed. " + readable(error),
-                                                   actions: [.retryImports])])
+            reportImportFailure(error)
             return false
         }
+    }
+
+    private func openHistory(background: Bool) async -> Bool {
+        do {
+            // Nil: history was already open and nothing was checked again.
+            if let opened = try await core.open() { problems.set(.history, opened) }
+        } catch is HistoryKeyMissing where services.system.protectedDataAvailable {
+            problems.set(.history, [Problems.Entry(code: "history_key_missing",
+                message: "The key for this encrypted history is missing. Try opening it again before starting fresh.",
+                actions: [.setHistoryAside])])
+            return false
+        } catch where SyncSchedule.code(of: error) == .newerSchema {
+            problems.set(.history, [Problems.Entry(code: CoreError.Code.newerSchema.rawValue,
+                message: "A newer Draupnir wrote this history. Update the app to open it.")])
+            return false
+        } catch {
+            problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
+                                                   message: "History could not be opened. " + readable(error))])
+            // Sync consent isn't known before open. A share may also
+            // need another chance even when sync is off.
+            if background { await scheduleRefresh() }
+            return false
+        }
+        return true
     }
 
     /// Open history, import shares, reload and sync. When the user asks
     /// (pull to refresh, returning to Draupnir), reset transient backoff only.
     func refresh(userInitiated: Bool = false) async {
-        do {
-            // Nil: history was already open and nothing was checked again.
-            if let opened = try await core.open() { problems.set(.history, opened) }
-            ready = true
-        } catch is HistoryKeyMissing where services.system.protectedDataAvailable {
-            problems.set(.history, [Problems.Entry(code: "history_key_missing",
-                message: "The key for this encrypted history is missing. Try opening it again before starting fresh.",
-                actions: [.setHistoryAside])])
-            return
-        } catch where SyncSchedule.code(of: error) == .newerSchema {
-            problems.set(.history, [Problems.Entry(code: CoreError.Code.newerSchema.rawValue,
-                message: "A newer Draupnir wrote this history. Update the app to open it.")])
-            return
-        } catch {
-            problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                   message: "History could not be opened. " + readable(error))])
-            return
-        }
+        guard let visit = gate.current, await openHistory(background: false) else { return }
         show(await coordinator.load())
+        guard valid(visit) else { return }
         await importShares()
+        guard valid(visit) else { return }
+        ready = true
         await load()
         if userInitiated { await coordinator.resume() }
         show(await coordinator.current())
@@ -182,12 +213,16 @@ final class HistoryModel: ObservableObject {
     private func maintain() async {
         // An unreadable pairing is not consent to expire synced items
         // under the local-only policy. Retry once the binding is known.
-        guard !maintaining, sync.unreadable == nil, sync.pending == nil, !configuring else { return }
+        guard sync.loaded, !maintaining, sync.unreadable == nil, sync.pending == nil, !configuring else { return }
         maintaining = true
         defer { maintaining = false }
         do {
             while !Task.isCancelled && services.system.protectedDataAvailable {
+                let revision = deletionRevision
                 let reply = try await core.maintain(syncEnabled: sync.enabled)
+                // Maintenance reports the current removal queue. A newer
+                // deletion may have completed while this batch was running.
+                if revision == deletionRevision { problems.set(.deletion, [Problems.Entry]()) }
                 problems.set(.maintenance, reply.problems)
                 if reply.more { continue }
                 nextMaintenance = services.clock.now.addingTimeInterval(3600)
@@ -209,13 +244,13 @@ final class HistoryModel: ObservableObject {
     /// Reload keeps as many clips as are shown, so earlier "Load more" pages
     /// survive syncs and edits. `more` appends the next keyset page.
     func load(more: Bool = false) async {
-        guard ready else { return }
+        guard ready, let visit = gate.current, valid(visit) else { return }
         generation += 1
         let request = generation
         let search = query
         let filter = board
         let continuing = shown?.query == search && shown?.board == filter
-        func current() -> Bool { request == generation && query == search && board == filter }
+        func current() -> Bool { valid(visit) && request == generation && query == search && board == filter }
         let core = core
         func fetch(_ cursor: Clip?, _ limit: Int) async throws -> [Clip] {
             try await core.page(query: search, board: filter, after: cursor, limit: limit)
@@ -239,12 +274,15 @@ final class HistoryModel: ObservableObject {
             }
             clips = pager.clips
             hasMore = pager.more
-        } catch { failure = "History could not be read. " + readable(error) }
+            listVisible = true
+        } catch {
+            if current() { failure = "History could not be read. " + readable(error) }
+        }
     }
 
     func paste(_ providers: [NSItemProvider]) async {
         do {
-            let outbox = try services.outbox()
+            let outbox = try await core.openOutbox()
             let result = await Input.enqueue(providers, outbox: outbox, source: .paste)
             if let refusal = result.refusal { failure = "Queued \(result.saved) of \(providers.count). \(refusal)" }
         } catch { failure = Outbox.describe(error) }
@@ -261,7 +299,16 @@ final class HistoryModel: ObservableObject {
     private func imported(_ work: () async throws -> ImportReport) async {
         do { await record(try await work()) }
         catch is CancellationError { return }
-        catch {
+        catch { reportImportFailure(error) }
+    }
+
+    private func reportImportFailure(_ error: Error) {
+        if let missing = error as? OutboxKeyMissing {
+            waiting = ImportReport()
+            problems.set(.imports, [Problems.Entry(code: "outbox_key_missing",
+                message: "The key for the encrypted sharing queue is missing. Retry before discarding unreadable shares.",
+                actions: [.retryImports, .resetSharing(missing)])])
+        } else {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                    message: "Shares could not be imported. " + readable(error),
                                                    actions: [.retryImports])])
@@ -289,6 +336,13 @@ final class HistoryModel: ObservableObject {
             message = parts.joined(separator: ". ")
             await coordinator.changed()
         }
+    }
+
+    func resetSharing(_ confirmed: OutboxKeyMissing) async {
+        guard active && services.system.protectedDataAvailable else { return }
+        do { try await core.resetSharing(confirmed) }
+        catch { failure = "Could not reset sharing. " + readable(error) }
+        await retryImports()
     }
 
     func retryImports() async {
@@ -327,7 +381,9 @@ final class HistoryModel: ObservableObject {
 
     func delete(_ item: Clip) async {
         do {
-            problems.set(.deletion, try await core.delete(item.id))
+            let remaining = try await core.delete(item.id)
+            deletionRevision += 1
+            problems.set(.deletion, remaining)
             await coordinator.changed()
             await load()
         } catch { failure = readable(error) }
@@ -431,18 +487,22 @@ final class HistoryModel: ObservableObject {
 
     var account: Account? { sync.account }
 
+    private func syncTime(_ date: Date) -> String {
+        let today = Calendar.current.isDate(date, inSameDayAs: services.clock.now)
+        return date.formatted(date: today ? .omitted : .abbreviated, time: .shortened)
+    }
+
     /// What the history screen says about sync.
     var syncState: String {
         if sync.pending != nil { return "Pairing change not finished" }
         guard sync.account != nil, sync.enabled else { return "Local history" }
         let now = services.clock.now
-        func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
         if sync.stop != nil { return "Sync stopped" }
         if syncing { return "Syncing…" }
-        if let wait = sync.notBefore, wait > now { return "The relay asked to wait until \(time(wait))" }
-        if sync.failure != nil, let retry = sync.retryAt { return "Sync failed. Retrying at \(time(retry))" }
+        if let wait = sync.notBefore, wait > now { return "The relay asked to wait until \(syncTime(wait))" }
+        if sync.failure != nil, let retry = sync.retryAt { return "Sync failed. Retrying at \(syncTime(retry))" }
         if sync.more { return "Receiving more history…" }
-        if let last = sync.lastSynced { return "Synced at \(time(last))" }
+        if let last = sync.lastSynced { return "Synced at \(syncTime(last))" }
         return "Waiting to sync"
     }
 
@@ -483,7 +543,7 @@ final class HistoryModel: ObservableObject {
         let outcome = await synchronize(.user)
         if outcome == .skipped, let wait = sync.notBefore, wait > services.clock.now {
             message = "The relay asked Draupnir to wait. Sync continues at "
-                + wait.formatted(date: .omitted, time: .shortened) + "."
+                + syncTime(wait) + "."
         }
     }
 

@@ -101,3 +101,86 @@ extension Tests {
         expect(phone.publications.count == 2)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func clearHistoryOnLock(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        let ordinary = ModelRig.row(text: "Ordinary before reclassification", hidden: false)
+        try rig.calls.reply("list", ["items": [ordinary]])
+        await model.activate()
+        expect(model.clips.count == 1)
+        model.endVisit()
+        expect(!model.listVisible && model.clips.isEmpty && model.labels.isEmpty && !model.hasMore)
+        expect(await model.backgroundRefresh())
+        await model.load()
+        expect(model.clips.isEmpty)
+        let held = rig.calls.hold("list")
+        try rig.calls.reply("list", ["items": [ModelRig.row()]])
+        let visit = Task { await model.activate() }
+        await held.entered()
+        expect(model.clips.isEmpty)
+        held.release()
+        await visit.value
+        expect(model.listVisible && model.clips.first?.isPrivate == true)
+        let pending = rig.calls.hold("list")
+        try rig.calls.reply("list", ["items": [ordinary]])
+        let load = Task { await model.load() }
+        await pending.entered()
+        model.protectedDataLost()
+        pending.release()
+        await load.value
+        expect(model.clips.isEmpty && model.labels.isEmpty)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func scannerDelivery(_ root: URL) async throws {
+        var delivered = 0
+        let results = AsyncStream<Result<String, Problem>>.makeStream()
+        let scanner = ScannerSession {
+            delivered += 1
+            results.continuation.yield($0)
+        }
+        scanner.start { throw Problem("Camera busy") }
+        expect(delivered == 0, "Scanner changed the sheet during the view update")
+        scanner.start { fatalError("Started twice") }
+        var events = results.stream.makeAsyncIterator()
+        guard case .failure = await events.next() else { fatalError("Expected scanner failure") }
+        scanner.finish(.success("late"))
+        let dismissed = ScannerSession { _ in fatalError("Delivered after dismissal") }
+        dismissed.start { throw Problem("Camera busy") }
+        dismissed.cancel()
+        let next = ScannerSession { results.continuation.yield($0) }
+        next.finish(.success("next"))
+        guard case .success("next") = await events.next() else { fatalError("Duplicate scanner reply") }
+        expect(delivered == 1)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func unlockWhileActive(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        rig.phone.protectedDataAvailable = false
+        await model.run()
+        expect(!model.ready && rig.calls.operations.isEmpty)
+        let initial = model.unlockRevision
+        model.protectedDataBecameAvailable()
+        expect(model.unlockRevision == initial)
+        rig.phone.protectedDataAvailable = true
+        model.protectedDataBecameAvailable()
+        // The active view runs its task again only if the task ID changed.
+        if model.unlockRevision != initial { await model.activate() }
+        expect(model.ready && model.listVisible, "Active scene did not resume after protected data became available")
+        let resumed = model.unlockRevision
+        model.protectedDataBecameAvailable()
+        expect(model.unlockRevision == resumed)
+        model.protectedDataLost()
+        model.protectedDataBecameAvailable()
+        expect(model.unlockRevision != resumed && !model.listVisible)
+    }
+}

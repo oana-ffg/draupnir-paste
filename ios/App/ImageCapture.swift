@@ -40,7 +40,6 @@ enum ImageCapture {
         let index: Int
         let width: Int
         let height: Int
-        let properties: [CFString: Any]
 
         init(_ data: Data, maxPixels: Int) throws {
             guard let image = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
@@ -54,8 +53,8 @@ enum ImageCapture {
                   width > 0, height > 0
             else { throw unreadable }
             guard width <= 65535, height <= 65535, width * height <= maxPixels else { throw tooLarge }
-            (self.image, self.type, self.index, self.width, self.height, self.properties)
-                = (image, type, index, width, height, properties)
+            (self.image, self.type, self.index, self.width, self.height)
+                = (image, type, index, width, height)
         }
 
         var single: Bool { CGImageSourceGetCount(image) == 1 }
@@ -79,9 +78,8 @@ enum ImageCapture {
     /// limit. Keep a normal 4032 × 3024 photo at native resolution.
     private static let workingPixels = 12_500_000
 
-    /// JPEG gets an orientation-only metadata copy. Other formats are
-    /// encoded from upright pixels. Never decide that metadata is safe
-    /// merely because a particular GPS tag is absent.
+    /// Only pixels from the primary still reach the encoder. A camera
+    /// JPEG may also contain an uncropped thumbnail or trailing video.
     static func prepare(_ data: Data, recognize: (CGImage) throws -> String) throws -> Prepared {
         guard data.count <= Outbox.Kind.image.limit else { throw tooLarge }
         try StillImage.check(data)
@@ -91,7 +89,7 @@ enum ImageCapture {
         let photo = [UTType.jpeg, .heic, .heif].contains { source.type.conforms(to: $0) }
         guard photo || [UTType.png, .webP].contains(where: { source.type.conforms(to: $0) })
         else { throw Problem(Input.unsupported) }
-        let (kind, stored, rendition) = try store(data, source, photo: photo)
+        let (kind, stored, rendition) = try convert(source, photo: photo)
         let text: String?
         do {
             let recognized = try recognize(rendition)
@@ -101,34 +99,6 @@ enum ImageCapture {
             text = nil
         }
         return Prepared(kind: kind, data: stored, thumbnail: try thumbnail(rendition), text: text)
-    }
-
-    private static func store(_ data: Data, _ source: Source, photo: Bool) throws -> (String, Data, CGImage) {
-        if source.single, source.width * source.height <= maxPixels, data.count <= maxBytes,
-           source.type.conforms(to: .jpeg) {
-            let stripped = try withoutLocation(source)
-            if stripped.count <= maxBytes {
-                return ("jpeg", stripped, try source.render(side: min(recognitionSide, max(source.width, source.height))))
-            }
-        }
-        return try convert(source, photo: photo)
-    }
-
-    /// The same JPEG, copied without re-encoding, with no metadata except its
-    /// orientation. Dropping the rest also drops place names in IPTC or XMP.
-    private static func withoutLocation(_ source: Source) throws -> Data {
-        let metadata = CGImageMetadataCreateMutable()
-        if let orientation = source.properties[kCGImagePropertyOrientation] as? Int,
-           !CGImageMetadataSetValueMatchingImageProperty(metadata, kCGImagePropertyTIFFDictionary,
-                                                         kCGImagePropertyTIFFOrientation, orientation as CFNumber) {
-            throw unreadable
-        }
-        let options: [CFString: Any] = [kCGImageDestinationMetadata: metadata, kCGImageDestinationMergeMetadata: false]
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil),
-              CGImageDestinationCopyImageSource(destination, source.image, options as CFDictionary, nil)
-        else { throw unreadable }
-        return output as Data
     }
 
     /// Re-encode upright and without metadata: photos as JPEG, pictures as
@@ -141,12 +111,12 @@ enum ImageCapture {
         }
         for _ in 0..<4 {
             let result: (String, Data, CGImage)? = try autoreleasepool {
-                let image = try source.render(side: side)
+                let image = try raster(source.render(side: side), opaque: photo)
                 if !photo {
                     let png = try encode(image, as: .png)
                     if png.count <= maxBytes { return ("png", png, try scaled(image, to: recognitionSide)) }
                 }
-                let jpeg = try encode(opaque(image), as: .jpeg, quality: 0.9)
+                let jpeg = try encode(photo ? image : raster(image, opaque: true), as: .jpeg, quality: 0.9)
                 guard jpeg.count <= maxBytes else { return nil }
                 return ("jpeg", jpeg, try scaled(image, to: recognitionSide))
             }
@@ -182,16 +152,19 @@ enum ImageCapture {
         return output as Data
     }
 
-    /// The picture on white, so transparent areas do not turn black in a JPEG.
-    private static func opaque(_ image: CGImage) throws -> CGImage {
-        guard ![.none, .noneSkipFirst, .noneSkipLast].contains(image.alphaInfo) else { return image }
-        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    /// Render into a known color space so even the source profile is
+    /// excluded. Composite transparent areas on white when writing JPEG.
+    private static func raster(_ image: CGImage, opaque: Bool) throws -> CGImage {
+        let alpha: CGImageAlphaInfo = opaque ? .noneSkipLast : .premultipliedLast
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: alpha.rawValue)
         else { throw unreadable }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        context.fill(bounds)
+        if opaque {
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(bounds)
+        }
         context.draw(image, in: bounds)
         guard let flat = context.makeImage() else { throw unreadable }
         return flat
@@ -203,7 +176,7 @@ enum ImageCapture {
         let preview = try scaled(image, to: thumbnailSide)
         let png = try encode(preview, as: .png)
         if png.count <= thumbnailBytes { return png }
-        let flat = try opaque(preview)
+        let flat = try raster(preview, opaque: true)
         for (side, quality) in [(thumbnailSide, 0.75), (thumbnailSide, 0.5), (thumbnailSide / 2, 0.5)] {
             let jpeg = try encode(scaled(flat, to: side), as: .jpeg, quality: quality)
             if jpeg.count <= thumbnailBytes { return jpeg }

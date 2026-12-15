@@ -79,3 +79,80 @@ extension Tests {
         for path in files { expect(try Data(contentsOf: parked[0].appending(path: path)) == Data(path.utf8)) }
     }
 }
+
+extension Tests {
+    @MainActor
+    static func lostSharingKey(_ root: URL) async throws {
+        let directory = try folder(root.appending(path: "lost-sharing-key"))
+        let stale = directory.appending(path: "abandoned.partial")
+        try Data([1]).write(to: stale)
+        try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: stale.path)
+        let keys = MemoryPairing()
+        let store = OutboxStore(directory: { directory }, read: { try keys.read() }, create: {
+            let key = Data(repeating: 1, count: 32)
+            try keys.save(key)
+            return key
+        })
+        reject { _ = try store.open(initialize: false) }
+        let restored = try store.open(initialize: true)
+        expect(!FileManager.default.fileExists(atPath: stale.path))
+        try restored.enqueue(InputStream(data: Data("queued".utf8)), kind: .text, source: .share)
+        try keys.forget()
+        reject { _ = try store.open(initialize: true) }
+        expect(try keys.read() == nil && restored.entries().count == 1)
+        let rig = try ModelRig(root)
+        let model = rig.model(sharing: store)
+        keys.fail(.read)
+        await model.activate()
+        expect(model.problems.all.flatMap(\.actions) == [.retryImports])
+        await model.retryImports()
+        guard case .resetSharing(let snapshot) = model.problems.all.flatMap(\.actions).last else {
+            fatalError("Missing outbox recovery")
+        }
+        let generation = try restored.generation()
+        await model.configure(.forget)
+        expect(try model.failure == nil && generation != restored.generation() && keys.read() == nil)
+        let recent = directory.appending(path: "new.partial")
+        try Data([1]).write(to: recent)
+        reject { try store.reset(snapshot) }
+        try keys.save(Data(repeating: 1, count: 32))
+        let all = OutboxKeyMissing(files: snapshot.files.union([recent.lastPathComponent]))
+        reject { try store.reset(all) }
+        try keys.forget()
+        keys.fail(.read)
+        reject { try store.reset(all) }
+        expect(try restored.entries().count == 1)
+        await model.retryImports()
+        await model.resetSharing(all)
+        expect(try model.failure == nil && keys.read() != nil && restored.entries().isEmpty)
+        expect(!FileManager.default.fileExists(atPath: recent.path))
+        expect(model.problems.all.isEmpty)
+        _ = try store.open(initialize: false)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func firstSharingKey(_ root: URL) async throws {
+        let folder = try folder(root.appending(path: "first-outbox"))
+        let keys = MemoryPairing()
+        let winningKey = Data(repeating: 3, count: 32)
+        // Another creator won after our last read. Never use our losing key.
+        let store = OutboxStore(directory: { folder }, read: { try keys.read() }, create: {
+            try keys.save(winningKey)
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(errSecDuplicateItem))
+        })
+        let first = try store.open(initialize: true)
+        let generation = try first.generation()
+        let second = try store.open(initialize: true)
+        expect(try generation != nil && second.generation() == generation)
+        try first.enqueue(InputStream(data: Data("early paste".utf8)), kind: .text, source: .paste)
+        let queued = try second.entries()[0]
+        expect(try second.read(queued).0.generation == generation)
+        let rig = try ModelRig(root)
+        try rig.calls.reply("capture", ["id": "early", "class": "ordinary"])
+        let model = rig.model(sharing: store)
+        await model.activate()
+        expect(try second.entries().isEmpty && model.waiting.held.isEmpty && model.ready)
+    }
+}

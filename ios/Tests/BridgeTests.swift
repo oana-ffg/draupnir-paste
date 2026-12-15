@@ -29,7 +29,7 @@ extension Tests {
         let faults = Faults()
         let preferences = MemoryPreferences()
         let core = Core(bridge: faults.bridge, preferences: preferences,
-                        outbox: { outbox },
+                        outbox: outbox.store,
                         history: HistoryStore(directory: { directory }, read: { key },
                                               create: { fatalError("Unexpected key creation") }),
                         recognize: { try recognition.recognize($0) })
@@ -262,11 +262,20 @@ extension Tests {
         try outbox.ensureGeneration()
         let unset = try await core.drain()
         expect(unset.held.count == 1 && unset.held[0].reason == "Saved while sharing was not fully set up.")
-        // A damaged generation stops new shares instead of writing unfenced ones.
+        // Only the app repairs the fence. Both the missing generation
+        // and a share from immediately before the damage must wait.
+        let prior = try outbox.generation()
+        try outbox.enqueue(InputStream(data: Data("Before damage".utf8)), kind: .text, source: .share)
         try Data("damaged".utf8).write(to: outbox.directory.appending(path: "generation"))
         reject { try outbox.enqueue(InputStream(data: Data("Refused".utf8)), kind: .text, source: .share) }
-        try outbox.rotateGeneration()
-        try await core.discard(Set(unset.held.map(\.id)))
+        try outbox.ensureGeneration()
+        let repaired = try outbox.generation()
+        expect(repaired != nil && repaired != prior)
+        try outbox.ensureGeneration()
+        expect(try outbox.generation() == repaired)
+        let fenced = try await core.drain()
+        expect(fenced.held.count == 2 && fenced.failed.isEmpty)
+        try await core.discard(Set(fenced.held.map(\.id)))
         expect(try outbox.entries().isEmpty)
         rig.recognition.script(nil)
         try await removeAdded(core, keeping: start)
@@ -300,8 +309,26 @@ extension Tests {
         rig.recognition.script(.success("Coffee 4.50"))
         rig.recognition.hold()
         try outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
+        let alreadyCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await core.drain()
+        }
+        do {
+            _ = try await alreadyCancelled.value
+            fatalError("A cancelled request started an import")
+        } catch is CancellationError { /* Expected. */ }
+        expect(try attempts(rig).isEmpty && outbox.entries().count == 1)
+
         let first = Task { try await core.drain() }
         try await rig.recognition.held()
+        let withdrawing = Task { try await core.drain() }
+        while await !core.hasFollowUp { await Task.yield() }
+        withdrawing.cancel()
+        do {
+            _ = try await withdrawing.value
+            fatalError("A cancelled follow-up returned a report")
+        } catch is CancellationError { /* The original waiter is unaffected. */ }
+        expect(await !core.hasFollowUp)
         try outbox.enqueue(InputStream(data: Data("Shared during an import".utf8)), kind: .text, source: .share)
         let second = Task { try await core.drain() }
         while await !core.hasFollowUp { await Task.yield() }
@@ -578,5 +605,36 @@ extension Tests {
         expect(plain.text == text && stripped.text == "Hello from a café")
         expect(try await core.delete(id).isEmpty)
         expect(try await core.page(query: "café", board: .all, after: nil).isEmpty)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func cleanupAfterKeep(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        try rig.outbox.enqueue(InputStream(data: Data("held".utf8)), kind: .text, source: .share)
+        try Outbox.rotateGeneration(in: rig.outbox.directory)
+        await model.activate()
+        expect(model.waiting.held.count == 1)
+        let id = model.waiting.held[0].id
+        try rig.calls.reply("capture", ["class": "private", "id": "kept"])
+        let manager = FileManager.default
+        // Simulate transient removal failure after validation and before
+        // the successful capture reply. Restore the exact encrypted file.
+        let share = try rig.outbox.entries()[0]
+        let hidden = share.appendingPathExtension("saved")
+        let capture = rig.calls.hold("capture")
+        let keep = Task { await model.keepAsPrivate([id]) }
+        await capture.entered()
+        try manager.moveItem(at: share, to: hidden)
+        capture.release()
+        await keep.value
+        try manager.moveItem(at: hidden, to: share)
+        expect(try model.waiting.cleanup != nil && rig.outbox.entries().count == 1)
+        try rig.calls.reply("capture", ["class": "private", "duplicate": true])
+        await model.retryImports()
+        expect(try model.waiting.held.isEmpty && rig.outbox.entries().isEmpty)
+        expect(model.waiting.kept == 0 && model.waiting.saved == 0 && model.waiting.cleanup == nil)
     }
 }

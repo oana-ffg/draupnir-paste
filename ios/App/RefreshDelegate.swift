@@ -37,6 +37,10 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
         expire()
     }
 
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        model.protectedDataBecameAvailable()
+    }
+
     func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
         Task { await model.thumbnails.clear() }
     }

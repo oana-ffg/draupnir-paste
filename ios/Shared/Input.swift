@@ -39,7 +39,10 @@ enum Input {
         }
         try file.close()
         guard data.count <= capacity else { throw Problem("Text can be shared up to 1 MiB.") }
-        let encoding: String.Encoding = type == .utf16PlainText ? .utf16LittleEndian : utf16 ? .utf16 : .utf8
+        let hasBOM = data.starts(with: [0xfe, 0xff]) || data.starts(with: [0xff, 0xfe])
+        let encoding: String.Encoding
+        if type == .utf16PlainText && !hasBOM { encoding = .utf16LittleEndian }
+        else { encoding = utf16 ? .utf16 : .utf8 }
         guard let text = NSString(data: data, encoding: encoding.rawValue) else { throw Problem("Invalid text encoding.") }
         return try boundedText(text, kind: .text)
     }
@@ -50,7 +53,9 @@ enum Input {
         let unreadable = Problem("Cannot read this attachment.")
         let types = provider.registeredContentTypes
         let image = try imageType(in: types)
-        let link = image == nil && provider.canLoadObject(ofClass: NSURL.self)
+        // Files offers a file URL alongside the actual text. Never import
+        // a local path as a clip or follow the URL to read its contents.
+        let link = image == nil && !types.contains(.fileURL) && provider.canLoadObject(ofClass: NSURL.self)
         let file = image ?? (link ? nil : types.first { $0.conforms(to: .plainText) })
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             if let file {

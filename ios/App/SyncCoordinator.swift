@@ -14,6 +14,7 @@ actor SyncCoordinator {
     enum Outcome { case skipped, succeeded, failed }
 
     struct Status: Sendable {
+        var loaded = false
         var account: Account?
         var enabled = false
         var unreadable: String?
@@ -28,6 +29,12 @@ actor SyncCoordinator {
         var lastSynced: Date?
         var more = false
         var devices: DeviceList?
+
+        var canCheckDevices: Bool {
+            guard let stop else { return true }
+            return !enabled && [CoreError.Code.workerOutdated.rawValue, CoreError.Code.updateRequired.rawValue]
+                .contains(stop.code)
+        }
     }
 
     private let core: Core
@@ -39,6 +46,7 @@ actor SyncCoordinator {
     private var locked = false
     private var queue: [CheckedContinuation<Void, Never>] = []
     private var loaded = false
+    private var damagedJournal = false
     private var needsSave = false
     private var now: Date { services.clock.now }
 
@@ -49,6 +57,7 @@ actor SyncCoordinator {
 
     func current() -> Status {
         var snapshot = status
+        snapshot.loaded = loaded
         snapshot.enabled = state.enabled && available
         snapshot.notBefore = state.notBefore
         snapshot.retryAt = schedule.retryAt
@@ -83,10 +92,11 @@ actor SyncCoordinator {
                 if needsSave { try save() }
                 let previousID = state.device
                 loaded = false
+                damagedJournal = false
                 let saved = try services.journal.load()
                 loaded = true
                 state = saved ?? SyncJournal.State(enabled: services.preferences.bool(forKey: "CloudSyncEnabled"))
-                schedule.notBefore = state.notBefore
+                try restorePause()
                 status.unreadable = nil
                 // A verified, previously requested local deletion can be
                 // retried even when a damaged credential cannot be parsed.
@@ -131,6 +141,9 @@ actor SyncCoordinator {
                 status.account = account
                 status.pendingFailure = nil
             } catch {
+                // Only malformed JSON permits a confirmed replacement.
+                // A failed read could be a locked or unavailable container.
+                damagedJournal = !loaded && error is DecodingError
                 connection = nil
                 status.account = nil
                 status.devices = nil
@@ -142,6 +155,17 @@ actor SyncCoordinator {
             }
         }
         return current()
+    }
+
+    // A wall-clock correction can make a valid saved pause years long.
+    // Persist the correction so relaunching cannot restart the full wait.
+    private func restorePause() throws {
+        let ceiling = now.addingTimeInterval(TimeInterval(SyncSchedule.maximumPause))
+        schedule.notBefore = state.notBefore.map { min($0, ceiling) }
+        if state.notBefore != schedule.notBefore {
+            state.notBefore = schedule.notBefore
+            try save()
+        }
     }
 
     // MARK: Sync
@@ -205,7 +229,7 @@ actor SyncCoordinator {
             replace("archive_overdue", "The relay last reported unconfirmed items. \(deadline) Open Draupnir on the device that keeps the archive. The relay can delete overdue items after the grace period.")
         }
         if let wait = reply.retryAfter {
-            replace("rate_limited", "The relay requested a pause of \(wait) seconds.")
+            replace("rate_limited", "Sync will pause for \(SyncSchedule.pause(wait)) seconds.")
         }
         return problems
     }
@@ -216,11 +240,10 @@ actor SyncCoordinator {
         let expected = state.device
         await exclusive {
             guard !Task.isCancelled, available, expected == state.device, let connection,
-                  state.stop == nil, explicit || state.enabled else { return }
-            guard schedule.allowed(at: now) else {
-                if explicit { deviceFailure(Problem("Wait until the relay pause ends, then check devices again.")) }
-                return
-            }
+                  explicit ? current().canCheckDevices : (state.enabled && state.stop == nil) else { return }
+            // Explicit device administration must remain usable to revoke
+            // a lost phone, even when history sync is throttled.
+            guard explicit || schedule.allowed(at: now) else { return }
             do {
                 let items = try await network { bridge in
                     struct Devices: Decodable { let items: [Device] }
@@ -231,6 +254,12 @@ actor SyncCoordinator {
                     throw Problem("The relay returned inconsistent device identities.")
                 }
                 status.devices = DeviceList(items: items, confirmed: true)
+                // A verified, user-requested device reply also proves a
+                // protocol update succeeded. Keep history sync paused.
+                if state.stop != nil {
+                    state.stop = nil
+                    persist()
+                }
             } catch { deviceFailure(error) }
         }
         return current()
@@ -254,7 +283,6 @@ actor SyncCoordinator {
             guard available, state.stop == nil, let connection, state.device == expected,
                   let list = status.devices, list.confirmed, list.items.contains(device)
             else { throw Problem("Refresh the device list, then try again.") }
-            guard schedule.allowed(at: now) else { throw Problem("Wait until the relay pause ends before revoking a device.") }
             let previous = state
             if device.current {
                 try await begin(.init(change: .revoking, device: expected))
@@ -367,10 +395,18 @@ actor SyncCoordinator {
 
     func forget() async throws {
         try await exclusive {
-            guard loaded, !needsSave else { throw Problem("Read the sync state again before forgetting the pairing.") }
+            guard loaded || damagedJournal, !needsSave else {
+                throw Problem("Read the sync state again before forgetting the pairing.")
+            }
+            if damagedJournal {
+                // Commit the user's decision before changing keys or bindings.
+                state = SyncJournal.State()
+            }
             if state.pending?.change != .forgetting {
                 try await begin(.init(change: .forgetting, device: state.device))
             }
+            loaded = true
+            damagedJournal = false
             do { try await forgetLocally() }
             catch {
                 status.pendingFailure = "Forgetting the pairing did not finish. " + readable(error)

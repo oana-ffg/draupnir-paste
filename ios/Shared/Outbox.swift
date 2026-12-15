@@ -42,24 +42,28 @@ struct Outbox: Sendable {
     private var generationFile: URL { directory.appending(path: "generation") }
 
     /// The current pairing generation, or nil before the app first set one.
-    func generation() throws -> String? {
-        guard FileManager.default.fileExists(atPath: generationFile.path) else { return nil }
-        let value = String(decoding: try Data(contentsOf: generationFile), as: UTF8.self)
+    func generation(repairing: Bool = false) throws -> String? {
+        let data: Data
+        do { data = try Data(contentsOf: generationFile) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        let value = String(decoding: data, as: UTF8.self)
         guard value.utf8.count == 32, value.allSatisfy(\.isHexDigit) else {
+            if repairing { return nil }
             throw Problem("The sharing setup is damaged. Open Draupnir to repair it.")
         }
         return value
     }
 
     /// Start a new pairing generation. Shares begun before it are held.
-    func rotateGeneration() throws {
+    static func rotateGeneration(in directory: URL) throws {
         let value = SymmetricKey(size: .bits128).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-        try Data(value.utf8).write(to: generationFile, options: [.atomic, .completeFileProtection])
+        try Data(value.utf8).write(to: directory.appending(path: "generation"), options: [.atomic, .completeFileProtection])
     }
 
-    /// Set a generation on first use, keeping an existing one.
+    /// Only the app repairs missing or malformed fences. A fresh value
+    /// keeps every share from before the damage out of automatic import.
     func ensureGeneration() throws {
-        if try generation() == nil { try rotateGeneration() }
+        if try generation(repairing: true) == nil { try Self.rotateGeneration(in: directory) }
     }
 
     func entries() throws -> [URL] {
@@ -78,7 +82,7 @@ struct Outbox: Sendable {
 
     /// Remove partial files the extension left behind when iOS stopped it
     /// mid-share.
-    func removeStalePartials() throws {
+    static func removeStalePartials(in directory: URL) throws {
         let key = URLResourceKey.contentModificationDateKey
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])
         where url.pathExtension == "partial" {

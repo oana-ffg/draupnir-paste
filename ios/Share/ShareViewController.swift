@@ -74,7 +74,7 @@ private struct ShareView: View {
         defer { saving = false }
         let providers = attachments
         let outbox: Outbox
-        do { outbox = try Storage.outbox(initialize: false) }
+        do { outbox = try Storage.outbox.open(initialize: false) }
         catch {
             outcome = Input.Receipt(refusal: Outbox.describe(error))
             return

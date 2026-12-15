@@ -116,7 +116,7 @@ extension Tests {
         rig.clock.advance(3)
         await model.tick()
         await model.syncNow()
-        await model.loadDevices(explicit: true)
+        await model.loadDevices()
         model.endVisit()
         expect(await model.backgroundRefresh())
         let restored = rig.model()
@@ -286,5 +286,186 @@ extension Tests {
         await wrong.tick()
         expect(wrong.sync.unreadable != nil && mismatched.relay.isEmpty)
         expect(!mismatched.calls.operations.contains("maintain"))
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func damagedJournal(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        _ = try await rig.paired()
+        let path = try rig.journal.location()
+        let bad = Data("{".utf8)
+        try bad.write(to: path)
+        let model = rig.model()
+        await model.activate()
+        await model.tick()
+        expect(model.sync.unreadable != nil && rig.relay.isEmpty)
+        expect(!rig.calls.operations.contains("maintain"))
+        expect(try Data(contentsOf: path) == bad && rig.pairing.read() != nil)
+        await model.configure(.forget)
+        expect(try model.failure == nil && rig.pairing.read() == nil)
+        expect(rig.calls.operations.filter { $0 == "forgetAccount" }.count == 1)
+        await model.tick()
+        expect(model.sync.unreadable == nil && rig.calls.operations.contains("maintain"))
+        let restarted = rig.model()
+        await restarted.activate()
+        expect(restarted.sync.account == nil && restarted.sync.unreadable == nil)
+
+        // A filesystem failure cannot authorize replacement of a journal.
+        let blocked = try ModelRig(root)
+        _ = try await blocked.paired()
+        let url = try blocked.journal.location()
+        try FileManager.default.moveItem(at: url, to: url.appendingPathExtension("saved"))
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let denied = blocked.model()
+        await denied.activate()
+        await denied.configure(.forget)
+        expect(try denied.failure != nil && blocked.pairing.read() != nil)
+        expect(!blocked.calls.operations.contains("forgetAccount"))
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func interruptedActivation(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        _ = try await rig.paired()
+        let model = rig.model()
+        let read = rig.pairing.holdRead()
+        let startup = Task { await model.activate() }
+        await read.entered()
+        startup.cancel()
+        model.becameInactive()
+        let prematurelyReady = model.ready
+        read.release()
+        await startup.value
+        await model.activate()
+        await model.tick()
+        expect(!prematurelyReady && model.sync.enabled && model.ready)
+        expect(rig.calls.operations.contains("maintain"))
+
+        let sharing = try ModelRig(root)
+        let ocr = Recognition()
+        ocr.script(.success("Coffee"))
+        ocr.hold()
+        let resumed = sharing.model(recognition: ocr)
+        try sharing.outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
+        try sharing.calls.reply("capture", ["id": "photo", "class": "ordinary"])
+        let importing = Task { await resumed.activate() }
+        try await ocr.held()
+        importing.cancel()
+        resumed.becameInactive()
+        await importing.value
+        ocr.release()
+        await resumed.activate()
+        expect(try sharing.outbox.entries().isEmpty)
+        expect(sharing.calls.operations.filter { $0 == "capture" }.count == 1)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func deferredDeletion(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        await model.activate()
+        let pending = ["code": "storage_unavailable", "message": "1 file waiting for removal."]
+        try rig.calls.reply("delete", ["problems": [pending]])
+        await model.delete(try ModelRig.clip(hidden: false))
+        expect(model.problems.all.count == 1)
+        try rig.calls.reply("maintain", ["problems": [pending], "more": false])
+        await model.tick()
+        expect(model.problems.all.count == 1)
+        rig.clock.advance(3600)
+        await model.tick()
+        expect(model.problems.all.isEmpty)
+        var reports = Problems()
+        let entry = Problems.Entry(code: "storage_unavailable", message: "Unavailable")
+        reports.set(.history, [entry])
+        reports.set(.maintenance, [entry])
+        expect(reports.all == [entry])
+        reports.set(.maintenance, [Problems.Entry]())
+        expect(reports.all == [entry])
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func backgroundOpen(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let history = try folder(root.appending(path: "background-history"))
+        try Data([1]).write(to: history.appending(path: "history.db"))
+        let model = rig.model(storage: HistoryStore(directory: { history }, read: { nil },
+                                                   create: { fatalError("Missing key replaced") }))
+        expect(!(await model.backgroundRefresh()))
+        await model.activate()
+        expect(model.problems.all.map(\.code) == ["history_key_missing"])
+        expect(!model.problems.all.flatMap(\.actions).contains(.retryImports))
+        let transient = try ModelRig(root)
+        _ = try await transient.paired()
+        transient.calls.fail("open", .storageUnavailable)
+        let background = transient.model()
+        expect(!(await background.backgroundRefresh()))
+        expect(transient.phone.refreshes == 1)
+        await background.activate()
+        expect(background.ready && background.problems.all.isEmpty)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func boundedRelayPause(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        let tomorrow = Calendar.current.date(byAdding: .day, value: 1, to: Calendar.current.startOfDay(for: rig.clock.now))!
+        rig.clock.advance(tomorrow.timeIntervalSince(rig.clock.now) - 30)
+        try rig.calls.reply("sync", ["problems": [], "more": false, "quarantined": 0, "retryAfter": Int.max])
+        await model.syncNow()
+        let cap = rig.clock.now.addingTimeInterval(3600)
+        expect(try model.sync.notBefore == cap && rig.journal.load()?.notBefore == cap)
+        let formatted = cap.formatted(date: .abbreviated, time: .shortened)
+        expect(model.syncState.contains(formatted))
+        await model.syncNow()
+        expect(model.message?.contains(formatted) == true)
+        rig.clock.advance(-86400)
+        let restarted = rig.model()
+        await restarted.activate()
+        let corrected = rig.clock.now.addingTimeInterval(3600)
+        expect(try restarted.sync.notBefore == corrected && rig.journal.load()?.notBefore == corrected)
+        await restarted.syncNow()
+        await restarted.loadDevices()
+        expect(rig.relay == ["sync"])
+        try rig.devices()
+        await restarted.loadDevices(explicit: true)
+        expect(rig.relay == ["sync", "devices"])
+        await restarted.configure(.revoke(restarted.sync.devices!.items[1]))
+        expect(rig.relay == ["sync", "devices", "revoke"])
+        rig.clock.advance(3600)
+        await restarted.syncNow()
+        expect(rig.relay.last == "sync")
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func pausedDeviceRetry(_ root: URL) async throws {
+        for code: CoreError.Code in [.workerOutdated, .updateRequired] {
+            let rig = try ModelRig(root)
+            let model = try await rig.paired()
+            await model.configure(.disable)
+            rig.calls.fail("devices", code)
+            await model.loadDevices(explicit: true)
+            expect(model.sync.stop?.code == code.rawValue)
+            let restarted = rig.model()
+            await restarted.activate()
+            await restarted.loadDevices()
+            expect(restarted.sync.canCheckDevices && rig.relay == ["devices"])
+            try rig.devices()
+            await restarted.loadDevices(explicit: true)
+            expect(rig.relay == ["devices", "devices"])
+            expect(restarted.sync.devices?.confirmed == true && !restarted.sync.enabled)
+            expect(try restarted.sync.stop == nil && rig.journal.load()?.stop == nil)
+        }
     }
 }

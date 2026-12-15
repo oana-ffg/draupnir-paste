@@ -24,9 +24,7 @@ struct Draupnir: App {
                     else if phase != .active { delegate.model.becameInactive() }
                 }
                 .task(id: phase) {
-                    if phase == .active { await delegate.model.run() }
                     if phase == .background {
-                        await delegate.model.thumbnails.clear()
                         await delegate.model.scheduleRefresh()
                     }
                 }
@@ -71,6 +69,7 @@ private struct HistorySearch: ViewModifier {
 }
 
 private struct HistoryView: View {
+    @Environment(\.scenePhase) private var phase
     @ObservedObject var model: HistoryModel
     @State private var settings = false
     @State private var editing: Clip?
@@ -94,7 +93,13 @@ private struct HistoryView: View {
                             .font(.subheadline.bold()).foregroundStyle(.orange).padding(.horizontal)
                     }
                 }
-                history
+                if model.listVisible || !model.ready {
+                    history
+                } else if model.failure != nil {
+                    Button("Retry history") { Task { await model.load() } }.frame(maxHeight: .infinity)
+                } else {
+                    ProgressView().frame(maxHeight: .infinity)
+                }
                 HStack {
                     Label(model.syncState, systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")
                         .foregroundStyle(Color.muted).font(.footnote)
@@ -127,6 +132,12 @@ private struct HistoryView: View {
             .navigationTitle("Draupnir")
             .navigationBarTitleDisplayMode(.inline)
             .modifier(HistorySearch(model: model))
+            .task(id: phase == .active ? model.unlockRevision : nil) {
+                if phase == .active { await model.run() }
+            }
+            .onChange(of: model.listVisible) {
+                if !model.listVisible { editing = nil; deleting = nil }
+            }
             .task(id: model.query) {
                 do {
                     try await Task.sleep(for: .milliseconds(160))
@@ -273,6 +284,7 @@ private struct HistoryView: View {
 /// A card's preview. Previews are cached by `Thumbnails`, so a card that
 /// scrolls back into view rechecks privacy before using cached pixels.
 private struct ClipThumbnail: View {
+    @Environment(\.scenePhase) private var phase
     let thumbnails: Thumbnails
     let clip: Clip
     @State private var image: CGImage?
@@ -295,7 +307,11 @@ private struct ClipThumbnail: View {
         .background(Color.midnight.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(failure ?? "\(clip.kind.uppercased()) image")
-        .task(id: clip.id) {
+        .task(id: phase) {
+            guard phase == .active else {
+                if phase == .background { image = nil }
+                return
+            }
             do {
                 let loaded = try await thumbnails.image(for: clip)
                 try Task.checkCancellation()

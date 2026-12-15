@@ -7,7 +7,7 @@ struct Problems {
     }
 
     enum Action: Hashable {
-        case retryImports, syncNow, forgetPairing, setHistoryAside, acknowledge
+        case resetSharing(OutboxKeyMissing), retryImports, syncNow, forgetPairing, setHistoryAside, acknowledge
     }
 
     struct Entry: Hashable {
@@ -19,7 +19,12 @@ struct Problems {
 
     private var entries: [Source: [Entry]] = [:]
 
-    var all: [Entry] { Source.allCases.flatMap { entries[$0] ?? [] } }
+    // One row per distinct problem even when two checks report the same
+    // condition. Retain both sources until each has confirmed recovery.
+    var all: [Entry] {
+        var seen = Set<Entry>()
+        return Source.allCases.flatMap { entries[$0] ?? [] }.filter { seen.insert($0).inserted }
+    }
 
     mutating func set(_ source: Source, _ items: [Entry]) {
         entries[source] = items.isEmpty ? nil : items

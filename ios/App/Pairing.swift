@@ -63,3 +63,36 @@ struct Account: Equatable, Sendable {
     let endpoint: String
     let deviceID: String
 }
+
+/// One scanner presentation. The controller and delegate stay in the app,
+/// while the startup and completion ordering are exercised on the host.
+@MainActor
+final class ScannerSession {
+    private var completion: (@MainActor (Result<String, Problem>) -> Void)?
+    private var started = false
+    private var finishing = false
+
+    init(_ completion: @escaping @MainActor (Result<String, Problem>) -> Void) {
+        self.completion = completion
+    }
+
+    func start(_ scan: () throws -> Void) {
+        guard !started, completion != nil else { return }
+        started = true
+        do { try scan() }
+        catch { finish(.failure(Problem("Unable to start the QR scanner."))) }
+    }
+
+    func finish(_ result: Result<String, Problem>) {
+        guard !finishing, completion != nil else { return }
+        finishing = true
+        // startScanning may fail during SwiftUI's update pass. Deliver
+        // once on a later main-actor turn unless the sheet was dismissed.
+        Task { @MainActor in
+            completion?(result)
+            completion = nil
+        }
+    }
+
+    func cancel() { completion = nil }
+}

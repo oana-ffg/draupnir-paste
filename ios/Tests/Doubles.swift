@@ -3,6 +3,11 @@ import CryptoKit
 import Foundation
 
 extension Outbox {
+    var store: OutboxStore {
+        OutboxStore(directory: { directory }, read: { key.withUnsafeBytes { Data($0) } },
+                    create: { fatalError("Unexpected outbox key creation") })
+    }
+
     func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
         try enqueue(input, kind: kind, source: source, generation: generation())
     }
@@ -112,13 +117,22 @@ func sealShare(in outbox: Outbox, header: [String: Any], body: Data) throws -> U
 final class MemoryPairing: PairingStore, @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Data?
+    private var readGate: Turnstile?
+
+    func holdRead() -> Turnstile {
+        let gate = Turnstile()
+        lock.withLock { readGate = gate }
+        return gate
+    }
 
     enum Operation { case read, save, forget }
     private var next: Operation?
     func fail(_ op: Operation) { lock.withLock { next = op } }
 
     func read() throws -> Data? {
-        try lock.withLock {
+        let gate = lock.withLock { let gate = readGate; readGate = nil; return gate }
+        gate?.enter()
+        return try lock.withLock {
             if next == .read { next = nil; throw Problem("Reading failed") }
             return stored
         }

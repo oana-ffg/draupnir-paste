@@ -19,19 +19,71 @@ enum Storage {
         return url
     }
 
-    static func outbox(initialize: Bool) throws -> Outbox {
+    static let outbox = OutboxStore(directory: {
         guard let group = Bundle.main.object(forInfoDictionaryKey: "DraupnirGroup") as? String,
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         else { throw Problem("The Draupnir App Group is unavailable.") }
-        let directory = try folder(container, name: "Outbox")
-        // A new key only while nothing is encrypted with the old one; the
-        // pairing generation file is not encrypted.
-        let encrypted = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-            .contains { $0.hasSuffix(".share") || $0.hasSuffix(".partial") }
-        let key = try Secret.outbox.key(create: initialize && !encrypted)
+        return try folder(container, name: "Outbox")
+    }, read: { try Secret.outbox.read() }, create: { try Secret.outbox.readOrCreateKey() })
+}
+
+struct OutboxKeyMissing: Error, Hashable {
+    let files: Set<String>
+}
+
+struct OutboxStore: Sendable {
+    let directory: @Sendable () throws -> URL
+    let read: @Sendable () throws -> Data?
+    let create: @Sendable () throws -> Data
+
+    func open(initialize: Bool) throws -> Outbox {
+        let directory = try directory()
+        let key: Data
+        if let existing = try read() {
+            key = existing
+        } else {
+            guard initialize else { throw Problem("Open Draupnir to check sharing setup.") }
+            // Only a positive Keychain "not found" reaches this branch.
+            try Outbox.removeStalePartials(in: directory)
+            let files = try encrypted(in: directory)
+            guard files.isEmpty else { throw OutboxKeyMissing(files: files) }
+            do { key = try create() }
+            catch let error as NSError where error.domain == NSOSStatusErrorDomain
+                && error.code == Int(errSecDuplicateItem) {
+                guard let existing = try read() else {
+                    throw Problem("The new sharing key could not be read. Check storage and retry.")
+                }
+                key = existing
+            }
+        }
+        guard key.count == 32 else { throw Problem("Invalid encryption key. Data was preserved.") }
         let outbox = Outbox(directory: directory, key: SymmetricKey(data: key))
         if initialize { try outbox.ensureGeneration() }
         return outbox
+    }
+
+    private func encrypted(in folder: URL) throws -> Set<String> {
+        Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)
+            .filter { $0.hasSuffix(".share") || $0.hasSuffix(".partial") })
+    }
+
+    /// The app has confirmed this exact snapshot. Never treat a locked key,
+    /// a recovered key or a changed outbox as permission to discard files.
+    func reset(_ confirmed: OutboxKeyMissing) throws {
+        let folder = try directory()
+        let manager = FileManager.default
+        guard !confirmed.files.isEmpty, try encrypted(in: folder) == confirmed.files, try read() == nil else {
+            throw Problem("Sharing setup changed. Check the queue again.")
+        }
+        try Outbox.rotateGeneration(in: folder)
+        for name in confirmed.files {
+            let url = folder.appending(path: name)
+            guard try manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
+                throw Problem("An unexpected item was found in the sharing queue.")
+            }
+            try manager.removeItem(at: url)
+        }
+        _ = try open(initialize: true)
     }
 }
 
@@ -66,6 +118,9 @@ enum Secret: String {
         query[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         query[kSecValueData as String] = bytes
         let status = SecItemAdd(query as CFDictionary, nil)
+        if self == .outbox && status == errSecDuplicateItem {
+            throw NSError(domain: NSOSStatusErrorDomain, code: Int(status))
+        }
         guard status == errSecSuccess
         else { throw Problem("Cannot save the Draupnir Keychain item (\(status)).") }
     }
@@ -76,12 +131,11 @@ enum Secret: String {
         else { throw Problem("Cannot remove the Draupnir Keychain item (\(status)).") }
     }
 
-    func key(create allowed: Bool) throws -> Data {
+    func readOrCreateKey() throws -> Data {
         if let bytes = try read() {
             guard bytes.count == 32 else { throw Problem("Invalid encryption key. Data was preserved.") }
             return bytes
         }
-        guard allowed else { throw Problem("Key unavailable. Open Draupnir to set up or check storage.") }
         let bytes = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         try create(bytes)
         return bytes
