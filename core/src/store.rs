@@ -760,17 +760,12 @@ impl Store {
             check_chosen_label(label)?;
         }
         tx.execute(
-            "UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN ?3 ELSE grace END WHERE id=?4",
+            "UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN max(grace,?3) ELSE grace END WHERE id=?4",
             params![pinned, label, now() + DAY, id],
         )?;
-        if tx
-            .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
-            .exists([id])?
-        {
-            let edits = if pinned == was_pinned { 0 } else { EDIT_PIN }
-                | if label == current { 0 } else { EDIT_LABEL };
-            queue_put(&tx, id, edits)?;
-        }
+        let edits = if pinned == was_pinned { 0 } else { EDIT_PIN }
+            | if label == current { 0 } else { EDIT_LABEL };
+        remember_edit(&tx, id, edits)?;
         tx.commit()?;
         Ok(json!({}))
     }
@@ -921,10 +916,12 @@ impl Store {
             tx.execute("INSERT INTO thumbs VALUES(?,?)", params![id, thumb])?;
         }
         if origin == Origin::Remote && private {
-            // A reimport can bring an old local edit back after expiry.
-            // Keep the merged fields here without publishing them or
-            // withdrawing the authenticated copy from other devices.
-            tx.execute("DELETE FROM pending WHERE id=? AND op='put'", [&id])?;
+            // A reimport may have merged an expired edit. It now belongs
+            // to a live private row and can only travel after clearance.
+            tx.execute(
+                "UPDATE pending SET expired_created=NULL,expired_grace=NULL WHERE id=? AND op='put'",
+                [&id],
+            )?;
         }
         if origin != Origin::Remote && syncable {
             queue_put(&tx, &id, EDIT_ALL)?;
@@ -971,20 +968,19 @@ impl Store {
         visible: bool,
         clip: &Clip,
     ) -> Result<Option<(String, &'static str)>> {
-        let Some((id, kept, syncable, created, private, blob)) = self
+        let Some((id, kept, created, private, blob)) = self
             .db
             .query_row(
-                "SELECT id,pinned OR label!='',syncable,created,private,blob
+                "SELECT id,pinned OR label!='',created,private,blob
                  FROM clips WHERE digest=? ORDER BY created DESC,ord DESC LIMIT 1",
                 [digest],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, bool>(1)?,
-                        r.get::<_, bool>(2)?,
-                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, bool>(3)?,
                         r.get::<_, bool>(4)?,
-                        r.get::<_, bool>(5)?,
                     ))
                 },
             )
@@ -1024,8 +1020,8 @@ impl Store {
                 "UPDATE clips SET created=?1,ord=(SELECT max(ord)+1 FROM clips) WHERE id=?2",
                 params![clip.created, id],
             )?;
-            if syncable && !private && clip.created > created {
-                queue_put(&tx, &id, EDIT_DATE)?;
+            if clip.created > created {
+                remember_edit(&tx, &id, EDIT_DATE)?;
             }
         }
         if visible && !private {
@@ -1136,17 +1132,22 @@ impl Store {
     /// The user's "Not a secret": a private clip becomes ordinary history.
     pub fn declassify(&mut self, id: &str) -> Result<Value> {
         let tx = self.db.transaction()?;
-        let kind: String = found(
-            tx.query_row("SELECT kind FROM clips WHERE id=?", [id], |r| r.get(0)),
+        // Remote origin survives forgetting an account, even though its
+        // versions are dropped until this device joins it again.
+        let (syncable, published, masked): (bool, bool, bool) = found(
+            tx.query_row(
+                "SELECT kind!='file', remote OR EXISTS(SELECT 1 FROM versions WHERE id=?1),
+                        checked<0 FROM clips WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ),
             "clip",
         )?;
         check(
-            !tx.prepare("SELECT 1 FROM clips WHERE id=? AND checked<0")?
-                .exists([id])?,
+            !masked,
             sync::STORAGE,
             "Reconnect storage so the attachment can be checked first.",
         )?;
-        let syncable = kind != "file";
         // Agent visibility is never widened after capture. The user can still
         // share the clip with an explicit grant.
         if tx.execute(
@@ -1155,7 +1156,9 @@ impl Store {
         )? == 1
             && syncable
         {
-            queue_put(&tx, id, EDIT_ALL)?;
+            // Clearing a received copy is not a pin, label or date edit.
+            // A withdrawn ID gets its full publication through rebirth.
+            queue_put(&tx, id, if published { EDIT_CLEARED } else { EDIT_ALL })?;
         }
         tx.commit()?;
         Ok(json!({}))
@@ -1462,8 +1465,22 @@ pub(crate) const EDIT_ALL: i64 = EDIT_DATE | EDIT_PIN | EDIT_LABEL;
 /// A v1 put has NULL intent. When combining it with later edits, keep
 /// the conservative fallback only for fields without an explicit bit.
 pub(crate) const EDIT_LEGACY: i64 = 8;
-/// Carry the owner's clearance with an edit after local history expires.
+/// The owner's clearance, retained even after local history expires.
 pub(crate) const EDIT_CLEARED: i64 = 16;
+
+/// Remember edits on a private remote copy so a pull merges only the
+/// fields the owner changed here. The upload gate in next_pending
+/// requires a non-private, syncable clip before it can send them.
+fn remember_edit(db: &Connection, id: &str, edits: i64) -> Result<()> {
+    if edits != 0
+        && db
+            .prepare("SELECT 1 FROM clips WHERE id=? AND (syncable OR remote)")?
+            .exists([id])?
+    {
+        queue_put(db, id, edits)?;
+    }
+    Ok(())
+}
 
 /// Queue an upload of `id`, adding `edits` to those already waiting.
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {

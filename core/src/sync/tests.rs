@@ -1341,16 +1341,155 @@ fn classification_clearance_survives_expiry_and_an_unavailable_source() -> Resul
     Ok(())
 }
 
-#[test]
-fn classification_keeps_a_private_import_local_until_cleared_after_peer_deletion() -> Result<()> {
+/// A relay, two devices and the ID of a shared capture.
+type SyncedCapture = (Rc<Relay>, Rc<Node>, Rc<Node>, String);
+
+fn private_import() -> Result<SyncedCapture> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let b = Node::joined(&relay, &a, "Laptop");
+    // Simulate a sender whose detector did not flag this text.
     let id = a.capture(text("older text"));
-    a.execute_sql("UPDATE clips SET text='Huginn2026!',checked=0", []);
+    a.execute_sql(
+        "UPDATE clips SET text='Huginn2026!',checked=0,created=?",
+        [now() - 40 * DAY],
+    );
     a.sync()?;
     b.sync()?;
-    assert!(b.query::<bool>("SELECT private FROM clips"));
+    assert!(b.query::<bool>("SELECT private AND NOT syncable FROM clips"));
+    Ok((relay, a, b, id))
+}
+
+#[test]
+fn private_clearance_preserves_an_already_received_pin_label_and_retention() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    // A repeat, a pin removed and then restored, all before the next pull.
+    let repeated = now();
+    a.execute_sql("UPDATE clips SET created=?", [repeated]);
+    a.store(|s| store::queue_put(&s.db, &id, store::EDIT_DATE))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Important"}))?;
+    a.sync()?;
+    let before = relay.row(&id).unwrap();
+    assert!(before.keep && before.grace > 0);
+    b.sync()?;
+    assert!(
+        b.query::<bool>("SELECT private AND pinned AND label='Important' AND grace>0 FROM clips")
+    );
+    assert_eq!(b.query::<i64>("SELECT created FROM clips"), repeated);
+    assert_eq!(relay.row(&id).unwrap().nonce, before.nonce);
+    b.native("declassify", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    let after = relay.row(&id).unwrap();
+    assert!(after.keep);
+    assert_eq!((after.anchor, after.grace), (before.anchor, before.grace));
+    assert!(a.query::<bool>("SELECT pinned AND label='Important' AND declassified FROM clips"));
+    relay.advance(60 * DAY);
+    relay.sweep();
+    assert!(!relay.row(&id).unwrap().expired);
+    Ok(())
+}
+
+#[test]
+fn private_clearance_merges_only_real_edits_after_a_push_conflict() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    b.native("declassify", json!({"id":id}))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Important"}))?;
+    let peer = a.clone();
+    *relay.before_push.borrow_mut() = Some(Box::new(move || {
+        peer.sync().unwrap();
+    }));
+    assert_eq!(b.sync_once()?["more"], true);
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(
+            node.query::<bool>("SELECT pinned AND label='Important' AND declassified FROM clips")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn private_clearance_after_expiry_keeps_concurrent_peer_protection() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    b.native("declassify", json!({"id":id}))?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(!b.has(&id));
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Important"}))?;
+    a.sync()?;
+    b.sync()?;
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    for node in [&a, &b] {
+        assert!(
+            node.query::<bool>("SELECT pinned AND label='Important' AND declassified FROM clips")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn private_clearance_preserves_only_the_locally_edited_field_and_repeat() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    let repeat = b.native("capture", text("Huginn2026!"))?;
+    assert_eq!(repeat["id"], id);
+    let date = b.query::<i64>("SELECT created FROM clips");
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":"Peer"}))?;
+    a.sync()?;
+    let head = relay.head();
+    b.sync()?;
+    c.sync()?;
+    assert_eq!(relay.head(), head);
+    assert!(b.query::<bool>("SELECT private AND pinned AND label='Peer' FROM clips"));
+    b.native("declassify", json!({"id":id}))?;
+    assert_eq!(
+        b.query::<i64>("SELECT edits FROM pending"),
+        store::EDIT_DATE | store::EDIT_PIN | store::EDIT_CLEARED
+    );
+    b.sync()?;
+    for node in [&a, &b, &c] {
+        node.sync()?;
+        assert!(node.query::<bool>(
+            "SELECT NOT private AND pinned AND label='Peer' AND declassified FROM clips"
+        ));
+        assert_eq!(node.query::<i64>("SELECT created FROM clips"), date);
+        assert_eq!(
+            node.native("list", json!({}))?["items"][0]["grantable"],
+            Rc::ptr_eq(node, &b)
+        );
+    }
+    assert_eq!(relay.head(), head + 1);
+    Ok(())
+}
+
+#[test]
+fn private_clearance_while_detached_keeps_the_peers_pin_and_the_local_label() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    b.call("forgetAccount", json!({}))?;
+    b.native("edit", json!({"id":id,"pinned":false,"label":"Local"}))?;
+    b.native("declassify", json!({"id":id}))?;
+    assert_eq!(
+        b.query::<i64>("SELECT edits FROM parked"),
+        store::EDIT_LABEL | store::EDIT_CLEARED
+    );
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(a.query::<bool>("SELECT pinned AND label='Local' AND declassified FROM clips"));
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn classification_keeps_a_private_import_local_until_cleared_after_peer_deletion() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
     b.native("edit", json!({"id":id,"pinned":true,"label":"local"}))?;
     a.native("edit", json!({"id":id,"pinned":false,"label":"peer"}))?;
     a.sync()?;
@@ -1908,6 +2047,75 @@ fn a_restored_relay_never_resurrects_a_manual_deletion() -> Result<()> {
 }
 
 #[test]
+fn restore_republishes_clearance_from_either_device_without_other_edits() -> Result<()> {
+    for cleared_here in [true, false] {
+        let (relay, a, b, id) = private_import()?;
+        let old = relay.row(&id).unwrap();
+        b.native("declassify", json!({"id":id}))?;
+        b.sync()?;
+        a.sync()?;
+        restore_relay(&relay, &id, old);
+        let restoring = if cleared_here { &b } else { &a };
+        let before = relay.head();
+        restoring.sync()?;
+        assert!(relay.row(&id).unwrap().metadata.is_some());
+        let c = Node::joined(&relay, restoring, "Phone");
+        let repaired = relay.head();
+        assert!(repaired > before);
+        for node in [&a, &b, &c] {
+            node.sync()?;
+            assert!(node.query::<bool>(
+                "SELECT NOT private AND declassified AND NOT pinned AND label='' FROM clips"
+            ));
+            assert_eq!(
+                node.native("list", json!({}))?["items"][0]["grantable"],
+                Rc::ptr_eq(node, &b)
+            );
+        }
+        assert_eq!(relay.head(), repaired);
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_republishes_later_capture_and_grace_without_pin_changes() -> Result<()> {
+    let (relay, a, _, id) = private_import()?;
+    let old = relay.row(&id).unwrap();
+    let repeated = now();
+    a.execute_sql("UPDATE clips SET created=?", [repeated]);
+    a.store(|s| store::queue_put(&s.db, &id, store::EDIT_DATE))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.sync()?;
+    let target = relay.row(&id).unwrap();
+    assert!(target.grace > 0);
+    restore_relay(&relay, &id, old);
+    a.sync()?;
+    let repaired = relay.row(&id).unwrap();
+    assert_eq!(
+        (repaired.anchor, repaired.grace),
+        (target.anchor, target.grace)
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_during_a_pending_clearance_keeps_later_protection() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    let old = relay.row(&id).unwrap();
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Important"}))?;
+    a.sync()?;
+    b.sync()?;
+    b.native("declassify", json!({"id":id}))?;
+    restore_relay(&relay, &id, old);
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    let c = Node::joined(&relay, &b, "Phone");
+    assert!(c.query::<bool>("SELECT pinned AND label='Important' AND declassified FROM clips"));
+    Ok(())
+}
+
+#[test]
 fn a_restored_relay_never_drops_a_pin() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
@@ -2331,10 +2539,7 @@ fn a_reissued_repeat_never_unpins_a_peers_reissued_pin() -> Result<()> {
     Ok(())
 }
 
-/// A relay, two devices and the ID of a capture the relay expired.
-type Expired = (Rc<Relay>, Rc<Node>, Rc<Node>, String);
-
-fn expired_capture() -> Result<Expired> {
+fn expired_capture() -> Result<SyncedCapture> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let b = Node::joined(&relay, &a, "Laptop");
@@ -3702,6 +3907,58 @@ fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> R
     assert_eq!(a.query::<i64>("SELECT checked FROM clips"), store::DETECTOR);
     a.sync()?;
     assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn open_authenticates_a_masked_replacement_with_local_clearance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blobs = dir.path().join("blobs");
+    let opts =
+        json!({"db":dir.path().join("history"),"blobs":blobs,"device":"Desk","key":b64([7;32])});
+    let (mut db, _) = Store::open(&opts)?;
+    let root = [9; 32];
+    let mut html = json!({"kind":"html","text":"Huginn2026!","source":"app",
+                       "data":b64(format!("<b>{TEST_SECRET}</b>"))});
+    let id = req(&db.native("capture", &html)?, "id")?.to_owned();
+    db.declassify(&id)?;
+    let replacement = replacement_id(&root, &id);
+    html["id"] = json!(replacement);
+    html["device"] = json!("Peer");
+    html["detector"] = json!(store::DETECTOR);
+    db.capture(&html, Origin::Remote)?;
+    // The verified original was cleared here. Its replacement was
+    // previously masked and has its own cached text verdict.
+    db.db.execute(
+        "UPDATE clips SET checked=-1,private=1,hoardable=0 WHERE id=?",
+        [&replacement],
+    )?;
+    db.reissue(&root, &id, true)?;
+    let state = |db: &Store| -> rusqlite::Result<(i64, i64, bool, bool)> {
+        db.db.query_row(
+            "SELECT declassified,checked,private,agent_blocked FROM clips WHERE id=?",
+            [&replacement],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+    };
+    let masked = (store::CLEARED_HERE, -1, true, true);
+    assert_eq!(state(&db)?, masked);
+    drop(db);
+    let path = blobs.join(&replacement);
+    let offline = dir.path().join("offline");
+    std::fs::rename(&path, &offline)?;
+    let (db, opened) = Store::open(&opts)?;
+    assert_eq!(codes(&opened), [STORAGE]);
+    assert_eq!(state(&db)?, masked);
+    drop(db);
+    std::fs::rename(offline, path)?;
+    let (db, opened) = Store::open(&opts)?;
+    assert_eq!(
+        state(&db)?,
+        (store::CLEARED_HERE, store::DETECTOR, false, true)
+    );
+    assert!(opened.get("problems").is_none());
+    assert_eq!(db.full(&replacement)?["data"], html["data"]);
     Ok(())
 }
 

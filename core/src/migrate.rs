@@ -348,7 +348,7 @@ impl Store {
                 .db
                 .prepare(
                     "SELECT rowid,id,kind,text,ocr,blob,declassified,checked<0 FROM clips
-                 WHERE checked<?1 AND (NOT private OR checked<0) AND declassified!=?4
+                 WHERE checked<?1 AND (checked<0 OR (NOT private AND declassified!=?4))
                  AND rowid>?2 ORDER BY rowid LIMIT ?3",
                 )?
                 .query_map(
@@ -375,7 +375,7 @@ impl Store {
             let tx = self.db.transaction()?;
             for (row, id, kind, text, ocr, blob, clearance, masked) in &rows {
                 after = *row;
-                let mut class = if *clearance == store::CLEARED_ON_PEER {
+                if *clearance == store::CLEARED_ON_PEER {
                     // The owner's choice holds, but sharing text with
                     // agents still needs this device's current verdict.
                     tx.execute(
@@ -386,17 +386,26 @@ impl Store {
                     if !masked {
                         continue;
                     }
-                    // A previously masked attachment must still authenticate.
-                    policy::Class::Ordinary
-                } else {
+                }
+                // A reissued ID may have gained a local clearance while
+                // masked. Both clearances still require an authenticated
+                // source, even if the fallback text alone would be flagged.
+                let mut class = if *clearance == 0 {
                     store::verdict(kind, text, ocr, &[])
+                } else {
+                    policy::Class::Ordinary
                 };
                 if class == policy::Class::Ordinary
                     && *blob
                     && matches!(kind.as_str(), "html" | "rtf")
                 {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
-                        Ok(data) => class = store::verdict(kind, text, ocr, &Zeroizing::new(data)),
+                        Ok(data) => {
+                            let data = Zeroizing::new(data);
+                            if *clearance == 0 {
+                                class = store::verdict(kind, text, ocr, &data);
+                            }
+                        }
                         Err(error) if code_of(&error) == sync::STORAGE => {
                             // Earlier rows in this batch may already have
                             // withdrawn this entire lineage.
