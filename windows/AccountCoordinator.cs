@@ -138,9 +138,10 @@ internal sealed class AccountCoordinator
         finally { queue.Release(); }
     }
 
-    internal Task<JsonElement> RequestAsync(string op, long generation, string? deviceId = null) =>
+    internal Task<JsonElement> RequestAsync(string op, long generation, string? deviceId = null, CancellationToken session = default) =>
         SerializedAsync(async () =>
         {
+            session.ThrowIfCancellationRequested();
             if (!Active || generation != Generation || op is not ("sync" or "devices" or "pair" or "revoke")) throw Refused();
             if (clock.GetUtcNow() < NotBefore) throw new CoreException("rate_limited", $"The relay asked to wait until {NotBefore.LocalDateTime:g}.");
             string token = credential!, root = account!;
@@ -180,8 +181,9 @@ internal sealed class AccountCoordinator
         finally { closing = false; Changed?.Invoke(); }
     }
 
-    internal Task EnrollAsync(string input, bool join, long generation) => SerializedAsync(async () =>
+    internal Task EnrollAsync(string input, bool join, long generation, CancellationToken session = default) => SerializedAsync(async () =>
     {
+        session.ThrowIfCancellationRequested();
         if (closing || Review || Interrupted || credential != null || generation != Generation) throw Refused();
         Record(ledger with { Pending = join ? "joining" : "enrollment" });
         try
@@ -207,7 +209,7 @@ internal sealed class AccountCoordinator
         finally { Generation++; Changed?.Invoke(); }
     });
 
-    internal async Task ForgetAsync(long generation, string? revokeSelf = null)
+    internal async Task ForgetAsync(long generation, string? revokeSelf = null, CancellationToken session = default)
     {
         if (closing || generation != Generation || (revokeSelf != null && (!Active ||
             !string.Equals(revokeSelf, Value.DeviceId, StringComparison.OrdinalIgnoreCase)))) throw Refused();
@@ -217,6 +219,7 @@ internal sealed class AccountCoordinator
         {
             await SerializedAsync(async () =>
             {
+                session.ThrowIfCancellationRequested();
                 if (revokeSelf != null && (Revoked || Interrupted || clock.GetUtcNow() < NotBefore)) throw Refused();
                 if (credential != null) ledger.Forgotten.Add(credential);
                 Record(ledger with { Pending = revokeSelf == null ? "forgetting" : "revoking this device" });

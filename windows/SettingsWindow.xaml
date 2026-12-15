@@ -59,7 +59,7 @@
             <TextBlock Text="History retention in days (0 keeps everything)"/>
             <WrapPanel>
               <TextBox Name="Days" MaxLength="5" Width="90" VerticalAlignment="Center"/>
-              <Button Name="ApplyDays" Content="Apply" Click="Retention" Margin="8,0,0,0"/>
+              <Button Content="Apply" Click="Retention" Margin="8,0,0,0"/>
             </WrapPanel>
             <TextBlock Text="Pinning or labeling an item prevents automatic expiration. Vault items expire after 30 days regardless of these settings." Foreground="#A9B6CE"/>
             <TextBlock Text="Encrypted image folder"/>

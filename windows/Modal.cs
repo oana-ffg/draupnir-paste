@@ -20,7 +20,19 @@ internal static class Modal
 
     internal static Func<bool>? Top => dialogs.TryPeek(out var raise) ? raise : null;
 
-    internal static bool? Show(Window dialog) => Show(dialog.ShowDialog, () => Activate(dialog));
+    private static readonly Stack<Window> windows = new();
+    internal static bool? Show(Window dialog)
+    {
+        windows.Push(dialog);
+        try { return Show(dialog.ShowDialog, () => Activate(dialog)); }
+        finally { windows.Pop(); }
+    }
+
+    internal static void CancelDialogs()
+    {
+        foreach (var dialog in windows.ToArray())
+            if (dialog.IsVisible) dialog.Close();
+    }
 
     // The common folder picker runs a native nested loop. The WPF owner is disabled
     // inside it. Resolve its current popup at the moment the shortcut is pressed.

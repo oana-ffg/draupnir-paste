@@ -31,8 +31,10 @@ internal partial class Drawer : Window
     private readonly Dictionary<string, BitmapSource> thumbnails = [];
     private readonly Dictionary<string, Brush> deviceColors = [];
     private readonly HashSet<string> previewFailures = [], revealed = [];
-    // The vault stays unlocked for this long after the drawer hides.
-    private readonly DispatcherTimer lockTimer = new() { Interval = TimeSpan.FromSeconds(60) };
+    private readonly SessionBoundary session = new(TimeProvider.System);
+    private readonly Observer observers;
+    internal CancellationToken Session => session.Token;
+    private readonly DispatcherTimer lockTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly DispatcherTimer undoTimer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly nint handle;
     private readonly Shortcut shortcut;
@@ -73,11 +75,19 @@ internal partial class Drawer : Window
             App.Problems.Report(ExclusionProblem, CoreCode.Error, "The shelf can appear in screenshots. " + ex.Message,
                 App.Problems.Dismiss(ExclusionProblem));
         }
-        lockTimer.Tick += (_, _) => Lock();
+        lockTimer.Tick += (_, _) => { if (!session.UseVault(renew: false)) LockVault(); };
         undoTimer.Tick += (_, _) => CommitDelete();
         Deactivated += (_, _) => { if (!Modal.Active) Dismiss(); };
-        SystemEvents.SessionSwitch += SessionSwitched;
-        SystemEvents.PowerModeChanged += PowerChanged;
+        observers = new(() =>
+        {
+            SystemEvents.SessionSwitch += SessionSwitched;
+            SystemEvents.PowerModeChanged += PowerChanged;
+        }, () =>
+        {
+            SystemEvents.SessionSwitch -= SessionSwitched;
+            SystemEvents.PowerModeChanged -= PowerChanged;
+        });
+        observers.Start();
     }
 
     // The hotkey always does something visible: it raises an open dialog, explains a pending
@@ -92,6 +102,7 @@ internal partial class Drawer : Window
 
     internal void RegisterShortcut()
     {
+        observers.Start();
         try { ChangeShortcut(App.Preferences.Shortcut); }
         catch (Exception ex) when (ex is Win32Exception or FormatException)
         {
@@ -100,7 +111,7 @@ internal partial class Drawer : Window
             App.Problems.Report(HotkeyProblem, ProblemCode.HotkeyUnavailable, message,
                 new("Change shortcut…", () =>
                 {
-                    SettingsWindow.Open(this, io, shortcut: true);
+                    SettingsWindow.Open(this, shortcut: true);
                     return Task.CompletedTask;
                 }));
             Dialogs.Attention(message);
@@ -128,6 +139,8 @@ internal partial class Drawer : Window
     // Start capture, paste and the agent endpoint. A failure stays listed with a way to retry.
     internal void Start()
     {
+        observers.Start();
+        if (io != null) return;
         try
         {
             io = new DesktopIO(() => shortcut.Registered);
@@ -147,9 +160,9 @@ internal partial class Drawer : Window
 
     internal void Stop()
     {
-        SystemEvents.SessionSwitch -= SessionSwitched;
-        SystemEvents.PowerModeChanged -= PowerChanged;
-        Lock();
+        observers.Stop();
+        session.Invalidate();
+        LockNow();
         io?.Dispose();
         io = null;
         if (!shortcut.Release()) OldShortcutStuck();
@@ -195,7 +208,7 @@ internal partial class Drawer : Window
     internal async Task OpenAsync()
     {
         target = PasteTarget();
-        lockTimer.Stop();
+        if (vaultKey != null && !session.UseVault(renew: false)) LockVault();
         // A vault unlocked in this session reopens on the Vault, so a generated password can be
         // pasted into the website and then into the password manager with one authentication.
         pane = vaultKey != null ? Pane.Vault : Pane.All;
@@ -235,8 +248,7 @@ internal partial class Drawer : Window
         App.Problems.Clear(ExclusionProblem);
     }
 
-    // Forget the vault key: 60 seconds after the drawer hides, when the session locks or the
-    // computer sleeps, and when Draupnir stops.
+    // Expire even with the drawer open. Ordinary browsing does not count as Vault activity.
     private void Lock()
     {
         lockTimer.Stop();
@@ -247,6 +259,7 @@ internal partial class Drawer : Window
     // The vault key changed or was lost: the unlocked session ends now.
     internal void LockVault()
     {
+        session.Invalidate();
         Lock();
         if (pane == Pane.Vault && IsVisible) Dismiss();
     }
@@ -254,16 +267,24 @@ internal partial class Drawer : Window
     private void SessionSwitched(object sender, SessionSwitchEventArgs e)
     {
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
-            Dispatcher.InvokeAsync(LockNow);
+            EndSession();
     }
 
     private void PowerChanged(object sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Suspend) Dispatcher.InvokeAsync(LockNow);
+        if (e.Mode == PowerModes.Suspend) EndSession();
+    }
+
+    private void EndSession()
+    {
+        session.Invalidate();
+        Dispatcher.InvokeAsync(LockNow, DispatcherPriority.Send);
     }
 
     private void LockNow()
     {
+        openAfterPaste = false;
+        Modal.CancelDialogs();
         Dismiss();
         Lock();
     }
@@ -272,7 +293,6 @@ internal partial class Drawer : Window
     {
         revision++;
         CommitDelete();
-        if (vaultKey != null) lockTimer.Start();
         Hide();
         shelf.Clear();
         thumbnails.Clear();
@@ -318,7 +338,7 @@ internal partial class Drawer : Window
     internal void Settings()
     {
         Dismiss();
-        SettingsWindow.Open(this, io);
+        SettingsWindow.Open(this);
     }
 
     private void OpenSettings(object sender, RoutedEventArgs e) => Settings();
@@ -403,6 +423,7 @@ internal partial class Drawer : Window
 
     private async Task SwitchAsync(Pane next, string? label)
     {
+        if (next == Pane.Vault && vaultKey != null && !session.UseVault()) { LockVault(); return; }
         if (next == Pane.Vault && vaultKey == null && !await UnlockAsync()) return;
         CommitDelete();
         pane = next;
@@ -434,6 +455,8 @@ internal partial class Drawer : Window
         EnsureExcluded();
         // Windows Hello owns a separate window. Keep processing focus
         // changes while the provider waits, then relock if focus was lost.
+        int version = revision;
+        var token = Session;
         IsEnabled = false;
         try
         {
@@ -441,17 +464,20 @@ internal partial class Drawer : Window
             try { key = await VaultLock.UnlockAsync(wrapped, this); }
             catch (VaultKeyLostException ex)
             {
+                token.ThrowIfCancellationRequested();
                 await App.VaultLostAsync(ex.Message);
                 throw;
             }
-            if (!IsVisible || (!IsActive && !Activate()))
+            try
             {
-                key.Dispose();
-                Dismiss();
-                App.Notice("The vault locked again because the shelf lost focus while unlocking.");
-                return false;
+                IsEnabled = true;
+                if (version != revision || !IsVisible || token.IsCancellationRequested || !Modal.Activate(this))
+                    throw new OperationCanceledException();
+                session.Unlock(token);
             }
+            catch { key.Dispose(); throw; }
             vaultKey = key;
+            lockTimer.Start();
             return true;
         }
         finally { IsEnabled = true; }
@@ -502,7 +528,9 @@ internal partial class Drawer : Window
                 : query.Length > 0 ? "Nothing matches" : "No items here";
             Status.Text = pane == Pane.Archive && archiveState.Length > 0 ? archiveState : Hints();
             if (!keepSelection) Viewport.ScrollToLeftEnd();
-            Highlight(scroll: keepSelection);
+            if (!keepSelection && pane == Pane.Vault && session.Generated is { } generated)
+                shelf.Select(shelf.Items.ToList().FindIndex(item => item.Id == generated));
+            Highlight(scroll: keepSelection || pane == Pane.Vault);
             await ThumbnailsAsync(version);
         }
         catch
@@ -551,12 +579,18 @@ internal partial class Drawer : Window
         var generate = new Button { Content = "＋ Generate password", Foreground = Gold };
         generate.Click += (_, _) =>
         {
-            if (Dialogs.PasswordLength(this) is not { } length) return;
+            if (!session.UseVault()) { LockVault(); return; }
+            var token = Session;
+            int version = revision;
+            if (Dialogs.PasswordLength(this) is not { } length || version != revision) return;
             Run(async () =>
             {
-                string id = (await Core.CallAsync(new { op = "generate", length })).Text("id");
+                string id = (await Core.CallAsync(new { op = "generate", length }, token)).Text("id");
+                token.ThrowIfCancellationRequested();
+                if (revision != version || !session.UseVault(renew: false)) return;
+                session.Generated = id;
                 await LoadAsync(keepSelection: false);
-                SelectId(id);
+                if (token.IsCancellationRequested || !IsVisible || pane != Pane.Vault) return;
                 Status.Text = "Password generated. Enter pastes it and Ctrl+C copies it, as often as needed until the vault locks.";
             });
         };
@@ -925,8 +959,10 @@ internal partial class Drawer : Window
     private async Task RevealAsync(ShelfItem item)
     {
         EnsureExcluded();
-        var full = (await Core.CallAsync(new { op = "get", id = item.Id })).GetProperty("item");
-        if (!IsVisible) return;
+        int version = revision;
+        var token = Session;
+        var full = (await Core.CallAsync(new { op = "get", id = item.Id }, token)).GetProperty("item");
+        if (!IsVisible || version != revision || token.IsCancellationRequested) return;
         revealed.Add(item.Id);
         SetBody(item.Id, BodyText(full.Text("text")));
     }
@@ -955,6 +991,7 @@ internal partial class Drawer : Window
 
     private async Task RescueAsync(string id)
     {
+        if (!session.UseVault()) { LockVault(); return; }
         if (!Dialogs.Confirm(this, "Move this item to ordinary history, including any enabled sync and agent access?")) return;
         var key = vaultKey ?? throw new InvalidOperationException("The vault is locked. Open the Vault tab again.");
         await Core.VaultAsync("rescue", id, key);
@@ -966,6 +1003,7 @@ internal partial class Drawer : Window
     {
         if (pane == Pane.Vault)
         {
+            if (!session.UseVault()) { LockVault(); throw new OperationCanceledException(); }
             var key = vaultKey ?? throw new InvalidOperationException("The vault is locked. Open the Vault tab again.");
             return (Draupnir.Content.FromItem((await Core.VaultAsync("reveal", item.Id, key)).GetProperty("item")), true);
         }
@@ -973,11 +1011,14 @@ internal partial class Drawer : Window
         return (Draupnir.Content.FromItem(reply.GetProperty("item")), item.Row.Flag("private"));
     }
 
-    private DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
+    internal DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
 
     private async Task CopyAsync(ShelfItem item, bool concealed)
     {
+        int version = revision;
+        var token = Session;
         var (content, _) = await FetchContentAsync(item, "original");
+        if (version != revision || token.IsCancellationRequested) return;
         if (concealed) await Desktop.CopyConcealedAsync(content);
         else await Desktop.CopyAsync(content);
         Dismiss();
@@ -991,8 +1032,9 @@ internal partial class Drawer : Window
         try
         {
             int version = revision;
+            var token = Session;
             var (content, concealed) = await FetchContentAsync(item, mode);
-            if (version != revision) return;
+            if (version != revision || token.IsCancellationRequested) return;
             bool accept = confirmUnrestorable == item.Id;
             confirmUnrestorable = null;
             try { await Desktop.PasteAsync(target, content, concealed, accept, Dismiss); }

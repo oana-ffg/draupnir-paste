@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -206,11 +207,19 @@ internal static class Dialogs
         });
         var picture = new Image { Source = QrCode(code), Height = 360, Margin = new Thickness(0, 12, 0, 12) };
         var left = new TextBlock { Margin = new Thickness(0, 0, 0, 12) };
-        var copy = CopyButton(io, code, "Copy pairing code");
+        var copy = CopyButton(io, code, "Copy pairing code", expires);
+        code = "";
         stack.Children.Add(picture);
         stack.Children.Add(left);
         stack.Children.Add(copy);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        void Clear()
+        {
+            timer.Stop();
+            picture.Source = null;
+            copy.Tag = null;
+            copy.IsEnabled = false;
+        }
         void Tick()
         {
             var remaining = expires - DateTimeOffset.UtcNow;
@@ -219,40 +228,45 @@ internal static class Dialogs
                 left.Text = $"Expires in {(int)remaining.TotalMinutes}:{remaining.Seconds:00}";
                 return;
             }
-            timer.Stop();
+            Clear();
             picture.Visibility = Visibility.Collapsed;
-            copy.IsEnabled = false;
             left.Text = "This pairing code expired. Close this window and pair again.";
         }
         timer.Tick += (_, _) => Tick();
-        Tick();
         timer.Start();
-        dialog.Closed += (_, _) => timer.Stop();
-        Modal.Show(dialog);
+        Tick();
+        try { Modal.Show(dialog); }
+        finally { Clear(); }
     }
 
     private static BitmapImage QrCode(string value)
     {
         using var qr = QRCodeGenerator.GenerateQrCode(value, QRCodeGenerator.ECCLevel.M);
         using var png = new PngByteQRCode(qr);
-        using var stream = new MemoryStream(png.GetGraphic(5));
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.StreamSource = stream;
-        image.EndInit();
-        image.Freeze();
-        return image;
+        byte[] bytes = png.GetGraphic(5);
+        try
+        {
+            using var stream = new MemoryStream(bytes);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    private static Button CopyButton(DesktopIO io, string value, string label)
+    private static Button CopyButton(DesktopIO io, string value, string label, DateTimeOffset? expires = null)
     {
-        var copy = new Button { Content = label, Padding = new Thickness(8) };
+        var copy = new Button { Content = label, Tag = value, Padding = new Thickness(8) };
         copy.Click += async (_, _) =>
         {
             try
             {
-                await io.CopyConcealedAsync(new Content("text", value));
+                if (copy.Tag is not string text || expires <= DateTimeOffset.UtcNow) return;
+                await io.CopyConcealedAsync(new Content("text", text));
                 copy.Content = "Copied. It clears from the clipboard in 60 seconds.";
             }
             catch (Exception ex) { copy.Content = "Copy failed. " + ex.Message; }

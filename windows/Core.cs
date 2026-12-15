@@ -61,7 +61,35 @@ internal sealed class VaultKey : IDisposable
         finally { CryptographicOperations.ZeroMemory(source); }
     }
 
-    public void Dispose() => CryptographicOperations.ZeroMemory(Bytes);
+    private readonly object gate = new();
+    private bool disposed;
+    private int leases;
+
+    // Disposal closes admission immediately without blocking the dispatcher.
+    // Already admitted native calls finish before their pinned bytes are wiped.
+    internal T Use<T>(Func<byte[], T> invoke)
+    {
+        lock (gate)
+        {
+            if (disposed) throw new OperationCanceledException();
+            leases++;
+        }
+        try { return invoke(Bytes); }
+        finally
+        {
+            lock (gate)
+                if (--leases == 0 && disposed) CryptographicOperations.ZeroMemory(Bytes);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            disposed = true;
+            if (leases == 0) CryptographicOperations.ZeroMemory(Bytes);
+        }
+    }
 }
 
 internal static class Core
@@ -98,15 +126,20 @@ internal static class Core
     // serializes these operations and only holds the store during local work.
     public static Task<JsonElement> SyncAsync(object request) => Task.Run(() => Call(request));
 
-    public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
+    public static Task<JsonElement> CallAsync(object request, CancellationToken token = default) => Serialized(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        return Call(request);
+    });
 
     // Hold the same gate as deposits through the final count, challenge and proof. There is
     // no ML-KEM key on Windows. The replacement private key never goes through JSON.
-    internal static Task ResetVaultAsync(long expectedEntries, VaultKey key) => Serialized(() =>
+    internal static Task ResetVaultAsync(long expectedEntries, VaultKey key, CancellationToken token = default) => Serialized(() =>
     {
         long count = Call(new { op = "vaultSummary" }).GetProperty("count").GetInt64();
         if (count != expectedEntries) throw new VaultChangedException(count);
         string id = Call(new { op = "vaultResetChallenge" }).Text("id");
+        token.ThrowIfCancellationRequested();
         try { return Vault("vaultReset", id, key); }
         catch (CoreException ex) when (ex.Code == CoreCode.Error)
         {
@@ -177,21 +210,18 @@ internal static class Core
     // the private key out of JSON. Pass an empty id to list.
     public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() => Vault(operation, id, key));
 
-    private static JsonElement Vault(string operation, string id, VaultKey key)
+    private static unsafe JsonElement Vault(string operation, string id, VaultKey key) => key.Use(bytes =>
     {
-        unsafe
-        {
-            fixed (byte* privateKey = key.Bytes) return Reply(draupnir_vault(operation, id, privateKey, null));
-        }
-    }
+        fixed (byte* privateKey = bytes) return Reply(draupnir_vault(operation, id, privateKey, null));
+    });
 
     private static unsafe JsonElement Call(object request)
     {
         using var buffer = new MemoryStream();
-        JsonSerializer.Serialize(buffer, request, Options);
-        buffer.WriteByte(0);
         try
         {
+            JsonSerializer.Serialize(buffer, request, Options);
+            buffer.WriteByte(0);
             fixed (byte* bytes = buffer.GetBuffer()) return Reply(draupnir_call(bytes));
         }
         finally { CryptographicOperations.ZeroMemory(buffer.GetBuffer()); }

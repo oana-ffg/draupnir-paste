@@ -519,7 +519,7 @@ internal sealed class App : Application
         var keys = Keys ?? throw new InvalidOperationException("Open the clipboard history first.");
         drawer.LockVault();
         Keys? next;
-        try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner)); }
+        try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner, drawer.Session)); }
         catch (IOException)
         {
             await VaultLostAsync("The key change may be incomplete. Restart to check the saved generations.");
@@ -546,7 +546,7 @@ internal sealed class App : Application
     }
 
     // The steps of a vault setup or reset against the core, Windows Hello and dialogs.
-    private sealed class VaultSetup(Window? owner) : IVaultSetup
+    private sealed class VaultSetup(Window? owner, CancellationToken token) : IVaultSetup
     {
         public async Task<long> CountAsync() => (await Core.CallAsync(new { op = "vaultSummary" })).Number("count");
 
@@ -565,10 +565,14 @@ internal sealed class App : Application
 
         public Task<(VaultKey Private, byte[] Public)> KeypairAsync() => Core.KeypairAsync();
 
-        public Task<WrappedKey> WrapAsync(VaultKey key) => VaultLock.WrapAsync(key.Bytes, owner);
+        public Task<WrappedKey> WrapAsync(VaultKey key)
+        {
+            token.ThrowIfCancellationRequested();
+            return VaultLock.WrapAsync(key.Bytes, owner);
+        }
 
         public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key) =>
-            Core.ResetVaultAsync(expectedEntries, key);
+            Core.ResetVaultAsync(expectedEntries, key, token);
 
         public void DeleteProviderKey(Guid id) => DeleteHelloKey(id);
     }
@@ -733,9 +737,10 @@ internal sealed class App : Application
     internal static async Task ForgetPairingAsync(Window? owner)
     {
         long generation = Account.Generation;
+        var token = drawer.Session;
         if (!Dialogs.Confirm(owner, "Forget pairing on this device? Its history stays here. Unsent changes wait for the same account. " +
             "Any remaining credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
-        await Account.ForgetAsync(generation);
+        await Account.ForgetAsync(generation, session: token);
     }
 
     // Why this copy cannot update itself, or null when it can.

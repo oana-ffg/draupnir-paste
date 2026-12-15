@@ -24,7 +24,7 @@ internal partial class SettingsWindow : Window
 {
     private static SettingsWindow? open;
     private readonly Drawer drawer;
-    private readonly DesktopIO? io;
+    private System.Threading.CancellationToken command;
     private readonly DispatcherTimer recordTimeout = new() { Interval = TimeSpan.FromSeconds(15) };
     private bool busy, recording, showingShortcut;
     private int? retention;
@@ -32,10 +32,9 @@ internal partial class SettingsWindow : Window
     private static Preferences Current => App.Preferences;
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
-    private SettingsWindow(Drawer drawer, DesktopIO? io)
+    private SettingsWindow(Drawer drawer)
     {
         this.drawer = drawer;
-        this.io = io;
         InitializeComponent();
         // Kept out of screenshots, as on macOS.
         try { Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle()); }
@@ -100,11 +99,11 @@ internal partial class SettingsWindow : Window
     }
 
     // Show the settings window, or bring the open one to the front.
-    internal static void Open(Drawer drawer, DesktopIO? io, bool shortcut = false)
+    internal static void Open(Drawer drawer, bool shortcut = false)
     {
         if (open == null)
         {
-            open = new SettingsWindow(drawer, io);
+            open = new SettingsWindow(drawer);
             open.Show();
         }
         if (!Modal.Activate(open)) Dialogs.Attention("Use Alt+Tab to switch to Draupnir Settings.");
@@ -140,6 +139,7 @@ internal partial class SettingsWindow : Window
     private async void Run(Func<Task> task)
     {
         if (busy) { Status.Text = "Finish the current action first."; return; }
+        command = drawer.Session;
         busy = true;
         RefreshSync();
         Status.Text = "Working…";
@@ -158,7 +158,7 @@ internal partial class SettingsWindow : Window
         }
     }
 
-    private DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
+    private DesktopIO Desktop => drawer.Desktop;
 
     // Saves preferences at once. A failure keeps the saved ones and says why.
     private bool Save(Func<Preferences, Preferences> change)
@@ -412,7 +412,7 @@ internal partial class SettingsWindow : Window
             if (Draupnir.Retention.Shorter(current, days) && !Dialogs.Confirm(this,
                 $"Change retention from {(current == 0 ? "unlimited" : current + " days")} to {days} days? Maintenance can expire older unpinned, unlabeled history. The change reaches other devices on sync."))
                 return false;
-            try { await Core.CallAsync(new { op = "retention", days, expectedDays = current }); }
+            try { await Core.CallAsync(new { op = "retention", days, expectedDays = current }, command); }
             catch (CoreException ex) when (ex.Code == "stale" && ex.CurrentDays is int actual)
             {
                 retention = actual;
@@ -483,7 +483,7 @@ internal partial class SettingsWindow : Window
     {
         if (!Dialogs.Confirm(this, "Allow local agents to search and restore archived history for 15 minutes?")) return;
         await AuthenticateAsync();
-        await Core.CallAsync(new { op = "grantArchive" });
+        await Core.CallAsync(new { op = "grantArchive" }, command);
         Status.Text = "Archive access granted for 15 minutes.";
     });
 
@@ -517,9 +517,15 @@ internal partial class SettingsWindow : Window
     // A vault that cannot be opened here cannot confirm anyone, so the Windows password does.
     private async Task AuthenticateAsync()
     {
-        try { await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this); }
+        command.ThrowIfCancellationRequested();
+        try
+        {
+            await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this);
+            command.ThrowIfCancellationRequested();
+        }
         catch (VaultKeyLostException ex)
         {
+            command.ThrowIfCancellationRequested();
             await App.VaultLostAsync(ex.Message);
             throw;
         }
@@ -531,7 +537,8 @@ internal partial class SettingsWindow : Window
         string url = SyncAccount.ValidateOrigin(Worker.Text.Trim());
         if (!Dialogs.Confirm(this, $"Create a new encrypted history account for {url}?")) return;
         await AuthenticateAsync();
-        await App.Account.EnrollAsync(url, join: false, generation);
+        await App.Account.EnrollAsync(url, join: false, generation, command);
+        command.ThrowIfCancellationRequested();
         Dialogs.Enrollment(this, Desktop, Current.DeviceId!, Current.EnrollmentDigest!);
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
@@ -551,7 +558,7 @@ internal partial class SettingsWindow : Window
         var code = Dialogs.PairingInput(this)?.Trim();
         if (code == null || !Dialogs.Confirm(this, $"Join the synced history at {Origin(code)}? Sync stays off until you turn it on.")) return;
         await AuthenticateAsync();
-        await App.Account.EnrollAsync(code, join: true, generation);
+        await App.Account.EnrollAsync(code, join: true, generation, command);
         Status.Text = "Paired. Turn on sync when you are ready.";
     });
 
@@ -574,7 +581,8 @@ internal partial class SettingsWindow : Window
         long generation = App.Account.Generation;
         if (!Dialogs.Confirm(this, "Create a one-time pairing code? The device that uses it gets access to your synced history.")) return;
         await AuthenticateAsync();
-        var result = await App.Account.RequestAsync("pair", generation);
+        var result = await App.Account.RequestAsync("pair", generation, session: command);
+        command.ThrowIfCancellationRequested();
         Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")));
         await LoadDevicesAsync();
     });
@@ -636,8 +644,8 @@ internal partial class SettingsWindow : Window
             : $"Revoke {name}? It can no longer sync. The history already on it stays there.";
         if (!Dialogs.Confirm(this, question, "Revoke", "Cancel")) return;
         await AuthenticateAsync();
-        if (self) await App.Account.ForgetAsync(generation, id);
-        else await App.Account.RequestAsync("revoke", generation, id);
+        if (self) await App.Account.ForgetAsync(generation, id, command);
+        else await App.Account.RequestAsync("revoke", generation, id, command);
         Status.Text = self ? "This device was revoked and its pairing forgotten." : $"{name} was revoked.";
         await LoadDevicesAsync();
     }

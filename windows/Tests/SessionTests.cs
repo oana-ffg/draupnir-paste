@@ -1,0 +1,71 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using static Draupnir.Bridge.Checks;
+
+namespace Draupnir.Bridge;
+
+internal static class SessionTests
+{
+    private sealed class Clock : TimeProvider
+    {
+        internal long Seconds;
+        public override long TimestampFrequency => 1;
+        public override long GetTimestamp() => Seconds;
+    }
+
+    internal static async Task RunAsync()
+    {
+        var clock = new Clock();
+        var session = new SessionBoundary(clock);
+        var auth = session.Token;
+        session.Invalidate();
+        Require(auth.IsCancellationRequested && !session.Token.IsCancellationRequested, "Late Hello, QR and grant results are obsolete");
+        session.Unlock();
+        session.Generated = "first";
+        clock.Seconds = 59;
+        Require(session.UseVault() && session.Generated == "first", "Intentional activity retains selection");
+        for (int i = 1; i < 6; i++)
+        {
+            clock.Seconds = 59 * i;
+            Require(session.UseVault(), "Idle renewal");
+        }
+        clock.Seconds = 300;
+        Require(!session.UseVault(), "Absolute expiry wins");
+        session.Invalidate();
+        session.Unlock();
+        clock.Seconds += 60;
+        Require(!session.UseVault() && session.Generated == null, "Ordinary browsing never renews the Vault");
+        int listeners = 0;
+        var observer = new Observer(() => listeners++, () => listeners--);
+        observer.Start();
+        observer.Stop();
+        try { throw new InvalidOperationException(); }
+        catch (InvalidOperationException) { observer.Start(); observer.Start(); }
+        Require(listeners == 1, "Exactly one lock observer after apply failure");
+        observer.Stop();
+        observer.Stop();
+        Require(listeners == 0, "Shutdown is idempotent");
+
+        using var key = VaultKey.Take(Enumerable.Repeat((byte)1, 32).ToArray());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var work = Task.Run(() => key.Use(bytes =>
+        {
+            entered.SetResult();
+            finish.Task.GetAwaiter().GetResult();
+            return bytes[0];
+        }));
+        await entered.Task;
+        key.Dispose();
+        try { key.Use(bytes => bytes[0]); throw new Exception("Disposed key used"); }
+        catch (OperationCanceledException) { Require(key.Bytes[0] == 1, "Native lease is still valid"); }
+        finish.SetResult();
+        Require(await work == 1 && key.Bytes.All(b => b == 0), "Last lease wipes the key");
+        using var stop = new CancellationTokenSource();
+        stop.Cancel();
+        try { await Core.CallAsync(new { op = "generate" }, stop.Token); throw new Exception("Queued generation executed"); }
+        catch (OperationCanceledException) { Require(stop.IsCancellationRequested, "Stale work refused before native dispatch"); }
+    }
+}

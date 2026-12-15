@@ -19,6 +19,7 @@ const string Secret = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVA
 switch (args)
 {
     case []:
+        await SessionTests.RunAsync();
         RecoveryTests.Run();
         ShortcutTests.Run();
         await AccountTests.RunAsync();

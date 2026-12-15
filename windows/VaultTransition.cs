@@ -84,7 +84,7 @@ internal sealed class VaultTransition(KeyStore store)
                     throw;
                 }
                 try { await setup.CommitAsync(entries, publicKey, secret); }
-                catch (Exception ex) when (ex is CoreException or VaultChangedException)
+                catch (Exception ex) when (ex is CoreException or VaultChangedException or OperationCanceledException)
                 {
                     // The core changed nothing: the staged key file and its new Windows Hello key never applied.
                     KeyStore.Discard(staged);
