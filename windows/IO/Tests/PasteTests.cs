@@ -22,6 +22,12 @@ internal static class PasteTests
         await AgentAsync();
         await WipeFramesAsync();
         await ReplyDeadlineAsync();
+        var problems = new Problems(new ManualClock());
+        var blocked = new TaskCompletionSource();
+        AgentConnection.Drain(blocked.Task, problems, TimeSpan.Zero);
+        blocked.SetResult();
+        problems.Clear("agent-pipe"); // successful listener restart
+        Check(problems.Current.SingleOrDefault()?.Action != null, "reconnecting agents cannot clear an uncertain audit warning");
         Bitmaps();
     }
 

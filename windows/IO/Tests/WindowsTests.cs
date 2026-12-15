@@ -356,6 +356,6 @@ internal static class WindowsTests
         await cancelled.Task.WaitAsync(Budget);
         audited.SetResult();
         listener.Dispose();
-        Check(problems.Current.All(item => item.Key != AgentPipe.Problem), "the listener stopped after joining the responder");
+        Check(problems.Current.All(item => item.Key == AgentPipe.ConnectionProblem), "the listener stopped after joining the responder");
     }
 }

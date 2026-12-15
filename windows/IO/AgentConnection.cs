@@ -63,6 +63,16 @@ internal static class AgentConnection
         CheckClose(await peer.WaitAsync(writing.Token));
     }
 
+    internal static void Drain(Task listener, Problems problems, TimeSpan timeout)
+    {
+        // The next successful listener clears agent-pipe, but cannot resolve a missing audit.
+        const string key = "agent-shutdown";
+        if (!listener.Wait(timeout))
+            problems.Report(key, CoreCode.Error,
+                "The agent endpoint did not stop in time. A paste outcome may be missing from Activity. Check the destination before retrying.",
+                problems.Dismiss(key));
+    }
+
     private static Exception Disconnected(PeerEnd end)
     {
         CheckClose(end);

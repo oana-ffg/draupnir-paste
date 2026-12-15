@@ -17,7 +17,8 @@ namespace Draupnir;
 [SupportedOSPlatform("windows")]
 internal sealed class AgentPipe : IDisposable
 {
-    internal const string Problem = "agent-pipe", ConnectionProblem = "agent-connection";
+    private const string Problem = "agent-pipe";
+    internal const string ConnectionProblem = "agent-connection";
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(5), FirstRetry = TimeSpan.FromSeconds(1),
         LastRetry = TimeSpan.FromSeconds(30);
     private readonly string name;
@@ -139,9 +140,7 @@ internal sealed class AgentPipe : IDisposable
     {
         if (stop.IsCancellationRequested) return;
         stop.Cancel();
-        if (!listener.Wait(TimeSpan.FromSeconds(7)))
-            problems.Report(Problem, CoreCode.Error, "The agent endpoint did not stop in time. A paste outcome may be missing from Activity. Check the destination before retrying.",
-                problems.Dismiss(Problem));
+        AgentConnection.Drain(listener, problems, TimeSpan.FromSeconds(7));
     }
 
     [StructLayout(LayoutKind.Sequential)]
