@@ -135,6 +135,21 @@ pub(crate) fn validate(
     )?;
     validate_label(label)
 }
+/// Built-in board names a label chosen on this device may not take.
+const BOARDS: &[&str] = &[
+    "all", "pinned", "staged", "private", "vault", "archive", "activity",
+];
+/// Labels from peers and labels already stored are never checked, so a rule
+/// added later cannot reject or quarantine them.
+fn check_board_name(label: &str) -> Result<()> {
+    check(
+        !BOARDS
+            .iter()
+            .any(|board| label.trim().eq_ignore_ascii_case(board)),
+        "invalid",
+        "this label is the name of a built-in board; choose another",
+    )
+}
 pub(crate) fn validate_label(label: &str) -> Result<()> {
     check(
         label.len() <= MAX_LABEL,
@@ -220,6 +235,9 @@ struct Clip<'a> {
     purpose: &'a str,
     /// Copied through the operating system from another device, so never agent-visible.
     universal: bool,
+    /// For a restore: whether agents could read the clip before it was
+    /// archived. Archives written before this was recorded count as not visible.
+    visible_before: bool,
     thumb: Option<Vec<u8>>,
     /// The ID and device a remote clip already has.
     remote: Option<(String, &'a str)>,
@@ -235,7 +253,7 @@ impl<'a> Clip<'a> {
                     .ok_or_else(|| coded("invalid", "invalid capture date"))?
                     .min(now()),
             },
-            Origin::Local | Origin::Rescue => now(),
+            Origin::Local | Origin::Restore | Origin::Rescue => now(),
         };
         let pinned = match q.get("pinned") {
             None | Some(Value::Null) => false,
@@ -274,6 +292,7 @@ impl<'a> Clip<'a> {
             agent: s(q, "agent"),
             purpose: s(q, "purpose"),
             universal: q["remote"].as_bool().unwrap_or(false),
+            visible_before: origin == Origin::Restore && q["visible"] == true,
             thumb,
             remote,
         };
@@ -286,6 +305,9 @@ impl<'a> Clip<'a> {
             clip.source,
             clip.created,
         )?;
+        if origin == Origin::Native {
+            check_board_name(clip.label)?;
+        }
         Ok(clip)
     }
 
@@ -295,7 +317,7 @@ impl<'a> Clip<'a> {
     fn class(&self, origin: Origin) -> Class {
         match origin {
             Origin::Remote | Origin::Rescue => Class::Ordinary,
-            Origin::Native | Origin::Local => {
+            Origin::Native | Origin::Local | Origin::Restore => {
                 let markup = if self.kind == "html" || self.kind == "rtf" {
                     policy::classify_markup(&String::from_utf8_lossy(&self.data))
                 } else {
@@ -501,12 +523,14 @@ impl Store {
     pub fn metadata(&self, id: &str) -> Result<(Value, bool)> {
         found(
             self.db.query_row(
-                &format!("SELECT {FIELDS},text,ocr,blob FROM clips WHERE id=?"),
+                &format!("SELECT {FIELDS},text,ocr,blob,visible FROM clips WHERE id=?"),
                 [id],
                 |r| {
                     let mut value = item(r)?;
                     value["text"] = json!(r.get::<_, String>(13)?);
                     value["ocr"] = json!(r.get::<_, String>(14)?);
+                    // Kept in archive headers, so a restore never widens it.
+                    value["visible"] = json!(r.get::<_, bool>(16)?);
                     Ok((value, r.get::<_, bool>(15)?))
                 },
             ),
@@ -541,16 +565,24 @@ impl Store {
     pub fn edit(&mut self, q: &Value) -> Result<Value> {
         let id = req(q, "id")?;
         let label = s(q, "label");
-        validate_label(label)?;
         let pinned = q["pinned"]
             .as_bool()
             .ok_or_else(|| coded("invalid", "missing pinned"))?;
         let tx = self.db.transaction()?;
-        let changed = tx.execute(
+        let current: String = found(
+            tx.query_row("SELECT label FROM clips WHERE id=?", [id], |r| r.get(0)),
+            "clip",
+        )?;
+        // Only a new label is checked; one already stored, perhaps from a
+        // peer, never blocks a pin change.
+        if label != current {
+            validate_label(label)?;
+            check_board_name(label)?;
+        }
+        tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN ?3 ELSE grace END WHERE id=?4",
             params![pinned, label, now() + DAY, id],
         )?;
-        check(changed == 1, "not_found", "clip not found")?;
         if tx
             .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
             .exists([id])?
@@ -570,7 +602,7 @@ impl Store {
     /// Store a classified clip. Nothing is dropped: a secret the vault cannot
     /// keep stays on this device as a private clip.
     fn store(&mut self, clip: Clip, class: Class, origin: Origin) -> Result<Value> {
-        let placement = self.placement(&clip, class);
+        let placement = self.placement(&clip, class, origin);
         if !clip.import.is_empty()
             && self
                 .db
@@ -612,10 +644,13 @@ impl Store {
         };
         let ordinary = placement == Placement::Ordinary;
         let visible = ordinary
-            && matches!(origin, Origin::Native | Origin::Local)
-            && !clip.universal
-            && clip.import.is_empty()
-            && READABLE.contains(&clip.kind);
+            && match origin {
+                Origin::Native | Origin::Local => {
+                    !clip.universal && clip.import.is_empty() && READABLE.contains(&clip.kind)
+                }
+                Origin::Restore => clip.visible_before,
+                Origin::Remote | Origin::Rescue => false,
+            };
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
         if blob {
@@ -666,14 +701,16 @@ impl Store {
         Ok(json!({"id":id,"class":placement.class()}))
     }
 
-    fn placement(&self, clip: &Clip, class: Class) -> Placement {
+    fn placement(&self, clip: &Clip, class: Class, origin: Origin) -> Placement {
         match class {
             Class::Ordinary => Placement::Ordinary,
             Class::Private => Placement::Private,
+            // A restore, which an agent can trigger, never fills the vault.
             // The vault keeps neither labels nor pins and drops entries after
             // 30 days, so it takes only a fresh, unannotated secret.
             Class::Secret
-                if self.public.is_some()
+                if origin != Origin::Restore
+                    && self.public.is_some()
                     && clip.label.is_empty()
                     && !clip.pinned
                     && clip.created > now() - VAULT_DAYS * DAY =>
@@ -1464,6 +1501,84 @@ mod tests {
             .collect();
         assert_eq!(dates, [json!(100), json!(100), json!(100), json!(50)]);
         assert_eq!(failure(db.list(&json!({"before":{"id":"x"}}))), "invalid");
+        Ok(())
+    }
+
+    #[test]
+    fn a_restore_never_widens_agent_visibility_or_fills_the_vault() -> Result<()> {
+        let (root, mut db) = test_store();
+        db.paths(&json!({"blobs":db.blobs,"archive":root.path().join("archive")}))?;
+        let imported = db.capture(
+            &json!({"kind":"text","text":"imported note","source":"Pesty","importId":"imp"}),
+            Origin::Native,
+        )?;
+        let typed = db.capture(
+            &json!({"kind":"text","text":"typed note","source":"editor"}),
+            Origin::Native,
+        )?;
+        // Archived as ordinary text that the detector flags today.
+        let flagged = db.capture_as(
+            &json!({"kind":"text","text":TEST_SECRET,"source":"editor"}),
+            Class::Ordinary,
+        )?;
+        let mut restored = Vec::new();
+        for clip in [&imported, &typed, &flagged] {
+            let id = req(clip, "id")?;
+            db.archive_one(id)?;
+            db.delete(id, false)?;
+            restored.push(db.archive_restore(&json!({"id":id}))?);
+        }
+        let history = db.agent(&agent::request(json!({"op":"history","agent":"dev"})))?;
+        let shown: Vec<_> = history["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect();
+        assert_eq!(shown, [restored[1]["id"].clone()]);
+        assert_eq!(restored[2]["class"], "private");
+        assert_eq!(db.full(req(&restored[2], "id")?)?["private"], true);
+        assert_eq!(db.vault_summary()?["count"], 0);
+        // Archives written before visibility was recorded restore as not visible.
+        let old = db.capture(
+            &json!({"kind":"text","text":"old archive","source":"editor"}),
+            Origin::Restore,
+        )?;
+        assert_eq!(db.full(req(&old, "id")?)?["visible"], false);
+        Ok(())
+    }
+
+    #[test]
+    fn local_labels_cannot_take_board_names() -> Result<()> {
+        let (_t, mut db) = test_store();
+        for label in [
+            "all", "pinned", "Staged", "PRIVATE", " vault ", "archive", "activity",
+        ] {
+            let q = json!({"kind":"text","text":"note","source":"editor","label":label});
+            assert_eq!(
+                failure(db.capture(&q, Origin::Native)),
+                "invalid",
+                "{label}"
+            );
+        }
+        let id = db.capture(
+            &json!({"kind":"text","text":"note","source":"editor","label":"Pinboard"}),
+            Origin::Native,
+        )?["id"]
+            .clone();
+        let edit = json!({"id":id,"label":"Vault","pinned":false});
+        assert_eq!(failure(db.edit(&edit)), "invalid");
+        // A label from a peer or from the archive stays, and stays editable.
+        let remote = json!({"kind":"text","text":"from afar","source":"editor","label":"pinned",
+            "id":uuid::Uuid::new_v4().to_string(),"device":"pc"});
+        let remote = db.capture(&remote, Origin::Remote)?;
+        db.edit(&json!({"id":remote["id"],"label":"pinned","pinned":true}))?;
+        assert_eq!(db.full(req(&remote, "id")?)?["pinned"], true);
+        let restored = db.capture(
+            &json!({"kind":"text","text":"back","source":"editor","label":"staged"}),
+            Origin::Restore,
+        )?;
+        assert_eq!(db.full(req(&restored, "id")?)?["label"], "staged");
         Ok(())
     }
 

@@ -421,7 +421,7 @@ impl Store {
             self.db
                 .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0))?;
         let item = self.read_archive(id, &hash, ReadMode::Restore)?;
-        self.capture(&item, Origin::Local)
+        self.capture(&item, Origin::Restore)
     }
 }
 

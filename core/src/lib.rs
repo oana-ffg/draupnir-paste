@@ -29,8 +29,11 @@ enum Origin {
     /// A native shell capture. It may carry an import ID, an original date,
     /// a label, a pin and a thumbnail.
     Native,
-    /// Created inside the core on this device: an agent stage or an archive restore.
+    /// Created inside the core on this device for an agent: a stage.
     Local,
+    /// Brought back from this device's archive. Keeps the agent visibility it
+    /// was archived with and never deposits into the vault.
+    Restore,
     /// Received from another device through sync.
     Remote,
     /// Moved out of the vault after the user declared it not a secret.
