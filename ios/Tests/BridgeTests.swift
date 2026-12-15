@@ -262,11 +262,20 @@ extension Tests {
         try outbox.ensureGeneration()
         let unset = try await core.drain()
         expect(unset.held.count == 1 && unset.held[0].reason == "Saved while sharing was not fully set up.")
-        // A damaged generation stops new shares instead of writing unfenced ones.
+        // Only the app repairs the fence. Both the missing generation
+        // and a share from immediately before the damage must wait.
+        let prior = try outbox.generation()
+        try outbox.enqueue(InputStream(data: Data("Before damage".utf8)), kind: .text, source: .share)
         try Data("damaged".utf8).write(to: outbox.directory.appending(path: "generation"))
         reject { try outbox.enqueue(InputStream(data: Data("Refused".utf8)), kind: .text, source: .share) }
-        try outbox.rotateGeneration()
-        try await core.discard(Set(unset.held.map(\.id)))
+        try outbox.ensureGeneration()
+        let repaired = try outbox.generation()
+        expect(repaired != nil && repaired != prior)
+        try outbox.ensureGeneration()
+        expect(try outbox.generation() == repaired)
+        let fenced = try await core.drain()
+        expect(fenced.held.count == 2 && fenced.failed.isEmpty)
+        try await core.discard(Set(fenced.held.map(\.id)))
         expect(try outbox.entries().isEmpty)
         rig.recognition.script(nil)
         try await removeAdded(core, keeping: start)

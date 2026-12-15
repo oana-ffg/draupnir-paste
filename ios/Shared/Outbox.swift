@@ -42,10 +42,13 @@ struct Outbox: Sendable {
     private var generationFile: URL { directory.appending(path: "generation") }
 
     /// The current pairing generation, or nil before the app first set one.
-    func generation() throws -> String? {
-        guard FileManager.default.fileExists(atPath: generationFile.path) else { return nil }
-        let value = String(decoding: try Data(contentsOf: generationFile), as: UTF8.self)
+    func generation(repairing: Bool = false) throws -> String? {
+        let data: Data
+        do { data = try Data(contentsOf: generationFile) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        let value = String(decoding: data, as: UTF8.self)
         guard value.utf8.count == 32, value.allSatisfy(\.isHexDigit) else {
+            if repairing { return nil }
             throw Problem("The sharing setup is damaged. Open Draupnir to repair it.")
         }
         return value
@@ -57,9 +60,10 @@ struct Outbox: Sendable {
         try Data(value.utf8).write(to: generationFile, options: [.atomic, .completeFileProtection])
     }
 
-    /// Set a generation on first use, keeping an existing one.
+    /// Only the app repairs missing or malformed fences. A fresh value
+    /// keeps every share from before the damage out of automatic import.
     func ensureGeneration() throws {
-        if try generation() == nil { try rotateGeneration() }
+        if try generation(repairing: true) == nil { try rotateGeneration() }
     }
 
     func entries() throws -> [URL] {
