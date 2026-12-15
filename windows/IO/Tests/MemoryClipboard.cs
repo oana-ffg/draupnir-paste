@@ -19,7 +19,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal int Empties, FailedPosts;
     internal Func<int, uint, bool>? Fail;
     internal Action? AfterPublish, Closed;
-    private uint requester;
+    internal uint? LastReader { get; private set; }
     private int opening;
     private bool opened;
 
@@ -29,7 +29,6 @@ internal sealed class MemoryClipboard : IClipboardSystem
     public bool Owned { get; private set; }
     public bool InUse => Busy || opened;
     public uint Sequence { get; private set; } = 1;
-    public uint Requester() => requester;
     public uint Register(string name)
     {
         if (!registered.ContainsKey(name)) registered.Add(name, (uint)(0xC000 + registered.Count));
@@ -111,7 +110,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
 
     internal byte? Request(uint process)
     {
-        requester = process;
+        LastReader = process;
         if (Data.TryGetValue(13, out var value) && value == null) Owner?.Render(13);
         return Text;
     }
