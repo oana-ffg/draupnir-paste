@@ -3350,3 +3350,47 @@ fn vault_withdrawal_reports_unplugged_archive_and_removes_file_on_reconnect() ->
     assert!(!clip_file.exists());
     Ok(())
 }
+
+#[test]
+fn forget_detaches_a_relay_expired_copy_still_in_local_history() -> Result<()> {
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    let b = Node::joined(&first, &a, "Laptop");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b.dir.path().join("archive")})))?;
+    let id = a.capture(
+        json!({"kind":"text","text":"account 1 secret note","created":now()-35*DAY,"source":"app"}),
+    );
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.sync()?;
+    // Relay expires clip on Account 1; B pulls expiry before B's hourly maintain runs.
+    relay_advance_and_sweep(&first);
+    b.sync()?;
+    // B still holds the clip in `clips`, but `retired()` deleted `versions(id)`.
+    assert!(b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM versions"), 0);
+    // B forgets Account 1 and joins Account 2.
+    b.call("forgetAccount", json!({}))?;
+    let second = Relay::new();
+    let c = Node::first(&second, "Account2Phone");
+    let mut b = Rc::try_unwrap(b).ok().unwrap();
+    b.relay = second.clone();
+    b.join(s(&c.call("pair", json!({}))?, "code"))?;
+    b.sync()?;
+    // User pins/edits or repeats the clip on B after joining the second account.
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    b.sync()?;
+    c.sync()?;
+
+    assert!(!c.has(&id));
+    assert!(second.row(&id).is_none());
+    assert!(b.has(&id));
+    Ok(())
+}
+
+fn relay_advance_and_sweep(relay: &Relay) {
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.state.borrow_mut().time = now();
+}

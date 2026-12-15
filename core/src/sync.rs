@@ -504,7 +504,11 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO detached
                  SELECT id,?1 FROM versions UNION SELECT id,?1 FROM pending
-                 UNION SELECT id,?1 FROM withdrawals JOIN clips USING(id)",
+                 UNION SELECT id,?1 FROM withdrawals JOIN clips USING(id)
+                 UNION SELECT id,?1 FROM clips WHERE syncable OR remote
+                 UNION SELECT id,?1 FROM archives
+                 UNION SELECT id,?1 FROM lineage
+                 UNION SELECT replaces,?1 FROM lineage",
                 [&account],
             )?;
             // Operations wait for the account their clip belongs to. A
