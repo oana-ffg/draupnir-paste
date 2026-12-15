@@ -14,14 +14,27 @@ fn pin(db: &Connection) -> Result<Option<String>> {
         .optional()?)
 }
 
-// Called only when the Mac has a database but no enclave representation.
-// Never synthesize a replacement for an already bound database.
-pub fn check_enrollment(q: &Value) -> Result<Value> {
+fn existing_pin(q: &Value) -> Result<Option<String>> {
     let (db, _) = Store::connect(q, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let table = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='settings'")?
         .exists([])?;
-    if table && let Some(bound) = pin(&db)? {
+    if table { pin(&db) } else { Ok(None) }
+}
+
+/// Inspect an existing database before deciding whether to enrol keys.
+pub fn binding(q: &Value) -> Result<Value> {
+    let binding = match existing_pin(q)? {
+        None => "none",
+        Some(pin) if pin.starts_with("v1:") => "hybrid",
+        Some(_) => "classical",
+    };
+    Ok(json!({"binding":binding}))
+}
+
+// Never synthesize a replacement for an already bound database.
+pub fn check_enrollment(q: &Value) -> Result<Value> {
+    if let Some(bound) = existing_pin(q)? {
         check(
             !bound.starts_with("v1:"),
             "vault_unavailable",
@@ -269,6 +282,38 @@ pub fn open(data: Vec<u8>, entry: Option<&[u8; 32]>, id: &str) -> Result<Vec<u8>
 mod tests {
     use super::*;
     use aws_lc_rs::kem::{Ciphertext, DecapsulationKey};
+
+    #[test]
+    fn contract_vault_binding_is_read_only_even_without_a_public_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut q = json!({"db":dir.path().join("db"),"key":b64([42;32]),"device":"test","blobs":dir.path().join("blobs")});
+        let mut status = json!({"op":"vaultBinding","db":q["db"],"key":q["key"]});
+        assert_eq!(
+            code_of(&dispatch(&status, false).unwrap_err()),
+            "storage_unavailable"
+        );
+        assert!(!dir.path().join("db").exists());
+        drop(Store::open(&q)?);
+        assert_eq!(dispatch(&status, false)?["binding"], "none");
+        q["publicKey"] = pair()["publicKey"].take();
+        drop(Store::open(&q)?);
+        assert_eq!(dispatch(&status, false)?["binding"], "classical");
+        let kem = DecapsulationKey::generate(&ML_KEM_768).unwrap();
+        q["vaultMLKEM768"] = json!(b64(kem
+            .encapsulation_key()
+            .unwrap()
+            .key_bytes()
+            .unwrap()
+            .as_ref()));
+        drop(Store::open(&q)?);
+        assert_eq!(dispatch(&status, false)?["binding"], "hybrid");
+        status["key"] = json!(b64([43; 32]));
+        assert_eq!(
+            code_of(&dispatch(&status, false).unwrap_err()),
+            "unauthorized"
+        );
+        Ok(())
+    }
 
     #[test]
     fn hybrid_access_upgrade_and_downgrade_protection() -> Result<()> {

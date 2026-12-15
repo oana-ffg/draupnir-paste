@@ -48,7 +48,7 @@ Each request includes `op`, `agent`, `requestId` (a UUID) and `deadline` (Unix m
 | archive.search | query (stdin, up to 256 bytes after trimming) | items with id, created and text |
 | archive.restore | id | id |
 
-The native shell consumes `inject:true`, `text`, `target` and `concealed` internally on a successful paste request. Never return this private instruction to the client. The client rejects replies containing `inject`.
+The native shell consumes `inject:true`, `auditId`, `text`, `target` and `concealed` internally on a successful paste request. Never return this private instruction to the client. The client rejects replies containing `inject`.
 
 Input text is limited to 64 KiB (`too_large`). Up to eight slots per agent and 64 in total are available (`rate_limited`). Each write resets the slot's 15-minute expiration; reads do not extend it. Expired contents are zeroed on the next agent operation, slot metadata refresh or maintenance pass, and disappear when the app exits. Each agent may stage 30 times in 15 minutes, and all agents together 120 times (`rate_limited`).
 
