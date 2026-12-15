@@ -110,7 +110,8 @@ final class MacIO {
         return onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
     }
 
-    func checkExpiry() {
+    func resume(newSession: Bool) {
+        if newSession { endSession() }
         boardQueue.async {
             if let copy = self.concealedCopy, copy.expires <= Date() { self.clearConcealedCopy() }
         }

@@ -323,14 +323,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The probe loads the updater but never lets it reach the network.
             updater = SPUStandardUpdaterController(startingUpdater: !profile.probe, updaterDelegate: nil, userDriverDelegate: nil)
         }
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resume),
-            name: NSWorkspace.didWakeNotification, object: nil)
+        for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resume(_:)), name: event, object: nil)
+        }
         for event in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(lock), name: event, object: nil)
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(lock),
             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(resume),
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(resume(_:)),
             name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         maintenance = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.maintain() }
         resume()
@@ -377,10 +378,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         drawer?.hide()
         vault.end()
     }
-    /// Launch, wake and unlock. Sync settings that could not be read are read again first.
-    @objc func resume() {
+
+    /// Wake, unlock and session activation start a new interval. Launch and
+    /// manual sync retries have no notification and keep existing connections.
+    @objc func resume(_ notification: Notification? = nil) {
+        io.resume(newSession: notification != nil)
         problems.checkDeadlines()
-        io.checkExpiry()
         if cloud.state == .unknown { cloud.restore() }
         maintain()
         cloud.syncNow()
