@@ -1704,11 +1704,13 @@ impl Store {
             (remote_pinned, remote_label)
         };
         let tx = self.db.transaction()?;
-        if restore_edits != 0 {
-            Self::queue_restore(&tx, id, restore_edits)?;
-        }
+        // This record can clear a private import. Decide whether it can
+        // repair the restored relay using its resulting sync eligibility.
         if exists && data["declassified"] == true {
             Self::apply_clearance(&tx, id, store::CLEARED_ON_PEER)?;
+        }
+        if restore_edits != 0 {
+            Self::queue_restore(&tx, id, restore_edits)?;
         }
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=max(grace,?3),created=max(created,?4) WHERE id=?5",

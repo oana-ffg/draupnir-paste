@@ -2278,6 +2278,65 @@ fn restore_on_a_private_import_keeps_protection_without_claiming_peer_edits() ->
 }
 
 #[test]
+fn restore_uses_the_same_repair_when_a_peer_clears_a_private_copy() -> Result<()> {
+    for (was_private, lost_protection) in [(false, true), (true, false), (true, true)] {
+        let (relay, a, b, id) = private_import()?;
+        let c = Node::joined(&relay, &a, "Tablet");
+        let backup = relay.row(&id).unwrap();
+        if lost_protection {
+            a.native("edit", json!({"id":id,"pinned":true,"label":"Keep"}))?;
+            a.sync()?;
+            b.sync()?;
+        }
+        // Only one holder of the newer state participates in recovery.
+        // Compare the original publisher with the detector-flagged peer.
+        let survivor = if was_private { b } else { a };
+        assert_eq!(
+            survivor.query::<bool>("SELECT private FROM clips"),
+            was_private
+        );
+        assert_eq!(survivor.query::<i64>("SELECT count(*) FROM pending"), 0);
+        restore_relay(&relay, &id, backup);
+        c.sync()?;
+        c.native("declassify", json!({"id":id}))?;
+        c.sync()?;
+        assert!(!relay.row(&id).unwrap().keep);
+        let pushes = relay.routes("/v2/push");
+
+        // Inspect intent after the epoch change and pull, before upload.
+        assert_eq!(survivor.sync_once()?["more"], true);
+        assert_eq!(survivor.sync_once()?["more"], true);
+        assert!(
+            survivor.query::<bool>("SELECT syncable AND NOT private AND declassified FROM clips")
+        );
+        let edits = survivor.query::<Option<i64>>("SELECT (SELECT edits FROM pending)");
+        assert_eq!(
+            edits,
+            lost_protection.then_some(store::EDIT_PIN | store::EDIT_LABEL)
+        );
+        survivor.sync()?;
+        c.sync()?;
+        survivor.sync()?;
+        assert_eq!(
+            relay.routes("/v2/push") - pushes,
+            usize::from(lost_protection)
+        );
+        assert_eq!(relay.row(&id).unwrap().keep, lost_protection);
+        for node in [&survivor, &c] {
+            assert_eq!(
+                node.query::<bool>("SELECT pinned FROM clips"),
+                lost_protection
+            );
+            assert_eq!(
+                node.query::<String>("SELECT label FROM clips"),
+                if lost_protection { "Keep" } else { "" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn restore_republishes_clearance_from_either_device_without_other_edits() -> Result<()> {
     for cleared_here in [true, false] {
         let (relay, a, b, id) = private_import()?;
