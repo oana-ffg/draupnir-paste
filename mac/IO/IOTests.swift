@@ -585,13 +585,30 @@ struct IOTests {
         let twin = Window(id: 4, bounds: main.bounds, layer: 0)
         // The focused panel wins over the app's normal window.
         try check(PasteTarget.choose(focused: CGRect(x: 100, y: 80.4, width: 300, height: 200), among: [main, panel]) == panel)
-        // Identical frames: the frontmost one.
-        try check(PasteTarget.choose(focused: main.bounds, among: [twin, main]) == twin)
+        // Identical frames are ambiguous: no target rather than a guess.
+        try check(PasteTarget.choose(focused: main.bounds, among: [twin, main]) == nil)
         // A focused window the window list does not show is no target.
         try check(PasteTarget.choose(focused: CGRect(x: 5, y: 5, width: 10, height: 10), among: [main]) == nil)
-        // Without Accessibility: the frontmost normal window.
-        try check(PasteTarget.choose(focused: nil, among: [panel, main]) == main)
-        try check(PasteTarget.choose(focused: nil, among: [panel]) == nil)
+
+        // Positive, current evidence only: Accessibility must name the focused
+        // window, and the front app must be the same after the queries.
+        var front: [pid_t] = []
+        var focused: CGRect? = panel.bounds
+        var listed = [main, panel]
+        let system = PasteTarget.System(frontmost: {
+            front.isEmpty ? nil : (front.removeFirst(), "com.example.editor")
+        }, focusedFrame: { _ in focused }, windows: { _ in listed })
+        front = [42, 42]
+        try check(PasteTarget.current(system) == PasteTarget(pid: 42, bundle: "com.example.editor", window: panel.id))
+        front = [42, 43]
+        try check(PasteTarget.current(system) == nil) // Another app came to the front during the queries.
+        front = [42, 42]
+        focused = nil
+        try check(PasteTarget.current(system) == nil) // No Accessibility answer, or it timed out.
+        front = [42, 42]
+        focused = main.bounds
+        listed = [twin, main]
+        try check(PasteTarget.current(system) == nil)
     }
 
     // MARK: Images

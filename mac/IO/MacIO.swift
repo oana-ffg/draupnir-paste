@@ -13,7 +13,7 @@ final class MacIO {
     private lazy var watcher = ClipboardWatcher(board: board, queue: boardQueue, origin: {
         let app = NSWorkspace.shared.frontmostApplication
         return .init(bundle: app?.bundleIdentifier, name: app?.localizedName)
-    }, fullscreen: { PasteTarget.current()?.fullscreen == true }, ocr: OCR.text(in:), deliver: capture)
+    }, fullscreen: PasteTarget.frontIsFullscreen, ocr: OCR.text(in:), deliver: capture)
     private let capture: (ClipboardWatcher.Event) -> Void
     /// How long a concealed copy stays on the clipboard.
     private let concealedLifetime: TimeInterval

@@ -2,7 +2,9 @@ import AppKit
 import ApplicationServices
 import Carbon
 
-/// The window a paste goes to: the focused window of the frontmost app.
+/// The window a paste goes to: the focused window of the frontmost app,
+/// identified only from current, positive and unique evidence. The keystroke
+/// itself goes to the process, so this never guarantees a particular field.
 struct PasteTarget: Equatable {
     struct Window: Equatable {
         let id: CGWindowID
@@ -10,35 +12,55 @@ struct PasteTarget: Equatable {
         let layer: Int
     }
 
+    /// Where the target is read from: the system, or a test.
+    struct System {
+        /// The frontmost app other than Draupnir.
+        var frontmost: () -> (pid: pid_t, bundle: String)?
+        /// The frame of the app's Accessibility focused window; nil without an answer.
+        var focusedFrame: (pid_t) -> CGRect?
+        /// The app's on-screen windows, front to back.
+        var windows: (pid_t) -> [Window]
+
+        static let live = System(frontmost: {
+            guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
+                  app.processIdentifier != getpid() else { return nil }
+            return (app.processIdentifier, bundle)
+        }, focusedFrame: { FocusedWindow($0)?.frame }, windows: PasteTarget.windows(of:))
+    }
+
     let pid: pid_t
     let bundle: String
     let window: CGWindowID
-    /// Known to fill a display: Accessibility reports native full screen, or
-    /// the window covers a display exactly. Unknown counts as not full screen.
-    let fullscreen: Bool
     var name: String { "\(bundle)#\(window)" }
 
-    static func current() -> Self? {
-        guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
-              app.processIdentifier != getpid() else { return nil }
-        let pid = app.processIdentifier
-        let focused = FocusedWindow(pid)
-        guard let window = choose(focused: focused?.frame, among: windows(of: pid)) else { return nil }
-        let fullscreen = focused?.fullscreen == true || displays().contains(window.bounds)
-        return Self(pid: pid, bundle: bundle, window: window.id, fullscreen: fullscreen)
+    /// Nil unless Accessibility names a focused window that matches exactly
+    /// one listed window and the same app is still in front afterwards.
+    static func current(_ system: System = .live) -> Self? {
+        guard let app = system.frontmost(), let focused = system.focusedFrame(app.pid),
+              let window = choose(focused: focused, among: system.windows(app.pid)),
+              let after = system.frontmost(), after.pid == app.pid else { return nil }
+        return Self(pid: app.pid, bundle: app.bundle, window: window.id)
     }
 
-    /// The Accessibility focused window, matched to the window list by its
-    /// frame, so panels, popovers and menu-bar apps work. Without
-    /// Accessibility, the app's frontmost normal window. The window list is
-    /// front to back.
-    static func choose(focused: CGRect?, among windows: [Window]) -> Window? {
-        guard let focused else { return windows.first { $0.layer == 0 } }
+    /// The listed window with the Accessibility focused window's frame, so
+    /// panels, popovers and menu-bar apps work. Nil when none or several match.
+    static func choose(focused: CGRect, among windows: [Window]) -> Window? {
         func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= 1 }
-        return windows.first {
+        let matches = windows.filter {
             near($0.bounds.minX, focused.minX) && near($0.bounds.minY, focused.minY)
                 && near($0.bounds.width, focused.width) && near($0.bounds.height, focused.height)
         }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    /// Whether the front window is known to fill a display: Accessibility
+    /// reports native full screen, or the front app's frontmost normal window
+    /// covers a display exactly. Unknown counts as not full screen.
+    static func frontIsFullscreen() -> Bool {
+        guard let app = System.live.frontmost() else { return false }
+        if FocusedWindow(app.pid)?.fullscreen == true { return true }
+        guard let front = windows(of: app.pid).first(where: { $0.layer == 0 }) else { return false }
+        return displays().contains(front.bounds)
     }
 
     private static func windows(of pid: pid_t) -> [Window] {
@@ -70,12 +92,14 @@ private struct FocusedWindow {
     init?(_ pid: pid_t) {
         guard AXIsProcessTrusted() else { return nil }
         let app = AXUIElementCreateApplication(pid)
-        // A hung app must not stall the paste queue for the default six seconds.
+        // A hung app must not stall the paste queue for the default six
+        // seconds. The timeout is per element, so the window gets its own.
         AXUIElementSetMessagingTimeout(app, 0.3)
         var value: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         let window = value as! AXUIElement // Checked by type ID above.
+        AXUIElementSetMessagingTimeout(window, 0.3)
         func attribute(_ name: String) -> CFTypeRef? {
             var result: CFTypeRef?
             return AXUIElementCopyAttributeValue(window, name as CFString, &result) == .success ? result : nil
