@@ -54,7 +54,7 @@ internal sealed class ManualClock : TimeProvider
 
 internal static class ProblemsTests
 {
-    internal static void Run()
+    internal static async Task RunAsync()
     {
         var clock = new ManualClock();
         var problems = new Problems(clock);
@@ -102,7 +102,7 @@ internal static class ProblemsTests
         problems.Tally("skipped", CoreCode.Error, count => $"{count} copies were not saved.");
         var tally = problems.Current.Single(problem => problem.Key == "skipped");
         Check(tally.Message == "2 copies were not saved." && tally.Action?.Label == "Dismiss", "a tally counts");
-        problems.RunAsync(tally).GetAwaiter().GetResult();
+        await problems.RunAsync(tally).Bounded();
         Check(problems.Current.All(problem => problem.Key != "skipped"), "dismissing clears a tally");
         problems.Tally("skipped", CoreCode.Error, count => $"{count} copies were not saved.");
         Check(problems.Current.Single(problem => problem.Key == "skipped").Message == "1 copies were not saved.", "a dismissed tally restarts");
@@ -116,11 +116,11 @@ internal static class ProblemsTests
 
         // A failing action stays visible on its problem until the problem changes.
         problems.Report("vault", CoreCode.VaultUnavailable, "Not set up.", new("Set up", () => throw new InvalidOperationException("Hello failed.")));
-        problems.RunAsync(problems.Current.Single(problem => problem.Key == "vault")).GetAwaiter().GetResult();
+        await problems.RunAsync(problems.Current.Single(problem => problem.Key == "vault")).Bounded();
         var vault = problems.Current.Single(problem => problem.Key == "vault");
         Check(vault.Text == "Not set up. Set up failed: Hello failed.", "an action failure is shown");
-        problems.RunAsync(new Problem("vault", CoreCode.VaultUnavailable, "Not set up.",
-            new("Set up", () => throw new OperationCanceledException()), clock.Now)).GetAwaiter().GetResult();
+        await problems.RunAsync(new Problem("vault", CoreCode.VaultUnavailable, "Not set up.",
+            new("Set up", () => throw new OperationCanceledException()), clock.Now)).Bounded();
         Check(problems.Current.Single(problem => problem.Key == "vault").Failure != null, "cancelling leaves the problem as it was");
         problems.Report("vault", CoreCode.VaultUnavailable, "Unavailable.", vault.Action);
         Check(problems.Current.Single(problem => problem.Key == "vault").Failure == null, "a changed problem drops the old failure");

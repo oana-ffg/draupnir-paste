@@ -11,17 +11,16 @@ namespace Draupnir.Tests;
 
 internal static class CaptureTests
 {
-    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     private static CaptureCopy Text(uint n) => new(new("text", n.ToString()), "Synthetic", n);
 
     internal static async Task RunAsync()
     {
-        await BurstAsync();
-        await DrainAsync();
-        await BlockedNormalizationAsync();
-        await ImagesAsync();
-        await InterruptedInspectionAsync();
+        await TestRun.Portable(nameof(BurstAsync), BurstAsync);
+        await TestRun.Portable(nameof(DrainAsync), DrainAsync);
+        await TestRun.Portable(nameof(BlockedNormalizationAsync), BlockedNormalizationAsync);
+        await TestRun.Portable(nameof(ImagesAsync), ImagesAsync);
+        await TestRun.Portable(nameof(InterruptedInspectionAsync), InterruptedInspectionAsync);
         Policy();
         TextFormats();
         int failures = 0;
@@ -46,18 +45,18 @@ internal static class CaptureTests
             return Task.FromResult<CaptureCopy?>(Text(n));
         }, async copy =>
         {
-            if (copy.Created == 1) { started.SetResult(); await release.Task; }
+            if (copy.Created == 1) { started.SetResult(); await release.Task.Bounded(); }
             saved.Enqueue(copy.Created);
         }, _ => throw new Exception("unexpected image"), new(100), lost.Enqueue, lost.Enqueue);
         queue.Signal(1);
-        await started.Task.WaitAsync(Limit);
+        await started.Task.Bounded();
         queue.Signal(3);
-        await third.Task.WaitAsync(Limit);
+        await third.Task.Bounded();
         queue.Signal(4);
         var draining = queue.CompleteAsync();
         Check(!draining.IsCompleted, "accepted copies must drain on quit");
         release.SetResult();
-        await draining.WaitAsync(Limit);
+        await draining.Bounded();
         Check(saved.SequenceEqual([1L, 3L, 4L]) && lost.IsEmpty, "storage cannot block clipboard reads and shutdown drains FIFO");
 
         var reading = Signal();
@@ -65,17 +64,17 @@ internal static class CaptureTests
         int missed = 0;
         var coalescing = new CaptureQueue(async n =>
         {
-            if (n == 5) { reading.SetResult(); await resume.Task; return null; }
+            if (n == 5) { reading.SetResult(); await resume.Task.Bounded(); return null; }
             return Text(n);
         }, copy => { saved.Enqueue(copy.Created); return Task.CompletedTask; }, _ => throw new Exception(),
             new(100), _ => Interlocked.Increment(ref missed), lost.Enqueue);
         coalescing.Signal(5);
-        await reading.Task.WaitAsync(Limit);
+        await reading.Task.Bounded();
         coalescing.Signal(6);
         coalescing.Signal(6);
         coalescing.Signal(7);
         resume.SetResult();
-        await coalescing.CompleteAsync().WaitAsync(Limit);
+        await coalescing.CompleteAsync().Bounded();
         Check(missed == 1 && lost.IsEmpty && saved.Last() == 7, "count a displaced change once, ignore duplicates and intentional skips");
     }
 
@@ -89,19 +88,19 @@ internal static class CaptureTests
             return Task.FromResult<CaptureCopy?>(new(new("png", "", new byte[30]), "Synthetic", n));
         }, _ => throw new Exception(), _ => throw new IOException("worker exit"), budget, skipped.Enqueue, skipped.Enqueue);
         queue.Signal(1);
-        await queue.CompleteAsync().WaitAsync(Limit);
+        await queue.CompleteAsync().Bounded();
         Check(skipped.Count == 1 && budget.TryTake(30), "a failed worker is counted and releases its claim even during quit");
         var blocked = Signal();
         var release = Signal();
         var stuck = new CaptureQueue(async n =>
         {
             blocked.SetResult();
-            await release.Task;
+            await release.Task.Bounded();
             return null;
         }, _ => throw new Exception(), _ => throw new Exception(), budget, skipped.Enqueue, skipped.Enqueue);
         stuck.Signal(2);
-        await blocked.Task.WaitAsync(Limit);
-        Check(!await stuck.CompleteAsync(TimeSpan.Zero).WaitAsync(Limit) && skipped.Count == 1,
+        await blocked.Task.Bounded();
+        Check(!await stuck.CompleteAsync(TimeSpan.Zero).Bounded() && skipped.Count == 1,
             "a stalled foreign renderer reports a drain timeout without miscounting skipped copies");
         release.SetResult();
     }
@@ -123,25 +122,25 @@ internal static class CaptureTests
         {
             Interlocked.Increment(ref attempts);
             started.TrySetResult();
-            await release.Task;
+            await release.Task.Bounded();
         }, budget, skipped.Enqueue, skipped.Enqueue);
         queue.Signal(1);
-        await started.Task.WaitAsync(Limit);
+        await started.Task.Bounded();
         queue.Signal(2);
-        await second.Task.WaitAsync(Limit);
+        await second.Task.Bounded();
         var stopping = queue.CompleteAsync(TimeSpan.Zero);
         try
         {
-            Check(stopping.IsCompleted && !await stopping && queue.Cutoff.IsCancellationRequested,
+            Check(stopping.IsCompleted && !await stopping.Bounded() && queue.Cutoff.IsCancellationRequested,
                 "an unresponsive image worker cannot keep shutdown waiting after the drain deadline");
         }
         finally { release.SetResult(); }
-        Check(await queue.CompleteAsync().WaitAsync(Limit) && attempts == 1 && budget.TryTake(2) && skipped.IsEmpty,
+        Check(await queue.CompleteAsync().Bounded() && attempts == 1 && budget.TryTake(2) && skipped.IsEmpty,
             "the late worker releases its claim and queued work never starts after cutoff");
         var recovery = Signal();
         var recovering = new CaptureQueue(_ => throw new Exception(), _ => throw new Exception(), _ => throw new Exception(),
             budget, skipped.Enqueue, skipped.Enqueue);
-        Check(!await recovering.CompleteAsync(TimeSpan.Zero, recovery.Task), "the recovery scan shares the same total deadline");
+        Check(!await recovering.CompleteAsync(TimeSpan.Zero, recovery.Task).Bounded(), "the recovery scan shares the same total deadline");
         recovery.SetResult();
     }
 
@@ -256,17 +255,17 @@ internal static class CaptureTests
             {
                 Check(data.Data == bytes, "only the normalized still is inspected");
                 ready.SetResult();
-                await release.Task;
+                await release.Task.Bounded();
                 return new([2], "checked");
             }
             var work = pending.ProcessAsync(copy, Normalize, Analyze, save => { stored.Enqueue(save); return Task.CompletedTask; },
                 _ => failures++, default);
-            await ready.Task.WaitAsync(Limit);
+            await ready.Task.Bounded();
             var file = dir.GetFiles().Single();
             Check(File.ReadAllBytes(file.FullName).AsSpan().IndexOf(bytes) == -1 && stored.IsEmpty,
                 "only encrypted local bytes exist before the verdict");
             release.SetResult();
-            await work.WaitAsync(Limit);
+            await work.Bounded();
             Check(stored.Single() is { Details.Ocr: "checked", Copy.Created: 17 } && failures == 1 && !dir.GetFiles().Any(),
                 "a bad encoding is counted, a valid one is classified, and the staging file is retired");
 

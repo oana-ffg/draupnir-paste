@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
 
 namespace Draupnir.Tests;
@@ -10,9 +11,9 @@ internal static class Expect
         if (!success) throw new Exception(reason);
     }
 
-    internal static async Task Reject<T>(Func<Task> operation) where T : Exception
+    internal static async Task Reject<T>(Func<Task> operation, [CallerMemberName] string caller = "") where T : Exception
     {
-        try { await operation(); }
+        try { await operation().Bounded(caller); }
         catch (T) { return; }
         throw new Exception($"Expected {typeof(T).Name}.");
     }

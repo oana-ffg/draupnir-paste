@@ -35,14 +35,14 @@ internal static class UpdateTests
         try
         {
             Key();
-            await Valid(folder);
-            await Tampered(folder);
-            await Manifests(folder);
-            await WrongKey();
-            await Missing(folder);
-            await FeedRules(folder);
-            await Stalled(folder);
-            await Staged(folder);
+            await TestRun.Portable(nameof(Valid), () => Valid(folder));
+            await TestRun.Portable(nameof(Tampered), () => Tampered(folder));
+            await TestRun.Portable(nameof(Manifests), () => Manifests(folder));
+            await TestRun.Portable(nameof(WrongKey), WrongKey);
+            await TestRun.Portable(nameof(Missing), () => Missing(folder));
+            await TestRun.Portable(nameof(FeedRules), () => FeedRules(folder));
+            await TestRun.Portable(nameof(Stalled), () => Stalled(folder));
+            await TestRun.Portable(nameof(Staged), () => Staged(folder));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }
@@ -175,17 +175,17 @@ internal static class UpdateTests
         var locator = new TestVelopackLocator("Draupnir.Paste", "0.1.0", packages, packages, packages, null, "win");
         var source = release.Source();
         var manager = new UpdateManager(source, locator: locator);
-        var update = await manager.CheckForUpdatesAsync() ?? throw new Exception("the real Velopack manager found no update");
-        await manager.DownloadUpdatesAsync(update);
+        var update = await manager.CheckForUpdatesAsync().Bounded("Velopack update check") ?? throw new Exception("the real Velopack manager found no update");
+        await manager.DownloadUpdatesAsync(update).Bounded("Velopack download");
         string package = Path.Combine(packages, Name);
         source.VerifyStaged(update.TargetFullRelease, package);
 
         // Velopack finds the package in its folder and downloads nothing; this check never verified it.
         var again = release.Source();
         var cached = new UpdateManager(again, locator: locator);
-        var offer = await cached.CheckForUpdatesAsync() ?? throw new Exception("no update offered again");
+        var offer = await cached.CheckForUpdatesAsync().Bounded("Velopack cached check") ?? throw new Exception("no update offered again");
         int requests = release.Requests;
-        await cached.DownloadUpdatesAsync(offer);
+        await cached.DownloadUpdatesAsync(offer).Bounded("Velopack cached download");
         Check(release.Requests == requests, "Velopack reuses a complete package without a request");
         await Refused(UpdateCheck.PackageSignature, () => Task.Run(() => again.VerifyStaged(offer.TargetFullRelease, package)),
             "a package this check did not download");
@@ -209,8 +209,7 @@ internal static class UpdateTests
 
     private static async Task TimesOut(Task operation, string reason)
     {
-        Check(await Task.WhenAny(operation, Task.Delay(TimeSpan.FromSeconds(10))) == operation, $"{reason}: still waits after 10 seconds");
-        try { await operation; }
+        try { await operation.Bounded(); }
         catch (TimeoutException) { return; }
         throw new Exception($"{reason}: finished without timing out");
     }
@@ -299,7 +298,7 @@ internal static class UpdateTests
 
     private static async Task Refused(UpdateCheck check, Func<Task> operation, string reason)
     {
-        try { await operation(); }
+        try { await operation().Bounded(); }
         catch (UpdateRejectedException ex)
         {
             Check(ex.Check == check, $"{reason}: failed {ex.Check} instead of {check}");
