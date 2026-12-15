@@ -246,7 +246,17 @@ internal static class WindowsTests
         finally { offer.Release(); }
 
         var prior = await host.SnapshotAsync(Budget, default);
-        var held = host.Prepare(prior, Text("held"), true);
+        var late = host.Prepare(prior, Text("late"), true);
+        try
+        {
+            await host.PublishAsync(late, DateTimeOffset.MaxValue, default);
+            Check(await host.ArmAsync(late, default) && !await late.WaitForDeliveryAsync(TimeSpan.Zero), "the offer timed out");
+            var read = await reader.LockedAsync(() => NativeClipboard.Read(ClipboardFormats.Unicode, 4096L), Budget, default);
+            Check(read.Status == ReadStatus.Unreadable, "a late WM_RENDERFORMAT before restore returns no bytes");
+            Check(await host.SettleAsync(late, Settlement.Restore, Budget) == SettleResult.Done, "timeout restores");
+        }
+        finally { late.Release(); }
+        var held = host.Prepare(await host.SnapshotAsync(Budget, default), Text("held"), true);
         using var release = new ManualResetEventSlim();
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try

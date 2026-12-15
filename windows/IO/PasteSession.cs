@@ -132,7 +132,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
                     sent = true;
                     if (!released) keysStuck();
                     // After V-down cancellation must not interrupt settlement.
-                    delivered = await Task.WhenAny(offer.Delivered, Task.Delay(timings.Delivery)) == offer.Delivered;
+                    delivered = await offer.WaitForDeliveryAsync(timings.Delivery);
                     if (delivered) await Task.Delay(timings.Settle);
                     await clipboard.WaitClosedAsync(timings.Closed);
                 }

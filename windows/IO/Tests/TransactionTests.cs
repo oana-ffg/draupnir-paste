@@ -313,7 +313,36 @@ internal static class TransactionTests
         Check((await f.Run()) is { Status: "restored", Delivery: "delivered" } && f.Stuck == 1 && f.Board.Text == 1,
             "an armed windowless reader is a hint and a stuck key is reported");
         f.Target.Reader = null;
-        Check((await f.Run()).Delivery == "not_requested", "no request gives no timing signal");
+        bool checkedLate = false;
+        f.Board.CheckingOpen = () =>
+        {
+            checkedLate = true;
+            Check(f.Board.Request(88) == null, "a reader during the close wait cannot obtain an expired offer");
+        };
+        Check((await f.Run()).Delivery == "not_requested" && checkedLate, "no request gives no timing signal");
+        f.Board.CheckingOpen = null;
+        using var closing = new Fixture();
+        closing.Target.Reader = null;
+        closing.Target.AfterSend = () =>
+        {
+            closing.Host.BeginShutdown();
+            Check(closing.Board.Request(88) == null, "shutdown withdraws an armed offer before draining");
+        };
+        Check((await closing.Run()).Delivery == "not_requested" && closing.Board.Text == 1, "shutdown still settles");
+        using var late = new Fixture();
+        var offer = late.Host.Prepare(await late.Snapshot(), Payload(), true);
+        try
+        {
+            await late.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await late.Host.ArmAsync(offer, default), "the late reader test armed");
+            var waiting = offer.WaitForDeliveryAsync(TimeSpan.FromSeconds(1));
+            late.Clock.Now += TimeSpan.FromSeconds(1);
+            Check(late.Board.Request(88) == null, "the release deadline holds even before the timer callback runs");
+            late.Clock.AdvanceTo(late.Clock.Now);
+            Check(!await waiting && await late.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
+                "a refused late reader does not count as delivery");
+        }
+        finally { offer.Release(); }
         f.Board.AfterPublish = () => f.Board.Owner!.RenderAll();
         await Reject<PasteRefusedException>(() => f.Run());
         Check(f.Board.Text == null, "closing does not persist sensitive bytes");

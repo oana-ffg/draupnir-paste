@@ -27,7 +27,15 @@ internal sealed class MemoryClipboard : IClipboardSystem
     public IClipboardOwner? Owner { get; set; }
     public nint OwnerWindow => Owned ? 1 : 2;
     public bool Owned { get; private set; }
-    public bool InUse => Busy || opened;
+    internal Action? CheckingOpen;
+    public bool InUse
+    {
+        get
+        {
+            CheckingOpen?.Invoke();
+            return Busy || opened;
+        }
+    }
     public uint Sequence { get; private set; } = 1;
     public uint Register(string name)
     {

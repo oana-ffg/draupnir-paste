@@ -609,13 +609,16 @@ internal sealed class ClipboardHost : IDisposable
         while (system.InUse && clock.Elapsed < timeout) await Task.Delay(OpenRetry);
     }
 
+    // Withdraw offers synchronously, before waiting for the pipe or capture to drain.
+    internal void BeginShutdown() => closing = true;
+
     // Settle pending cleanup and clear a concealed copy that is still ours, then close the
     // clipboard window, which clears or renders an offer still on the clipboard. Runs on the
     // thread pool, so blocking the UI thread here cannot deadlock it.
     public void Dispose()
     {
-        if (closing) return;
-        closing = true;
+        if (stop.IsCancellationRequested) return;
+        BeginShutdown();
         stop.Cancel();
         var last = Task.Run(() => LockedAsync(() =>
         {
@@ -704,7 +707,25 @@ internal sealed class ClipboardHost : IDisposable
 
         // The first successful render after arming is a timing hint. A hosted window can
         // use another process to read the clipboard, and any reader can open it without a HWND.
-        internal Task Delivered => delivered.Task;
+        private (long Start, TimeSpan Limit)? deliveryWait;
+
+        internal async Task<bool> WaitForDeliveryAsync(TimeSpan timeout)
+        {
+            lock (delivered)
+            {
+                if (delivered.Task.IsCompleted) return true;
+                deliveryWait = (host.time.GetTimestamp(), timeout);
+            }
+            await Task.WhenAny(delivered.Task, Task.Delay(timeout, host.time));
+            lock (delivered)
+            {
+                // A render already inside Set wins. Otherwise withdraw before waiting for
+                // the clipboard to close, even if the reader holds it throughout cleanup.
+                if (delivered.Task.IsCompleted) return true;
+                invalidated = true;
+                return false;
+            }
+        }
 
         // The state is read once, at entry: a request that began unarmed is answered as unarmed.
         public override void Render(uint format)
@@ -721,10 +742,17 @@ internal sealed class ClipboardHost : IDisposable
             foreach (var (offered, data) in Payload.Formats)
             {
                 if (offered != format) continue;
-                host.system.Set(format, data);
-                // Rendering changes the sequence number too.
-                Generation = host.system.Sequence;
-                if (armed) delivered.TrySetResult();
+                lock (delivered)
+                {
+                    if (Invalidated) return;
+                    // Timer continuations can be delayed. Check the same monotonic deadline
+                    // at the point of release, without blocking subsequent formats on success.
+                    if (!delivered.Task.IsCompleted && deliveryWait is { } wait &&
+                        host.time.GetElapsedTime(wait.Start) >= wait.Limit) return;
+                    host.system.Set(format, data);
+                    Generation = host.system.Sequence;
+                    if (armed) delivered.TrySetResult();
+                }
                 return;
             }
         }

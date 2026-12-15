@@ -153,6 +153,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         if (stop.IsCancellationRequested) return;
         SystemEvents.SessionSwitch -= SessionChanged;
         SystemEvents.PowerModeChanged -= PowerChanged;
+        clipboard.BeginShutdown();
         stop.Cancel();
         agents.Dispose();
         capture.Dispose();
