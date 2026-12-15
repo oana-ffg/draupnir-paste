@@ -91,7 +91,10 @@ enum ImageCapture {
     /// most 2560 px.
     static func prepare(_ data: Data, recognize: (CGImage) throws -> String) throws -> Prepared {
         guard data.count <= Outbox.Kind.image.limit else { throw tooLarge }
+        try StillImage.check(data)
         let source = try Source(data, maxPixels: maxInputPixels)
+        guard source.single || source.type.conforms(to: .heif) || source.type.conforms(to: .heic)
+        else { throw Problem("Choose a still image.") }
         let photo = [UTType.jpeg, .heic, .heif].contains { source.type.conforms(to: $0) }
         guard photo || [UTType.png, .webP].contains(where: { source.type.conforms(to: $0) })
         else { throw Problem(Input.unsupported) }

@@ -97,12 +97,12 @@ extension Tests {
             return nil
         }
         let text = NSItemProvider(object: "Shared alongside a GIF" as NSString)
-        let (saved, refusal) = await Input.enqueue([gif, text], outbox: outbox, source: .share)
-        expect(saved == 1 && refusal == Input.unsupported)
+        let result = await Input.enqueue([gif, text], outbox: outbox, source: .share)
+        expect(result.saved == 1 && result.refusal == Input.unsupported)
         let entries = try outbox.entries()
         expect(try entries.count == 1 && outbox.read(entries[0]).0.kind == .text)
-        let (none, limit) = await Input.enqueue([], outbox: outbox, source: .share)
-        expect(none == 0 && limit != nil)
+        let none = await Input.enqueue([], outbox: outbox, source: .share)
+        expect(!none.committed && none.refusal != nil)
     }
 
     // MARK: Pairing

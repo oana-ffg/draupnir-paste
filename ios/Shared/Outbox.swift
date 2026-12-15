@@ -90,7 +90,7 @@ struct Outbox: Sendable {
         }
     }
 
-    func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
+    func enqueue(_ input: InputStream, kind: Kind, source: Source, generation: String?) throws {
         let id = UUID().uuidString
         let temporary = directory.appending(path: id + ".partial")
         let final = directory.appending(path: id + ".share")
@@ -107,7 +107,7 @@ struct Outbox: Sendable {
                 index += 1
             }
             let header = Header(version: Self.version, source: source, kind: kind,
-                                created: Int64(Date.now.timeIntervalSince1970), generation: try generation())
+                                created: Int64(Date.now.timeIntervalSince1970), generation: generation)
             try write(JSONEncoder().encode(header))
             input.open()
             defer { input.close() }

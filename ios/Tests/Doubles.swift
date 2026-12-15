@@ -2,6 +2,12 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 
+extension Outbox {
+    func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
+        try enqueue(input, kind: kind, source: source, generation: generation())
+    }
+}
+
 /// Preferences in memory, so tests never touch the user's defaults.
 final class MemoryPreferences: Preferences, @unchecked Sendable {
     private let lock = NSLock()
