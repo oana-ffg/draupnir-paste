@@ -100,7 +100,7 @@ internal sealed class ProfileStore
     internal static readonly string DefaultRoot =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Draupnir", "Data");
 
-    private sealed record LegacyProfile(byte[] Key, byte[] PublicKey, WrappedKey Vault, Preferences Settings);
+    private sealed record LegacyProfile(Preferences Settings);
 
     private readonly string root;
     private readonly IDataProtector protector;
@@ -137,7 +137,12 @@ internal sealed class ProfileStore
          Copy(name, "settings.dat") || Copy(name, "accounts.dat") || Copy(name, "incidents.dat"));
     private static bool OwnedFolder(string name) => name is "images" or "history.sqlite.spool";
     internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFileSystemEntries(root).Any(path => History(Path.GetFileName(path)));
-    internal bool MissingDatabase => HasHistory && !File.Exists(Database);
+    // A surviving key, account or local attachment can belong to a database
+    // that was lost. Even a failed first launch needs an explicit fresh start.
+    internal bool MissingDatabase => !File.Exists(Database) && Directory.Exists(root) &&
+        (Directory.EnumerateFileSystemEntries(root).Select(Path.GetFileName).Any(name => name != null &&
+            (History(name) || Copy(name, "keys.dat") || Copy(name, "profile.dat") || Copy(name, "accounts.dat"))) ||
+         Directory.Exists(Images) && Directory.EnumerateFileSystemEntries(Images).Any());
 
     // FileShare.None fences other logon sessions too. Keep this handle through shutdown.
     internal FileStream Lock() => new(Path.Combine(root, "profile.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
@@ -236,12 +241,7 @@ internal sealed class ProfileStore
     private static Preferences ParseSettings(byte[] data) =>
         JsonSerializer.Deserialize<Preferences>(data) ?? throw new InvalidDataException("Empty settings.");
 
-    private static Keys LegacyKeys(byte[] data)
-    {
-        var legacy = JsonSerializer.Deserialize<LegacyProfile>(data) ?? throw new InvalidDataException("The legacy profile is empty.");
-        if (legacy.Key is not { Length: 32 }) throw new InvalidDataException("Invalid legacy profile.");
-        return KeyStore.ParseVault(new Keys(legacy.Key, legacy.PublicKey, legacy.Vault), "").Keys;
-    }
+    private static Keys LegacyKeys(byte[] data) => KeyStore.Parse(data).Keys;
 
     // Split the legacy profile.dat, which held the history key and every preference in one file
     // rewritten on each change, into keys.dat and settings.dat. The legacy file is renamed only
@@ -258,9 +258,9 @@ internal sealed class ProfileStore
             var existing = Keys.Scan().Intact;
             if (legacy.Settings == null || legacy.Settings.Denylist == null) throw new InvalidDataException("Missing legacy preferences.");
             if (existing.Count == 0) Keys.Create(migrated);
-            else if (existing.Any(copy => !copy.Keys.Key.AsSpan().SequenceEqual(legacy.Key)))
+            else if (existing.Any(copy => !copy.Keys.Key.AsSpan().SequenceEqual(migrated.Key)))
                 throw new InvalidDataException("keys.dat and profile.dat hold different history keys.");
-            if (!Keys.Scan().Intact.Any(copy => copy.Keys.Key.AsSpan().SequenceEqual(legacy.Key)))
+            if (!Keys.Scan().Intact.Any(copy => copy.Keys.Key.AsSpan().SequenceEqual(migrated.Key)))
                 throw new IOException("The migrated history key did not read back.");
             if (settings.Scan(ParseSettings).Intact.Count == 0) SaveSettings(legacy.Settings.WithPasswordManagers());
             if (settings.Scan(ParseSettings).Intact.Count == 0) throw new IOException("The migrated settings did not read back.");

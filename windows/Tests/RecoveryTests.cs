@@ -40,6 +40,7 @@ internal static class RecoveryTests
                 var broken = new ProfileStore(root.CreateSubdirectory("broken").FullName, new Broken());
                 try { broken.Keys.Stage(new(new byte[32], null, null)); throw new Exception("Staged corrupt key"); }
                 catch (IOException) { Require(broken.Keys.Scan().Intact.Count == 0, "Verify staged bytes before a reset"); }
+                Require(broken.MissingDatabase, "Even a key-only profile cannot silently open an empty history");
                 using var owner = store.Lock();
                 try { using var other = Open().Lock(); throw new Exception("Second writer admitted"); }
                 catch (IOException) { Require(owner.CanWrite, "One owner across sessions"); }

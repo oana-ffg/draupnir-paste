@@ -57,6 +57,20 @@ internal static class KeysBridge
         Require(selection.Superseded.Single().Vault!.HelloId == other.Vault!.HelloId, "The unapplied reset is superseded");
         var unbound = await store.SelectAsync(keys => Task.FromResult(keys.Vault == null ? KeyFit.Fits : KeyFit.Unbound));
         Require(unbound.Source == file.Backup, "Uncommitted setup never binds on its own after cancellation");
+        file.WriteNew(KeyStore.Serialize(other with { Vault = Hello(), Generation = 4 }), "newer-backup");
+        var restored = await store.SelectAsync(HistoryCheck.For(db));
+        Require(restored.Superseded.Count == 1, "A restored older database must not retire an ordinary newer backup provider");
+        var interrupted = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "interrupted")).FullName, protector);
+        var stage = interrupted.Keys.Stage(vault);
+        var only = await interrupted.Keys.SelectAsync(_ => Task.FromResult(KeyFit.Unbound));
+        Require(only.Keys is { Vault: null, PublicKey: null } && only.Source == stage.Staged, "An uncommitted key alone can recover history but never enroll a Vault");
+        var parked = interrupted.Keys.Commit(only);
+        Require(parked.Count == 1 && File.Exists(parked.Single()), "An unbound key survives for recovery");
+        var legacy = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "legacy")).FullName, protector);
+        File.WriteAllBytes(Path.Combine(legacy.Root, "profile.dat"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new { history.Key, PublicKey = "%", Vault = false, Settings = new Preferences() }));
+        Require(legacy.MigrateLegacy() && (await legacy.Keys.SelectAsync(null)).Keys!.Key.SequenceEqual(history.Key),
+            "Malformed optional legacy wrapper preserves independently readable history");
         await Core.CallAsync(new { op = "generate" });
         await Core.CallAsync(new { op = "vaultDisable" });
         Require(await FailureCode(() => Core.CallAsync(new { op = "generate" })) == CoreCode.VaultUnavailable &&

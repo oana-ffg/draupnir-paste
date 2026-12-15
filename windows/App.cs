@@ -352,14 +352,14 @@ internal sealed class App : Application
         bool created = false;
         try
         {
-            if (store.MissingDatabase)
+            if (store.MissingDatabase || !store.HasHistory && Preferences.SyncConfig != null)
             {
-                Block(ProblemCode.HistoryUnreadable, "The history database is missing but its sidecar or backup files remain. " +
+                Block(ProblemCode.HistoryUnreadable, "The history database is missing but other profile data remains. " +
                     "Restore the complete set and restart, or park it for recovery.", StartFresh);
                 return;
             }
             bool exists = store.HasHistory;
-            selection = await store.Keys.SelectAsync(exists ? HistoryCheck.For(store.Database) : null);
+            selection = await store.Keys.SelectAsync(HistoryCheck.For(store.Database));
             if (selection.Keys == null)
             {
                 if (exists || selection.Damaged.Count > 0 || selection.Unopenable)

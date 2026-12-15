@@ -32,7 +32,7 @@ internal enum KeyFit
     // both have none).
     Fits,
     // The history key opens the database; the copy has vault keys the database is not bound
-    // to yet (an interrupted first setup). Opening binds them.
+    // to (an interrupted setup). Recover history only and retain the original copy.
     Unbound,
     // The history key opens the database, which is bound to a vault this copy has no key for.
     VaultMissing,
@@ -97,12 +97,15 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
             .ToList();
         if (usable.Count == 0) return new(null, KeyFit.WrongHistory, null, false, damaged, [], Unopenable: intact.Count > 0);
         var (chosen, fit) = usable[0];
-        // Newer generations that do not fit belong to a transition that never committed. Copies
-        // already set aside were settled by an earlier repair.
-        var superseded = fits.Where(candidate => fit == KeyFit.Fits && !IsKept(candidate.Copy.Path) && candidate.Copy.Keys.Generation > chosen.Keys.Generation &&
+        // Only a staged replacement proves an unfinished transition. An ordinary
+        // newer copy could be the key to a different backup of the same history.
+        var superseded = fits.Where(candidate => fit == KeyFit.Fits &&
+                candidate.Copy.Path.StartsWith(file.Current + ".staged-", StringComparison.Ordinal) &&
+                candidate.Copy.Keys.Generation > chosen.Keys.Generation &&
                 candidate.Fit == KeyFit.VaultMismatch && candidate.Copy.Keys.Vault != null)
             .Select(candidate => candidate.Copy.Keys).ToList();
-        return new(chosen.Keys, fit, chosen.Path, chosen.VaultDamaged, damaged, superseded);
+        var keys = fit == KeyFit.Unbound ? chosen.Keys with { Vault = null, PublicKey = null } : chosen.Keys;
+        return new(keys, fit, chosen.Path, chosen.VaultDamaged, damaged, superseded);
     }
 
     // Make the chosen copy the current one without overwriting any other copy: the chosen
