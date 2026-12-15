@@ -259,11 +259,76 @@ internal static class TransactionTests
             Check(f.Board.Text == (replaced ? 3 : 1) && prior.Unrestorable == null &&
                 !f.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem), "deferred cleanup holds the snapshot and honors supersession");
         }
+        using var unavailable = new Fixture();
+        unavailable.Target.AfterSend = () => unavailable.Board.FailedPosts = 2;
+        Check((await unavailable.Run()).Status == "restore_failed" && unavailable.Board.Text == 2,
+            "a rejected post after input defers settlement without changing delivery");
+        var rescheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        unavailable.Clock.Scheduled = delay =>
+        {
+            if (delay == TimeSpan.FromMilliseconds(500)) rescheduled.TrySetResult();
+        };
+        unavailable.Problems.Changed += () =>
+        {
+            if (!unavailable.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem)) recovered.TrySetResult();
+        };
+        unavailable.Clock.AdvanceTo(unavailable.Clock.Now.AddMilliseconds(250));
+        await rescheduled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(unavailable.Failures == 2 && unavailable.Board.Text == 2, "retry survives a second rejected post");
+        unavailable.Clock.AdvanceTo(unavailable.Clock.Now.AddMilliseconds(500));
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(unavailable.Board.Text == 1 && unavailable.Problems.Current.All(p => p.Key != ClipboardHost.CleanupProblem),
+            "recovered pump restores retained buffers without another paste");
         using var repeated = new Fixture();
         repeated.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
         Check((await repeated.Run()).Status == "restore_failed", "a failed final clear is deferred");
         repeated.Board.Fail = null;
         Check((await repeated.Snapshot()).Unrestorable == null && repeated.Board.Text == 1, "retry owns the partial placement");
+        using var expiration = new Fixture();
+        await expiration.Flow.CopyAsync(PrepareCopy, true, default, expiration.Clock.Now.AddSeconds(5));
+        expiration.Board.FailedPosts = 1;
+        var pendingExpiry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        expiration.Problems.Changed += () =>
+        {
+            if (expiration.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem)) pendingExpiry.TrySetResult();
+        };
+        expiration.Clock.AdvanceTo(expiration.Clock.Now.AddSeconds(5));
+        await pendingExpiry.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check((await expiration.Snapshot()).Data.Formats.Count == 0, "a rejected expiry post is retried at the next open");
+        foreach (bool newer in new[] { false, true })
+        {
+            using var interrupted = new Fixture();
+            await interrupted.Flow.CopyAsync(PrepareCopy, true, default);
+            interrupted.Board.FailedPosts = 1;
+            await interrupted.Host.RevokeAsync();
+            if (newer) await interrupted.Flow.CopyAsync(PrepareCopy, true, default);
+            var contents = await interrupted.Snapshot();
+            Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
+        }
+        using var revoked = new Fixture();
+        var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true, 42);
+        try
+        {
+            await revoked.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await revoked.Host.ArmAsync(offer, default), "the offer is armed before the lock");
+            revoked.Board.FailedPosts = 1;
+            await revoked.Host.RevokeAsync();
+            Check(revoked.Board.Request(42) == null && !revoked.Host.Current(offer),
+                "revocation blocks even an armed reader without waiting for a window message");
+            Check(await revoked.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
+                "revoked input does not prevent restoration of ordinary prior content");
+        }
+        finally { offer.Release(); }
+        using var delayedLock = new Fixture();
+        await delayedLock.Flow.CopyAsync(PrepareCopy, true, default);
+        delayedLock.Target.AfterSend = () => delayedLock.Board.Busy = true;
+        Check((await delayedLock.Run()).Status == "restore_failed", "the old concealed copy is waiting to be restored");
+        delayedLock.Board.FailedPosts = 1;
+        await delayedLock.Host.RevokeAsync();
+        delayedLock.Board.Busy = false;
+        Check((await delayedLock.Snapshot()).Data.Formats.Count == 0,
+            "a rejected lock message cannot let an older retry resurrect a pre-lock timed copy");
         using var locked = new Fixture();
         await locked.Flow.CopyAsync(PrepareCopy, true, default);
         locked.Board.Busy = true;
@@ -307,7 +372,13 @@ internal static class TransactionTests
         f.Board.Data[f.Board.Register(ClipboardFormats.ExcludeName)] = [];
         await Reject<PasteRefusedException>(() => Paste(f.Target, old));
         Check(f.Board.Text == 5, "destructive consent cannot travel to a newer clipboard");
-        Check(await Paste(f.Target, f.Board.Sequence) == null && f.Board.Text == 2 && (await f.Snapshot()).ConcealedUntil != null,
+        await Reject<PasteRefusedException>(() => Paste(f.Target, f.Board.Sequence));
+        Check(f.Board.Text == 5 && !f.Target.Sent, "consent to a single paste cannot authorize a timed copy over protected content");
+        f.Board.Foreign(6);
+        await Reject<PasteRefusedException>(() => Paste(f.Target, dismiss: () => f.Board.Excluded = true));
+        Check(f.Board.Text == 6, "a newly excluded clipboard cannot be overwritten by fallback");
+        f.Board.Excluded = false;
+        Check(await Paste(f.Target) == null && f.Board.Text == 2 && (await f.Snapshot()).ConcealedUntil != null,
             "only a verified elevated target can receive a timed fallback copy");
     }
 }

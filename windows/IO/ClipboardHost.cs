@@ -44,10 +44,13 @@ internal sealed class ClipboardHost : IDisposable
     private readonly Func<bool> excluded;
     private readonly CancellationTokenSource stop = new();
     private readonly uint exclude, history, cloud, injected, viewerIgnore;
-    // Clipboard thread only.
+    // Queueing a cleanup cannot itself depend on PostMessage succeeding. Any thread can
+    // register one, but only the clipboard thread can execute it, with the clipboard open.
     private readonly List<Func<bool>> pending = [];
     private bool retrying;
     private volatile bool closing;
+    private long session;
+    private long Session => Interlocked.Read(ref session);
 
     // failed receives clipboard failures nothing else reports, on any thread.
     internal ClipboardHost(IClipboardSystem system, Problems problems, TimeProvider time, Action<Exception> failed, Func<bool> excluded)
@@ -156,8 +159,7 @@ internal sealed class ClipboardHost : IDisposable
     internal Task<ClipboardSnapshot> SnapshotAsync(TimeSpan budget, CancellationToken token, uint? expected = null) => LockedAsync(() =>
     {
         if (expected is { } sequence && sequence != system.Sequence) throw ClipboardChanged();
-        ResolvePending();
-        if (pending.Count != 0) throw new ClipboardBusyException();
+        if (!ResolvePending()) throw new ClipboardBusyException();
         return Snapshot();
     }, budget, token);
 
@@ -178,6 +180,8 @@ internal sealed class ClipboardHost : IDisposable
             data.Wipe();
             return new(data, reason, system.Sequence, system.OwnerWindow);
         }
+        if (own is Copied { Expires: not null } timed && timed.Session != Session)
+            return Unrestorable("A concealed copy from before a session lock is awaiting cleanup.");
         if (own is Offer) return Unrestorable("Draupnir's previous paste is still on the clipboard.");
         if (own == null && (excluded() || Protected(listed)))
             return Unrestorable("The clipboard holds a copy another app (such as a password manager) keeps private, which Draupnir cannot put back with that protection.");
@@ -284,14 +288,18 @@ internal sealed class ClipboardHost : IDisposable
     {
         offer.Invalidated = true;
         try { return await LockedAsync(() => SettleOrDefer(offer, settlement), budget, CancellationToken.None); }
-        catch (ClipboardBusyException)
+        catch (ClipboardBusyException) { return DeferSettle(offer, settlement); }
+        catch (Win32Exception ex)
         {
-            return await system.InvokeAsync(() =>
-            {
-                if (offer.Result is { } settled) return settled;
-                DeferSettle(offer, settlement);
-                return SettleResult.Pending;
-            }, CancellationToken.None);
+            failed(ex);
+            return DeferSettle(offer, settlement);
+        }
+        catch (ClipboardStoppedException ex)
+        {
+            failed(ex);
+            problems.Report(RestoreProblem, CoreCode.Error,
+                "The clipboard window closed before cleanup. Check the clipboard.", problems.Dismiss(RestoreProblem));
+            return SettleResult.Failed;
         }
     }
 
@@ -303,13 +311,11 @@ internal sealed class ClipboardHost : IDisposable
         return result;
     }
 
-    // Clipboard thread: keep the offer's buffers until a later attempt settles it.
-    private void DeferSettle(Offer offer, Settlement settlement)
+    // Keep the offer's buffers until a later attempt settles it.
+    private SettleResult DeferSettle(Offer offer, Settlement settlement)
     {
-        if (offer.Deferred) return;
-        offer.Deferred = true;
-        offer.Hold();
-        Defer(() => Settle(offer, settlement) != SettleResult.Pending);
+        if (offer.TryHold(out var result)) Defer(() => Settle(offer, settlement) != SettleResult.Pending);
+        return result;
     }
 
     // Clipboard thread, clipboard open. Once this runs, the offer serves no more requests.
@@ -332,15 +338,16 @@ internal sealed class ClipboardHost : IDisposable
     private SettleResult Replace(Offer offer, Settlement settlement)
     {
         // Our own concealed copy that would have expired meanwhile is not put back.
-        if (settlement == Settlement.Restore && offer.Prior.ConcealedUntil is { } until && (offer.Locked || until <= time.GetUtcNow())) settlement = Settlement.Clear;
         for (int attempt = 0; attempt < 2; attempt++)
         {
+            if (settlement == Settlement.Restore && offer.Prior.ConcealedUntil is { } until &&
+                (offer.Revoked || until <= time.GetUtcNow())) settlement = Settlement.Clear;
             // EmptyClipboard destroys the previous owner even on a retry. Each attempt needs
             // a fresh placement so a later clear or concealed-copy expiry still recognizes it.
             var (formats, next) = settlement switch
             {
-                Settlement.Restore => (Restoring(offer.Prior), Placement(offer.Prior)),
-                Settlement.Keep => (offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data)), new Copied(null)),
+                Settlement.Restore => (Restoring(offer.Prior), Placement(offer)),
+                Settlement.Keep => (offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data)), new Copied(null, offer.Session)),
                 _ => (Enumerable.Empty<(uint, byte[]?)>(), (Placed?)null)
             };
             try
@@ -371,7 +378,11 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // How a restored snapshot is owned: our own concealed copy comes back with its remaining time.
-    private Placed Placement(ClipboardSnapshot prior) => prior.ConcealedUntil is { } expires ? new Copied(expires) : new Restored();
+    private static Placed Placement(Offer offer) => offer.Prior.ConcealedUntil is { } expires
+        ? new Copied(expires, offer.Session) : new Restored(offer.Session);
+
+    internal static PasteRefusedException UnsafeFallback() =>
+        new(PasteRefusal.Elevated, "The target runs as administrator and the clipboard cannot be restored. Nothing was copied.");
 
     internal static PasteRefusedException CopyExpired() =>
         new(PasteRefusal.Expired, "The copy expired before it could be placed on the clipboard.");
@@ -392,6 +403,7 @@ internal sealed class ClipboardHost : IDisposable
                 if (expected is { } sequence && system.Sequence != sequence)
                     throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
                 var prior = Snapshot();
+                if (expected != null && prior.Unrestorable != null) throw UnsafeFallback();
                 var transaction = Prepare(prior, new ClipboardData([]), concealed, 0);
                 try
                 {
@@ -409,7 +421,7 @@ internal sealed class ClipboardHost : IDisposable
                     }
                     var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
                     Write(concealed ? Markers(offer: false).Concat(formats) : formats, transaction, Check);
-                    var copy = new Copied(clearAt) { Generation = transaction.Generation };
+                    var copy = new Copied(clearAt, transaction.Session) { Generation = transaction.Generation };
                     system.Owner = copy;
                     if (clearAt is { } until) _ = ExpireAsync(copy, until);
                 }
@@ -431,28 +443,36 @@ internal sealed class ClipboardHost : IDisposable
 
     // Session lock/suspend: invalidate delayed requests immediately on the window thread.
     // Retry an occupied clipboard only for this placement, never a later copy.
-    internal Task RevokeAsync() => system.InvokeAsync(() =>
+    internal async Task RevokeAsync()
     {
-        if (system.Owner is not Placed current || !Ours(current)) return false;
-        if (current is Offer offer)
+        // Revoke synchronously, even if posting fails or an older cleanup runs first.
+        long atLock = Interlocked.Increment(ref session);
+        try { await system.InvokeAsync(() => Revoke(atLock, open: false), stop.Token); }
+        catch (Win32Exception ex)
         {
-            offer.Invalidated = true;
-            offer.Locked = true;
+            failed(ex);
+            Defer(() => Revoke(atLock, open: true));
         }
-        else if (current is not Copied { Expires: not null }) return false;
+    }
+
+    private bool Revoke(long atLock, bool open)
+    {
+        if (system.Owner is not Placed current || current.Session >= atLock || !Ours(current)) return true;
+        if (current is not (Offer or Copied { Expires: not null })) return true;
 
         bool Clear() => current is Offer active
             ? Settle(active, active.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear) != SettleResult.Pending
             : ClearIfOurs((Copied)current);
+        if (open) return Clear();
         if (system.TryOpen())
         {
             try { if (Clear()) return true; }
             finally { if (!system.Close()) failed(new Win32Exception("Windows did not release the clipboard.")); }
         }
-        if (current is Offer waiting) DeferSettle(waiting, Settlement.Restore);
+        if (current is Offer waiting) DeferSettle(waiting, waiting.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear);
         else Defer(Clear);
         return false;
-    }, stop.Token);
+    }
 
     // Clear a concealed copy at its expiry if it is still ours, retrying while another app holds
     // the clipboard.
@@ -465,12 +485,8 @@ internal sealed class ClipboardHost : IDisposable
             bool cleared;
             try { cleared = await LockedAsync(() => ClearIfOurs(copy), CopyBudget, stop.Token); }
             catch (ClipboardBusyException) { cleared = false; }
-            if (!cleared)
-                await system.InvokeAsync(() =>
-                {
-                    Defer(() => ClearIfOurs(copy));
-                    return true;
-                }, stop.Token);
+            catch (Win32Exception ex) { failed(ex); cleared = false; }
+            if (!cleared) Defer(() => ClearIfOurs(copy));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -504,23 +520,30 @@ internal sealed class ClipboardHost : IDisposable
         }
     }
 
-    // Clipboard thread: keep retrying a cleanup, with the clipboard open, until it returns true.
     private void Defer(Func<bool> cleanup)
     {
-        pending.Add(cleanup);
-        problems.Report(CleanupProblem, CoreCode.Busy,
-            "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
-        if (retrying) return;
-        retrying = true;
+        lock (pending)
+        {
+            pending.Add(cleanup);
+            problems.Report(CleanupProblem, CoreCode.Busy,
+                "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
+            if (retrying) return;
+            retrying = true;
+        }
         _ = RetryAsync();
     }
 
-    // Clipboard thread, clipboard open.
-    private void ResolvePending()
+    // Clipboard thread, clipboard open. Only the active retry loop can retire itself.
+    private bool ResolvePending(bool fromRetry = false)
     {
-        if (pending.Count == 0) return;
-        pending.RemoveAll(cleanup => cleanup());
-        if (pending.Count == 0) problems.Clear(CleanupProblem);
+        lock (pending)
+        {
+            pending.RemoveAll(cleanup => cleanup());
+            if (pending.Count != 0) return false;
+            if (fromRetry) retrying = false;
+            problems.Clear(CleanupProblem);
+            return true;
+        }
     }
 
     private async Task RetryAsync()
@@ -534,14 +557,10 @@ internal sealed class ClipboardHost : IDisposable
                 bool done;
                 try
                 {
-                    done = await LockedAsync(() =>
-                    {
-                        ResolvePending();
-                        retrying = pending.Count != 0;
-                        return !retrying;
-                    }, TimeSpan.Zero, stop.Token);
+                    done = await LockedAsync(() => ResolvePending(fromRetry: true), TimeSpan.Zero, stop.Token);
                 }
                 catch (ClipboardBusyException) { done = false; }
+                catch (Win32Exception ex) { failed(ex); done = false; }
                 if (done) return;
                 delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, LastCleanupRetry.Ticks));
             }
@@ -575,14 +594,11 @@ internal sealed class ClipboardHost : IDisposable
         stop.Cancel();
         var last = Task.Run(() => LockedAsync(() =>
         {
-            ResolvePending();
+            bool settled = ResolvePending();
             if (system.Owner is Copied { Expires: not null } copy && !ClearIfOurs(copy)) return false;
             if (system.Owner is Offer offer && Ours(offer))
-            {
-                offer.Locked = true;
                 return RollBack(offer) != SettleResult.Pending;
-            }
-            return pending.Count == 0;
+            return settled;
         }, TimeSpan.FromSeconds(2), CancellationToken.None));
         try
         {
@@ -594,8 +610,9 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // Something this app put on the clipboard.
-    internal abstract class Placed : IClipboardOwner
+    internal abstract class Placed(long session) : IClipboardOwner
     {
+        internal long Session { get; } = session;
         private volatile bool gone;
         private volatile uint generation;
 
@@ -613,10 +630,10 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // A snapshot put back after a paste.
-    private sealed class Restored : Placed;
+    private sealed class Restored(long session) : Placed(session);
 
     // An explicit copy; a concealed one expires.
-    private sealed class Copied(DateTimeOffset? expires) : Placed
+    private sealed class Copied(DateTimeOffset? expires, long session) : Placed(session)
     {
         internal DateTimeOffset? Expires => expires;
     }
@@ -630,12 +647,12 @@ internal sealed class ClipboardHost : IDisposable
         private volatile bool invalidated;
         private bool held, released;
 
-        // Clipboard thread only: a cleanup is pending.
-        internal bool Deferred { get; set; }
+        // Clipboard thread only.
         internal Placed? Partial { get; set; }
-        internal bool Locked { get; set; }
+        internal bool Revoked => host.closing || Session != host.Session;
 
         internal Offer(ClipboardHost host, ClipboardSnapshot prior, ClipboardData payload, bool sensitive, uint targetProcess)
+            : base(host.Session)
         {
             this.host = host;
             Prior = prior;
@@ -658,7 +675,7 @@ internal sealed class ClipboardHost : IDisposable
 
         internal bool Invalidated
         {
-            get => invalidated;
+            get => invalidated || Revoked;
             set => invalidated = value;
         }
 
@@ -670,7 +687,7 @@ internal sealed class ClipboardHost : IDisposable
         public override void Render(uint format)
         {
             bool armed = Armed;
-            if (invalidated || !host.Ours(this)) return;
+            if (Invalidated || !host.Ours(this)) return;
             uint requester = host.system.Requester();
             if (!armed && Sensitive)
             {
@@ -700,7 +717,7 @@ internal sealed class ClipboardHost : IDisposable
             try
             {
                 if (!host.Ours(this)) return;
-                if (Sensitive || invalidated) system.Empty();
+                if (Sensitive || Invalidated) system.Empty();
                 else foreach (var (format, data) in Payload.Formats) system.Set(format, data);
             }
             finally
@@ -709,18 +726,25 @@ internal sealed class ClipboardHost : IDisposable
             }
         }
 
-        // Clipboard thread: a cleanup still needs the buffers.
-        internal void Hold()
+        // A failed post on the caller thread may coincide with revocation on the window
+        // thread. Register the lifetime exactly once, or return the already settled result.
+        internal bool TryHold(out SettleResult result)
         {
-            lock (wipe) held = true;
+            lock (wipe)
+            {
+                result = Result ?? SettleResult.Pending;
+                if (held || Result != null) return false;
+                held = true;
+                return true;
+            }
         }
 
         // Clipboard thread: the settlement is final.
         internal void Finish(SettleResult result)
         {
-            Result = result;
             lock (wipe)
             {
+                Result = result;
                 held = false;
                 if (released) Wipe();
             }

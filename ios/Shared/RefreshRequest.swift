@@ -1,7 +1,13 @@
+enum RefreshRequest {
+    /// A message for an unexpected scheduling failure, such as the user
+    /// denying background launches for Draupnir.
+    static let unavailable = "Background refresh could not be scheduled. Shares import and history syncs when you open Draupnir."
+}
+
 #if os(iOS)
 import BackgroundTasks
 
-enum RefreshRequest {
+extension RefreshRequest {
     static let id = "com.firefungames.draupnir.ios.refresh"
 
     /// Both targets submit the same identifier. Only the app handles it.
@@ -25,9 +31,5 @@ enum RefreshRequest {
             return
         }
     }
-
-    /// A message for an unexpected scheduling failure, such as the user
-    /// denying background launches for Draupnir.
-    static let unavailable = "Background refresh could not be scheduled. Shares import and history syncs when you open Draupnir."
 }
 #endif

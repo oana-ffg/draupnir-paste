@@ -15,6 +15,7 @@ internal interface IAgentDesktop
     string? ForegroundTarget();
     long ForegroundGeneration { get; }
     uint ClipboardSequence { get; }
+    CancellationToken Session { get; }
     Task AuditAsync(Guid id, string outcome, string? code);
     void AuditFailed(Exception error);
     // Paste text into the foreground window, which must still be target. Every agent paste is
@@ -63,6 +64,9 @@ internal static class AgentBroker
                 : Failure(CoreCode.NotFound, "No window that can take a paste is in the foreground.");
         }
 
+        // Lock, disconnect and suspend can leave the same HWND in front on resume.
+        // Capture the session before dispatch so a late approval cannot cross that boundary.
+        var session = op == "paste-once" ? desktop.Session : default;
         long generation = desktop.ForegroundGeneration;
         uint sequence = op == "paste-once" ? desktop.ClipboardSequence : 0;
         // The core checks the deadline again when it gets the store lock. Never start a
@@ -100,7 +104,9 @@ internal static class AgentBroker
                 throw new PasteRefusedException(PasteRefusal.Expired, "The request expired during approval.");
             if (generation != desktop.ForegroundGeneration)
                 throw new PasteRefusedException(PasteRefusal.TargetChanged, "The foreground changed during approval.");
-            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, sequence, deadline, token);
+            using var requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(token, session);
+            requestLifetime.Token.ThrowIfCancellationRequested();
+            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, sequence, deadline, requestLifetime.Token);
             delivery = outcome.Delivery;
             code = null;
             return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery });
@@ -112,8 +118,10 @@ internal static class AgentBroker
         }
         catch (OperationCanceledException)
         {
-            code = token.IsCancellationRequested ? CoreCode.Refused : CoreCode.Expired;
+            code = token.IsCancellationRequested || session.IsCancellationRequested ? CoreCode.Refused : CoreCode.Expired;
             if (token.IsCancellationRequested) throw;
+            if (session.IsCancellationRequested)
+                return Aborted(code, "The Windows session changed before the paste.", cleanupFailed: false);
             return Aborted(code, "The request deadline passed before the paste.", cleanupFailed: false);
         }
         finally

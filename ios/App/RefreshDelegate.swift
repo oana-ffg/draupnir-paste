@@ -3,7 +3,7 @@ import UIKit
 
 @MainActor
 final class RefreshDelegate: NSObject, UIApplicationDelegate {
-    let model = HistoryModel()
+    let model = HistoryModel(services: .live)
     private var current: BGTask?
     private var job: Task<Void, Never>?
 
@@ -33,6 +33,7 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
     }
 
     func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        model.protectedDataLost()
         expire()
     }
 

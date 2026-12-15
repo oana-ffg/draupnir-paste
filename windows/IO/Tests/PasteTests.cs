@@ -45,6 +45,11 @@ internal static class PasteTests
 
     private static void Formats()
     {
+        ClipboardFormats.CheckDelayed(ClipboardFormats.Unicode, advertised: true, error: 5);
+        Throws<System.ComponentModel.Win32Exception>(() => ClipboardFormats.CheckDelayed(13, false, 0),
+            "an unadvertised format fails even without a last error");
+        Throws<System.ComponentModel.Win32Exception>(() => ClipboardFormats.CheckDelayed(13, false, 5),
+            "an unadvertised format fails with a last error");
         Restores(Listed("HTML Format", "Chromium internal source URL", "Chromium internal source RFH token", 13u, 16u, 1u, 7u),
             "Chrome text copy");
         Restores(Listed("PNG", 8u, 2u, 17u, "HTML Format", "Chromium Web Custom MIME Data Format"), "Chrome image copy", 2u);
@@ -86,6 +91,7 @@ internal static class PasteTests
         }
         public void AuditFailed(Exception error) => Reported = error is IOException;
         public uint ClipboardSequence => 1;
+        public CancellationToken Session { get; set; }
         public long ForegroundGeneration { get; set; }
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
@@ -175,6 +181,17 @@ internal static class PasteTests
             (_, _, changed, _) = await AskAsync(Request(op), """{"ok":true}""", new Desktop());
             Check(changed == 1, "slot changes refresh Activity");
         }
+        using var beforeLock = new CancellationTokenSource();
+        var locked = new Desktop { Session = beforeLock.Token };
+        var lockedReply = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        {
+            locked.Session = default;
+            beforeLock.Cancel();
+            return Task.FromResult(Inject);
+        }, locked, () => { }, TimeProvider.System, default);
+        Check(locked.Attempts == 0 && locked.Reports.Single() == (Audit, "refused", "refused") &&
+            JsonSerializer.Deserialize<JsonElement>(lockedReply).Text("code") == CoreCode.Refused,
+            "locking during approval invalidates the paste even if the foreground did not change");
         var desktop = new Desktop();
         var moved = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
         {

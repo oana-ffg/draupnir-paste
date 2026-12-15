@@ -93,6 +93,9 @@ internal static class WindowsTests
                 var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
                 Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
                     NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
+                // SetLastError=true clears the incoming error, so inject after publication,
+                // using the same verifier and actual Windows availability as NativeClipboard.Set.
+                NativeClipboard.VerifyDelayed(ClipboardFormats.Unicode, lastError: 5);
                 var read = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
                 Check(read.Status == ReadStatus.Data, "GetClipboardData completed the WM_RENDERFORMAT round trip");
                 return Content.DecodeText(read.Data!);
@@ -138,6 +141,7 @@ internal static class WindowsTests
                     Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
                 return true;
             }, Budget, default);
+            await EarlyAndBusyAsync(host, reader, after);
             await host.CopyAsync(Text("Draupnir test: concealed"), true, null, default);
             var read = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
@@ -167,6 +171,60 @@ internal static class WindowsTests
             original.Data.Wipe();
         }
         Check(failures.Count == 0, "no clipboard failures: " + string.Join("; ", failures.Select(failure => failure.Message)));
+    }
+
+    private static async Task EarlyAndBusyAsync(ClipboardHost host, ClipboardHost reader, ClipboardSnapshot previous)
+    {
+        var offer = host.Prepare(previous, Text("never release this offer"), true, (uint)Environment.ProcessId);
+        try
+        {
+            await host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            var early = await reader.LockedAsync(() => NativeClipboard.Read(ClipboardFormats.Unicode, 4096L), Budget, default);
+            Check(early.Status == ReadStatus.Unreadable && offer.ReadEarly && !await host.ArmAsync(offer, default),
+                "a real pre-arm WM_RENDERFORMAT returns no bytes and withdraws input");
+            Check(await host.SettleAsync(offer, Settlement.Restore, Budget) == SettleResult.Done, "early refusal restores");
+        }
+        finally { offer.Release(); }
+
+        var prior = await host.SnapshotAsync(Budget, default);
+        var held = host.Prepare(prior, Text("held"), true, (uint)Environment.ProcessId);
+        using var release = new ManualResetEventSlim();
+        var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await host.PublishAsync(held, DateTimeOffset.MaxValue, default);
+            Check(await host.ArmAsync(held, default), "the second offer arms normally");
+            var reading = reader.LockedAsync(() =>
+            {
+                var value = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
+                opened.SetResult();
+                Check(release.Wait(TimeSpan.FromSeconds(10)), "the test released the reader");
+                return value;
+            }, Budget, default);
+            await opened.Task.WaitAsync(Budget);
+            try
+            {
+                Check(await host.SettleAsync(held, Settlement.Restore, TimeSpan.Zero) == SettleResult.Pending,
+                    "an actual open reader defers cleanup");
+            }
+            finally { release.Set(); }
+            Check(Content.DecodeText((await reading).Data!) == "held", "the armed reader obtained the offered data");
+        }
+        finally { release.Set(); held.Release(); }
+        Check(Unicode((await host.SnapshotAsync(Budget, default)).Data) == "Draupnir test: previous clipboard",
+            "the first free open resolves pending cleanup after the session released its buffers");
+
+        uint old = host.Sequence;
+        await reader.CopyAsync(Text("human copy"), false, null, default);
+        await Reject<PasteRefusedException>(() => host.CopyAsync(Text("stale fallback"), true, old, default));
+        Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "human copy",
+            "the elevated fallback cannot overwrite a newer generation");
+        await host.CopyAsync(Text("concealed"), true, null, default);
+        await Reject<PasteRefusedException>(() => reader.CopyAsync(Text("fallback"), true, reader.Sequence, default));
+        Check(Unicode((await host.SnapshotAsync(Budget, default)).Data) == "concealed",
+            "the fallback refuses a foreign protected clipboard even when its generation still matches");
+        await host.RevokeAsync();
+        Check((await host.SnapshotAsync(Budget, default)).Data.Formats.Count == 0, "session lock clears a concealed copy");
     }
 
     private static async Task PipeAsync()

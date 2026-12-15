@@ -37,57 +37,79 @@ struct PreviewCache {
         cost = 0
     }
 
-    private mutating func remove(_ id: String) {
+    mutating func remove(_ id: String) {
         guard let image = images.removeValue(forKey: id) else { return }
         order.removeAll { $0 == id }
         cost -= Self.cost(of: image)
     }
 }
 
-/// Card previews, made off the main actor and off `Core`, so history stays
-/// responsive. A clip's stored preview, or, for an image without one (from
-/// another device, or captured before previews were stored), a preview made
-/// once from the original and stored with `setThumbnail`. Previews stay
-/// cached, so scrolling back never fetches them again, and so does the
-/// reason an image cannot be previewed, so its original is not fetched again.
+/// Serialize preview work off the main actor. A list snapshot can be
+/// stale even when the ID is unchanged: a duplicate can turn private.
 actor Thumbnails {
-    /// About 32 decoded previews of the largest size.
     static let budget = 32 * 1024 * 1024
+    private let bridge: Bridge
     private var cache = PreviewCache(limit: budget)
-    private var unusable: [String: String] = [:]
+    private var unusable: [(id: String, problem: Problem)] = []
+    private let masked = CoreError(code: .refused, message: "Possible secret. Refresh history to review it.")
+
+    init(bridge: Bridge) { self.bridge = bridge }
 
     func image(for clip: Clip) throws -> CGImage {
-        if let image = cache.image(clip.id) { return image }
-        if let reason = unusable[clip.id] { throw Problem(reason) }
         try Task.checkCancellation()
-        let image: CGImage
+        guard !clip.isPrivate else {
+            cache.remove(clip.id)
+            throw masked
+        }
+        if let image = cache.image(clip.id) {
+            do {
+                try checkPrivacy(clip.id)
+                return image
+            } catch {
+                cache.remove(clip.id)
+                throw error
+            }
+        }
+        if let entry = unusable.first(where: { $0.id == clip.id }) { throw entry.problem }
         do {
-            image = try ImageCapture.preview(clip.hasThumbnail ? stored(clip.id) : made(clip.id))
+            let image = try autoreleasepool { try ImageCapture.preview(preview(clip.id)) }
+            try Task.checkCancellation()
+            cache.insert(image, for: clip.id)
+            return image
         } catch let problem as Problem {
-            // The image itself cannot be previewed. Failures of the core,
-            // such as storage that is not connected, are tried again.
-            unusable[clip.id] = problem.message
+            // Cache damaged images, never a transient storage or identity error.
+            if unusable.count == 64 { unusable.removeFirst() }
+            unusable.append((clip.id, problem))
             throw problem
         }
-        cache.insert(image, for: clip.id)
-        return image
     }
 
-    /// Free memory when iOS asks or the app leaves the screen.
-    func clear() { cache.removeAll() }
-
-    private func stored(_ id: String) throws -> Data {
-        try Bridge.call("thumbnail", ["id": id], as: Encoded.self).data
+    /// Memory pressure and leaving the app also allow a repaired image to retry.
+    func clear() {
+        cache.removeAll()
+        unusable.removeAll()
     }
 
-    private func made(_ id: String) throws -> Data {
-        guard let original = try Bridge.call("get", ["id": id], as: Fetched.self).item.data
-        else { throw Problem("This clip contains no image.") }
-        let thumbnail = try ImageCapture.thumbnail(original: original)
-        try Bridge.call("setThumbnail", ["id": id, "data": thumbnail.base64EncodedString()])
-        return thumbnail
+    private func checkPrivacy(_ id: String) throws {
+        struct Privacy: Decodable { let `private`: Bool }
+        if try bridge.call("privacy", ["id": id], as: Privacy.self).private { throw masked }
     }
 
-    private struct Encoded: Decodable { let data: Data }
-    private struct Fetched: Decodable { let item: Clip }
+    private func preview(_ id: String) throws -> Data {
+        struct Encoded: Decodable { let data: Data; let `private`: Bool }
+        do {
+            let stored = try bridge.call("thumbnail", ["id": id], as: Encoded.self)
+            guard !stored.private else { throw masked }
+            return stored.data
+        } catch let failure as CoreError where failure.code == .notFound {
+            // The preview really is missing. Only now fetch the original.
+            let item = try bridge.attachment(id)
+            guard item.id == id, !item.isPrivate, Clip.imageKinds.contains(item.kind) else { throw masked }
+            let thumbnail = try ImageCapture.thumbnail(original: item.data)
+            try Task.checkCancellation()
+            try bridge.call("setThumbnail", ["id": id, "data": thumbnail.base64EncodedString()])
+            try checkPrivacy(id)
+            return thumbnail
+        }
+    }
 }

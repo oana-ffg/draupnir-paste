@@ -2,6 +2,14 @@
 
 Keep the SQLCipher database on internal storage. Its encrypted tables hold searchable history, the archive manifest, the cleanup queue and desktop storage paths. Use dedicated local folders for blobs and the optional archive. The app only opens individual files during an operation. Disconnecting an external drive leaves text history available. Operations needing absent files report an error or a `storage_unavailable` problem.
 
+## Offline attachment spool
+
+When the attachment folder is disconnected, new captures and incoming synced attachments can use `<db>.spool`, a directory beside the SQLCipher database. Append `.spool` to the complete database filename. Files are encrypted and authenticated with the normal attachment key and clip ID. They may be the only copies. The 512 MiB limit includes encryption overhead and files waiting for removal. A full spool refuses attachment captures with `storage_unavailable`. Incoming changes that cannot be stored wait for retry. Text remains available.
+
+`maintain` reports the ongoing `storage_unavailable` problem while files wait. After reconnection it drains the spool in bounded batches. It authenticates each source, flushes the destination and checks its contents on readback before switching the database reference and scheduling removal of the local file. A failed copy stays in the spool. A `paths` change affects the destination of future drains.
+
+Back up, move aside and recover the spool with its matching database, including any SQLite sidecars. Stop all writers first. A shell moving history aside must move this directory alongside the database, preserving the filename relationship, and surface any failure before opening fresh history. When forgetting **local history**, include the spool in the same confirmed removal or recovery operation. Never leave it orphaned or reuse it for a new history. Forgetting only a sync account leaves local history and its spool intact.
+
 ## Moving storage
 
 After GUI confirmation, call `paths` with the absolute `blobs` directory and the optional absolute `archive` directory. Omit the archive or pass an empty string to disable it. An existing nonempty archive requires a destination. The core will not discard it to disable archiving.
@@ -12,7 +20,7 @@ The core probes write access, copies files without overwriting existing names, f
 
 ## Retention and deletion
 
-Run `maintain {syncEnabled}` hourly, including offline, passing whether sync is currently enabled. It returns `{problems:[{code,message}],more:bool}`; call again soon while `more` is true. The default history window is 30 days. Zero disables ordinary expiry. Pins, labels and the unpin grace period protect items. Clips that never sync, and every clip while sync is off, expire by the local setting alone. While sync is on, a synced clip expires when the relay's tombstone arrives, or 16 days past retention without one unless its upload is still pending. File paths stay device-local and never enter the archive.
+Run `maintain {syncEnabled}` hourly, including offline, passing whether sync is currently enabled. It returns `{problems:[{code,message}],more:bool}`; call again soon while `more` is true. The default history window is 30 days. Zero disables ordinary expiry. Pins, labels and the unpin grace period protect items. Clips that never sync, and every clip while sync is off, expire by the local setting alone. While sync is on, a synced clip expires when the relay's tombstone arrives, or 16 days after the later of retention and unpin grace without one unless its upload is still pending. File paths stay device-local and never enter the archive.
 
 With an archive configured, maintenance mirrors expirable clips into it well before expiry, so preservation receipts reach the relay early. Each call writes or verifies at most 16 files and 2 MiB of content, or one larger attachment on its own, considers at most 256 clips for expiry and removes at most two batches of 256 journalled files. It verifies the copy again just before removing a clip from history. A damaged or missing copy is rewritten from history (`archive_repaired`): the replacement is written to a separate journalled file, flushed and verified after the attachment in history authenticates, then renamed over the old copy before the manifest changes. A failed repair keeps the previous file and manifest entry. A read failure other than a missing or truncated file, such as missing permission or a drive error, never starts a repair. A copy whose header no longer matches history in kind, text, OCR, date, device, source, label or purpose, for example after a repeated capture moved the date, is rewritten the same way; these fields and the content are what a preservation receipt vouches for. A clip that cannot be preserved stays in history and its retries back off from a minute to a day, so it never holds up others (`archive_failed`, counted until it succeeds). While the blob folder is offline, only attachments wait (`storage_unavailable`); text clips are still archived. Damage found by verification is recorded in the manifest and reported as `archive_unreadable` until the copy verifies or is replaced, also after history no longer holds the item.
 
@@ -20,7 +28,7 @@ Maintenance and storage moves never hold the history lock during file work: they
 
 Manual deletion removes active and archived entries in one transaction and queues a signed cloud deletion, also for items only in the archive. It returns `{problems}` and succeeds while storage is offline; physical cleanup retries after reconnection. Remote manual deletions also purge the archive, even after the clip expired from history here. Automatic expiry keeps preserved copies.
 
-The Sensitive Vault always expires entries at 30 days. Maintenance removes expired records and unreferenced daily epoch keys independently of ordinary retention. Logical deletion cannot erase prior filesystem snapshots or backups.
+The Sensitive Vault has a 30-day retention period. A reported clock discrepancy over an hour pauses destructive local expiry, including vault expiry, until a trusted time check or sync account removal. Maintenance removes expired records and unreferenced daily epoch keys independently of ordinary retention. Logical deletion cannot erase prior filesystem snapshots or backups.
 
 ## Mac Sensitive Vault
 

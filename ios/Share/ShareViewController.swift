@@ -18,7 +18,7 @@ private struct ShareView: View {
     @State private var saving = false
     /// What the sheet says once it cannot simply close: a refused item, or
     /// a background refresh iOS would not schedule.
-    @State private var outcome: (text: String, failed: Bool)?
+    @State private var outcome: Input.Receipt?
 
     private var attachments: [NSItemProvider] {
         context.inputItems.compactMap { $0 as? NSExtensionItem }.flatMap { $0.attachments ?? [] }
@@ -32,8 +32,12 @@ private struct ShareView: View {
                 Text("Draupnir imports encrypted shares during background refresh or the next time you open it. Possible secrets stay on this device, masked.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
                 if let outcome {
-                    Text(outcome.text).foregroundStyle(outcome.failed ? .red : .primary)
-                    Button("Done") { finish() }.buttonStyle(.borderedProminent)
+                    if outcome.committed {
+                        Text("Queued for import: items " + outcome.queued.map(String.init).joined(separator: ", ")
+                             + ". These copies remain saved when you close this sheet.")
+                    } else { Text("Nothing was saved.").foregroundStyle(.red) }
+                    if let reason = outcome.refusal { Text(reason) }
+                    Button("Done") { finish(outcome) }.buttonStyle(.borderedProminent)
                 } else if saving {
                     ProgressView("Encrypting…")
                 } else {
@@ -46,7 +50,7 @@ private struct ShareView: View {
             }
             .padding(28)
             .toolbar {
-                if !saving {
+                if !saving && outcome == nil {
                     ToolbarItem(placement: .cancellationAction) {
                         Button("Cancel") {
                             context.cancelRequest(withError: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
@@ -55,11 +59,15 @@ private struct ShareView: View {
                 }
             }
         }
-        .interactiveDismissDisabled(saving)
+        .interactiveDismissDisabled(saving || outcome != nil)
     }
 
-    private func finish() {
-        context.completeRequest(returningItems: nil)
+    private func finish(_ receipt: Input.Receipt) {
+        if receipt.committed {
+            context.completeRequest(returningItems: nil)
+        } else {
+            context.cancelRequest(withError: Problem(receipt.refusal ?? "Nothing was saved."))
+        }
     }
 
     private func save() async {
@@ -68,21 +76,17 @@ private struct ShareView: View {
         let outbox: Outbox
         do { outbox = try Storage.outbox(initialize: false) }
         catch {
-            outcome = (Outbox.describe(error), true)
+            outcome = Input.Receipt(refusal: Outbox.describe(error))
             return
         }
-        let (saved, refusal) = await Input.enqueue(providers, outbox: outbox, source: .share)
-        var refresh: String?
-        if saved > 0 {
+        var receipt = await Input.enqueue(providers, outbox: outbox, source: .share)
+        if receipt.committed {
             do { try await RefreshRequest.submit(after: 0) }
-            catch { refresh = RefreshRequest.unavailable }
+            catch {
+                receipt.refusal = [receipt.refusal, RefreshRequest.unavailable].compactMap { $0 }.joined(separator: " ")
+            }
         }
-        if let refusal {
-            outcome = ("Saved \(saved) of \(providers.count). \(refusal)" + (refresh.map { " " + $0 } ?? ""), true)
-        } else if let refresh {
-            outcome = ("Saved \(saved). \(refresh)", false)
-        } else {
-            finish()
-        }
+        if receipt.refusal != nil { outcome = receipt }
+        else { finish(receipt) }
     }
 }
