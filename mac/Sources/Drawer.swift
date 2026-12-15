@@ -824,11 +824,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                              + "synced device. This cannot be undone.", action: "Delete Everywhere")
         modal = false
         guard delete else { return }
-        let id = item.string("id")
-        Core.background({ try ArchiveIndex.delete(id) }) { [weak app] result in
+        deleteConfirmedArchive(item.string("id"))
+    }
+
+    func deleteConfirmedArchive(_ id: String) {
+        app.deletions.send(id: id, request: ArchiveIndex.deleteRequest(id)) { [weak app] result in
             guard let app else { return }
             do {
-                let problems = try result.get()
+                let problems = try ArchiveIndex.deletionProblems(result.get())
                 app.problems.clear(.archive)
                 app.deletionCommitted(problems)
                 app.drawer?.reload()

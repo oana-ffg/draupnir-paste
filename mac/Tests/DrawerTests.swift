@@ -256,7 +256,7 @@ func verifyArchiveCore() throws {
     let page = try ArchiveIndex.search(query: "", before: nil, limit: 5)
     try expect(page.items.count <= 5)
     try expect(failure { try ArchiveIndex.restore("missing") }?.coreCode == .notFound)
-    try expect(failure { try ArchiveIndex.delete("missing") }?.coreCode == .notFound)
+    try expect(failure { try Core.call(ArchiveIndex.deleteRequest("missing")) }?.coreCode == .notFound)
 }
 
 /// Deletions stay hidden until the core answers, survive the drawer, come

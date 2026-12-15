@@ -154,7 +154,17 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         let disconnected = try ArchiveIndex.search(query: "fixture", before: nil, limit: 4)
         try expect(disconnected.items.count == 3 && disconnected.problems.contains { $0.code == "storage_unavailable" })
         try expect(failure { try ArchiveIndex.restore(ids[1]) }?.coreCode == .storageUnavailable)
-        try expect(try ArchiveIndex.delete(ids[1]).contains { $0.code == "storage_unavailable" })
+        // Confirm and quit immediately, with unrelated core work still queued.
+        let app = App(profile: testProfile(directory, keychain: keychain))
+        let drawer = Drawer(app)
+        let release = DispatchSemaphore(value: 0)
+        Core.background({ release.wait() }, then: { _ in })
+        defer { release.signal() }
+        drawer.deleteConfirmedArchive(ids[1])
+        try expect(app.deletions.pending == nil && app.deletions.hidden.contains(ids[1]))
+        app.deletions.finish()
+        try expect(app.deletions.hidden.isEmpty)
+        try expect(app.problems.entries[.deletion]?.contains { $0.code == "storage_unavailable" } == true)
         try FileManager.default.moveItem(at: offline, to: root)
         try expect(Problems.parse(try Core.call(["op": "maintain", "syncEnabled": false])).isEmpty)
         try expect(failure { try ArchiveIndex.restore(ids[1]) }?.coreCode == .notFound)

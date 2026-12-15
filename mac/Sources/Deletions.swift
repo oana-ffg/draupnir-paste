@@ -22,7 +22,7 @@ final class Deletions {
     private let drain: () -> Void
     private(set) var pending: Pending?
     private var timer: Timer?
-    private var sent: Set<String> = []
+    private var sent: [String: (Result<JSON, Error>) -> Void] = [:]
     private let unreported = Unreported()
     /// After every change; with the core's answer when a deletion finished.
     var changed: (_ answer: Result<JSON, Error>?) -> Void = { _ in }
@@ -38,7 +38,11 @@ final class Deletions {
     }
 
     /// The items no view shows.
-    var hidden: Set<String> { pending.map { sent.union([$0.id]) } ?? sent }
+    var hidden: Set<String> {
+        var ids = Set(sent.keys)
+        if let pending { ids.insert(pending.id) }
+        return ids
+    }
 
     /// Delete with `request` after the undo window, ending the previous one's window now.
     func delete(id: String, request: JSON) {
@@ -65,10 +69,16 @@ final class Deletions {
         timer?.invalidate()
         timer = nil
         self.pending = nil
-        sent.insert(pending.id)
+        send(id: pending.id, request: pending.request) { [weak self] in self?.changed($0) }
+    }
+
+    /// Already confirmed archive deletions skip undo. All sends share the quit drain.
+    func send(id: String, request: JSON, then: @escaping (Result<JSON, Error>) -> Void) {
+        guard sent[id] == nil else { return }
+        sent[id] = then
         let unreported = unreported
-        perform(pending.request) { [weak self] answer in
-            unreported.add(pending.id, answer)
+        perform(request) { [weak self] answer in
+            unreported.add(id, answer)
             DispatchQueue.main.async { self?.report() }
         }
         changed(nil)
@@ -78,8 +88,8 @@ final class Deletions {
         // Remove each answer before presenting it. An alert can run another
         // main-loop turn, including a quit, before this method returns.
         while let (id, answer) = unreported.take() {
-            sent.remove(id)
-            changed(answer)
+            let completion = sent.removeValue(forKey: id)
+            completion?(answer)
         }
     }
 
