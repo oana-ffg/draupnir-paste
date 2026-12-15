@@ -11,7 +11,8 @@ using static Draupnir.Tests.Expect;
 namespace Draupnir.Tests;
 
 // The few tests that need the real Windows clipboard and named pipes. They use their own hidden
-// windows and a uniquely named pipe, and put back whatever was on the clipboard before.
+// windows and a uniquely named pipe, and put back whatever was on the clipboard before; they refuse
+// to start over a clipboard they could not put back.
 [SupportedOSPlatform("windows")]
 internal static class WindowsTests
 {
@@ -49,6 +50,11 @@ internal static class WindowsTests
         using var host = new ClipboardHost(failures.Add);
         using var reader = new ClipboardHost(failures.Add);
         var original = await host.SnapshotAsync(Budget, default);
+        if (original.Unrestorable is { } reason)
+        {
+            original.Data.Wipe();
+            throw new InvalidOperationException($"The clipboard could not be put back afterwards ({reason}), so the real-clipboard tests did not touch it.");
+        }
         try
         {
             await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, default);
@@ -77,7 +83,7 @@ internal static class WindowsTests
         }
         finally
         {
-            if (original.Unrestorable == null) await host.CopyAsync(original.Data, concealed: false, default);
+            await host.CopyAsync(original.Data, concealed: false, default);
             original.Data.Wipe();
         }
         Check(failures.Count == 0, "no clipboard failures: " + string.Join("; ", failures.Select(failure => failure.Message)));

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
@@ -12,7 +13,7 @@ using System.Windows;
 using System.Windows.Threading;
 using Microsoft.Win32;
 using Velopack;
-using Velopack.Sources;
+using Velopack.Locators;
 
 namespace Draupnir;
 
@@ -20,14 +21,15 @@ internal sealed class App : Application
 {
     internal const string StartupProblem = "startup";
     private const string VaultProblem = "vault", SyncProblem = "sync",
-        OverdueProblem = "archive-overdue", MaintainProblem = "maintain", UpdateProblem = "updates", OldHelloKeyProblem = "old-hello-key";
+        MaintainProblem = "maintain-failed", UpdateFeedProblem = "updates", UpdatePackageProblem = "update-package", OldHelloKeyProblem = "old-hello-key", CliPathProblem = "cli-path";
 
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
     private static TrayIcon? tray;
-    private static readonly DispatcherTimer syncTimer = new();
-    private static int failures;
-    private static bool syncing, updating, servicesStarted;
+    private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
+    private static readonly SyncSchedule sync = new(TimeProvider.System);
+    private static readonly HttpClient web = new();
+    private static bool updating, servicesStarted;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
     internal static Preferences Preferences { get; private set; } = new();
@@ -35,13 +37,22 @@ internal sealed class App : Application
     internal static Keys? Keys { get; private set; }
     internal static bool VaultReady { get; private set; }
     internal static string SyncStatus { get; private set; } = "Off";
+    // Sync is turned on, paired, and the relay has not rejected this device.
+    internal static bool SyncActive => Preferences.SyncEnabled && Preferences.SyncConfig != null && !sync.Revoked;
+    internal static bool SyncRevoked => sync.Revoked;
 
     [STAThread]
     public static int Main(string[] args)
     {
         if (args is ["--ocr-worker"]) return ImageWorker.RunAsync().GetAwaiter().GetResult();
         if (args is ["--test-ocr"]) return ImageWorker.TestAsync().GetAwaiter().GetResult();
-        VelopackApp.Build().OnBeforeUninstallFastCallback(_ => Identity.Remove()).Run();
+        VelopackApp.Build()
+            // A package is applied only through CheckUpdates, after SignedUpdateSource verified it.
+            .SetAutoApplyOnStartup(false)
+            // Updates leave the PATH alone: the user may have removed the folder (CliPath).
+            .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder))
+            .OnBeforeUninstallFastCallback(_ => Uninstall())
+            .Run();
         // One instance per user, decided before anything touches the history database.
         using var owner = WindowsIdentity.GetCurrent();
         using var mutex = new Mutex(true, @"Local\Draupnir.Paste." + owner.User!.Value, out var first);
@@ -56,6 +67,26 @@ internal sealed class App : Application
             app.Shutdown(1);
         };
         return app.Run();
+    }
+
+    // Installed by Velopack's setup, so it has an install folder and can update; not a portable copy.
+    internal static bool Installed => VelopackLocator.Current is { CurrentlyInstalledVersion: not null, IsPortable: false };
+
+    // The installed app's stable "current" folder, which also holds draupnir.exe across updates.
+    private static string InstallFolder =>
+        VelopackLocator.Current.AppContentDir ?? throw new InvalidOperationException("Velopack did not find the install folder.");
+
+    // Undo what the app registered for this Windows user. Every step runs even when one fails.
+    private static void Uninstall()
+    {
+        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("The app's own path is unknown.");
+        var failures = new List<Exception>();
+        foreach (var step in new Action[] { () => CliPath.Remove(InstallFolder), () => StartWithWindows.Remove(exe), Identity.Remove })
+        {
+            try { step(); }
+            catch (Exception ex) { failures.Add(ex); }
+        }
+        if (failures.Count > 0) throw new AggregateException("Draupnir could not undo all of its registrations.", failures);
     }
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -76,6 +107,7 @@ internal sealed class App : Application
             Problems.Announce += problem => Current.Dispatcher.InvokeAsync(() => tray?.Balloon(problem.Text, warning: true));
             bool migrated = Migrate();
             Preferences = LoadPreferences();
+            CheckCliPath();
             var review = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             review.Tick += (_, _) => Problems.Review();
             review.Start();
@@ -147,6 +179,46 @@ internal sealed class App : Application
         }
     }
 
+    // Setup puts draupnir.exe on the user PATH once; say so only when that never happened. A
+    // folder missing after that was removed by the user, who can add it again in Settings.
+    private static void CheckCliPath()
+    {
+        if (!Installed) return;
+        try
+        {
+            if (CliPath.SetUp || CliPath.Listed(InstallFolder))
+            {
+                Problems.Clear(CliPathProblem);
+                return;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Problems.Report(CliPathProblem, CoreCode.Error, "Could not check whether the draupnir command is on your PATH. " + ex.Message,
+                Problems.Dismiss(CliPathProblem));
+            return;
+        }
+        Problems.Report(CliPathProblem, CoreCode.Error, "The draupnir command is not on your PATH, so terminals and agents cannot find it.",
+            new("Add CLI to PATH", () =>
+            {
+                AddCliPath();
+                Notice(CliPathAdded);
+                return Task.CompletedTask;
+            }));
+    }
+
+    internal const string CliPathAdded = "The draupnir command is on your PATH. Terminals opened from now on can use it.";
+
+    // Add CLI to PATH, from the problem or Settings: also the user's choice to keep it there.
+    internal static void AddCliPath()
+    {
+        CliPath.Add(InstallFolder);
+        Problems.Clear(CliPathProblem);
+    }
+
+    // Whether the folder is on the PATH now. Only for an installed copy.
+    internal static bool CliPathListed => CliPath.Listed(InstallFolder);
+
     private static Preferences LoadPreferences()
     {
         var loaded = store.LoadSettings();
@@ -185,7 +257,7 @@ internal sealed class App : Application
             Keys = keys;
             Problems.Clear(StartupProblem);
             ShowVaultState(reply);
-            Problems.ReportGroup("open", Reported(reply));
+            Problems.ReportGroup("open", reply.Problems());
             bool starting = !servicesStarted;
             StartServices();
             if (created && Problems.Current.FirstOrDefault(problem => problem.Key == VaultProblem) is { } vault && Dialogs.Confirm(null,
@@ -194,7 +266,7 @@ internal sealed class App : Application
                 await Problems.RunAsync(vault);
             if (starting)
             {
-                await Maintain();
+                await MaintainAsync();
                 await Identity.RegisterAsync();
             }
         }
@@ -228,11 +300,6 @@ internal sealed class App : Application
         Keys = null;
         Problems.Report(StartupProblem, code, message, action);
     }
-
-    private static IEnumerable<(string Code, string Message)> Reported(JsonElement reply) =>
-        reply.TryGetProperty("problems", out var list) && list.ValueKind == JsonValueKind.Array
-            ? list.EnumerateArray().Select(problem => (problem.Text("code"), problem.Text("message"))).ToList()
-            : [];
 
     private static void ShowVaultState(JsonElement reply)
     {
@@ -291,10 +358,9 @@ internal sealed class App : Application
         drawer.Start();
         SystemEvents.PowerModeChanged += PowerChanged;
         syncTimer.Tick += async (_, _) => await SyncAsync();
-        ScheduleSync(1);
-        var maintenance = new DispatcherTimer { Interval = TimeSpan.FromHours(1) };
-        maintenance.Tick += async (_, _) => await Maintain();
-        maintenance.Start();
+        RequestSync(SyncTrigger.Now);
+        maintenanceTimer.Tick += async (_, _) => await MaintainAsync();
+        maintenanceTimer.Start();
     }
 
     // Clear temporary copies and unregister the icon while the shelf still owns its HWND.
@@ -324,10 +390,15 @@ internal sealed class App : Application
         bool changed = Preferences.SyncEnabled != settings.SyncEnabled || Preferences.SyncConfig != settings.SyncConfig;
         Preferences = settings;
         Problems.Clear("settings");
-        if (changed)
+        if (!changed) return;
+        sync.Reset();
+        Problems.Clear(SyncProblem);
+        if (SyncActive) RequestSync(SyncTrigger.Now);
+        else
         {
-            failures = 0;
-            ScheduleSync(1);
+            syncTimer.Stop();
+            SyncStatus = "Off";
+            Problems.ReportGroup("sync", []);
         }
     }
 
@@ -335,7 +406,7 @@ internal sealed class App : Application
     public static void Refresh() => Current.Dispatcher.InvokeAsync(() =>
     {
         drawer.Refresh();
-        if (failures == 0) ScheduleSync(3);
+        RequestSync(SyncTrigger.Change);
     });
 
     // A short message about something the person just did: in the drawer while it is open,
@@ -348,102 +419,188 @@ internal sealed class App : Application
 
     private static void PowerChanged(object sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Resume) Current.Dispatcher.InvokeAsync(() => ScheduleSync(1));
+        if (e.Mode == PowerModes.Resume) Current.Dispatcher.InvokeAsync(() => RequestSync(SyncTrigger.Now));
     }
 
-    private static async Task Maintain()
+    // Expire, archive and clean up. Each call does a bounded batch; while more work waits, the
+    // next batch follows a second later, otherwise in an hour.
+    private static async Task MaintainAsync()
     {
+        maintenanceTimer.Stop();
+        var next = TimeSpan.FromHours(1);
         try
         {
-            var result = await Core.CallAsync(new { op = "maintain" });
-            if (result.Text("warning") is { Length: > 0 } warning) Problems.Report(MaintainProblem, CoreCode.StorageUnavailable, warning);
-            else Problems.Clear(MaintainProblem);
+            var reply = await Core.FileWorkAsync(new { op = "maintain", syncEnabled = SyncActive });
+            var found = reply.Problems();
+            Problems.Clear(MaintainProblem);
+            Problems.ReportGroup("maintain", found);
+            // The core retries a clip it cannot archive with its own backoff; repeating now would spin.
+            if (reply.Flag("more") && !found.Any(problem => problem.Code == ProblemCode.ArchiveFailed)) next = TimeSpan.FromSeconds(1);
         }
+        // Another maintenance pass or a storage move is running.
+        catch (CoreException ex) when (ex.Code == CoreCode.Busy) { next = TimeSpan.FromSeconds(30); }
         catch (Exception ex)
         {
             Problems.Report(MaintainProblem, ex is CoreException core ? core.Code : CoreCode.Error, "History maintenance failed. " + ex.Message);
         }
+        finally
+        {
+            maintenanceTimer.Interval = next;
+            maintenanceTimer.Start();
+        }
     }
 
-    private static void ScheduleSync(int seconds)
+    // Ask for a sync: when the shelf opens, after a local change, on resume and when sync is
+    // turned on. The schedule decides when it runs.
+    internal static void RequestSync(SyncTrigger trigger)
     {
+        if (servicesStarted && SyncActive) Arm(sync.Request(trigger));
+    }
+
+    private static void Arm(TimeSpan? delay)
+    {
+        if (delay is not { } wait) return;
         syncTimer.Stop();
-        if (!Preferences.SyncEnabled)
-        {
-            SyncStatus = "Off";
-            Problems.Clear(SyncProblem);
-            return;
-        }
-        syncTimer.Interval = TimeSpan.FromSeconds(seconds);
+        syncTimer.Interval = wait;
         syncTimer.Start();
     }
 
     private static async Task SyncAsync()
     {
-        if (syncing || !Preferences.SyncEnabled) return;
-        string? config = Preferences.SyncConfig;
-        syncing = true;
         syncTimer.Stop();
+        if (!SyncActive || Preferences.SyncConfig is not { } config || !sync.Start()) return;
         SyncStatus = "Syncing…";
         try
         {
             var reply = await Core.SyncAsync(new { op = "sync", config });
-            if (!Preferences.SyncEnabled || config != Preferences.SyncConfig) return;
-            failures = 0;
+            if (Superseded(config)) return;
             Problems.Clear(SyncProblem);
-            if (reply.Text("warning") is { Length: > 0 } warning) Problems.Report(OverdueProblem, ProblemCode.ArchiveOverdue, warning);
-            else Problems.Clear(OverdueProblem);
+            Problems.ReportGroup("sync", SyncReport.Problems(reply, DateTimeOffset.UtcNow));
             SyncStatus = $"Last synced at {DateTime.Now:t}";
             drawer.Refresh();
-            ScheduleSync(reply.Flag("more") ? 2 : 60);
+            Arm(sync.Succeeded(reply.Flag("more"), SyncReport.RetryAfter(reply)));
         }
         catch (Exception ex)
         {
-            if (!Preferences.SyncEnabled || config != Preferences.SyncConfig) return;
-            int seconds = Math.Min(900, 30 << Math.Min(failures++, 5));
-            SyncStatus = $"Sync failed. Retrying in {seconds}s.";
-            string code = ex is CoreException { Code: CoreCode.Unauthorized } ? CoreCode.Unauthorized : ProblemCode.SyncFailing;
-            Problems.Report(SyncProblem, code, "Sync is failing. " + ex.Message);
-            ScheduleSync(seconds);
+            if (Superseded(config)) return;
+            string code = ex is CoreException core ? core.Code : CoreCode.Error;
+            var next = sync.Failed(code);
+            if (sync.Revoked)
+            {
+                SyncStatus = "This device was revoked.";
+                Problems.Report(SyncProblem, CoreCode.Unauthorized,
+                    "This device was revoked, so it no longer syncs. Forget the pairing on this device to pair it again.",
+                    new("Forget pairing…", () => ForgetPairingAsync(null)));
+            }
+            else if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
+            else
+            {
+                SyncStatus = $"Sync failed. Retrying in {next?.TotalSeconds:0} s.";
+                Problems.Report(SyncProblem, ProblemCode.SyncFailing, "Sync is failing. " + ex.Message);
+            }
+            Arm(next);
         }
-        finally { syncing = false; }
     }
 
+    // The sync settings changed while this sync ran: its result belongs to the old settings.
+    private static bool Superseded(string config)
+    {
+        if (Preferences.SyncEnabled && config == Preferences.SyncConfig) return false;
+        var next = sync.Superseded();
+        if (SyncActive) Arm(next);
+        return true;
+    }
+
+    // Drop the account binding so this device can be paired again. The credential stays valid on
+    // the relay until another device revokes it.
+    internal static async Task ForgetPairingAsync(Window? owner)
+    {
+        if (!Dialogs.Confirm(owner, "Forget the pairing on this device? It stops syncing and can be paired again. Its local history stays. " +
+            "Its credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
+        await Core.SyncAsync(new { op = "forgetAccount" });
+        ForgetCredentials();
+    }
+
+    // The account is no longer bound here (forgotten, or this device revoked itself).
+    internal static void ForgetCredentials() =>
+        Save(Preferences with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
+
+    // Why this copy cannot update itself, or null when it can.
+    internal static string? UpdatesUnavailable =>
+        UpdateTrust.Unavailable(UpdateTrust.EmbeddedKey, VelopackLocator.Current.CurrentlyInstalledVersion, VelopackLocator.Current.IsPortable);
+
+    // Check the signed GitHub feed and, after the person agrees, install a verified package. Any
+    // failed check leaves the installed version and a problem that names the check. A refused
+    // package stays listed until a package verifies or no update is offered.
     internal static async Task CheckUpdates(bool manual = false)
     {
         if (updating || (!manual && !Preferences.Updates)) return;
+        if (UpdatesUnavailable is { } reason)
+        {
+            if (manual) Notice(reason);
+            return;
+        }
         updating = true;
         try
         {
-            var manager = new UpdateManager(new GithubSource("https://github.com/oana-ffg/draupnir-paste", null, false));
-            if (!manager.IsInstalled)
+            var locator = VelopackLocator.Current;
+            SignedUpdateSource source;
+            UpdateManager manager;
+            UpdateInfo? update;
+            try
             {
-                if (manual) Notice("Updates require a Velopack installation.");
+                source = new SignedUpdateSource(UpdateTrust.EmbeddedKey!, locator.CurrentlyInstalledVersion!, web, UpdateDeadlines.Default);
+                manager = new UpdateManager(source);
+                update = await manager.CheckForUpdatesAsync();
+            }
+            catch (Exception ex)
+            {
+                ReportUpdate(UpdateFeedProblem, ex);
                 return;
             }
-            var update = await manager.CheckForUpdatesAsync();
-            Problems.Clear(UpdateProblem);
+            Problems.Clear(UpdateFeedProblem);
             if (update == null)
             {
+                Problems.Clear(UpdatePackageProblem);
                 if (manual) Notice("This version is up to date.");
                 return;
             }
             if (!Dialogs.Confirm(null, $"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
-            await manager.DownloadUpdatesAsync(update);
+            try
+            {
+                string packages = locator.PackagesDir ?? throw new InvalidOperationException("Velopack has no packages folder.");
+                string package = Path.Combine(packages, update.TargetFullRelease.FileName);
+                // Velopack applies a package already in its folder without downloading it, and so
+                // without the checks in SignedUpdateSource; VerifyStaged also catches one it reused.
+                File.Delete(package);
+                await manager.DownloadUpdatesAsync(update);
+                source.VerifyStaged(update.TargetFullRelease, package);
+            }
+            catch (Exception ex)
+            {
+                ReportUpdate(UpdatePackageProblem, ex);
+                return;
+            }
+            Problems.Clear(UpdatePackageProblem);
             StopDesktop();
             try { manager.ApplyUpdatesAndRestart(update); }
-            catch
+            catch (Exception ex)
             {
                 tray = new TrayIcon(drawer);
                 drawer.RegisterShortcut();
                 if (servicesStarted) drawer.Start();
-                throw;
+                ReportUpdate(UpdatePackageProblem, ex);
             }
-        }
-        catch (Exception ex)
-        {
-            Problems.Report(UpdateProblem, CoreCode.Error, "Update failed. " + ex.Message, Problems.Dismiss(UpdateProblem));
         }
         finally { updating = false; }
     }
+
+    // Every update failure can be retried; a refusal keeps the installed version.
+    private static void ReportUpdate(string key, Exception ex) =>
+        Problems.Report(key, CoreCode.Error, ex switch
+        {
+            UpdateRejectedException => "Update refused. " + ex.Message + " The installed version stays.",
+            TimeoutException => "Update stopped. " + ex.Message + " Try again later.",
+            _ => "Update failed. " + ex.Message
+        }, new("Check again", () => CheckUpdates(manual: true)));
 }

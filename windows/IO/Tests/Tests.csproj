@@ -11,6 +11,10 @@
     <Compile Include="../Content.cs;../Framing.cs;../ImageHeader.cs;../PasteRefusal.cs;../ClipboardFormats.cs;../PasteSession.cs;../AgentBroker.cs;../Dib.cs;../ByteBudget.cs" />
     <!-- Windows-only: run by WindowsTests on Windows, compiled everywhere. -->
     <Compile Include="../ClipboardWindow.cs;../ClipboardHost.cs;../NativeClipboard.cs;../AgentPipe.cs" />
-    <Compile Include="../../Core.cs;../../Problems.cs;../../ProfileStore.cs;../../ShelfList.cs;../../DrawerPlacement.cs;../../Shortcut.cs" />
+    <Compile Include="../../Core.cs;../../Problems.cs;../../ProfileStore.cs;../../ShelfList.cs;../../DrawerPlacement.cs;../../Shortcut.cs;../../SyncSchedule.cs" />
+    <Compile Include="../../UpdateTrust.cs;../../SignedUpdateSource.cs;../../CliPath.cs;../../StartWithWindows.cs;../../CardText.cs" />
+    <!-- The same versions as Draupnir.Paste.csproj. -->
+    <PackageReference Include="Velopack" Version="1.2.161" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
   </ItemGroup>
 </Project>

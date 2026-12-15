@@ -68,8 +68,18 @@ internal static class ShelfTests
         Check(Shortcut.Parse("Alt+Win+V") == (0x4009, 0x56), "the default shortcut");
         Check(Shortcut.Parse("ctrl + shift + f11") == (0x4006, 0x7A), "function keys and spacing");
         Check(Shortcut.Parse("Ctrl+A") == (0x4002, 0x41), "letters");
-        foreach (var invalid in new[] { "V", "Alt+F12", "Alt+F0", "Alt+1", "Hyper+V", "Alt+", "", "Alt+VV" })
+        Check(Shortcut.Parse("Alt+1") == (0x4001, 0x31), "digits");
+        foreach (var invalid in new[] { "V", "Shift+V", "Shift+F5", "Alt+F12", "Alt+F0", "Hyper+V", "Alt+", "", "Alt+VV", "Alt+Shift" })
             Throws<FormatException>(() => Shortcut.Parse(invalid), $"'{invalid}' is refused");
+
+        // Presets and recorded shortcuts share one spelling, so Settings can tell which is current.
+        Check(Shortcut.Presets.All(preset => Shortcut.Normalize(preset) == preset), "presets are canonical");
+        Check(Shortcut.Normalize("win + alt + v") == "Alt+Win+V" && Shortcut.Normalize("shift+ctrl+f9") == "Ctrl+Shift+F9", "canonical order");
+        // The recorder hands over ModifierKeys flags (Alt 1, Control 2, Shift 4, Windows 8) and a virtual key.
+        Check(Shortcut.Name(1 | 8, 0x56) == "Alt+Win+V" && Shortcut.Name(2 | 4, 0x7A) == "Ctrl+Shift+F11" && Shortcut.Name(2, 0x30) == "Ctrl+0",
+            "recorded key presses");
+        foreach (var (modifiers, key) in new[] { (4, 0x56), (0, 0x56), (2, 0x7B), (2, 0x20), (2, 0x60), (16, 0x56) })
+            Throws<FormatException>(() => Shortcut.Name(modifiers, key), $"recorded {modifiers}+0x{key:X} is refused");
     }
 
     private static void Headers()
