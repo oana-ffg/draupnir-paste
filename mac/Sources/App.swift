@@ -337,12 +337,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if profile.probe { finishProbe() }
     }
 
-    private func installEditMenu() {
+    func installEditMenu() {
         let bar = NSMenu(), edit = NSMenu(title: "Edit")
         let top = NSMenuItem()
         top.submenu = edit
         bar.addItem(NSMenuItem())
         bar.addItem(top)
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
         for (name, action, key) in [("Cut", #selector(NSText.cut(_:)), "x"),
                                     ("Copy", #selector(NSText.copy(_:)), "c"),
                                     ("Paste", #selector(NSText.paste(_:)), "v"),

@@ -856,8 +856,28 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
     }
 
+    /// The field editor can still have undo history after its query was
+    /// cleared. A fresh clip deletion in that empty field takes precedence.
+    private func searchUndo(_ event: NSEvent) -> Bool {
+        guard firstResponder === editor, !editor.hasMarkedText(),
+              event.charactersIgnoringModifiers?.lowercased() == "z" else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if modifiers == [.command, .shift] {
+            editor.undoManager?.redo()
+        } else if modifiers == .command {
+            if editor.string.isEmpty && app.deletions.pending != nil { undoDeletion() }
+            else { editor.undoManager?.undo() }
+        } else { return false }
+        return true
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        searchUndo(event) || super.performKeyEquivalent(with: event)
+    }
+
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
+            if searchUndo(event) { return }
             if firstResponder === editor && editor.owns(event) {
                 super.sendEvent(event)
                 return
@@ -898,11 +918,7 @@ final class SearchEditor: NSTextView {
         case 117: return true
         case 123...126: return selected || !modifiers.isEmpty
         case 36, 76: return !modifiers.isEmpty
-        default:
-            if modifiers.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "z" {
-                return selected || !string.isEmpty || undoManager?.canUndo == true
-            }
-            return false
+        default: return false
         }
     }
 
