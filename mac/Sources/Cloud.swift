@@ -7,13 +7,19 @@ final class Cloud {
     private var timer: Timer?
     private var busy = false
     private var retry: TimeInterval = 0
-    private var enabled = false
+    private(set) var enabled = false
     lazy var status = label("Cloud Sync is off", 12, .secondaryLabelColor)
 
     init(_ app: App) { self.app = app }
 
-    func restore() throws {
-        enabled = try Keychain.read(.cloudEnabled) == "enabled"
+    /// Read whether sync is on. When the Keychain cannot say, sync stays off
+    /// and the Problems list says why; the rest of the app runs.
+    func restore() {
+        do { enabled = try Keychain.read(.cloudEnabled) == "enabled" }
+        catch {
+            enabled = false
+            app.problems.report(.sync, code: "error", "Sync is off because its setting could not be read. \(error.localizedDescription)")
+        }
     }
 
     func modified() { if retry == 0 { schedule(4) } }
@@ -29,15 +35,21 @@ final class Cloud {
                 self.retry = 0
                 let time = Date.now.formatted(date: .omitted, time: .shortened)
                 self.status.stringValue = reply["warning"] as? String ?? "Synced at \(time)"
-                if let warning = reply["warning"] as? String { self.app.report(warning) }
-                self.app.drawer?.refresh()
+                if let warning = reply["warning"] as? String {
+                    self.app.problems.report(.sync, code: "warning", warning)
+                } else { self.app.problems.clear(.sync) }
+                self.app.drawer?.changed()
                 self.schedule(reply["more"] as? Bool == true ? 2 : 60)
             }
         }
     }
 
     private func run(_ op: String, extra: JSON = [:], finished: @escaping (JSON) throws -> Void) {
-        guard !busy else { confirm("Sync is busy", "Please retry after the current request."); return }
+        // A timed sync waits quietly: the running request schedules the next sync when it ends.
+        guard !busy else {
+            if op != "sync" { confirm("Sync is busy", "Please retry after the current request.") }
+            return
+        }
         busy = true
         status.stringValue = "Working…"
         network.async { [self] in
@@ -64,7 +76,9 @@ final class Cloud {
                     if op != "sync" { schedule(3) }
                 } catch {
                     status.stringValue = error.localizedDescription
-                    app.report(error.localizedDescription, alert: op != "sync")
+                    if op == "sync" {
+                        app.problems.report(.sync, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
+                    } else { app.alert(error.localizedDescription) }
                     retry = min(max(30, retry * 2), 900)
                     schedule(retry)
                 }
@@ -76,7 +90,7 @@ final class Cloud {
         authenticate("Manage encrypted history sync") { [weak self] _ in
             guard let self else { return }
             do { try self.manage(operation) }
-            catch { self.app.report(error.localizedDescription, alert: true) }
+            catch { self.app.alert(error.localizedDescription) }
         }
     }
 

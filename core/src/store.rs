@@ -239,6 +239,9 @@ struct Clip<'a> {
     /// archived. Archives written before this was recorded count as not visible.
     visible_before: bool,
     thumb: Option<Vec<u8>>,
+    /// The shell could not check the content (an image whose text
+    /// recognition failed), so it is at least private.
+    unchecked: bool,
     /// The ID and device a remote clip already has.
     remote: Option<(String, &'a str)>,
 }
@@ -260,6 +263,13 @@ impl<'a> Clip<'a> {
             Some(pinned) => pinned
                 .as_bool()
                 .ok_or_else(|| coded("invalid", "invalid pin state"))?,
+        };
+        let unchecked = match (origin, q.get("private")) {
+            (_, None | Some(Value::Null)) => false,
+            (Origin::Native, Some(private)) => private
+                .as_bool()
+                .ok_or_else(|| coded("invalid", "invalid private flag"))?,
+            _ => false,
         };
         let thumb = match (origin, q["thumb"].as_str()) {
             (Origin::Native, Some(encoded)) => {
@@ -294,6 +304,7 @@ impl<'a> Clip<'a> {
             universal: q["remote"].as_bool().unwrap_or(false),
             visible_before: origin == Origin::Restore && q["visible"] == true,
             thumb,
+            unchecked,
             remote,
         };
         validate(
@@ -323,9 +334,15 @@ impl<'a> Clip<'a> {
                 } else {
                     Class::Ordinary
                 };
+                let floor = if self.unchecked {
+                    Class::Private
+                } else {
+                    Class::Ordinary
+                };
                 policy::classify(self.text)
                     .max(policy::classify(self.ocr))
                     .max(markup)
+                    .max(floor)
             }
         }
     }
@@ -1363,6 +1380,29 @@ mod tests {
         );
         assert!(ids(&db, json!({"board":"Board"}))?.contains(&json!(id)));
         assert_eq!(failure(db.declassify("missing")), "not_found");
+        Ok(())
+    }
+
+    #[test]
+    fn unchecked_images_are_at_least_private() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let image = |private: Value| json!({"kind":"png","source":"screen","data":b64(png(8, 8)),"private":private});
+        assert_eq!(
+            db.capture(&image(json!(true)), Origin::Native)?["class"],
+            "private"
+        );
+        assert_eq!(
+            db.capture(&image(json!(false)), Origin::Native)?["class"],
+            "ordinary"
+        );
+        assert_eq!(
+            failure(db.capture(&image(json!("yes")), Origin::Native)),
+            "invalid"
+        );
+        // Only the capturing shell can ask; text that is a secret still goes further.
+        let secret =
+            json!({"kind":"text","text":"AKIAIOSFODNN7EXAMPLE","source":"editor","private":true});
+        assert_eq!(db.capture(&secret, Origin::Native)?["class"], "secret");
         Ok(())
     }
 

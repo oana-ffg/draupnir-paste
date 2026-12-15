@@ -1,6 +1,6 @@
 import AppKit
 
-MacIO.runHelperIfNeeded()
+OCR.runHelperIfNeeded()
 let application = NSApplication.shared
 let delegate = App()
 application.delegate = delegate

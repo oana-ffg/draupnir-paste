@@ -1,166 +1,310 @@
 import AppKit
 import ApplicationServices
+import Carbon
 
-struct Foreground {
+/// The window a paste goes to: the focused window of the frontmost app.
+struct PasteTarget: Equatable {
+    struct Window: Equatable {
+        let id: CGWindowID
+        let bounds: CGRect
+        let layer: Int
+    }
+
     let pid: pid_t
     let bundle: String
-    let id: CGWindowID
-    let bounds: CGRect
-    var target: String { "\(bundle)#\(id)" }
-    var fullscreen: Bool {
-        var display = CGDirectDisplayID(), count: UInt32 = 0
-        guard CGGetDisplaysWithRect(bounds, 1, &display, &count) == .success, count == 1 else { return true }
-        return bounds.contains(CGDisplayBounds(display))
-    }
+    let window: CGWindowID
+    /// Known to fill a display: Accessibility reports native full screen, or
+    /// the window covers a display exactly. Unknown counts as not full screen.
+    let fullscreen: Bool
+    var name: String { "\(bundle)#\(window)" }
 
     static func current() -> Self? {
         guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
-              app.processIdentifier != getpid(),
-              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                     kCGNullWindowID) as? [[String: Any]],
-              let window = list.first(where: { ($0[kCGWindowLayer as String] as? Int) == 0 &&
-                  ($0[kCGWindowAlpha as String] as? Double ?? 0) > 0 }),
-              window[kCGWindowOwnerPID as String] as? pid_t == app.processIdentifier,
-              let id = window[kCGWindowNumber as String] as? CGWindowID,
-              let raw = window[kCGWindowBounds as String] as? NSDictionary,
-              let bounds = CGRect(dictionaryRepresentation: raw) else { return nil }
-        return Self(pid: app.processIdentifier, bundle: bundle, id: id, bounds: bounds)
+              app.processIdentifier != getpid() else { return nil }
+        let pid = app.processIdentifier
+        let focused = FocusedWindow(pid)
+        guard let window = choose(focused: focused?.frame, among: windows(of: pid)) else { return nil }
+        let fullscreen = focused?.fullscreen == true || displays().contains(window.bounds)
+        return Self(pid: pid, bundle: bundle, window: window.id, fullscreen: fullscreen)
+    }
+
+    /// The Accessibility focused window, matched to the window list by its
+    /// frame, so panels, popovers and menu-bar apps work. Without
+    /// Accessibility, the app's frontmost normal window. The window list is
+    /// front to back.
+    static func choose(focused: CGRect?, among windows: [Window]) -> Window? {
+        guard let focused else { return windows.first { $0.layer == 0 } }
+        func near(_ a: CGFloat, _ b: CGFloat) -> Bool { abs(a - b) <= 1 }
+        return windows.first {
+            near($0.bounds.minX, focused.minX) && near($0.bounds.minY, focused.minY)
+                && near($0.bounds.width, focused.width) && near($0.bounds.height, focused.height)
+        }
+    }
+
+    private static func windows(of pid: pid_t) -> [Window] {
+        let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        return list.compactMap { info in
+            guard info[kCGWindowOwnerPID as String] as? pid_t == pid,
+                  (info[kCGWindowAlpha as String] as? Double ?? 0) > 0,
+                  let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  let raw = info[kCGWindowBounds as String] as? NSDictionary,
+                  let bounds = CGRect(dictionaryRepresentation: raw) else { return nil }
+            return Window(id: id, bounds: bounds, layer: info[kCGWindowLayer as String] as? Int ?? 0)
+        }
+    }
+
+    private static func displays() -> [CGRect] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16)
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(UInt32(ids.count), &ids, &count) == .success else { return [] }
+        return ids.prefix(Int(count)).map(CGDisplayBounds)
+    }
+}
+
+/// The focused window of an app, read through Accessibility.
+private struct FocusedWindow {
+    let frame: CGRect
+    let fullscreen: Bool
+
+    init?(_ pid: pid_t) {
+        guard AXIsProcessTrusted() else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        // A hung app must not stall the paste queue for the default six seconds.
+        AXUIElementSetMessagingTimeout(app, 0.3)
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
+              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let window = value as! AXUIElement // Checked by type ID above.
+        func attribute(_ name: String) -> CFTypeRef? {
+            var result: CFTypeRef?
+            return AXUIElementCopyAttributeValue(window, name as CFString, &result) == .success ? result : nil
+        }
+        var origin = CGPoint.zero, size = CGSize.zero
+        guard let position = attribute(kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+              AXValueGetValue(position as! AXValue, .cgPoint, &origin),
+              let extent = attribute(kAXSizeAttribute), CFGetTypeID(extent) == AXValueGetTypeID(),
+              AXValueGetValue(extent as! AXValue, .cgSize, &size) else { return nil }
+        frame = CGRect(origin: origin, size: size)
+        fullscreen = attribute("AXFullScreen") as? Bool == true
+    }
+}
+
+/// The key that types "v" with Command held in the current keyboard layout,
+/// so ⌘V works on Dvorak, AZERTY and "⌘ QWERTY" layouts alike.
+enum PasteKey {
+    /// Call on the main thread: Text Input Sources require it.
+    static func current() -> CGKeyCode {
+        dispatchPrecondition(condition: .onQueue(.main))
+        for copy in [TISCopyCurrentKeyboardLayoutInputSource, TISCopyCurrentASCIICapableKeyboardLayoutInputSource] {
+            if let source = copy()?.takeRetainedValue(), let code = keyCode(typing: "v", in: source) { return code }
+        }
+        return CGKeyCode(kVK_ANSI_V) // No layout data at all: the ANSI position.
+    }
+
+    static func keyCode(typing character: String, in source: TISInputSource) -> CGKeyCode? {
+        guard let raw = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+        let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
+        return data.withUnsafeBytes { bytes -> CGKeyCode? in
+            guard let layout = bytes.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+            let command = UInt32((cmdKey >> 8) & 0xFF)
+            for code in 0..<128 {
+                var state: UInt32 = 0
+                var length = 0
+                var characters = [UniChar](repeating: 0, count: 4)
+                let status = UCKeyTranslate(layout, UInt16(code), UInt16(kUCKeyActionDown), command,
+                                            UInt32(LMGetKbdType()), OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                                            &state, characters.count, &length, &characters)
+                if status == noErr, String(utf16CodeUnits: characters, count: length) == character {
+                    return CGKeyCode(code)
+                }
+            }
+            return nil
+        }
+    }
+}
+
+/// What a paste or copy puts on the clipboard, built from a core item
+/// (`kind`, `text`, `data`). Images come in the formats ordinary apps read.
+struct PasteContent {
+    struct Flavor {
+        let type: NSPasteboard.PasteboardType
+        /// Conversions run only when a reader asks for them.
+        let data: () -> Data?
+    }
+
+    let flavors: [Flavor]
+
+    init(_ item: [String: Any]) throws {
+        let invalid = Paste.Abort(.invalid, "This item cannot be pasted.")
+        let kind = item["kind"] as? String ?? "text"
+        var flavors: [Flavor] = []
+        func eager(_ type: NSPasteboard.PasteboardType, _ data: Data) -> Flavor { Flavor(type: type) { data } }
+        if let encoded = item["data"] as? String, !encoded.isEmpty {
+            guard let data = Data(base64Encoded: encoded), !data.isEmpty else { throw invalid }
+            func converted(_ type: NSPasteboard.PasteboardType) -> Flavor {
+                Flavor(type: type) { try? Images.convert(data, to: type.rawValue) }
+            }
+            switch kind {
+            case "png": flavors = [eager(.png, data), converted(.tiff)]
+            case "webp": flavors = [eager(.webp, data), converted(.png), converted(.tiff)]
+            case "jpeg": flavors = [eager(.jpeg, data), converted(.tiff)]
+            case "html": flavors = [eager(.html, data)]
+            case "rtf": flavors = [eager(.rtf, data)]
+            default: throw invalid
+            }
+        }
+        if let text = item["text"] as? String, !text.isEmpty {
+            if kind == "url" { flavors.append(eager(.URL, Data(text.utf8))) }
+            flavors.append(eager(.string, Data(text.utf8)))
+        }
+        guard !flavors.isEmpty else { throw invalid }
+        self.flavors = flavors
     }
 }
 
 enum Paste {
-    struct Aborted: LocalizedError {
-        let errorDescription: String?
-        init(_ text: String) { errorDescription = text }
-    }
-
-    /// NSPasteboardItem does not expose a lazy provider flag. Check the
-    /// underlying flavors before requesting any bytes from the owner.
-    static func snapshot(_ board: NSPasteboard) throws -> [NSPasteboardItem] {
-        let unsafe = Aborted("Clipboard cannot be safely restored. Copy ordinary text and retry.")
-        if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny { throw unsafe }
-        var ref: Pasteboard?
-        guard PasteboardCreate(board.name.rawValue as CFString, &ref) == noErr, let ref else { throw unsafe }
-        PasteboardSynchronize(ref)
-        var count: Int = 0
-        guard PasteboardGetItemCount(ref, &count) == noErr, count <= 128 else { throw unsafe }
-        let allowed: Set<NSPasteboard.PasteboardType> = [
-            .string, .URL, .fileURL, .rtf, .html, .png, .tiff, .webp, .init("public.jpeg"),
-            .init("com.apple.traditional-mac-plain-text"), .init("public.utf16-plain-text"), .init("public.utf16-external-plain-text")
-        ]
-        var originals: [(PasteboardItemID, [String])] = []
-        for index in 0..<count {
-            var id: PasteboardItemID?
-            var flavors: CFArray?
-            guard PasteboardGetItemIdentifier(ref, Int(index) + 1, &id) == noErr, let id,
-                  PasteboardCopyItemFlavors(ref, id, &flavors) == noErr,
-                  let names = flavors as? [String], !names.isEmpty else { throw unsafe }
-            var formats = [String]()
-            for name in names {
-                var flags = PasteboardFlavorFlags()
-                let type = NSPasteboard.PasteboardType(name)
-                guard PasteboardGetItemFlavorFlags(ref, id, name as CFString, &flags) == noErr
-                else { throw unsafe }
-                // macOS advertises lazily translated aliases even for plain
-                // UTF-8. These are regenerated from the original on restore.
-                if flags.contains(.systemTranslated) { continue }
-                guard allowed.contains(type), flags.isEmpty else { throw unsafe }
-                formats.append(name)
-            }
-            guard !formats.isEmpty else { throw unsafe }
-            originals.append((id, formats))
+    /// A paste that was not sent. The code tells agents why (docs/bridge.md).
+    struct Abort: LocalizedError, Equatable {
+        enum Code: String {
+            case invalid, expired, error
+            case unrestorable, permissionRequired = "permission_required"
+            case targetMismatch = "target_mismatch", clipboardChanged = "clipboard_changed"
+            /// The agent hung up; there is nobody to answer.
+            case disconnected
         }
-        // Some AppKit data providers do not advertise a promise flag. All
-        // original formats must materialize successfully before any swap.
-        var remaining = 32 * 1024 * 1024
-        guard board.pasteboardItems?.count == originals.count else { throw unsafe }
-        return try originals.map { id, formats in
-            let copy = NSPasteboardItem()
-            for name in formats {
-                var data: CFData?
-                let type = NSPasteboard.PasteboardType(name)
-                guard PasteboardCopyItemFlavorData(ref, id, name as CFString, &data) == noErr,
-                      let data, CFDataGetLength(data) <= remaining,
-                      copy.setData(data as Data, forType: type) else { throw unsafe }
-                remaining -= CFDataGetLength(data)
-            }
-            return copy
+        let code: Code
+        let message: String
+        var errorDescription: String? { message }
+        init(_ code: Code, _ message: String) {
+            self.code = code
+            self.message = message
         }
     }
 
-    static func makeItem(_ item: [String: Any], sensitive: Bool) throws -> NSPasteboardItem {
-        let result = NSPasteboardItem()
-        let invalid = Aborted("This format cannot be pasted.")
-        let formats: [String: NSPasteboard.PasteboardType] = ["png": .png, "webp": .webp, "html": .html, "rtf": .rtf]
-        let kind = item["kind"] as? String ?? "text"
-        if let format = formats[kind], let encoded = item["data"] as? String, !encoded.isEmpty {
-            guard let data = Data(base64Encoded: encoded), !data.isEmpty,
-                  result.setData(data, forType: format) else { throw invalid }
+    struct Outcome: Equatable {
+        enum Status: String {
+            case restored, superseded
+            case restoreFailed = "restore_failed"
+            /// A human paste confirmed over an unrestorable clipboard: the clip stays.
+            case kept
+            /// Concealed content over an unrestorable clipboard: cleared after delivery.
+            case cleared
         }
-        if let text = item["text"] as? String, !text.isEmpty {
-            if kind == "url" && !result.setString(text, forType: .URL) { throw invalid }
-            guard result.setString(text, forType: .string) else { throw invalid }
-        }
-        guard !result.types.isEmpty,
-              result.setString(UUID().uuidString, forType: .transaction),
-              result.setData(Data(), forType: .transient),
-              result.setData(Data(), forType: .injected),
-              !sensitive || result.setData(Data(), forType: .concealed) else { throw invalid }
-        return result
+        let status: Status
+        /// Whether the target asked for the content; nil when it stayed as a plain copy.
+        let delivered: Bool?
     }
 
-    /// Explicit user copy only. Never invoked by an agent or a failed paste.
-    static func copy(_ item: [String: Any], to board: NSPasteboard) throws -> Int {
-        let copy = try makeItem(item, sensitive: false)
-        let generation = board.prepareForNewContents(with: [.currentHostOnly])
-        guard board.writeObjects([copy]), board.changeCount == generation else {
-            throw Aborted("Clipboard changed during copy.")
+    /// A new clipboard item carrying Draupnir's transaction marker and `markers`.
+    private static func item(markers: [NSPasteboard.PasteboardType]) -> NSPasteboardItem? {
+        let item = NSPasteboardItem()
+        guard item.setString(UUID().uuidString, forType: .transaction),
+              markers.allSatisfy({ item.setData(Data(), forType: $0) }) else { return nil }
+        return item
+    }
+
+    /// An explicit copy by the user. A real copy: only the transaction marker,
+    /// so Draupnir does not capture it again, plus the password-manager marker
+    /// for concealed content. Returns the clipboard's change count.
+    static func copy(_ content: PasteContent, concealed: Bool, to board: NSPasteboard) throws -> Int {
+        guard let item = item(markers: concealed ? [.concealed] : []),
+              content.flavors.allSatisfy({ flavor in flavor.data().map { item.setData($0, forType: flavor.type) } ?? true })
+        else { throw Abort(.invalid, "This item cannot be copied.") }
+        let count = board.prepareForNewContents(with: [.currentHostOnly])
+        guard board.writeObjects([item]), board.changeCount == count else {
+            throw Abort(.clipboardChanged, "The clipboard changed during the copy.")
         }
-        return generation
+        return count
     }
 
-    /// Call on the single paste queue. NSPasteboard has no compare-and-swap
-    /// operation, so re-check ownership immediately before restoring.
-    static func swap(_ board: NSPasteboard, item: NSPasteboardItem, target: String,
-                     deadline: DispatchTime, connected: () -> Bool, restored: (Int) -> Void) throws -> String {
-        guard AXIsProcessTrusted() else { throw Aborted("Allow Accessibility access for Draupnir to paste.") }
-        guard let before = Foreground.current(), before.target == target else { throw Aborted("Target window changed.") }
-        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-              let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false)
-        else { throw Aborted("Could not prepare paste events.") }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        return try transaction(board, item: item, deadline: deadline, connected: connected, verify: {
-            guard let current = Foreground.current() else { return false }
-            return current.target == target && current.pid == before.pid
-        }, send: {
-            down.postToPid(before.pid)
-            up.postToPid(before.pid)
-            Thread.sleep(forTimeInterval: 0.25)
-        }, restored: restored)
+    /// Clear concealed content that is still the clipboard's current contents.
+    /// Returns the new change count when it cleared.
+    static func clear(_ board: NSPasteboard, ifStill count: Int) -> Int? {
+        guard board.changeCount == count else { return nil }
+        return board.clearContents()
     }
 
-    static func transaction(_ board: NSPasteboard, item: NSPasteboardItem, deadline: DispatchTime,
-                            connected: () -> Bool, verify: () -> Bool, send: () -> Void, restored: (Int) -> Void) throws -> String {
-        let count = board.changeCount
-        let original = try snapshot(board)
-        guard DispatchTime.now() + .milliseconds(350) < deadline,
-              verify(), board.changeCount == count, connected()
-        else { throw Aborted("Clipboard or target changed, or paste request expired.") }
+    /// Put content on the clipboard, send the paste, and put the previous
+    /// clipboard back once the target has read it. Call on the pasteboard queue.
+    ///
+    /// - `prepared`: a snapshot taken earlier (the drawer's preflight); retaken
+    ///   if the clipboard changed since.
+    /// - `allowUnrestorable`: paste even when the previous clipboard cannot be
+    ///   put back (a human confirmed it). Ordinary content then stays on the
+    ///   clipboard as a plain copy; concealed content is cleared after delivery.
+    /// - `concealed`: secret content, marked concealed and never left behind.
+    /// - `restored`: receives every change count Draupnir itself produced, so
+    ///   the clipboard watcher does not capture them.
+    static func transaction(_ board: NSPasteboard, content: PasteContent, concealed: Bool,
+                            prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool,
+                            deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
+                            connected: () -> Bool, verify: () -> Bool, send: () -> Void,
+                            restored: (Int) -> Void) throws -> Outcome {
+        let snapshot = prepared.flatMap { $0.changeCount == board.changeCount ? $0 : nil } ?? ClipboardSnapshot.take(board)
+        if let reason = snapshot.unrestorable, !allowUnrestorable {
+            throw reason == .noAccess
+                ? Abort(.permissionRequired, "Draupnir may not read the clipboard, so it cannot put it back. "
+                        + "Allow Paste from Other Apps for Draupnir in System Settings.")
+                : Abort(.unrestorable, "The clipboard holds \(reason.explanation), which cannot be put back. Nothing was pasted.")
+        }
+        // The target check can take a moment, so the cheap checks follow it.
+        func ready() throws {
+            guard verify() else { throw Abort(.targetMismatch, "The target window is no longer in front. Nothing was pasted.") }
+            guard connected() else { throw Abort(.disconnected, "The agent disconnected.") }
+            guard DispatchTime.now() < deadline else { throw Abort(.expired, "The paste request expired.") }
+        }
+        try ready()
+        guard board.changeCount == snapshot.changeCount else {
+            throw Abort(.clipboardChanged, "The clipboard changed while the paste was prepared. Nothing was pasted.")
+        }
+        if case .failure = snapshot.contents, !concealed {
+            // Confirmed over an unrestorable clipboard: leave the clip as a plain copy.
+            let own = try copy(content, concealed: false, to: board)
+            restored(own)
+            send()
+            return Outcome(status: .kept, delivered: nil)
+        }
 
+        let delivery = PasteDelivery(content)
+        var markers: [NSPasteboard.PasteboardType] = [.transient, .injected]
+        if concealed { markers.append(.concealed) }
         let own = board.prepareForNewContents(with: [.currentHostOnly])
-        let wrote = board.writeObjects([item])
-        let inject = wrote && verify() && board.changeCount == own && DispatchTime.now() < deadline && connected()
-        if inject { send() }
-        if board.changeCount == own {
-            let newCount = board.prepareForNewContents(with: [.currentHostOnly])
-            guard original.isEmpty || board.writeObjects(original)
-            else { throw Aborted("Clipboard restoration failed after transient paste.") }
-            restored(newCount)
-        } else if inject {
-            return "superseded"
+        restored(own)
+        /// Undo the write unless another copy has replaced it.
+        func undo() {
+            if board.changeCount == own { putBack(snapshot, on: board, concealed: concealed, restored: restored) }
         }
-        guard inject else { throw Aborted("Paste aborted before sending events.") }
-        return "restored"
+        guard let item = item(markers: markers), item.setDataProvider(delivery, forTypes: delivery.types),
+              board.writeObjects([item]), board.changeCount == own else {
+            undo()
+            throw Abort(.error, "Could not write to the clipboard. Nothing was pasted.")
+        }
+        do { try ready() } catch {
+            undo()
+            throw error
+        }
+        delivery.arm()
+        send()
+        let delivered = delivery.waitForDelivery(timing)
+        guard board.changeCount == own else { return Outcome(status: .superseded, delivered: delivered) }
+        return Outcome(status: putBack(snapshot, on: board, concealed: concealed, restored: restored), delivered: delivered)
+    }
+
+    /// Restore the snapshot, retrying the write once. Concealed content that
+    /// cannot be replaced by the previous clipboard is cleared instead.
+    @discardableResult
+    private static func putBack(_ snapshot: ClipboardSnapshot, on board: NSPasteboard, concealed: Bool,
+                                restored: (Int) -> Void) -> Outcome.Status {
+        defer { restored(board.changeCount) }
+        guard case .success(let items) = snapshot.contents else {
+            board.clearContents()
+            return .cleared
+        }
+        if ClipboardSnapshot.write(items, to: board) != nil || ClipboardSnapshot.write(items, to: board) != nil {
+            return .restored
+        }
+        if concealed { board.clearContents() }
+        return .restoreFailed
     }
 }
