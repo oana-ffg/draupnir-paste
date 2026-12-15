@@ -3183,3 +3183,84 @@ fn metadata_wrong_size_object_is_replaced_before_the_edit_is_acknowledged() -> R
     assert_eq!(item["label"], "Art");
     Ok(())
 }
+
+#[test]
+fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let archive = b.dir.path().join("archive");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let html =
+        json!({"kind":"html","text":"important","source":"editor","data":b64(b"<b>important</b>")});
+    let id = a.capture(html);
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+    // Simulate v1->v2 upgrade (checked=0) on A while A's external blob drive is unplugged
+    // (or A's single attachment file is missing).
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    a.execute_sql("UPDATE clips SET checked=0 WHERE id=?", [&id]);
+    a.store(Store::reclassify)?;
+    assert!(a.query::<bool>("SELECT private FROM clips"));
+    assert!(a.query::<i64>("SELECT checked FROM clips") < store::DETECTOR);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM pending WHERE op='delete'"),
+        0
+    );
+    assert_eq!(
+        code_of(a.native("grant", json!({"id":id})).unwrap_err()),
+        "refused"
+    );
+    let nonce = relay.row(&id).unwrap().nonce;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM archives"), 1);
+    std::fs::rename(&away, &blobs)?;
+    let path = blobs.join(&id);
+    let sealed = std::fs::read(&path)?;
+    std::fs::write(&path, b"damaged")?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    a.sync()?;
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(a.query::<bool>("SELECT private FROM clips"));
+    std::fs::write(path, sealed)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.query::<bool>("SELECT private FROM clips"));
+    assert_eq!(a.query::<i64>("SELECT checked FROM clips"), store::DETECTOR);
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn unreadable_markup_blocks_local_sharing_but_readable_secrets_still_withdraw() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id =
+        a.capture(json!({"kind":"rtf","text":"readable","source":"app","data":b64(b"markup")}));
+    a.sync()?;
+    a.store(|s| s.archive_one(&id))?;
+    let path = a.store.borrow().blobs.join(&id);
+    std::fs::rename(path, a.dir.path().join("missing"))?;
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert!(a.store(|s| s.archive_one(&id)).is_err());
+    assert!(a.store(|s| s.receipts_due())?.is_empty());
+    assert_eq!(a.native("archiveSearch", json!({}))?["items"], json!([]));
+    a.execute_sql("UPDATE clips SET ocr='password: Huginn2026!'", []);
+    a.store(Store::reclassify)?;
+    assert_eq!(a.query::<String>("SELECT op FROM pending"), "delete");
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().deleted);
+    Ok(())
+}

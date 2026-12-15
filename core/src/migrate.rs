@@ -286,58 +286,68 @@ impl Store {
 const RECLASSIFY_BATCH: usize = 256;
 
 impl Store {
-    /// Classify every clip the current detector has not checked, before
-    /// anything uploads or archives it. A newly private or secret clip
-    /// becomes private: it never enters the vault here, and the user can move
-    /// it there. One this device captured is withdrawn from sync and the
-    /// archive, as is a copy from a peer. Concurrent withdrawals never
-    /// remove private history. A markup clip whose source
-    /// cannot be read stays private for the user to review. Clips the user
-    /// declared not a secret keep that verdict.
+    /// A negative checked generation masks formerly ordinary markup until
+    /// its source authenticates. Preserve sync intent, including edits made
+    /// meanwhile. Only positive evidence can withdraw another device's copy.
     pub(crate) fn reclassify(&mut self) -> Result<()> {
+        let mut after = 0;
         loop {
             let rows = self
                 .db
                 .prepare(
-                    "SELECT id,kind,text,ocr,blob FROM clips
-                     WHERE checked<?1 AND NOT private AND NOT declassified LIMIT ?2",
+                    "SELECT rowid,id,kind,text,ocr,blob,checked<0 FROM clips
+                 WHERE checked<?1 AND (NOT private OR checked<0) AND NOT declassified
+                 AND rowid>?2 ORDER BY rowid LIMIT ?3",
                 )?
-                .query_map(params![store::DETECTOR, RECLASSIFY_BATCH as i64], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, bool>(4)?,
-                    ))
-                })?
+                .query_map(
+                    params![store::DETECTOR, after, RECLASSIFY_BATCH as i64],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, bool>(5)?,
+                            r.get::<_, bool>(6)?,
+                        ))
+                    },
+                )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let tx = self.db.transaction()?;
-            for (id, kind, text, ocr, blob) in &rows {
-                let markup = *blob && (kind == "html" || kind == "rtf");
-                let class = if markup {
+            for (row, id, kind, text, ocr, blob, waiting) in &rows {
+                after = *row;
+                let mut class = store::verdict(kind, text, ocr, &[]);
+                if class == policy::Class::Ordinary
+                    && *blob
+                    && matches!(kind.as_str(), "html" | "rtf")
+                {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
-                        Ok(data) => store::verdict(kind, text, ocr, &Zeroizing::new(data)),
-                        Err(error) if code_of(&error) == sync::STORAGE => policy::Class::Private,
+                        Ok(data) => class = store::verdict(kind, text, ocr, &Zeroizing::new(data)),
+                        Err(error) if code_of(&error) == sync::STORAGE => {
+                            if !waiting {
+                                tx.execute("UPDATE clips SET checked=-1,private=1,hoardable=0,visible=0,seen=0 WHERE id=?", [id])?;
+                            }
+                            continue;
+                        }
                         Err(error) => return Err(error),
                     }
-                } else {
-                    store::verdict(kind, text, ocr, &[])
-                };
+                }
                 if class != policy::Class::Ordinary {
                     Store::withdraw(&tx, self.archive.as_deref(), id)?;
+                } else if *waiting {
+                    tx.execute(
+                        "UPDATE clips SET private=0,hoardable=syncable WHERE id=?",
+                        [id],
+                    )?;
                 }
                 tx.execute(
                     "UPDATE clips SET checked=?,agent_blocked=0 WHERE id=?",
                     params![store::DETECTOR, id],
                 )?;
             }
-            // Clips this pass need not look at are current too.
             if rows.len() < RECLASSIFY_BATCH {
-                tx.execute(
-                    "UPDATE clips SET checked=?1 WHERE checked<?1",
-                    [store::DETECTOR],
-                )?;
+                tx.execute("UPDATE clips SET checked=?1 WHERE checked>=0 AND checked<?1 AND (private OR declassified)",[store::DETECTOR])?;
             }
             tx.commit()?;
             if rows.len() < RECLASSIFY_BATCH {
@@ -888,13 +898,14 @@ mod tests {
         assert!(!flags(&store, &legacy.text)?.0);
         assert_eq!(ops(&store, &legacy.text)?, ["put"]);
         assert_eq!(ops(&store, "gone")?, ["delete"]);
-        // Nothing is left unchecked, and no search finds the new private clips.
+        // Only the missing source waits for another check. No withdrawal was issued.
         let unchecked: i64 = store.db.query_row(
             "SELECT count(*) FROM clips WHERE checked<?",
             [store::DETECTOR],
             |r| r.get(0),
         )?;
-        assert_eq!(unchecked, 0);
+        assert_eq!(unchecked, 1);
+        assert!(ops(&store, &unread)?.is_empty());
         assert_eq!(
             store.native("list", &json!({"query":"Huginn"}))?["items"],
             json!([])

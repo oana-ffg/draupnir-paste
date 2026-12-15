@@ -888,7 +888,7 @@ fn write_copy(
 // Re-check skew even after a lock-free archive write. A concurrent sync
 // may have learned about the bad clock while maintenance was in progress.
 const DUE: &str = "NOT EXISTS(SELECT 1 FROM settings WHERE k='clockSkew')
-    AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
+    AND checked>=0 AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
     AND (NOT syncable OR NOT :sync
       OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
       OR (created<=:hold AND grace<=:grace_hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
@@ -944,6 +944,13 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     };
     let time = now();
     let (files, days) = session.with(|store| {
+        if store
+            .db
+            .prepare("SELECT 1 FROM clips WHERE checked<0")?
+            .exists([])?
+        {
+            store.reclassify()?;
+        }
         store.housekeep(time)?;
         Ok((store.snapshot(), store.days()?))
     })?;
@@ -1729,8 +1736,12 @@ impl Store {
 
     fn archive_digest(&self, id: &str) -> Result<String> {
         store::found(
-            self.db
-                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0)),
+            self.db.query_row(
+                "SELECT digest FROM archives WHERE id=?1 AND NOT EXISTS(
+                  SELECT 1 FROM clips WHERE id=?1 AND private)",
+                [id],
+                |r| r.get(0),
+            ),
             "archived item",
         )
     }
@@ -1761,6 +1772,7 @@ impl Store {
         let mut statement = self.db.prepare(&format!(
             "SELECT id,kind,text,ocr,created,device,source,label FROM archives
              WHERE indexed=1 AND {filter}
+             AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=archives.id AND private)
              AND (created,rowid) < (?2, coalesce((SELECT rowid FROM archives WHERE id=?3), 9223372036854775807))
              ORDER BY created DESC,rowid DESC"
         ))?;

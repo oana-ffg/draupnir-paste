@@ -959,7 +959,7 @@ impl Store {
             let tx = self.db.transaction()?;
             let demoted = tx
                 .prepare(
-                    "SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified",
+                    "SELECT id FROM clips WHERE digest=? AND (NOT private OR checked<0) AND NOT declassified",
                 )?
                 .query_map([digest], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1097,6 +1097,12 @@ impl Store {
         let kind: String = found(
             tx.query_row("SELECT kind FROM clips WHERE id=?", [id], |r| r.get(0)),
             "clip",
+        )?;
+        check(
+            !tx.prepare("SELECT 1 FROM clips WHERE id=? AND checked<0")?
+                .exists([id])?,
+            sync::STORAGE,
+            "Reconnect storage so the attachment can be checked first.",
         )?;
         let syncable = kind != "file";
         // Agent visibility is never widened after capture. The user can still

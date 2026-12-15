@@ -655,6 +655,13 @@ impl Store {
     /// expires locally once local retention allows, after the archive check
     /// in `maintain` where an archive keeps it.
     fn retired(&mut self, root: &[u8; 32], id: &str) -> Result<()> {
+        if self
+            .db
+            .prepare("SELECT 1 FROM clips WHERE id=? AND checked<0")?
+            .exists([id])?
+        {
+            return Err(set_aside(STORAGE));
+        }
         let days = self.days()?;
         let protected = self
             .db
@@ -710,8 +717,8 @@ impl Store {
             )?
             .exists([id])?;
         tx.execute(
-            "UPDATE clips SET private=1,visible=0,seen=0,syncable=0,hoardable=0 WHERE id=?",
-            [id],
+            "UPDATE clips SET private=1,visible=0,seen=0,syncable=0,hoardable=0,checked=? WHERE id=?",
+            params![store::DETECTOR,id],
         )?;
         tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
@@ -1058,7 +1065,7 @@ impl Store {
                  WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND (c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
+                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND ((c.syncable AND NOT c.private) OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",
@@ -1596,6 +1603,7 @@ impl Store {
             .prepare(
                 "SELECT id,nonce FROM versions v JOIN archives USING(id)
                  WHERE received=0 AND NOT stale AND receipt_after<=?
+                 AND NOT EXISTS(SELECT 1 FROM clips c WHERE c.id=v.id AND c.private)
                  AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=v.id)
                  AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=v.id)
                  LIMIT ?",
@@ -1666,6 +1674,11 @@ impl Store {
             [STORAGE],
             |r| r.get(0),
         )?;
+        waiting += self
+            .db
+            .query_row("SELECT count(*) FROM clips WHERE checked<0", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
         if !self.blobs_ready() {
             // Attachment uploads, including withdrawn clips to republish.
             waiting += self.db.query_row(
