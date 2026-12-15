@@ -75,6 +75,7 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(HumanSessionAsync), HumanSessionAsync);
         await TestRun.Portable(nameof(Protection), Protection);
         await TestRun.Portable(nameof(Rendering), Rendering);
+        await TestRun.Portable(nameof(FinalSettlement), FinalSettlement);
         await TestRun.Portable(nameof(Cleanup), Cleanup);
         await TestRun.Portable(nameof(Fallback), Fallback);
         await TestRun.Portable(nameof(DestructivePaste), DestructivePaste);
@@ -620,6 +621,47 @@ internal static class TransactionTests
         f.Board.AfterPublish = () => f.Board.Owner!.RenderAll();
         await Reject<PasteRefusedException>(() => f.Run());
         Check(f.Board.Text == 1, "closing restores the snapshot without persisting sensitive bytes");
+    }
+
+    private static async Task FinalSettlement()
+    {
+        using var timed = new Fixture();
+        await timed.Host.CopyAsync(Payload(), true, null, default);
+        var overSecret = timed.Host.Prepare(await timed.Snapshot(), Payload(), true);
+        try
+        {
+            await timed.Host.PublishAsync(overSecret, DateTimeOffset.MaxValue, default);
+            Check(!overSecret.Revoked && overSecret.Prior.ConcealedUntil > timed.Clock.Now,
+                "the window can close without prior revocation");
+            overSecret.RenderAll();
+            Check(overSecret.Result == SettleResult.Cleared && timed.Board.Data.Count == 0 && timed.Board.Owner == null,
+                "a disappearing window cannot restore a timed copy that it can no longer clear");
+        }
+        finally { overSecret.Release(); }
+
+        foreach (var closing in new[] { "render", "busy", "dispose" })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), true);
+            byte[] secret = offer.Payload.Formats.First().Data, prior = offer.Prior.Data.Formats.First().Data;
+            try
+            {
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                f.Board.Fail = (_, format) => format == 0;
+                f.Board.Busy = closing == "busy";
+                if (closing == "dispose") f.Host.Dispose();
+                else offer.RenderAll();
+            }
+            finally
+            {
+                f.Board.Busy = false;
+                offer.Release();
+            }
+            Check(secret[0] == 0 && prior[0] == 0 && offer.Result == SettleResult.Failed,
+                $"a failed final {closing} cannot retain either buffer");
+            Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                $"a failed final {closing} reports a permanent problem without scheduling retries");
+        }
     }
 
     private static async Task Cleanup()

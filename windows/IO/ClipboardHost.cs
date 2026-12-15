@@ -384,6 +384,24 @@ internal sealed class ClipboardHost : IDisposable
         return result;
     }
 
+    // The window cannot service retries or expiry timers once destruction starts.
+    // Clipboard thread, clipboard open. Only an ordinary snapshot can outlive it.
+    private void SettleOnClose(Offer offer)
+    {
+        var settlement = offer.Prior is { Unrestorable: null, ConcealedUntil: null }
+            ? Settlement.Restore : Settlement.Clear;
+        if (Settle(offer, settlement) == SettleResult.Pending) FailedOnClose(offer);
+    }
+
+    private void FailedOnClose(Offer offer)
+    {
+        offer.Invalidated = true;
+        offer.Finish(SettleResult.Failed);
+        problems.Report(RestoreProblem, CoreCode.Error,
+            "Draupnir could not restore or clear the clipboard while closing. Check the clipboard before pasting.",
+            problems.Dismiss(RestoreProblem));
+    }
+
     // Keep the offer's buffers until a later attempt settles it.
     private SettleResult DeferSettle(Offer offer, Settlement settlement)
     {
@@ -689,8 +707,7 @@ internal sealed class ClipboardHost : IDisposable
         {
             bool settled = ResolvePending();
             if (system.Owner is Copied { Expires: not null } copy && !ClearIfHeld(copy)) return false;
-            if (system.Owner is Offer offer && Held(offer))
-                return RollBack(offer) != SettleResult.Pending;
+            if (system.Owner is Offer offer && Held(offer)) SettleOnClose(offer);
             return settled;
         }, TimeSpan.FromSeconds(2), CancellationToken.None));
         try
@@ -832,11 +849,15 @@ internal sealed class ClipboardHost : IDisposable
         public override void RenderAll()
         {
             var system = host.system;
-            if (!system.TryOpen()) throw new ClipboardBusyException();
+            if (!system.TryOpen())
+            {
+                if (host.Held(this)) host.FailedOnClose(this);
+                return;
+            }
             try
             {
                 if (!host.Held(this)) return;
-                if (Sensitive || Invalidated || !host.Ours(this)) host.RollBack(this);
+                if (Sensitive || Invalidated || !host.Ours(this)) host.SettleOnClose(this);
                 else foreach (var (format, data) in Payload.Formats) system.Set(format, data);
             }
             finally { host.Close(); }
