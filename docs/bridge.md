@@ -47,7 +47,7 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
 - `get {id, mode?}` → `{item:{...list fields, full text, ocr, visible, data?}}`. `visible` tells whether agents may read the clip while it is recent. `mode` is `original` (default), `plain` or `strip`. Fetch full images only when needed.
 - `edit {id, pinned, label}` → `{}`. A new label follows the capture rules; a label already on the clip, for example from a peer, is kept as is. `delete {id}` → `{problems}`; files that cannot be removed yet are reported as `storage_unavailable` (see [storage](storage.md)).
 - `thumbnail {id}` → `{data}` or `not_found`. `setThumbnail {id, data}` → `{}`; generate one lazily for clips that arrived by sync.
-- `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. It stays hidden from agent history; use `grant` to share it.
+- `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. A clip that becomes private after it synced is withdrawn from every other device and keeps living here under a new ID after the next sync (see [sync](sync.md)). It stays hidden from agent history; use `grant` to share it.
 
 ## Sensitive Vault
 

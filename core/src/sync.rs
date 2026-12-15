@@ -6,6 +6,7 @@ use super::*;
 use archive::Preserved;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
+use std::path::Path;
 use transport::{Change, Client, Http, Payload, Push, Throttled, Ureq};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -165,36 +166,41 @@ fn reason(error: &anyhow::Error) -> Option<&'static str> {
     if error.chain().any(|e| e.is::<rusqlite::Error>()) {
         return None;
     }
-    if error.chain().any(|e| e.is::<std::io::Error>()) {
-        return Some(STORAGE);
-    }
-    Some("invalid")
+    let storage = error.chain().any(|e| {
+        e.is::<std::io::Error>() || e.downcast_ref::<Coded>().is_some_and(|c| c.code == STORAGE)
+    });
+    Some(if storage { STORAGE } else { "invalid" })
 }
 
-/// Remote clips must satisfy the same rules on every device.
+/// Fields of a clip that describe this device's copy. They never leave it.
+const LOCAL_FIELDS: [&str; 4] = ["visible", "private", "thumb", "remote"];
+
+/// Wire-format checks for a clip from a peer. The content limits every stored
+/// clip obeys, [`store::validate`], apply when a new clip is stored, and the
+/// label rule is the same [`store::validate_label`], so a local capture can
+/// never produce something a peer refuses.
 fn validate_clip(data: &Value, id: &str, expires: i64) -> Result<()> {
-    if !matches!(
-        s(data, "kind"),
-        "text" | "url" | "color" | "html" | "rtf" | "png" | "webp" | "jpeg"
-    ) {
+    let kind = s(data, "kind");
+    if !store::KINDS.contains(&kind) {
         return Err(set_aside("unsupported"));
     }
     let label = data["label"].as_str();
     let pinned = data["pinned"].as_bool();
-    let valid = s(data, "id") == id
+    // A file clip names paths on its own device and never syncs.
+    let valid = kind != "file"
+        && s(data, "id") == id
         && data.get("importId").is_none()
         && data.get("data").is_none_or(Value::is_string)
-        && ["text", "ocr", "purpose", "agent"]
+        && ["text", "ocr", "purpose", "agent", "source"]
             .iter()
             .all(|key| data[key].is_string())
-        && !s(data, "source").is_empty()
         && !s(data, "device").is_empty()
         && ["created", "grace"].iter().all(|key| {
             data[key]
                 .as_i64()
-                .is_some_and(|v| (0..=253402300799).contains(&v))
+                .is_some_and(|v| (0..=store::LAST_DATE).contains(&v))
         })
-        && label.is_some_and(|label| label.len() <= 128 && !policy::signature(label))
+        && label.is_some_and(|label| store::validate_label(label).is_ok())
         && pinned.is_some()
         && (expires == 0 || (pinned == Some(false) && label == Some("")));
     if valid {
@@ -340,20 +346,47 @@ impl Store {
         )
     }
 
-    fn reissue_pin(&mut self, root: &[u8; 32], id: &str, blob: bool) -> Result<()> {
+    /// Write `id`'s attachment again, encrypted for `new_id`.
+    fn copy_attachment(&self, id: &str, new_id: &str) -> Result<()> {
+        let bytes = store::read_attachment(&self.blobs, &self.key, id)?;
+        archive::stage(
+            &self.db,
+            &self.blobs.join(new_id),
+            &[&encrypt(&self.key, &bytes, new_id)?],
+        )
+    }
+
+    /// Give a clip a new ID, moving its attachment. Commits with `tx`'s other
+    /// changes.
+    fn move_clip(
+        tx: &rusqlite::Transaction,
+        blobs: &Path,
+        id: &str,
+        new_id: &str,
+        blob: bool,
+    ) -> Result<()> {
+        tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
+        if blob {
+            archive::retain(tx, &blobs.join(new_id))?;
+            archive::defer(tx, &blobs.join(id))?;
+        }
+        Ok(())
+    }
+
+    /// Publish a local edit of an ID the relay expired under the account-keyed
+    /// replacement ID, so devices doing the same offline converge.
+    fn reissue(&mut self, root: &[u8; 32], id: &str, blob: bool) -> Result<()> {
         let new_id = replacement_id(root, id);
         let exists = self.has_clip(&new_id)?;
-        let dest = self.blobs.join(&new_id);
-        let source = self.blobs.join(id);
         if blob {
-            let bytes = decrypt(&self.key, &std::fs::read(&source)?, id)?;
             if exists {
                 ensure!(
-                    bytes == decrypt(&self.key, &std::fs::read(&dest)?, &new_id)?,
+                    store::read_attachment(&self.blobs, &self.key, id)?
+                        == store::read_attachment(&self.blobs, &self.key, &new_id)?,
                     "replacement attachment mismatch"
                 );
             } else {
-                archive::stage(&self.db, &dest, &[&encrypt(&self.key, &bytes, &new_id)?])?;
+                self.copy_attachment(id, &new_id)?;
             }
         }
         let tx = self.db.transaction()?;
@@ -362,8 +395,9 @@ impl Store {
             // version is found missing. Merge only the local metadata edit.
             ensure!(
                 tx.execute(
-                    "UPDATE clips AS dest SET (pinned,label,grace)=
-             (SELECT pinned,label,grace FROM clips WHERE id=?1)
+                    "UPDATE clips AS dest SET (pinned,label,grace,created)=
+             (SELECT src.pinned,src.label,src.grace,max(src.created,dest.created)
+              FROM clips src WHERE src.id=?1)
              WHERE dest.id=?2 AND EXISTS(SELECT 1 FROM clips src WHERE src.id=?1
                AND (src.kind,src.text,src.ocr,src.blob)=(dest.kind,dest.text,dest.ocr,dest.blob))",
                     params![id, new_id]
@@ -371,12 +405,11 @@ impl Store {
                 "replacement content mismatch"
             );
             tx.execute("DELETE FROM clips WHERE id=?", [id])?;
+            if blob {
+                archive::defer(&tx, &self.blobs.join(id))?;
+            }
         } else {
-            tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
-        }
-        if blob {
-            archive::retain(&tx, &dest)?;
-            archive::defer(&tx, &source)?;
+            Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         }
         tx.execute("DELETE FROM versions WHERE id=?", [id])?;
         tx.execute("DELETE FROM pending WHERE id=?", [id])?;
@@ -386,17 +419,20 @@ impl Store {
         Ok(())
     }
 
-    /// The relay expired the ID or no longer has it. Only a pending pin or
-    /// label edit republishes it, under a replacement ID. Otherwise the clip
+    /// The relay expired the ID or no longer has it. A pending edit that this
+    /// device still keeps (a pin, a label, or a repeated copy that moved it to
+    /// the top) republishes it under a replacement ID. Otherwise the clip
     /// expires locally once local retention allows, after the archive check
     /// in `maintain` where an archive keeps it.
     fn retired(&mut self, root: &[u8; 32], id: &str) -> Result<()> {
+        let days = self.days()?;
         let protected = self
             .db
             .query_row(
                 "SELECT blob FROM clips JOIN pending USING(id)
-                 WHERE id=? AND syncable AND op='put' AND (pinned OR label!='')",
-                [id],
+                 WHERE id=?1 AND syncable AND op='put'
+                 AND (pinned OR label!='' OR ?2=0 OR created>?3)",
+                params![id, days, now() - days * DAY],
                 |r| r.get::<_, bool>(0),
             )
             .optional()?;
@@ -404,7 +440,7 @@ impl Store {
             if blob && !self.blobs_ready() {
                 return Err(set_aside(STORAGE));
             }
-            return self.reissue_pin(root, id, blob);
+            return self.reissue(root, id, blob);
         }
         // An unsigned expiry never cancels a local manual deletion.
         self.db
@@ -424,6 +460,53 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+
+    /// Clips that stopped being syncable, for example marked private, while
+    /// the relay holds them or a change of theirs is still queued.
+    fn unsyncable(&self) -> Result<Vec<String>> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT id FROM clips c WHERE NOT syncable
+                 AND (EXISTS(SELECT 1 FROM versions v WHERE v.id=c.id)
+                   OR EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id))",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Withdraw a clip that stopped being syncable. A queued change that never
+    /// reached the relay is dropped. One the relay holds is deleted there and
+    /// on every peer by a signed deletion, archives included, while this device
+    /// keeps the clip under a new ID that the deletion cannot reach.
+    fn retract(&mut self, id: &str) -> Result<()> {
+        let (blob, synced) = self.db.query_row(
+            "SELECT blob,EXISTS(SELECT 1 FROM versions v WHERE v.id=c.id) FROM clips c WHERE id=?",
+            [id],
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
+        )?;
+        if !synced {
+            self.db.execute("DELETE FROM pending WHERE id=?", [id])?;
+            return Ok(());
+        }
+        if blob && !self.blobs_ready() {
+            return Err(set_aside(STORAGE));
+        }
+        let new_id = Uuid::new_v4().to_string();
+        if blob {
+            self.copy_attachment(id, &new_id)?;
+        }
+        let tx = self.db.transaction()?;
+        Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
+        tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+        tx.execute("DELETE FROM unapplied WHERE id=?", [id])?;
+        queue(&tx, id, "delete")?;
+        tx.commit()?;
+        self.grants.remove(id);
+        // The archived copy of the old ID goes now. Peers purge theirs when
+        // the deletion reaches them.
+        self.delete_remote(id, true)
     }
 
     fn rescan(&self) -> Result<()> {
@@ -613,6 +696,10 @@ impl Store {
                 json!({"days":self.days()?})
             } else {
                 let mut value = self.full(&id)?;
+                let object = value.as_object_mut().context("invalid clip")?;
+                for local in LOCAL_FIELDS {
+                    object.remove(local);
+                }
                 let days = self.days()?;
                 let grace: i64 =
                     self.db
@@ -779,6 +866,10 @@ impl Store {
         let remote_pinned = data["pinned"].as_bool().unwrap_or(false);
         let remote_label = s(&data, "label").to_owned();
         let remote_grace = data["grace"].as_i64().unwrap_or(0);
+        // A repeated copy moves a clip to the top on its device. Dates only
+        // move forward here, so an older version never makes a clip expire
+        // sooner, and like captures they are never in the future.
+        let remote_created = data["created"].as_i64().unwrap_or(0).min(now());
         let (pinned, label, grace) = if exists {
             let (pinned, label, grace, base_pinned, base_label) = self.db.query_row(
                 "SELECT c.pinned,c.label,c.grace,v.pinned,v.label
@@ -813,10 +904,14 @@ impl Store {
             }
             (remote_pinned, remote_label.clone(), remote_grace)
         };
-        self.db.execute(
-            "UPDATE clips SET pinned=?,label=?,grace=? WHERE id=?",
-            params![pinned, label, grace, id],
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "UPDATE clips SET pinned=?1,label=?2,grace=?3,created=max(created,?4) WHERE id=?5",
+            params![pinned, label, grace, remote_created, id],
         )?;
+        // The relay holds a live version again, so an earlier expiry is void.
+        tx.execute("DELETE FROM tombstones WHERE id=? AND NOT manual", [id])?;
+        tx.commit()?;
         self.record_version(id, nonce, Some((remote_pinned, remote_label)))
     }
 
@@ -903,8 +998,11 @@ impl Store {
             |r| r.get(0),
         )?;
         if !self.blobs_ready() {
+            // Attachment uploads, and private attachments still to withdraw.
             waiting += self.db.query_row(
-                "SELECT count(*) FROM pending JOIN clips USING(id) WHERE blob",
+                "SELECT count(*) FROM clips c WHERE blob
+                 AND (EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id)
+                   OR (NOT syncable AND EXISTS(SELECT 1 FROM versions v WHERE v.id=c.id)))",
                 [],
                 |r| r.get::<_, i64>(0),
             )?;
@@ -967,16 +1065,11 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
     execute(&Live, op, q)
 }
 
-/// A required request field. A missing one is the caller's mistake.
-fn field<'a>(q: &'a Value, name: &str) -> Result<&'a str> {
-    req(q, name).map_err(|_| coded("invalid", format!("missing {name}")))
-}
-
 fn execute(host: &impl Host, op: &str, q: &Value) -> Result<Value> {
-    let session = || Session::open(host, Config::parse(field(q, "config")?)?);
+    let session = || Session::open(host, Config::parse(req(q, "config")?)?);
     match op {
-        "bootstrap" => bootstrap(host, field(q, "url")?),
-        "join" => join(host, field(q, "config")?),
+        "bootstrap" => bootstrap(host, req(q, "url")?),
+        "join" => join(host, req(q, "config")?),
         "forgetAccount" => {
             host.store(|db| db.forget_account())?;
             Ok(json!({}))
@@ -984,7 +1077,7 @@ fn execute(host: &impl Host, op: &str, q: &Value) -> Result<Value> {
         "sync" => session()?.sync(),
         "pair" => session()?.pair(),
         "devices" => session()?.devices(),
-        "revoke" => session()?.revoke(field(q, "deviceId")?),
+        "revoke" => session()?.revoke(req(q, "deviceId")?),
         _ => Err(coded("invalid", "unknown sync operation")),
     }
 }
@@ -1216,6 +1309,14 @@ impl<'h, H: Host> Session<'h, H> {
             self.client
                 .label(&seal_label(root, &self.config.device, &name)?)?;
             self.host.store(|db| db.put_setting("labelSent", &name))?;
+        }
+        for id in self.host.store(|db| db.unsyncable())? {
+            match self.host.store(|db| db.retract(&id)) {
+                Ok(()) => {}
+                // Reported by `sync_problems` until blob storage returns.
+                Err(error) if reason(&error) == Some(STORAGE) => {}
+                Err(error) => return Err(error),
+            }
         }
         Ok(self.upload(report)? || more)
     }

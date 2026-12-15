@@ -585,7 +585,7 @@ impl Node {
     fn capture(&self, q: Value) -> String {
         let mut store = self.store.borrow_mut();
         let before = ids(&store);
-        store.capture(&q, Origin::Local).unwrap();
+        store.capture(&q, Origin::Native).unwrap();
         ids(&store)
             .into_iter()
             .find(|id| !before.contains(id))
@@ -819,16 +819,180 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
     Ok(())
 }
 
+/// How history marks a clip private.
+const MAKE_PRIVATE: &str = "UPDATE clips SET private=1,syncable=0,hoardable=0,visible=0 WHERE id=?";
+
 #[test]
-fn a_clip_made_unsyncable_after_queueing_is_never_uploaded() -> Result<()> {
+fn a_clip_made_private_before_its_upload_is_never_sent() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let hidden = a.capture(text("made private before the next sync"));
     let shared = a.capture(text("shared"));
-    a.execute_sql("UPDATE clips SET syncable=0 WHERE id=?", [&hidden]);
+    a.execute_sql(MAKE_PRIVATE, [&hidden]);
     a.sync()?;
     assert!(relay.row(&hidden).is_none());
     assert!(relay.row(&shared).is_some());
+    assert!(a.has(&hidden));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    Ok(())
+}
+
+#[test]
+fn a_clip_made_private_after_it_synced_is_withdrawn_from_peers() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let note = a.capture(text("meant to stay on this device"));
+    let image = a.capture(json!({"kind":"png","text":"","source":"editor","data":b64(b"pixels")}));
+    a.sync()?;
+    b.sync()?;
+    assert!(b.has(&note) && b.has(&image));
+    for id in [&note, &image] {
+        a.execute_sql(MAKE_PRIVATE, [id]);
+    }
+    a.sync()?;
+    for id in [&note, &image] {
+        let row = relay.row(id).unwrap();
+        assert!(row.deleted && !row.expired && row.proof.is_some());
+        assert!(!a.has(id));
+    }
+    // This device keeps both, private, under new IDs.
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM clips WHERE private"),
+        2
+    );
+    let kept: String = a.query("SELECT id FROM clips WHERE kind='png'");
+    assert_eq!(a.store.borrow().full(&kept)?["data"], b64(b"pixels"));
+    b.sync()?;
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM clips"), 0);
+    // Declared not a secret after all, it syncs again under its new ID.
+    a.native("declassify", json!({"id":kept}))?;
+    a.sync()?;
+    b.sync()?;
+    assert!(b.has(&kept));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM clips"), 1);
+    Ok(())
+}
+
+#[test]
+fn a_repeated_copy_moves_the_clip_to_the_top_everywhere() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(text("copied again"));
+    a.sync()?;
+    let b = Node::joined(&relay, &a, "Laptop");
+    for node in [&a, &b] {
+        node.execute_sql(
+            "UPDATE clips SET created=? WHERE id=?",
+            params![now() - 7200, id],
+        );
+    }
+    // A restored relay can bring back an ID this device saw expire.
+    b.execute_sql("INSERT INTO tombstones VALUES(?,0,?)", params![id, now()]);
+    let again = a.native("capture", text("copied again"))?;
+    assert_eq!(
+        (again["id"].as_str(), again["duplicate"].as_bool()),
+        (Some(&*id), Some(true))
+    );
+    a.execute_sql(
+        "UPDATE clips SET created=? WHERE id=?",
+        params![now() - 3600, id],
+    );
+    a.sync()?;
+    // The laptop copies it too, later, before hearing of the desk's copy.
+    b.native("capture", text("copied again"))?;
+    let latest: i64 = b.query("SELECT created FROM clips");
+    assert!(latest > now() - 3600);
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert_eq!(node.query::<i64>("SELECT count(*) FROM clips"), 1);
+        assert_eq!(node.query::<i64>("SELECT created FROM clips"), latest);
+    }
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM tombstones"), 0);
+    Ok(())
+}
+
+#[test]
+fn a_repeated_copy_of_an_item_the_relay_expired_is_republished() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("old news"));
+    a.execute_sql(
+        "UPDATE clips SET created=? WHERE id=?",
+        params![now() - 40 * DAY, id],
+    );
+    a.sync()?;
+    b.sync()?;
+    relay.advance(GRACE + DAY);
+    relay.sweep();
+    assert!(relay.row(&id).unwrap().expired);
+    // Copied again before the desk heard of the expiry.
+    a.native("capture", text("old news"))?;
+    a.sync()?;
+    b.sync()?;
+    let new_id = replacement_id(&a.root(), &id);
+    for node in [&a, &b] {
+        assert!(!node.has(&id) && node.has(&new_id));
+        assert!(node.query::<i64>("SELECT created FROM clips") > now() - DAY);
+    }
+    Ok(())
+}
+
+/// An edit of a clip as a peer would send it.
+type Edit = fn(&mut Value);
+
+/// The same change with its clip edited.
+fn edited(change: &Change, root: &[u8; 32], edit: Edit) -> Result<Change> {
+    let aad = aad(&change.id, &change.nonce, change.expires);
+    let Payload::Data(cipher) = &change.payload else {
+        anyhow::bail!("not a clip");
+    };
+    let mut data: Value = serde_json::from_slice(&decrypt(root, cipher, &aad)?)?;
+    edit(&mut data);
+    Ok(Change {
+        cursor: change.cursor,
+        id: change.id.clone(),
+        nonce: change.nonce.clone(),
+        expires: change.expires,
+        payload: Payload::Data(encrypt(root, &serde_json::to_vec(&data)?, &aad)?),
+    })
+}
+
+#[test]
+fn peers_apply_the_capture_rules_and_never_see_local_fields() -> Result<()> {
+    let (_a, mut a) = test_store();
+    let (_b, mut b) = test_store();
+    let root = [3; 32];
+    a.capture(&text("shared rules"), Origin::Native)?;
+    let change = next(&a, &root)?;
+    edited(&change, &root, |data| {
+        for local in LOCAL_FIELDS {
+            assert!(data.get(local).is_none(), "{local} was uploaded");
+        }
+    })?;
+    let refused: [(Edit, &str); 5] = [
+        (|data| data["label"] = json!("x".repeat(129)), "invalid"),
+        (
+            |data| data["text"] = json!("x".repeat(1024 * 1024 + 1)),
+            "invalid",
+        ),
+        (|data| data["source"] = json!(""), "invalid"),
+        (|data| data["kind"] = json!("file"), "invalid"),
+        (|data| data["kind"] = json!("svg"), "unsupported"),
+    ];
+    for (edit, reason) in refused {
+        assert!(!b.receive(&root, edited(&change, &root, edit)?)?);
+        assert_eq!(reason_of(&b, &change.id).as_deref(), Some(reason));
+        assert!(!b.has_clip(&change.id)?);
+    }
+    let jpeg = edited(&change, &root, |data| {
+        data["kind"] = json!("jpeg");
+        data["data"] = json!(b64(b"jpeg bytes"));
+    })?;
+    assert!(b.receive(&root, jpeg)?);
+    assert_eq!(b.full(&change.id)?["data"], b64(b"jpeg bytes"));
     Ok(())
 }
 

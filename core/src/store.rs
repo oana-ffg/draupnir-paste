@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// Every clip kind. Only `file` stays on its device by nature.
-const KINDS: &[&str] = &[
+pub(crate) const KINDS: &[&str] = &[
     "text", "url", "color", "file", "png", "webp", "jpeg", "html", "rtf",
 ];
 /// Kinds whose plain text agents may receive. Rich text arrives as its plain fallback.
@@ -18,7 +18,7 @@ const MAX_DATA: usize = 25 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_LABEL: usize = 128;
 /// 9999-12-31T23:59:59Z, the latest date a peer accepts.
-const LAST_DATE: i64 = 253_402_300_799;
+pub(crate) const LAST_DATE: i64 = 253_402_300_799;
 const MAX_THUMB: usize = 96 * 1024;
 const THUMB_SIDE: u32 = 512;
 /// Vault entries expire after this many days, whatever the history retention.
