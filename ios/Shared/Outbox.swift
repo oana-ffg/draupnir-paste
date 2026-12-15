@@ -7,7 +7,9 @@ import Foundation
 struct Outbox: Sendable {
     enum Kind: String, Codable {
         case image, text, url
-        var limit: Int { (self == .image ? 25 : 1) * 1024 * 1024 }
+        /// Images are converted in the app, so a share may be larger than
+        /// the 25 MiB a stored image keeps (a 48 MP JPEG, for example).
+        var limit: Int { (self == .image ? 64 : 1) * 1024 * 1024 }
     }
     enum Source: String, Codable {
         case share = "Share Sheet"
@@ -23,6 +25,8 @@ struct Outbox: Sendable {
     let key: SymmetricKey
     private let frameSize = 128 * 1024
     private let invalid = Problem("Incomplete or corrupt encrypted share.")
+    /// The extension may still be writing a newer partial file.
+    static let partialLifetime: TimeInterval = 3600
 
     func entries() throws -> [URL] {
         try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -33,6 +37,24 @@ struct Outbox: Sendable {
         for url in try entries() where selected.contains(url) {
             try FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// Remove partial files the extension left behind when iOS stopped it
+    /// mid-share. Returns how many were removed.
+    @discardableResult
+    func removeStalePartials(now: Date = .now) throws -> Int {
+        let key = URLResourceKey.contentModificationDateKey
+        var removed = 0
+        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])
+        where url.pathExtension == "partial" {
+            guard let modified = try url.resourceValues(forKeys: [key]).contentModificationDate
+            else { throw Problem("Cannot read the age of an incomplete share.") }
+            if now.timeIntervalSince(modified) > Self.partialLifetime {
+                try FileManager.default.removeItem(at: url)
+                removed += 1
+            }
+        }
+        return removed
     }
 
     func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
@@ -62,7 +84,9 @@ struct Outbox: Sendable {
                 guard n >= 0 else { throw Problem("Cannot read the shared attachment.") }
                 if n == 0 { break }
                 count += n
-                guard count <= kind.limit else { throw Problem("Shares can contain up to 25 MiB per image or 1 MiB of text.") }
+                guard count <= kind.limit else {
+                    throw Problem(kind == .image ? "Images can be shared up to 64 MiB." : "Text can be shared up to 1 MiB.")
+                }
                 try write(Data(buffer.prefix(n)))
             }
             guard count > 0 else { throw Problem("The shared attachment is empty.") }
@@ -71,7 +95,12 @@ struct Outbox: Sendable {
             try file.close()
             try FileManager.default.moveItem(at: temporary, to: final)
         } catch {
-            try FileManager.default.removeItem(at: temporary)
+            // Report the original failure. A partial file that cannot be
+            // removed now is removed by the app later (removeStalePartials).
+            do { try FileManager.default.removeItem(at: temporary) }
+            catch {
+                throw Problem(Self.describe(error) + " The incomplete copy is removed the next time Draupnir opens.")
+            }
             throw error
         }
     }
@@ -101,6 +130,12 @@ struct Outbox: Sendable {
         guard !bytes.isEmpty, try file.read(upToCount: 1) == nil else { throw invalid }
         try file.close()
         return (header, bytes)
+    }
+
+    /// A message for people. Only Draupnir's own messages are shown; system
+    /// errors can name file paths.
+    static func describe(_ error: Error) -> String {
+        (error as? Problem)?.message ?? "Could not write the encrypted share."
     }
 
     private func aad(_ id: String, _ index: Int) -> Data {

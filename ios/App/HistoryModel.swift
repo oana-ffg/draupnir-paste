@@ -1,8 +1,12 @@
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
 
 @MainActor
 final class HistoryModel: ObservableObject {
+    /// Boards the app provides; a label may not take these names.
+    static let builtInBoards = ["all", "pinned", "staged", "private", "vault", "archive", "activity"]
+
     @Published var query = ""
     @Published var board = "all"
     @Published private(set) var labels: [String] = []
@@ -13,34 +17,37 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var syncing = false
     @Published private(set) var configuring = false
     @Published private(set) var syncState = ""
-    @Published private(set) var syncWarning: String?
-    @Published private(set) var retentionWarning: String?
-    @Published private(set) var imports = ImportReport()
+    /// Why sync stopped until the user acts, such as a revoked device.
+    @Published private(set) var stopped: CoreError.Code?
+    @Published private(set) var devices: [Device]?
+    @Published private(set) var devicesFailure: String?
+    @Published private(set) var problems = Problems()
+    @Published private(set) var failedShares: [URL] = []
+    /// Private clips shown unmasked. Cleared whenever Draupnir leaves the screen.
+    @Published private(set) var revealed: Set<String> = []
+    /// A short confirmation.
     @Published var message: String?
+    /// A failed action the user just took.
     @Published var failure: String?
 
+    let thumbnails = Thumbnails()
     private let core = Core()
     private var generation = 0
+    /// The query and board the shown pages belong to.
+    private var shown: (query: String, board: String)?
     private var nextSync = Date.distantFuture
     private var nextMaintenance = Date.distantPast
-    private var retry = 30
+    private var schedule = SyncSchedule()
     private var active = false
     private var copying = false
+    /// Device authentication for possible secrets lasts until Draupnir leaves the screen.
+    private var unlocked = false
 
     func run() async {
         active = true
-        await refresh()
+        await refresh(userInitiated: true)
         while !Task.isCancelled {
-            if ready && Date.now >= nextMaintenance {
-                do {
-                    retentionWarning = try await core.maintain()
-                    nextMaintenance = .now.addingTimeInterval(3600)
-                    await load()
-                } catch {
-                    failure = error.localizedDescription
-                    nextMaintenance = .now.addingTimeInterval(60)
-                }
-            }
+            if ready && Date.now >= nextMaintenance { await maintain() }
             if Date.now >= nextSync { await sync() }
             do { try await Task.sleep(for: .seconds(1)) }
             catch is CancellationError { return }
@@ -48,15 +55,28 @@ final class HistoryModel: ObservableObject {
         }
     }
 
-    func pause() { active = false }
-
-    func scheduleIfEnabled() async {
-        if Core.syncEnabled { await scheduleRefresh() }
+    /// Draupnir left the screen: forget device authentication and reveals.
+    func pause() {
+        active = false
+        unlocked = false
+        revealed = []
     }
 
-    private func scheduleRefresh() async {
-        do { try await RefreshRequest.submit(after: 15 * 60) }
-        catch { failure = "Background refresh unavailable. Open Draupnir to import and sync." }
+    /// iOS would not register or schedule background refresh.
+    func refreshUnavailable() {
+        problems.set(.refresh, [Problems.Entry(code: "refresh_unavailable", message: RefreshRequest.unavailable)])
+    }
+
+    /// Ask iOS for a background refresh whenever Draupnir leaves the screen,
+    /// so shares the extension could not announce are still imported. With
+    /// sync on, each refresh asks for the next one.
+    func scheduleRefresh() async {
+        do {
+            try await RefreshRequest.submit(after: 15 * 60)
+            problems.set(.refresh, [Problems.Entry]())
+        } catch {
+            refreshUnavailable()
+        }
     }
 
     func backgroundRefresh() async -> Bool {
@@ -66,90 +86,163 @@ final class HistoryModel: ObservableObject {
                 optedIn: { Core.syncEnabled },
                 reschedule: { await scheduleRefresh() },
                 drain: {
-                    try await core.open()
+                    problems.set(.history, try await core.open())
                     try Task.checkCancellation()
                     guard UIApplication.shared.isProtectedDataAvailable else { return }
-                    imports = try await core.drain()
+                    record(try await core.drain())
                 },
                 sync: {
-                    guard !syncing, !configuring, Date.now >= nextSync || retry == 30 else { return }
+                    guard !syncing, !configuring, schedule.stopped == nil, Date.now >= nextSync || !schedule.backingOff
+                    else { return }
                     syncing = true
                     defer { syncing = false }
-                    let result = try await core.sync()
-                    try Task.checkCancellation()
-                    syncWarning = result.warning
-                    if active { await load() }
+                    do { applied(try await core.sync()) }
+                    catch is CancellationError { throw CancellationError() }
+                    catch { failed(error) }
                 })
-            return imports.failed.isEmpty
+            return failedShares.isEmpty
         } catch is CancellationError { return false }
         catch {
-            failure = "Background import or sync failed. Open Draupnir to retry."
+            problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
+                                                   message: "Background import failed. " + Self.describe(error),
+                                                   actions: [.retryImports])])
             return false
         }
     }
 
-    func refresh() async {
+    /// Open history, import shares, reload and sync. When the user asks
+    /// (pull to refresh, returning to Draupnir), sync now despite any backoff.
+    func refresh(userInitiated: Bool = false) async {
         do {
-            try await core.open()
+            problems.set(.history, try await core.open())
             ready = true
         } catch {
-            failure = error.localizedDescription
+            problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
+                                                   message: "History could not be opened. " + Self.describe(error))])
             return
         }
-        do { account = try await core.account() }
-        catch {
-            account = nil
-            failure = error.localizedDescription
-        }
+        await loadAccount()
         await importShares()
         await load()
+        if userInitiated { schedule.reset(); stopped = nil }
         scheduleSync(in: 0)
     }
 
+    private func loadAccount() async {
+        do {
+            account = try await core.account()
+            problems.set(.pairing, [Problems.Entry]())
+        } catch {
+            account = nil
+            problems.set(.pairing, [Problems.Entry(code: "pairing_unreadable",
+                                                message: "The sync pairing cannot be read. " + Self.describe(error),
+                                                actions: [.forgetPairing])])
+        }
+    }
+
+    private func maintain() async {
+        do {
+            let reply = try await core.maintain()
+            problems.set(.maintenance, reply.problems)
+            if reply.more {
+                nextMaintenance = .now
+            } else {
+                nextMaintenance = .now.addingTimeInterval(3600)
+                await load()
+            }
+        } catch {
+            problems.set(.maintenance, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
+                                                 message: "Expiry and cleanup failed. " + Self.describe(error))])
+            nextMaintenance = .now.addingTimeInterval(60)
+        }
+    }
+
+    // MARK: History
+
+    /// Reload keeps as many clips as are shown, so earlier "Load more" pages
+    /// survive syncs and edits. `more` appends the next keyset page.
     func load(more: Bool = false) async {
         guard ready else { return }
         generation += 1
         let request = generation
         let search = query
         let filter = board
+        let continuing = shown?.query == search && shown?.board == filter
+        func current() -> Bool { request == generation && query == search && board == filter }
         do {
-            let (page, boards) = try await core.list(query: search, board: filter, offset: more ? clips.count : 0)
-            guard request == generation, query == search, filter == board else { return }
-            labels = boards
-            clips = more ? clips + page : page
-            hasMore = page.count == 50
-            if !["all", "pinned", "staged"].contains(board) && !boards.contains(board) { board = "all" }
-        } catch { failure = error.localizedDescription }
+            if more {
+                guard continuing, let last = clips.last else { return }
+                let page = try await core.page(query: search, board: filter, after: last)
+                guard current() else { return }
+                clips = clips.appending(page: page)
+                hasMore = page.count == Core.pageSize
+            } else {
+                let count = continuing ? max(Core.pageSize, clips.count) : Core.pageSize
+                let fresh = try await core.reload(query: search, board: filter, count: count)
+                let boards = try await core.labels()
+                guard current() else { return }
+                clips = fresh
+                labels = boards
+                shown = (search, filter)
+                hasMore = fresh.count == count
+                if !Self.builtInBoards.contains(board) && !boards.contains(board) { board = "all" }
+            }
+        } catch { failure = "History could not be read. " + Self.describe(error) }
     }
 
     func paste(_ providers: [NSItemProvider]) async {
         do {
             let outbox = try Storage.outbox(initialize: true)
-            guard (1...10).contains(providers.count) else { throw Problem("Paste up to ten items at once.") }
-            for provider in providers {
-                try await Input.enqueue(provider, outbox: outbox, source: .paste)
-            }
-        } catch { failure = error.localizedDescription }
+            let (saved, refusal) = await Input.enqueue(providers, outbox: outbox, source: .paste)
+            if let refusal { failure = "Pasted \(saved) of \(providers.count). \(refusal)" }
+        } catch { failure = Outbox.describe(error) }
         await importShares()
         await load()
     }
 
     private func importShares() async {
-        do {
-            imports = try await core.drain()
-            if imports.saved > 0 {
-                message = "Saved \(imports.saved) to history"
-                scheduleSync(in: 2)
-            }
-        } catch is CancellationError { return }
-        catch { failure = error.localizedDescription }
+        do { record(try await core.drain()) }
+        catch is CancellationError { return }
+        catch {
+            problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
+                                                   message: "Shares could not be imported. " + Self.describe(error),
+                                                   actions: [.retryImports])])
+        }
     }
 
-    func discard(_ selected: [URL]) async {
+    private func record(_ report: ImportReport) {
+        failedShares = report.failed
+        var entries: [Problems.Entry] = []
+        if let reason = report.reason, !report.failed.isEmpty {
+            entries.append(Problems.Entry(
+                code: "import_failed",
+                message: "\(report.failed.count) encrypted shares could not be imported. \(reason)",
+                actions: [.retryImports, .discardFailedShares]))
+        }
+        if let cleanup = report.cleanup {
+            entries.append(Problems.Entry(code: "storage_unavailable",
+                                          message: "Incomplete shares could not be removed. \(cleanup)"))
+        }
+        problems.set(.imports, entries)
+        var parts: [String] = []
+        if report.saved > 0 { parts.append("Saved \(report.saved) to history") }
+        if report.kept > 0 { parts.append("Kept \(report.kept) on this device only, as possible secrets") }
+        if !parts.isEmpty {
+            message = parts.joined(separator: ". ")
+            scheduleSync(in: 2)
+        }
+    }
+
+    func retryImports() async {
+        await importShares()
+        await load()
+    }
+
+    func discardFailedShares() async {
         do {
-            try Storage.outbox(initialize: false).discard(selected)
+            try Storage.outbox(initialize: false).discard(failedShares)
             message = "Discarded encrypted shares"
-        } catch { failure = error.localizedDescription }
+        } catch { failure = Outbox.describe(error) }
         await importShares()
     }
 
@@ -158,25 +251,67 @@ final class HistoryModel: ObservableObject {
             try await core.edit(item.id, pinned: pinned, label: label)
             scheduleSync(in: 2)
             await load()
-        } catch { failure = error.localizedDescription }
+        } catch { failure = Self.describe(error) }
     }
 
     func delete(_ item: Clip) async {
         do {
-            try await core.delete(item.id)
+            problems.set(.deletion, try await core.delete(item.id))
             scheduleSync(in: 2)
             await load()
-        } catch { failure = error.localizedDescription }
+        } catch { failure = Self.describe(error) }
     }
 
-    func thumbnail(_ id: String) async throws -> CGImage {
-        try await core.thumbnail(id)
+    // MARK: Possible secrets
+
+    /// Device authentication, once per visit to Draupnir.
+    private func unlock() async -> Bool {
+        if unlocked { return true }
+        let context = LAContext()
+        do {
+            try await context.evaluatePolicy(.deviceOwnerAuthentication,
+                                             localizedReason: "Show and use possible secrets kept on this device.")
+            unlocked = true
+            return true
+        } catch let error as LAError where [.userCancel, .appCancel, .systemCancel].contains(error.code) {
+            return false
+        } catch let error as LAError where error.code == .passcodeNotSet {
+            failure = "Set a device passcode to show possible secrets."
+            return false
+        } catch {
+            failure = "Device authentication failed."
+            return false
+        }
     }
 
+    func toggleReveal(_ clip: Clip) async {
+        if revealed.contains(clip.id) {
+            revealed.remove(clip.id)
+        } else if await unlock() {
+            revealed.insert(clip.id)
+        }
+    }
+
+    /// "Not a secret": the clip becomes ordinary history and syncs. It
+    /// reveals the clip, so it needs device authentication too.
+    func declassify(_ clip: Clip) async {
+        guard await unlock() else { return }
+        do {
+            try await core.declassify(clip.id)
+            revealed.remove(clip.id)
+            message = "Moved to history. It syncs to your other devices."
+            scheduleSync(in: 2)
+            await load()
+        } catch { failure = Self.describe(error) }
+    }
+
+    /// Copy to this device's pasteboard only. A possible secret needs device
+    /// authentication and expires from the pasteboard after a minute.
     func copy(_ clip: Clip, mode: String = "original") async {
         guard !copying else { return }
         copying = true
         defer { copying = false }
+        if clip.isPrivate { guard await unlock() else { return } }
         do {
             let item = try await core.item(clip.id, mode: mode)
             guard active else { throw Problem("Return to Draupnir to copy this item.") }
@@ -185,18 +320,22 @@ final class HistoryModel: ObservableObject {
             if item.kind == "url", let url = URL(string: item.text), !url.isFileURL {
                 representations[UTType.url.identifier] = url
             }
-            let types: [String: UTType] = ["png": .png, "webp": .webP, "html": .html, "rtf": .rtf]
+            let types: [String: UTType] = ["png": .png, "webp": .webP, "jpeg": .jpeg, "html": .html, "rtf": .rtf]
             if let data = item.data, let type = types[item.kind] {
                 representations[type.identifier] = data
             }
             guard !representations.isEmpty else { throw Problem("No content in this format.") }
-            UIPasteboard.general.setItems([representations], options: [.localOnly: true])
-            message = "Copied on this device"
-        } catch { failure = error.localizedDescription }
+            var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
+            if clip.isPrivate { options[.expirationDate] = Date.now.addingTimeInterval(60) }
+            UIPasteboard.general.setItems([representations], options: options)
+            message = clip.isPrivate ? "Copied on this device for one minute" : "Copied on this device"
+        } catch { failure = Self.describe(error) }
     }
 
+    // MARK: Sync
+
     enum Change {
-        case join(Pairing), enable, disable, revoke
+        case join(Pairing), enable, disable, revoke(Device), forget
     }
 
     func configure(_ change: Change) async {
@@ -204,49 +343,117 @@ final class HistoryModel: ObservableObject {
         configuring = true
         defer { configuring = false }
         nextSync = .distantFuture
+        await finishSync()
         do {
             switch change {
-            case .join(let pairing): try await core.join(pairing)
+            case .join(let pairing):
+                try await core.join(pairing)
+                message = "Paired. Sync is on."
             case .enable: await core.setEnabled(true)
             case .disable: await core.setEnabled(false)
-            case .revoke: try await core.revoke()
+            case .revoke(let device):
+                try await core.revoke(device.id)
+                message = device.current ? "This device was revoked and its pairing forgotten" : "Device revoked"
+            case .forget:
+                try await core.forget()
+                message = "Pairing forgotten on this device"
             }
+            schedule.reset()
+            stopped = nil
             syncState = ""
-            syncWarning = nil
-            retry = 30
-        } catch { failure = error.localizedDescription }
-        do {
-            account = try await core.account()
-            scheduleSync(in: 0)
+            problems.set(.sync, [Problems.Entry]())
         } catch {
-            account = nil
-            failure = error.localizedDescription
+            failure = SyncSchedule.message(for: error) ?? "Sync is still running. Try again in a moment."
+        }
+        await loadAccount()
+        devices = nil
+        if account != nil { await loadDevices() }
+        scheduleSync(in: 0)
+    }
+
+    func loadDevices() async {
+        guard account != nil else {
+            devices = nil
+            return
+        }
+        await finishSync()
+        do {
+            devices = try await core.devices()
+            devicesFailure = nil
+        } catch {
+            devicesFailure = SyncSchedule.message(for: error) ?? "Sync is still running. Try again in a moment."
         }
     }
 
+    /// Calls that take the core's sync lock wait for a running sync, which
+    /// would otherwise make them fail as busy.
+    private func finishSync() async {
+        while syncing {
+            do { try await Task.sleep(for: .milliseconds(200)) }
+            catch { return }
+        }
+    }
+
+    /// Sync soon, unless sync is off, stopped or backing off after a failure.
     private func scheduleSync(in seconds: TimeInterval) {
-        guard account?.enabled == true, retry == 30 else { return }
+        guard account?.enabled == true, schedule.stopped == nil, !schedule.backingOff else { return }
         nextSync = min(nextSync, .now.addingTimeInterval(seconds))
     }
 
+    /// "Sync now": try immediately, whatever the backoff.
+    func syncNow() async {
+        schedule.reset()
+        stopped = nil
+        await sync()
+    }
+
     func sync() async {
-        guard account?.enabled == true, !syncing, !configuring, active else { return }
+        guard account?.enabled == true, !syncing, !configuring, active, schedule.stopped == nil else { return }
         syncing = true
         defer { syncing = false }
         nextSync = .distantFuture
         do {
-            let result = try await core.sync()
+            let reply = try await core.sync()
             guard account?.enabled == true, !configuring else { return }
-            syncWarning = result.warning
-            syncState = result.more ? "Receiving more history…" : "Synced at \(Date.now.formatted(date: .omitted, time: .shortened))"
-            retry = 30
-            scheduleSync(in: result.more ? 2 : 60)
+            applied(reply)
             await load()
         } catch {
             guard account?.enabled == true, !configuring else { return }
-            syncState = "\(error.localizedDescription) Retrying in \(retry) seconds."
-            nextSync = .now.addingTimeInterval(TimeInterval(retry))
-            retry = min(900, retry * 2)
+            failed(error)
         }
+    }
+
+    private func applied(_ reply: SyncReply) {
+        let wait = schedule.succeeded(more: reply.more, retryAfter: reply.retryAfter)
+        stopped = nil
+        problems.set(.sync, reply.problems)
+        syncState = reply.more ? "Receiving more history…"
+            : "Synced at \(Date.now.formatted(date: .omitted, time: .shortened))"
+        nextSync = .now.addingTimeInterval(wait)
+    }
+
+    private func failed(_ error: Error) {
+        let code = SyncSchedule.code(of: error)
+        let next = schedule.failed(code)
+        let text = SyncSchedule.message(for: error)
+        switch next {
+        case .stop:
+            stopped = code
+            syncState = "Sync stopped"
+            nextSync = .distantFuture
+        case .after(let wait):
+            nextSync = .now.addingTimeInterval(wait)
+            if text != nil { syncState = "Retrying in \(Int(wait)) seconds" }
+        }
+        // `busy` resolves itself and keeps the problems already listed.
+        guard let text else { return }
+        let actions: [Problems.Action] = next == .stop ? [.forgetPairing] : [.syncNow]
+        problems.set(.sync, [Problems.Entry(code: code.rawValue, message: text, actions: actions)])
+    }
+
+    /// A message for people. Only the core's and Draupnir's own messages are
+    /// shown; system errors can name file paths.
+    static func describe(_ error: Error) -> String {
+        (error as? CoreError)?.message ?? (error as? Problem)?.message ?? "Something went wrong."
     }
 }

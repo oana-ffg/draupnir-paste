@@ -16,8 +16,9 @@ final class ShareViewController: UIViewController {
 private struct ShareView: View {
     let context: NSExtensionContext
     @State private var saving = false
-    @State private var saved = 0
-    @State private var failure: String?
+    /// What the sheet says once it cannot simply close: a refused item, or
+    /// a background refresh iOS would not schedule.
+    @State private var outcome: (text: String, failed: Bool)?
 
     private var attachments: [NSItemProvider] {
         context.inputItems.compactMap { $0 as? NSExtensionItem }.flatMap { $0.attachments ?? [] }
@@ -28,15 +29,15 @@ private struct ShareView: View {
             VStack(spacing: 20) {
                 Image(systemName: "lock.doc.fill").font(.largeTitle).foregroundStyle(.orange)
                 Text("Save to Draupnir").font(.title2.bold())
-                Text("Draupnir imports encrypted shares during background refresh or the next time you open it. Potential secrets stay encrypted for review in Settings.")
+                Text("Draupnir imports encrypted shares during background refresh or the next time you open it. Possible secrets stay on this device, masked.")
                     .multilineTextAlignment(.center).foregroundStyle(.secondary)
-                if let failure {
-                    Text(failure).foregroundStyle(.red)
-                    Button("Close") { finish() }
+                if let outcome {
+                    Text(outcome.text).foregroundStyle(outcome.failed ? .red : .primary)
+                    Button("Done") { finish() }.buttonStyle(.borderedProminent)
                 } else if saving {
-                    ProgressView("Encrypted \(saved) of \(attachments.count)")
+                    ProgressView("Encrypting…")
                 } else {
-                    Button("Save \(attachments.count) to outbox") {
+                    Button("Save \(attachments.count) to Draupnir") {
                         saving = true
                         Task { await save() }
                     }
@@ -47,7 +48,9 @@ private struct ShareView: View {
             .toolbar {
                 if !saving {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { context.cancelRequest(withError: CancellationError()) }
+                        Button("Cancel") {
+                            context.cancelRequest(withError: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError))
+                        }
                     }
                 }
             }
@@ -60,22 +63,26 @@ private struct ShareView: View {
     }
 
     private func save() async {
-        do {
-            let outbox = try Storage.outbox(initialize: false)
-            let providers = attachments
-            guard (1...10).contains(providers.count) else { throw Problem("Choose 1 to 10 attachments.") }
-            for provider in providers {
-                try await Input.enqueue(provider, outbox: outbox, source: .share)
-                saved += 1
-            }
+        defer { saving = false }
+        let providers = attachments
+        let outbox: Outbox
+        do { outbox = try Storage.outbox(initialize: false) }
+        catch {
+            outcome = (Outbox.describe(error), true)
+            return
+        }
+        let (saved, refusal) = await Input.enqueue(providers, outbox: outbox, source: .share)
+        var refresh: String?
+        if saved > 0 {
             do { try await RefreshRequest.submit(after: 0) }
-            catch {
-                failure = "Saved \(saved). Background refresh unavailable. Open Draupnir to import."
-                return
-            }
+            catch { refresh = RefreshRequest.unavailable }
+        }
+        if let refusal {
+            outcome = ("Saved \(saved) of \(providers.count). \(refusal)" + (refresh.map { " " + $0 } ?? ""), true)
+        } else if let refresh {
+            outcome = ("Saved \(saved). \(refresh)", false)
+        } else {
             finish()
-        } catch {
-            failure = "\(saved) saved. " + ((error as? Problem)?.message ?? "Could not encrypt this attachment.")
         }
     }
 }

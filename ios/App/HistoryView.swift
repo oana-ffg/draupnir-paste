@@ -23,7 +23,10 @@ struct Draupnir: App {
                     if phase == .active { await delegate.model.run() }
                     else {
                         delegate.model.pause()
-                        if phase == .background { await delegate.model.scheduleIfEnabled() }
+                        if phase == .background {
+                            await delegate.model.thumbnails.clear()
+                            await delegate.model.scheduleRefresh()
+                        }
                     }
                 }
                 .overlay {
@@ -41,6 +44,7 @@ private struct HistoryView: View {
     @State private var settings = false
     @State private var editing: Clip?
     @State private var deleting: Clip?
+    @State private var declassifying: Clip?
 
     var body: some View {
         NavigationStack {
@@ -52,17 +56,13 @@ private struct HistoryView: View {
                             .foregroundStyle(.orange).padding(.horizontal)
                     }
                 }
-                if !model.imports.flagged.isEmpty {
-                    Button {
-                        settings = true
-                    } label: {
-                        Label("Review \(model.imports.flagged.count) potentially sensitive shares in Settings", systemImage: "lock.trianglebadge.exclamationmark")
+                if !model.problems.all.isEmpty {
+                    Button { settings = true } label: {
+                        Label(model.problems.all.count == 1 ? "1 problem needs attention"
+                                : "\(model.problems.all.count) problems need attention",
+                              systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline.bold()).foregroundStyle(.orange).padding(.horizontal)
                     }
-                }
-                if !model.imports.failed.isEmpty || model.syncWarning != nil || model.retentionWarning != nil {
-                    Button("Check Settings for a storage or sync warning") { settings = true }
-                        .font(.subheadline)
                 }
                 history
                 HStack {
@@ -80,7 +80,16 @@ private struct HistoryView: View {
             .background(Color.midnight)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Image(systemName: "circle.circle").foregroundStyle(Color.gold).accessibilityHidden(true)
+                    if model.account?.enabled == true {
+                        if model.syncing {
+                            ProgressView().accessibilityLabel("Syncing")
+                        } else {
+                            Button("Sync now", systemImage: "arrow.triangle.2.circlepath") {
+                                Task { await model.syncNow() }
+                            }
+                            .disabled(model.configuring)
+                        }
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { settings = true }
@@ -105,6 +114,12 @@ private struct HistoryView: View {
             } message: { _ in
                 Text("This also removes the item from paired devices when you sync.")
             }
+            .alert("Not a secret?", isPresented: Binding(get: { declassifying != nil }, set: { if !$0 { declassifying = nil } }), presenting: declassifying) { item in
+                Button("Not a Secret") { Task { await model.declassify(item) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { _ in
+                Text("This clip becomes ordinary history and syncs to your other devices.")
+            }
             .overlay(alignment: .bottom) {
                 if let message = model.message {
                     Text(message).padding(.horizontal).padding(.vertical, 10)
@@ -112,7 +127,7 @@ private struct HistoryView: View {
                         .padding(.bottom, 80).allowsHitTesting(false)
                         .task(id: message) {
                             do {
-                                try await Task.sleep(for: .seconds(2))
+                                try await Task.sleep(for: .seconds(3))
                                 model.message = nil
                             } catch is CancellationError { return }
                             catch { model.failure = error.localizedDescription }
@@ -127,8 +142,9 @@ private struct HistoryView: View {
             HStack {
                 board("all", "History")
                 board("pinned", "Pinned")
-                board("staged", "Staged")
                 ForEach(model.labels, id: \.self) { board($0, $0) }
+                board("staged", "Staged")
+                board("private", "Private")
             }.padding()
         }
     }
@@ -149,8 +165,8 @@ private struct HistoryView: View {
         ScrollView {
             LazyVStack(spacing: 12) {
                 if !model.ready {
-                    if model.failure == nil { ProgressView() }
-                    else { Button("Try again") { Task { await model.refresh() } } }
+                    if model.problems.all.isEmpty { ProgressView() }
+                    else { Button("Try again") { Task { await model.refresh(userInitiated: true) } } }
                 } else if model.clips.isEmpty {
                     ContentUnavailableView(
                         model.query.isEmpty ? "No clips yet" : "No results",
@@ -163,15 +179,7 @@ private struct HistoryView: View {
                         Button { Task { await model.copy(clip) } } label: { card(clip) }
                             .buttonStyle(.plain)
                             .accessibilityHint("Copies this item")
-                        Menu {
-                            Button("Copy original", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
-                            if !clip.isImage {
-                                Button("Copy plain text") { Task { await model.copy(clip, mode: "plain") } }
-                                Button("Strip markup and copy") { Task { await model.copy(clip, mode: "strip") } }
-                            }
-                            Button("Pin or label", systemImage: "pin") { editing = clip }
-                            Button("Delete", systemImage: "trash", role: .destructive) { deleting = clip }
-                        } label: {
+                        Menu { actions(clip) } label: {
                             Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
                         }.accessibilityLabel("Clip actions")
                     }
@@ -182,7 +190,26 @@ private struct HistoryView: View {
             }
             .padding(.horizontal)
         }
-        .refreshable { await model.refresh() }
+        .refreshable { await model.refresh(userInitiated: true) }
+    }
+
+    @ViewBuilder
+    private func actions(_ clip: Clip) -> some View {
+        if clip.isPrivate {
+            Button(model.revealed.contains(clip.id) ? "Hide" : "Show", systemImage: "eye") {
+                Task { await model.toggleReveal(clip) }
+            }
+            Button("Copy for one minute", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
+            Button("Not a secret…", systemImage: "checkmark.shield") { declassifying = clip }
+        } else {
+            Button("Copy original", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
+            if !clip.isImage {
+                Button("Copy plain text") { Task { await model.copy(clip, mode: "plain") } }
+                Button("Strip markup and copy") { Task { await model.copy(clip, mode: "strip") } }
+            }
+            Button("Pin or label", systemImage: "pin") { editing = clip }
+        }
+        Button("Delete", systemImage: "trash", role: .destructive) { deleting = clip }
     }
 
     private func card(_ clip: Clip) -> some View {
@@ -193,8 +220,13 @@ private struct HistoryView: View {
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(clip.created)), style: .relative)
             }.font(.caption).foregroundStyle(Color.muted)
-            if clip.isImage { ClipThumbnail(model: model, clip: clip) }
-            else { Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5) }
+            if clip.isPrivate && !model.revealed.contains(clip.id) {
+                Label(clip.masked, systemImage: "eye.slash").font(.subheadline).foregroundStyle(Color.muted)
+            } else if clip.isImage {
+                ClipThumbnail(thumbnails: model.thumbnails, clip: clip).privacySensitive(clip.isPrivate)
+            } else {
+                Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5).privacySensitive(clip.isPrivate)
+            }
             if clip.pinned || !clip.label.isEmpty || !clip.agent.isEmpty {
                 HStack {
                     if clip.pinned { Image(systemName: "pin.fill") }
@@ -209,9 +241,10 @@ private struct HistoryView: View {
     }
 }
 
+/// A card's preview. Previews are cached by `Thumbnails`, so a card that
+/// scrolls back into view shows its preview without fetching it again.
 private struct ClipThumbnail: View {
-    @Environment(\.scenePhase) private var phase
-    let model: HistoryModel
+    let thumbnails: Thumbnails
     let clip: Clip
     @State private var image: CGImage?
     @State private var failure: String?
@@ -233,21 +266,16 @@ private struct ClipThumbnail: View {
         .background(Color.midnight.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(failure ?? "\(clip.kind.uppercased()) image")
-        .task(id: phase == .active ? clip.id : nil) {
-            image = nil
-            failure = nil
-            guard phase == .active else { return }
+        .task(id: clip.id) {
             do {
-                let preview = try await model.thumbnail(clip.id)
-                try Task.checkCancellation()
-                image = preview
+                image = try await thumbnails.image(for: clip)
+                failure = nil
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
-                failure = (error as? Problem)?.message ?? "Couldn’t create the preview."
+                failure = HistoryModel.describe(error)
             }
         }
-        .onDisappear { image = nil }
     }
 }
 
@@ -257,6 +285,8 @@ private struct EditView: View {
     let clip: Clip
     @State private var pinned = false
     @State private var label = ""
+
+    private var trimmed: String { label.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
@@ -278,11 +308,12 @@ private struct EditView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        let value = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let value = trimmed
                         Task { await model.edit(clip, pinned: pinned, label: value) }
                         dismiss()
                     }
-                    .disabled(label.utf8.count > 128 || ["all","staged","pinned"].contains(label.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    .disabled(trimmed.utf8.count > 128
+                              || (trimmed != clip.label && HistoryModel.builtInBoards.contains(trimmed.lowercased())))
                 }
             }
             .onAppear { pinned = clip.pinned; label = clip.label }
