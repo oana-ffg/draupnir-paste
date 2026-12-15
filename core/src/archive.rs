@@ -37,6 +37,17 @@ pub(super) fn storage_problem(waiting: i64) -> Value {
     )
 }
 
+/// Preserve database and busy failures, but classify file I/O uniformly.
+pub(super) fn write_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<std::io::Error>().is_some() && code_of(&error) == "error" {
+        return error.context(Coded {
+            code: sync::STORAGE,
+            message: "Could not write a file. Check storage access and available space.".into(),
+        });
+    }
+    error
+}
+
 pub(super) fn repaired_problem(repaired: usize) -> Value {
     problem(
         "archive_repaired",
@@ -243,7 +254,7 @@ fn ensure_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(coded(sync::STORAGE, "A destination file already exists.")),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(error) => Err(write_error(error.into())),
     }
 }
 
@@ -283,7 +294,7 @@ fn reserve<S: Shared>(session: &Session<S>, path: &Path) -> Result<File> {
     })?;
     let file = create(path);
     session.with(|store| confirm_file(&store.db, path, &file))?;
-    Ok(file?)
+    file.map_err(|e| write_error(e.into()))
 }
 
 /// Leave a claimed file to cleanup.
@@ -462,9 +473,6 @@ fn drain_spool<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
     })?;
     let mut budget = ARCHIVE_BYTES;
     for id in ids.iter().take(ARCHIVE_FILES) {
-        if budget == 0 {
-            return Ok(true);
-        }
         let plan = session.with(|store| {
             let Some(size) = store
                 .db
@@ -495,6 +503,9 @@ fn drain_spool<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
         let Some((size, src, dest)) = plan else {
             continue;
         };
+        if budget != ARCHIVE_BYTES && size as u64 > budget {
+            return Ok(true);
+        }
         budget = budget.saturating_sub(size as u64);
         let mut created = false;
         let copy = (|| -> Result<()> {
@@ -1356,7 +1367,7 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         let file = reserve(&session, &probe)?;
         let written = fill(file, &probe, &[]);
         session.with(|store| release(&store.db, &probe))?;
-        written?;
+        written.map_err(write_error)?;
     }
     clean(&session)?;
     let mut copied = HashSet::new();
@@ -1406,11 +1417,13 @@ fn clean<S: Shared>(session: &Session<S>) -> Result<()> {
             .db
             .query_row("SELECT count(*) FROM garbage", [], |r| r.get::<_, i64>(0))?)
     })?;
-    ensure!(
+    check(
         pending == 0,
-        "{pending} encrypted files await removal. Reconnect storage and check write access."
-    );
-    Ok(())
+        sync::STORAGE,
+        &format!(
+            "{pending} encrypted files await removal. Reconnect storage and check write access."
+        ),
+    )
 }
 
 /// Copy a file to its new name, flushed and verified on readback.
@@ -2023,6 +2036,22 @@ mod tests {
             store.paths(&json!({"blobs":moved}))?;
             assert_eq!(store.storage()?["blobs"], json!(moved.canonicalize()?));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn storage_cleanup_and_creation_errors_report_unavailable() -> Result<()> {
+        let (root, mut store) = test_store();
+        let absent = root.path().join("unplugged");
+        let target = absent.join("image");
+        let shared = Mutex::new(&mut store);
+        let session = Session::new(&shared)?;
+        assert_eq!(
+            code_of(&reserve(&session, &target).unwrap_err()),
+            sync::STORAGE
+        );
+        session.with(|db| defer(&db.db, &target))?;
+        assert_eq!(code_of(&clean(&session).unwrap_err()), sync::STORAGE);
         Ok(())
     }
 

@@ -818,16 +818,10 @@ impl Store {
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
         let staged = if blob {
-            Some(self.stage_attachment(&id, clip.data).map_err(|error| {
-                if error.downcast_ref::<std::io::Error>().is_some() {
-                    coded(
-                        sync::STORAGE,
-                        "Could not save an attachment. Check storage access and available space.",
-                    )
-                } else {
-                    error
-                }
-            })?)
+            Some(
+                self.stage_attachment(&id, clip.data)
+                    .map_err(archive::write_error)?,
+            )
         } else {
             None
         };
@@ -1033,6 +1027,7 @@ impl Store {
             }
         }
         archive::replace(&self.db, &path, &encrypt(&self.key, data, id)?)
+            .map_err(archive::write_error)
     }
 
     /// The storage folders in use: those of the last committed `paths`,
@@ -1800,6 +1795,18 @@ mod tests {
             db.native("storage", &json!({}))?["archive"],
             archive.to_str().unwrap()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_failed_duplicate_repair_reports_unavailable() -> Result<()> {
+        let (dir, mut db) = test_store();
+        let q = json!({"kind":"png","source":"app","data":b64(b"image")});
+        let captured = db.native("capture", &q)?;
+        let path = db.blobs.join(req(&captured, "id")?);
+        fs::rename(&path, dir.path().join("away"))?;
+        fs::create_dir(&path)?;
+        assert_eq!(failure(db.native("capture", &q)), sync::STORAGE);
         Ok(())
     }
 

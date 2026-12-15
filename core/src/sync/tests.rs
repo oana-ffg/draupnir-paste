@@ -3793,3 +3793,24 @@ fn retry_rekeys_are_bounded_and_back_off_individually() -> Result<()> {
     assert!(a.query::<i64>("SELECT max(retry_at) FROM withdrawals") >= start + 120);
     Ok(())
 }
+
+#[test]
+fn storage_drain_defers_a_file_larger_than_the_remaining_budget() -> Result<()> {
+    let a = Node::first(&Relay::new(), "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let mut ids = Vec::new();
+    for size in [1536, 2560] {
+        let q = json!({"kind":"png","source":"app"});
+        let capture = a.store(|s| s.capture_bytes(&q, Origin::Native, &vec![1; size * 1024]))?;
+        ids.push(req(&capture, "id")?.to_owned());
+    }
+    std::fs::rename(away, &blobs)?;
+    let maintain = || a.store(|s| s.maintain(&json!({"syncEnabled":false})));
+    assert_eq!(maintain()?["more"], true);
+    assert!(blobs.join(&ids[0]).exists() && !blobs.join(&ids[1]).exists());
+    maintain()?;
+    assert!(blobs.join(&ids[1]).exists());
+    Ok(())
+}
