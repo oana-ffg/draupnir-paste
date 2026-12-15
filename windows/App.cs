@@ -822,24 +822,28 @@ internal sealed class App : Application
                 return;
             }
             if (!Dialogs.Confirm(null, $"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
+            string package;
             try
             {
                 string packages = locator.PackagesDir ?? throw new InvalidOperationException("Velopack has no packages folder.");
-                string package = Path.Combine(packages, update.TargetFullRelease.FileName);
+                package = Path.Combine(packages, update.TargetFullRelease.FileName);
                 // Velopack applies a package already in its folder without downloading it, and so
                 // without the checks in SignedUpdateSource; VerifyStaged also catches one it reused.
                 File.Delete(package);
                 await manager.DownloadUpdatesAsync(update);
-                source.VerifyStaged(update.TargetFullRelease, package);
+                Problems.Clear(UpdatePackageProblem);
             }
             catch (Exception ex)
             {
                 ReportUpdate(UpdatePackageProblem, ex);
                 return;
             }
-            Problems.Clear(UpdatePackageProblem);
             StopDesktop();
-            try { manager.ApplyUpdatesAndRestart(update); }
+            try
+            {
+                await Task.Run(() => source.VerifyStaged(update.TargetFullRelease, package));
+                manager.ApplyUpdatesAndRestart(update);
+            }
             catch (Exception ex)
             {
                 tray = new TrayIcon(drawer);
