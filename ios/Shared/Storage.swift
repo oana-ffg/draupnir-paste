@@ -24,9 +24,14 @@ enum Storage {
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         else { throw Problem("The Draupnir App Group is unavailable.") }
         let directory = try folder(container, name: "Outbox")
-        let empty = try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
-        let key = try Secret.outbox.key(create: initialize && empty)
-        return Outbox(directory: directory, key: SymmetricKey(data: key))
+        // A new key only while nothing is encrypted with the old one; the
+        // pairing generation file is not encrypted.
+        let encrypted = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .contains { $0.hasSuffix(".share") || $0.hasSuffix(".partial") }
+        let key = try Secret.outbox.key(create: initialize && !encrypted)
+        let outbox = Outbox(directory: directory, key: SymmetricKey(data: key))
+        if initialize { try outbox.ensureGeneration() }
+        return outbox
     }
 }
 

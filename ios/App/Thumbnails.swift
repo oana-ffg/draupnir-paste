@@ -53,8 +53,11 @@ struct PreviewCache {
 actor Thumbnails {
     /// About 32 decoded previews of the largest size.
     static let budget = 32 * 1024 * 1024
+    private let bridge: Bridge
     private var cache = PreviewCache(limit: budget)
     private var unusable: [String: String] = [:]
+
+    init(bridge: Bridge) { self.bridge = bridge }
 
     func image(for clip: Clip) throws -> CGImage {
         if let image = cache.image(clip.id) { return image }
@@ -77,14 +80,14 @@ actor Thumbnails {
     func clear() { cache.removeAll() }
 
     private func stored(_ id: String) throws -> Data {
-        try Bridge.call("thumbnail", ["id": id], as: Encoded.self).data
+        try bridge.call("thumbnail", ["id": id], as: Encoded.self).data
     }
 
     private func made(_ id: String) throws -> Data {
-        guard let original = try Bridge.call("get", ["id": id], as: Fetched.self).item.data
+        guard let original = try bridge.call("get", ["id": id], as: Fetched.self).item.data
         else { throw Problem("This clip contains no image.") }
         let thumbnail = try ImageCapture.thumbnail(original: original)
-        try Bridge.call("setThumbnail", ["id": id, "data": thumbnail.base64EncodedString()])
+        try bridge.call("setThumbnail", ["id": id, "data": thumbnail.base64EncodedString()])
         return thumbnail
     }
 

@@ -8,7 +8,8 @@ struct SettingsView: View {
     @State private var scanning = false
     @State private var manual = ""
     @State private var pending: HistoryModel.Change?
-    @State private var discard = false
+    /// The shares a discard confirmation names, fixed when it was shown.
+    @State private var discarding: Set<String>?
 
     var body: some View {
         NavigationStack {
@@ -33,6 +34,7 @@ struct SettingsView: View {
                         }
                     }
                 }
+                waitingShares
                 sync
                 if model.account != nil { devices }
                 Section("Shares") {
@@ -64,11 +66,13 @@ struct SettingsView: View {
             } message: { change in
                 Text(confirmation(change))
             }
-            .alert("Discard failed shares?", isPresented: $discard) {
-                Button("Discard", role: .destructive) { Task { await model.discardFailedShares() } }
+            .alert("Discard shares?", isPresented: Binding(get: { discarding != nil }, set: { if !$0 { discarding = nil } }),
+                   presenting: discarding) { ids in
+                Button("Discard", role: .destructive) { Task { await model.discard(ids) } }
                 Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This permanently removes \(model.failedShares.count) encrypted shares that could not be imported.")
+            } message: { ids in
+                Text(ids.count == 1 ? "This permanently removes the encrypted share."
+                     : "This permanently removes these \(ids.count) encrypted shares.")
             }
         }
     }
@@ -78,12 +82,62 @@ struct SettingsView: View {
         switch action {
         case .retryImports:
             Button("Retry import") { Task { await model.retryImports() } }.buttonStyle(.borderless)
-        case .discardFailedShares:
-            Button("Discard…", role: .destructive) { discard = true }.buttonStyle(.borderless)
         case .syncNow:
             Button("Sync now") { Task { await model.syncNow() } }.buttonStyle(.borderless).disabled(model.syncing)
         case .forgetPairing:
             Button("Forget pairing…", role: .destructive) { pending = .forget }.buttonStyle(.borderless)
+        }
+    }
+
+    @ViewBuilder
+    private var waitingShares: some View {
+        let waiting = model.waiting
+        if !waiting.failed.isEmpty {
+            Section {
+                ForEach(waiting.failed) { share in
+                    WaitingShareRow(share: share) {
+                        Button("Retry") { Task { await model.retry([share.id]) } }
+                        Button("Discard…", role: .destructive) { discarding = [share.id] }
+                    }
+                }
+                if waiting.failed.count > 1 {
+                    Button("Discard all \(waiting.failed.count)…", role: .destructive) {
+                        discarding = Set(waiting.failed.map(\.id))
+                    }
+                }
+            } header: {
+                Text("Shares that could not be imported")
+            } footer: {
+                Text("They stay encrypted on this device until you retry or discard them.")
+            }
+        }
+        if !waiting.held.isEmpty {
+            Section {
+                ForEach(waiting.held) { share in
+                    WaitingShareRow(share: share) {
+                        Button("Keep as private") { Task { await model.keepAsPrivate([share.id]) } }
+                        Button("Discard…", role: .destructive) { discarding = [share.id] }
+                    }
+                }
+            } header: {
+                Text("Shares from before a pairing change")
+            } footer: {
+                Text("They were shared while this device used another sync pairing, or before sharing was set up. Kept shares become private clips: they stay on this device until you mark one Not a secret.")
+            }
+        }
+        if !waiting.interrupted.isEmpty {
+            Section {
+                ForEach(waiting.interrupted) { share in
+                    WaitingShareRow(share: share) {
+                        Button("Try again") { Task { await model.retry([share.id]) } }
+                        Button("Discard…", role: .destructive) { discarding = [share.id] }
+                    }
+                }
+            } header: {
+                Text("Interrupted imports")
+            } footer: {
+                Text("iOS stopped Draupnir twice while importing these, possibly for lack of memory. They are not retried automatically.")
+            }
         }
     }
 
@@ -228,5 +282,30 @@ private struct Scanner: UIViewControllerRepresentable {
         func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
             finish(.failure(Problem("The QR scanner became unavailable.")))
         }
+    }
+}
+
+/// One share in the outbox: what it is, when it was shared, why it waits.
+private struct WaitingShareRow<Actions: View>: View {
+    let share: WaitingShare
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+            Text(share.reason).font(.footnote).foregroundStyle(.secondary)
+            HStack(spacing: 20) { actions }.buttonStyle(.borderless)
+        }
+    }
+
+    private var title: String {
+        let kind = switch share.kind {
+        case .image?: "Image"
+        case .text?: "Text"
+        case .url?: "Link"
+        case nil: "Unreadable share"
+        }
+        guard let created = share.created else { return kind }
+        return kind + " · " + created.formatted(date: .abbreviated, time: .shortened)
     }
 }

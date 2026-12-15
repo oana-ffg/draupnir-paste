@@ -3,7 +3,7 @@ import UIKit
 
 @MainActor
 final class RefreshDelegate: NSObject, UIApplicationDelegate {
-    let model = HistoryModel()
+    let model = HistoryModel(services: .live)
     private var current: BGTask?
     private var job: Task<Void, Never>?
 

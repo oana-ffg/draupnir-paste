@@ -23,22 +23,14 @@ enum ImageCapture {
     private static let unreadable = Problem("The image is damaged or in a format Draupnir cannot read.")
     private static let tooLarge = Problem("The image is too large to keep, even reduced.")
 
-    /// A share ready for `capture`.
-    struct Prepared {
+    /// An image ready for `capture`.
+    struct Prepared: Sendable {
         let kind: String
         let data: Data
         let thumbnail: Data
         /// The recognised text, or nil when recognition failed. Unchecked
         /// images are stored as private clips.
         let text: String?
-
-        var fields: [String: Any] {
-            var fields: [String: Any] = [
-                "kind": kind, "data": data.base64EncodedString(), "thumb": thumbnail.base64EncodedString()
-            ]
-            if let text { fields["ocr"] = text } else { fields["private"] = true }
-            return fields
-        }
     }
 
     /// The primary image of a file, with its size checked before decoding.
@@ -97,7 +89,7 @@ enum ImageCapture {
     /// without re-encoding). HEIC and HEIF become JPEG, and anything over
     /// 24 MP or 25 MiB is downscaled. Text is recognised on a rendition of at
     /// most 2560 px.
-    static func prepare(_ data: Data, recognize: (CGImage) throws -> String = recognize) throws -> Prepared {
+    static func prepare(_ data: Data, recognize: (CGImage) throws -> String) throws -> Prepared {
         guard data.count <= Outbox.Kind.image.limit else { throw tooLarge }
         let source = try Source(data, maxPixels: maxInputPixels)
         let photo = [UTType.jpeg, .heic, .heif].contains { source.type.conforms(to: $0) }

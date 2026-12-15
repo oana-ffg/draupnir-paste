@@ -1,5 +1,5 @@
-import LocalAuthentication
-import SwiftUI
+import Combine
+import Foundation
 import UniformTypeIdentifiers
 
 @MainActor
@@ -22,7 +22,8 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var devices: [Device]?
     @Published private(set) var devicesFailure: String?
     @Published private(set) var problems = Problems()
-    @Published private(set) var failedShares: [URL] = []
+    /// Shares still in the outbox that need a decision.
+    @Published private(set) var waiting = ImportReport()
     /// Private clips shown unmasked. Cleared whenever Draupnir leaves the screen.
     @Published private(set) var revealed: Set<String> = []
     /// A short confirmation.
@@ -30,10 +31,12 @@ final class HistoryModel: ObservableObject {
     /// A failed action the user just took.
     @Published var failure: String?
 
-    let thumbnails = Thumbnails()
-    private let core = Core()
+    let thumbnails: Thumbnails
+    private let services: Services
+    private let core: Core
     private var generation = 0
-    /// The query and board the shown pages belong to.
+    /// The shown pages and the query and board they belong to.
+    private var pager = Pager()
     private var shown: (query: String, board: String)?
     private var nextSync = Date.distantFuture
     private var nextMaintenance = Date.distantPast
@@ -42,6 +45,14 @@ final class HistoryModel: ObservableObject {
     private var copying = false
     /// Device authentication for possible secrets lasts until Draupnir leaves the screen.
     private var unlocked = false
+
+    init(services: Services) {
+        self.services = services
+        core = Core(bridge: services.bridge, preferences: services.preferences, pairing: services.pairing,
+                    outbox: services.outbox,
+                    history: services.history, recognize: services.recognize)
+        thumbnails = Thumbnails(bridge: services.bridge)
+    }
 
     func run() async {
         active = true
@@ -72,7 +83,7 @@ final class HistoryModel: ObservableObject {
     /// sync on, each refresh asks for the next one.
     func scheduleRefresh() async {
         do {
-            try await RefreshRequest.submit(after: 15 * 60)
+            try await services.system.scheduleRefresh()
             problems.set(.refresh, [Problems.Entry]())
         } catch {
             refreshUnavailable()
@@ -82,13 +93,13 @@ final class HistoryModel: ObservableObject {
     func backgroundRefresh() async -> Bool {
         do {
             try await RefreshCycle.run(
-                available: { !active && UIApplication.shared.isProtectedDataAvailable },
-                optedIn: { Core.syncEnabled },
+                available: { !active && services.system.protectedDataAvailable },
+                optedIn: { core.syncEnabled },
                 reschedule: { await scheduleRefresh() },
                 drain: {
-                    problems.set(.history, try await core.open())
+                    if let opened = try await core.open() { problems.set(.history, opened) }
                     try Task.checkCancellation()
-                    guard UIApplication.shared.isProtectedDataAvailable else { return }
+                    guard services.system.protectedDataAvailable else { return }
                     record(try await core.drain())
                 },
                 sync: {
@@ -100,7 +111,7 @@ final class HistoryModel: ObservableObject {
                     catch is CancellationError { throw CancellationError() }
                     catch { failed(error) }
                 })
-            return failedShares.isEmpty
+            return waiting.failed.isEmpty
         } catch is CancellationError { return false }
         catch {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
@@ -114,7 +125,8 @@ final class HistoryModel: ObservableObject {
     /// (pull to refresh, returning to Draupnir), sync now despite any backoff.
     func refresh(userInitiated: Bool = false) async {
         do {
-            problems.set(.history, try await core.open())
+            // Nil: history was already open and nothing was checked again.
+            if let opened = try await core.open() { problems.set(.history, opened) }
             ready = true
         } catch {
             problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
@@ -150,6 +162,9 @@ final class HistoryModel: ObservableObject {
                 nextMaintenance = .now.addingTimeInterval(3600)
                 await load()
             }
+        } catch where SyncSchedule.code(of: error) == .busy {
+            // Another maintenance call is still running; it ends soon.
+            nextMaintenance = .now.addingTimeInterval(SyncSchedule.busy)
         } catch {
             problems.set(.maintenance, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                  message: "Expiry and cleanup failed. " + Self.describe(error))])
@@ -169,30 +184,35 @@ final class HistoryModel: ObservableObject {
         let filter = board
         let continuing = shown?.query == search && shown?.board == filter
         func current() -> Bool { request == generation && query == search && board == filter }
+        let core = core
+        func fetch(_ cursor: Clip?, _ limit: Int) async throws -> [Clip] {
+            try await core.page(query: search, board: filter, after: cursor, limit: limit)
+        }
         do {
             if more {
-                guard continuing, let last = clips.last else { return }
-                let page = try await core.page(query: search, board: filter, after: last)
+                guard continuing else { return }
+                var next = pager
+                try await next.load(Core.pageSize, fetch: fetch)
                 guard current() else { return }
-                clips = clips.appending(page: page)
-                hasMore = page.count == Core.pageSize
+                pager = next
             } else {
-                let count = continuing ? max(Core.pageSize, clips.count) : Core.pageSize
-                let fresh = try await core.reload(query: search, board: filter, count: count)
+                var fresh = Pager()
+                try await fresh.load(continuing ? max(Core.pageSize, pager.clips.count) : Core.pageSize, fetch: fetch)
                 let boards = try await core.labels()
                 guard current() else { return }
-                clips = fresh
+                pager = fresh
                 labels = boards
                 shown = (search, filter)
-                hasMore = fresh.count == count
                 if !Self.builtInBoards.contains(board) && !boards.contains(board) { board = "all" }
             }
+            clips = pager.clips
+            hasMore = pager.more
         } catch { failure = "History could not be read. " + Self.describe(error) }
     }
 
     func paste(_ providers: [NSItemProvider]) async {
         do {
-            let outbox = try Storage.outbox(initialize: true)
+            let outbox = try services.outbox()
             let (saved, refusal) = await Input.enqueue(providers, outbox: outbox, source: .paste)
             if let refusal { failure = "Pasted \(saved) of \(providers.count). \(refusal)" }
         } catch { failure = Outbox.describe(error) }
@@ -201,7 +221,13 @@ final class HistoryModel: ObservableObject {
     }
 
     private func importShares() async {
-        do { record(try await core.drain()) }
+        await imported { try await core.drain() }
+    }
+
+    /// Show what an import did. Shares that wait are listed in Settings,
+    /// each with its own decision.
+    private func imported(_ work: () async throws -> ImportReport) async {
+        do { record(try await work()) }
         catch is CancellationError { return }
         catch {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
@@ -211,13 +237,13 @@ final class HistoryModel: ObservableObject {
     }
 
     private func record(_ report: ImportReport) {
-        failedShares = report.failed
+        waiting = report
         var entries: [Problems.Entry] = []
-        if let reason = report.reason, !report.failed.isEmpty {
-            entries.append(Problems.Entry(
-                code: "import_failed",
-                message: "\(report.failed.count) encrypted shares could not be imported. \(reason)",
-                actions: [.retryImports, .discardFailedShares]))
+        let count = report.failed.count + report.held.count + report.interrupted.count
+        if count > 0 {
+            entries.append(Problems.Entry(code: "shares_waiting",
+                                          message: count == 1 ? "1 share waits for a decision below."
+                                              : "\(count) shares wait for a decision below."))
         }
         if let cleanup = report.cleanup {
             entries.append(Problems.Entry(code: CoreError.Code.storageUnavailable.rawValue,
@@ -226,7 +252,7 @@ final class HistoryModel: ObservableObject {
         problems.set(.imports, entries)
         var parts: [String] = []
         if report.saved > 0 { parts.append("Saved \(report.saved) to history") }
-        if report.kept > 0 { parts.append("Kept \(report.kept) on this device only, as possible secrets") }
+        if report.kept > 0 { parts.append("Kept \(report.kept) on this device only, as private clips") }
         if !parts.isEmpty {
             message = parts.joined(separator: ". ")
             scheduleSync(in: 2)
@@ -238,11 +264,24 @@ final class HistoryModel: ObservableObject {
         await load()
     }
 
-    func discardFailedShares() async {
+    /// Try these failed or interrupted shares again.
+    func retry(_ ids: Set<String>) async {
+        await imported { try await core.retry(ids) }
+        await load()
+    }
+
+    /// Keep shares held after a pairing change as private clips.
+    func keepAsPrivate(_ ids: Set<String>) async {
+        await imported { try await core.keepAsPrivate(ids) }
+        await load()
+    }
+
+    /// Discard exactly the shares someone confirmed.
+    func discard(_ ids: Set<String>) async {
         do {
-            try Storage.outbox(initialize: false).discard(failedShares)
-            message = "Discarded encrypted shares"
-        } catch { failure = Outbox.describe(error) }
+            try await core.discard(ids)
+            message = ids.count == 1 ? "Discarded 1 share" : "Discarded \(ids.count) shares"
+        } catch { failure = Self.describe(error) }
         await importShares()
     }
 
@@ -267,19 +306,16 @@ final class HistoryModel: ObservableObject {
     /// Device authentication, once per visit to Draupnir.
     private func unlock() async -> Bool {
         if unlocked { return true }
-        let context = LAContext()
-        do {
-            try await context.evaluatePolicy(.deviceOwnerAuthentication,
-                                             localizedReason: "Show and use possible secrets kept on this device.")
+        do throws(AuthenticationFailure) {
+            try await services.authenticator().authenticate(reason: "Show and use possible secrets kept on this device.")
             unlocked = true
             return true
-        } catch let error as LAError where [.userCancel, .appCancel, .systemCancel].contains(error.code) {
-            return false
-        } catch let error as LAError where error.code == .passcodeNotSet {
-            failure = "Set a device passcode to show possible secrets."
-            return false
         } catch {
-            failure = "Device authentication failed."
+            switch error {
+            case .cancelled: break
+            case .passcodeNotSet: failure = "Set a device passcode to show possible secrets."
+            case .failed: failure = "Device authentication failed."
+            }
             return false
         }
     }
@@ -325,9 +361,7 @@ final class HistoryModel: ObservableObject {
                 representations[type.identifier] = data
             }
             guard !representations.isEmpty else { throw Problem("No content in this format.") }
-            var options: [UIPasteboard.OptionsKey: Any] = [.localOnly: true]
-            if clip.isPrivate { options[.expirationDate] = Date.now.addingTimeInterval(60) }
-            UIPasteboard.general.setItems([representations], options: options)
+            services.pasteboard.publish(representations, expires: clip.isPrivate ? .now.addingTimeInterval(60) : nil)
             message = clip.isPrivate ? "Copied on this device for one minute" : "Copied on this device"
         } catch { failure = Self.describe(error) }
     }
