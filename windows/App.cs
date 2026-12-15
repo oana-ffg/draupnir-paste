@@ -257,7 +257,7 @@ internal sealed class App : Application
         try
         {
             CliPath.RetryBroadcast();
-            if (CliPath.SetUp || CliPath.Listed(InstallFolder))
+            if (CliPathListed || CliPath.SetUp)
             {
                 Problems.Clear(CliPathProblem);
                 return;
@@ -288,7 +288,19 @@ internal sealed class App : Application
     }
 
     // Whether the folder is on the PATH now. Only for an installed copy.
-    internal static bool CliPathListed => CliPath.Listed(InstallFolder);
+    internal static bool CliPathListed
+    {
+        get
+        {
+            var (found, error) = CliPath.Listed(InstallFolder);
+            const string machine = "machine-path";
+            if (error != null)
+                Problems.Report(machine, CoreCode.Error, "Could not check the machine PATH. User PATH edits are still available. " + error,
+                    Problems.Dismiss(machine));
+            else Problems.Clear(machine);
+            return found;
+        }
+    }
 
     private static void LoadPreferences()
     {

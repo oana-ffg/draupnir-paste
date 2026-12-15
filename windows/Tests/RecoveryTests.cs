@@ -64,6 +64,14 @@ internal static class RecoveryTests
 
     internal static void Run()
     {
+        const string folder = @"C:\Tools";
+        static bool BrokenPath() => PathList.Contains("\"unclosed", folder, s => s);
+        var lookup = PathList.Lookup(() => false, BrokenPath);
+        Require(!lookup.Found && lookup.MachineError != null && PathList.Add("A", folder, s => s) == "A;" + folder,
+            "An unreadable machine PATH is advisory for a user PATH edit");
+        Require(PathList.Lookup(() => true, BrokenPath).Found, "Already listed in user PATH");
+        try { PathList.Lookup(BrokenPath, () => true); throw new Exception("Invalid user PATH accepted"); }
+        catch (IOException ex) { Require(ex.Message.Length != 0, "User PATH errors are surfaced"); }
         Storage();
         var moved = new StoragePaths("/work/elsewhere", null);
         string[] names = ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm", "keys.dat.bak",
