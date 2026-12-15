@@ -338,6 +338,7 @@ enum Paste {
         // to a new snapshot when a copy arrives during a fetch or unlock.
         if let prepared, prepared.changeCount != board.changeCount { throw Abort(.clipboardChanged, changedMessage) }
         let snapshot = prepared ?? ClipboardSnapshot.take(board, own: own)
+        guard snapshot.unrestorable != .changed else { throw Abort(.clipboardChanged, changedMessage) }
         if let reason = snapshot.unrestorable, !allowUnrestorable || prepared == nil {
             throw reason == .noAccess
                 ? Abort(.permissionRequired, "Draupnir may not read the clipboard, so it cannot put it back. "

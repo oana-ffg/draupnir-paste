@@ -61,6 +61,7 @@ struct IOTests {
         /// Answers only through the main thread, as AppKit serves other processes' requests.
         let needsMain: Bool
         private(set) var requests = 0
+        var onRequest: (() -> Void)?
         private let lock = NSLock()
         private var done = false
         var finished: Bool { lock.withLock { done } }
@@ -72,6 +73,7 @@ struct IOTests {
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
             defer { lock.withLock { done = true } }
             requests += 1
+            onRequest?()
             if needsMain && !Thread.isMainThread { DispatchQueue.main.sync {} }
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             if let value { item.setString(value, forType: type) }
@@ -122,6 +124,17 @@ struct IOTests {
     }
 
     // MARK: Snapshots
+
+    private static func snapshotGeneration() throws {
+        let board = board()
+        let provider = Provider("first")
+        provider.onRequest = { board.clearContents() }
+        try lazy(board, provider)
+        let generation = board.changeCount
+        let result = try snapshot(board, access: .allowed)
+        try check(board.changeCount != generation)
+        try check(result.unrestorable == .changed && result.changeCount == board.changeCount)
+    }
 
     private static func snapshotTests() throws {
         let board = board()
@@ -1335,6 +1348,7 @@ struct IOTests {
         defer { boards.forEach { $0.releaseGlobally() } }
         do {
             try auditTests()
+            try snapshotGeneration()
             try snapshotTests()
             try remoteInterleavings()
             try pasteTests()

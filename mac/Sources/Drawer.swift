@@ -594,6 +594,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let intent = PasteIntent(id: id, mode: mode, target: destination, concealed: concealed)
         app.io.preflight { [weak self] snapshot in
             guard let self, version == self.generation, self.isVisible, self.pasteAttempt == attempt else { return }
+            if snapshot.unrestorable == .changed {
+                self.footer.stringValue = "The clipboard changed. Press ↩ to try again."
+                return
+            }
             if let reason = snapshot.unrestorable, confirming?.accepts(intent, snapshot) != true {
                 self.warning = PasteWarning(intent: intent, generation: snapshot.changeCount, reason: reason)
                 self.footer.stringValue = "The clipboard holds \(reason.explanation), which cannot be put back. "

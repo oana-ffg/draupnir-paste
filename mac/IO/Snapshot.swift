@@ -80,6 +80,7 @@ struct ClipboardSnapshot {
         case providerGone
         case tooLarge
         case tooSlow
+        case changed
         /// Paste from Other Apps is not set to Allow for Draupnir.
         case noAccess
         /// Another app marked it concealed, transient or not to be saved.
@@ -91,6 +92,7 @@ struct ClipboardSnapshot {
             case .providerGone: return "data from an app that no longer provides it"
             case .tooLarge: return "more than 64 MB of data"
             case .tooSlow: return "data that took too long to read"
+            case .changed: return "a different copy"
             case .noAccess: return "content Draupnir is not allowed to read"
             case .protected: return "a password or other content another app marked as private or temporary"
             }
@@ -136,12 +138,14 @@ struct ClipboardSnapshot {
         let changeCount = board.changeCount
         guard (access ?? .of(board)) == .allowed else { return Self(changeCount: changeCount, contents: .failure(.noAccess)) }
         let current = own.flatMap { $0.generation == changeCount ? $0 : nil }
-        let tooSlow = Self(changeCount: changeCount, contents: .failure(.tooSlow))
         // A little room for calls around the final flavour read.
-        guard let result = reader.run(within: timeBudget + 0.25, {
+        let result = reader.run(within: timeBudget + 0.25, {
             Result { try read(board.name, own: current, byteBudget: byteBudget, timeBudget: timeBudget) }
                 .mapError { $0 as? Unrestorable ?? .providerGone }
-        }) else { return tooSlow }
+        })
+        let latest = board.changeCount
+        guard latest == changeCount else { return Self(changeCount: latest, contents: .failure(.changed)) }
+        guard let result else { return Self(changeCount: changeCount, contents: .failure(.tooSlow)) }
         var isOwn = false
         if case .success(let read) = result { isOwn = read.own }
         return Self(changeCount: changeCount, contents: result.map(\.items), concealedCopy: isOwn ? current : nil)
