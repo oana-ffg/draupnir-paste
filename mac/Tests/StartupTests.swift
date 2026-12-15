@@ -197,7 +197,7 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
 
 func verifyInterruptedMoves(_ workspace: URL) throws {
     let files = FileManager.default
-    let suffixes = ["-journal", "-wal", "-shm", ""]
+    let suffixes = ["-journal", "-wal", "-shm", ".spool", ""]
     for step in 0...suffixes.count {
         let directory = workspace.appending(path: "move-\(step)")
         try files.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -206,7 +206,12 @@ func verifyInterruptedMoves(_ workspace: URL) throws {
         let profile = testProfile(directory, keychain: fake)
         let db = Startup.database(in: directory)
         func file(_ suffix: String) -> URL { URL(fileURLWithPath: db.path + suffix) }
-        for suffix in suffixes { try Data(("original" + suffix).utf8).write(to: file(suffix)) }
+        func payload(_ base: String, _ suffix: String) -> URL {
+            let path = file(base + suffix)
+            return suffix == ".spool" ? path.appending(path: "attachment") : path
+        }
+        try files.createDirectory(at: file(".spool"), withIntermediateDirectories: false)
+        for suffix in suffixes { try Data(("original" + suffix).utf8).write(to: payload("", suffix)) }
         if step == 0 {
             try Data().write(to: file(".moved-check-shm"))
             try expect(failure { try Startup.moveAside(profile, stamp: "check") } is Failure)
@@ -228,7 +233,7 @@ func verifyInterruptedMoves(_ workspace: URL) throws {
         try expect(try Startup.resumeMove(profile) == seed && fake.items[.cloudEnabled] != nil)
         for suffix in suffixes {
             try expect(!files.fileExists(atPath: file(suffix).path))
-            try expect(try Data(contentsOf: file(".moved-check" + suffix)) == Data(("original" + suffix).utf8))
+            try expect(try Data(contentsOf: payload(".moved-check", suffix)) == Data(("original" + suffix).utf8))
         }
     }
 }

@@ -170,8 +170,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             announce(try result.get())
             historyChanged()
         } catch {
-            skip("History could not save the copy.")
-            problems.report(.history, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
+            if error.coreCode == .storageUnavailable {
+                skip("Attachment storage is unavailable. Reconnect the image drive and copy again.")
+            } else {
+                skip("History could not save the copy.")
+                problems.report(.history, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
+            }
         }
     }
 
@@ -383,8 +387,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// While it is unknown whether sync is on, maintenance waits: expiring
     /// with the wrong mode can delete what sync still has to send.
     private func maintain() {
-        guard let syncEnabled = cloud.maintenance else { return }
-        Core.background({ try Core.call(["op": "maintain", "syncEnabled": syncEnabled]) }) { [weak self] result in
+        guard let batch = cloud.maintenanceBatch() else { return }
+        Core.background(batch) { [weak self] result in
             guard let self else { return }
             do {
                 let reply = try result.get()
@@ -401,6 +405,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
                 if more && !found.contains(where: { $0.code == "archive_failed" }) { maintain() }
+            } catch is Cloud.Superseded {
+                maintain()
             } catch {
                 problems.report(.maintenance, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
             }

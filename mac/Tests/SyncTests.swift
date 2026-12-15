@@ -3,6 +3,12 @@ import AppKit
 /// Sync replies as the Problems list and the schedule read them.
 func verifySyncReport() throws {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
+    let attachments = try SyncReport(["more": false, "quarantined": 0, "problems": [
+        ["code": "attachment_unreadable", "message": "Read failure"],
+        ["code": "transfer_failed", "message": "Download failure"]
+    ]], now: now)
+    try expect(attachments.problems.first?.message.contains("receipt") == true)
+    try expect(attachments.problems.last?.message.contains("64 minutes") == true)
     let quiet = try SyncReport(["more": false, "problems": [], "quarantined": 0], now: now)
     try expect(quiet.problems.isEmpty && quiet.delay(changedMeanwhile: false) == 60)
     try expect(quiet.delay(changedMeanwhile: true) == SyncReport.soon)
@@ -135,6 +141,7 @@ func verifySyncCore(_ workspace: URL) throws {
     while listed == nil && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
     guard case .failure(let error) = listed, error.coreCode == .offline else { throw Failure("Listed devices without a relay") }
     try verifySyncTransitions(app, keychain, config: config)
+    try verifyJoinAndRevocation(app, keychain, config: config)
     // Only the revocation was urgent enough to notify, once.
     try expect(notified == ["This device was revoked, so sync has stopped."])
 }
@@ -295,4 +302,51 @@ func verifySyncTransitions(_ app: App, _ keychain: FakeKeychain, config: String)
     cloud.forgetPairing()
     try waitFor { !cloud.transitioning }
     try expect(cloud.state == .unpaired && unpaired())
+}
+
+/// Use the actual state machine with a synthetic relay and a controlled
+/// response to the account-mismatch dialog. No network request or prompt.
+private func verifyJoinAndRevocation(_ app: App, _ keychain: FakeKeychain, config: String) throws {
+    var operations: [String] = [], prompts = 0, successes = 0
+    let cloud = Cloud(app, call: { request in
+        let op = request.string("op")
+        operations.append(op)
+        switch op {
+        case "join":
+            if operations.count == 1 { throw CoreError(.accountMismatch, "Earlier binding") }
+            return ["config": config]
+        case "revoke":
+            // A crash from here on must never reactivate a revoked credential.
+            try expect(keychain.items[.cloudEnabled] == nil)
+            keychain.unwritable = [.cloudState]
+            return [:]
+        case "forgetAccount": return [:]
+        default: throw Failure("Unexpected transport request")
+        }
+    }, confirmForget: { prompts += 1; return true })
+    cloud.restore()
+    try expect(cloud.state == .unpaired)
+    guard let stale = cloud.maintenanceBatch() else { throw Failure("Missing local maintenance") }
+    cloud.connect(["op": "join"]) { successes += 1 }
+    try expect(failure(stale) is Cloud.Superseded)
+    cloud.connect(["op": "join"]) { successes += 1 }
+    try expect(cloud.maintenance == nil)
+    try waitFor { !cloud.transitioning }
+    try expect(operations == ["join", "forgetAccount", "join"] && prompts == 1 && successes == 1)
+    try expect(cloud.state == .off && !cloud.enrolling && keychain.items[.cloud] == config)
+    keychain.items[.cloudEnabled] = KeyItem.tag(of: config)
+    cloud.restore()
+    let device = try SyncDevice.list(["items": [["id": "test", "current": true]]])[0]
+    cloud.revokeThisMac(device)
+    try waitFor { !cloud.transitioning }
+    try expect(cloud.state == .cleanup(.forget) && cloud.nextSync == nil)
+    let relaunched = Cloud(app)
+    relaunched.restore()
+    try expect(!relaunched.enabled && keychain.items[.cloudEnabled] == nil)
+    keychain.unwritable = []
+    cloud.forgetPairing()
+    cloud.forgetPairing()
+    try waitFor { !cloud.transitioning }
+    try expect(cloud.state == .unpaired && keychain.items[.cloud] == nil)
+    try expect(operations.suffix(2) == ["revoke", "forgetAccount"])
 }

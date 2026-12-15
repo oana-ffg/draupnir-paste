@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Draupnir;
 
@@ -8,6 +9,11 @@ namespace Draupnir;
 internal static class ClipboardFormats
 {
     internal const uint Dib = 8, Unicode = 13, EnhancedMetafile = 14, Files = 15, DibV5 = 17;
+
+    // Registered formats with which apps ask clipboard tools to leave a copy alone, and the one
+    // that marks Draupnir's own paste offers.
+    internal const string ExcludeName = "ExcludeClipboardContentFromMonitorProcessing", HistoryName = "CanIncludeInClipboardHistory",
+        CloudName = "CanUploadToCloudClipboard", ViewerIgnoreName = "Clipboard Viewer Ignore", InjectedName = "agent-injected";
 
     // Whether a format can be copied now and put back later.
     internal static bool Restorable(uint format, string? name)
@@ -21,23 +27,13 @@ internal static class ClipboardFormats
         return format is 1 or 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 0x81;
     }
 
-    // The formats to copy, in clipboard order; every other format is skipped. Only the first of
-    // CF_DIB and CF_DIBV5 is copied: Windows synthesizes the other, and a second copy of a large
-    // screenshot would exceed the snapshot budget.
+    // Keep distinct DIB encodings. Offer the richer V5 representation first even when the
+    // producer listed the older DIB first. The snapshot budget applies to both together.
     internal static List<uint> Plan(IEnumerable<(uint Format, string? Name)> formats)
     {
-        var copy = new List<uint>();
-        bool bitmap = false;
-        foreach (var (format, name) in formats)
-        {
-            if (!Restorable(format, name)) continue;
-            if (format is Dib or DibV5)
-            {
-                if (bitmap) continue;
-                bitmap = true;
-            }
-            copy.Add(format);
-        }
+        var copy = formats.Where(entry => Restorable(entry.Format, entry.Name)).Select(entry => entry.Format).ToList();
+        int older = copy.IndexOf(Dib), richer = copy.IndexOf(DibV5);
+        if (older >= 0 && richer > older) (copy[older], copy[richer]) = (copy[richer], copy[older]);
         return copy;
     }
 }

@@ -1,106 +1,68 @@
 using System;
-using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Threading;
-using System.Threading.Channels;
 using System.Threading.Tasks;
 
 namespace Draupnir;
 
-// Saves new copies made in other apps to the history (SHELLS §2). Copies made in Draupnir's own
-// windows and copies from excluded apps are skipped quietly; every other skipped copy is counted
-// in the problems list with its reason. Text is saved at once. Images wait in a queue limited by
-// their total size, and are stored with their preview and OCR text, or as private clips when the
-// text cannot be read, so an image is never lost to OCR.
 internal sealed class Capture : IDisposable
 {
-    internal const string SkippedProblem = "capture-skipped", FullscreenProblem = "fullscreen-check", OcrProblem = "ocr";
+    private const string FullscreenProblem = "fullscreen-check";
     private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(1);
     private readonly ClipboardHost clipboard;
-    private readonly Action<Exception> failed;
-    private readonly CancellationTokenSource stop = new();
-    private readonly Channel<uint> changes = Channel.CreateBounded<uint>(
-        new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
-    private readonly Channel<Copy> images = Channel.CreateUnbounded<Copy>(new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
-    private readonly ByteBudget queued = new(128 * 1024 * 1024);
-    private readonly Task reading, recognizing;
-    private uint lastRead;
+    private readonly CancellationTokenSource stopInspection = new();
+    private readonly ByteBudget imageBytes = new(128 * 1024 * 1024);
+    private readonly PendingImages pending = new(ProfileStore.DefaultRoot, new UserDataProtector());
+    private readonly CaptureQueue queue;
+    private readonly Task recovery;
+    private uint? lastRead;
 
-    // Created is when the copy was read, in Unix seconds, so a slow image keeps its place.
-    private sealed record Copy(Content Clip, string Source, long Created);
-
-    internal Capture(ClipboardHost clipboard, Action<Exception> failed)
+    internal Capture(ClipboardHost clipboard)
     {
         this.clipboard = clipboard;
-        this.failed = failed;
+        // No new file can be staged until the startup scan is done.
+        recovery = Task.Run(() => pending.RecoverAsync(StoreImageAsync, RecoveryFailed));
+        queue = new CaptureQueue(sequence => clipboard.LockedAsync(() => Read(sequence), ReadBudget, default),
+            copy => StoreAsync(copy), ImageAsync, imageBytes, Missed, Skipped);
         clipboard.Changed += Changed;
-        reading = Task.Run(ReadLoop);
-        recognizing = Task.Run(RecognizeLoop);
     }
 
-    // Clipboard thread: only note the change; reading happens on the capture loop. Draupnir's own
-    // pastes, restores and copies are skipped here, so the clipboard is not even opened while a
-    // target app may be about to read it.
     private void Changed()
     {
         if (App.Preferences.Paused || WindowTarget.ProcessOf(NativeClipboard.Owner) == Environment.ProcessId) return;
-        changes.Writer.TryWrite(NativeClipboard.Sequence);
+        queue.Signal(NativeClipboard.Sequence);
     }
 
-    private async Task ReadLoop()
+    // Clipboard thread, clipboard open. Check the current policy after competing for the open.
+    // Unknown owners (including OpenClipboard(NULL)) can only be filtered by markers or "Unknown".
+    private CaptureCopy? Read(uint sequence)
     {
-        try
+        var preferences = App.Preferences;
+        if (lastRead == sequence || CapturePolicy.Paused(preferences, Fullscreen)) return null;
+        if (NativeClipboard.Sequence != sequence)
         {
-            await foreach (var sequence in changes.Reader.ReadAllAsync(stop.Token))
-            {
-                try
-                {
-                    var preferences = App.Preferences;
-                    if (preferences.Paused || sequence == lastRead || (preferences.PauseFullscreen && Fullscreen())) continue;
-                    var read = await clipboard.LockedAsync(() => Read(sequence, preferences), ReadBudget, stop.Token);
-                    if (read == null) continue;
-                    lastRead = sequence;
-                    var (result, source) = read.Value;
-                    if (result.Skipped is { } reason) Skipped($"A copy from {source} was not saved: {reason}.");
-                    else if (result.Clip is not { } clip) continue;
-                    else if (clip.Kind is "png" or "webp" or "jpeg" or "dib")
-                    {
-                        if (!queued.TryTake(clip.Data!.Length))
-                            Skipped($"An image from {source} was not saved because the images copied before it are still being read.");
-                        else if (!images.Writer.TryWrite(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
-                            throw new InvalidOperationException("The image queue is closed.");
-                    }
-                    else await StoreAsync(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
-                }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-                catch (ClipboardBusyException) { Skipped("A copy was not saved because another app kept the clipboard open."); }
-                catch (Exception ex) { Skipped("A copy was not saved. " + ex.Message); }
-            }
+            Missed("Another copy replaced the clipboard before it could be read.");
+            return null;
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
-        {
-            // Shutting down.
-        }
-    }
-
-    // Clipboard thread, clipboard open. Null: nothing to do (a newer change follows, or the copy
-    // came from Draupnir itself or from an excluded app).
-    private static (ClipboardRead Read, string Source)? Read(uint sequence, Preferences preferences)
-    {
-        if (NativeClipboard.Sequence != sequence) return null;
-        nint owner = NativeClipboard.Owner;
-        // Some apps copy without an owner window (OpenClipboard(NULL)); their copies are still saved.
-        uint process = owner == 0 ? 0 : WindowTarget.ProcessOf(owner);
+        uint process = WindowTarget.ProcessOf(NativeClipboard.Owner);
         if (process == Environment.ProcessId) return null;
-        string source = (process == 0 ? null : WindowTarget.ProcessName(process)) ?? "Unknown";
-        if (preferences.Denylist.Any(entry => entry.Equals(source, StringComparison.OrdinalIgnoreCase) ||
-            entry.Equals(Path.GetFileNameWithoutExtension(source), StringComparison.OrdinalIgnoreCase))) return null;
-        return (NativeClipboard.Capture(), source);
+        string source = SourceName(process);
+        if (CapturePolicy.Excluded(source, preferences)) return null;
+        long created = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var result = NativeClipboard.Capture(imageBytes);
+        // GetClipboardData can render a delayed format and advance the sequence while open.
+        lastRead = NativeClipboard.Sequence;
+        for (int i = 0; i < result.Failures; i++) FormatFailed();
+        if (result.Skipped is { } reason) Skipped($"A copy had {reason}.");
+        return result.Clip is { } clip ? new(clip, source, created, result.Alternate) : null;
     }
 
-    // Only a full-screen state Windows itself reports counts. If Windows cannot say, copies are saved.
-    private bool Fullscreen()
+    private static string SourceName(uint process) => (process == 0 ? null : WindowTarget.ProcessName(process)) ?? "Unknown";
+
+    internal static bool OwnerExcluded() =>
+        CapturePolicy.Excluded(SourceName(WindowTarget.ProcessOf(NativeClipboard.Owner)), App.Preferences);
+
+    private static bool Fullscreen()
     {
         try
         {
@@ -116,66 +78,56 @@ internal sealed class Capture : IDisposable
         }
     }
 
-    private async Task RecognizeLoop()
+    private async Task ImageAsync(CaptureCopy copy)
     {
-        try
-        {
-            await foreach (var copy in images.Reader.ReadAllAsync(stop.Token))
-            {
-                try
-                {
-                    var image = await ImageWorker.CaptureAsync(copy.Clip, DesktopIO.WorkerFailed, stop.Token);
-                    if (image.OcrFailure is { } failure)
-                    {
-                        App.Problems.Report(OcrProblem, CoreCode.Error,
-                            $"Text in a copied image could not be read ({failure}). Such images are kept on this computer only, masked, until you choose Not a secret.",
-                            App.Problems.Dismiss(OcrProblem));
-                        await StoreAsync(copy with { Clip = image.Image }, image.Thumb, null,
-                            "An image was kept on this computer only, masked, because its text could not be checked.");
-                    }
-                    else
-                    {
-                        App.Problems.Clear(OcrProblem);
-                        await StoreAsync(copy with { Clip = image.Image }, image.Thumb, image.Ocr);
-                    }
-                }
-                catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-                catch (Exception ex) { Skipped($"An image from {copy.Source} was not saved. " + ex.Message); }
-                finally { queued.Return(copy.Clip.Data!.Length); }
-            }
-        }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested)
-        {
-            // Shutting down.
-        }
+        await recovery;
+        await pending.ProcessAsync(copy, input => ImageWorker.NormalizeAsync(input, DesktopIO.WorkerFailed),
+            still => ImageWorker.InspectAsync(still, DesktopIO.WorkerFailed, stopInspection.Token), StoreImageAsync,
+            ex => App.Problems.Tally("capture-image", CoreCode.Error, count =>
+                $"Image processing failed {count} time(s). The last failure was {ex.GetType().Name}. Unchecked images are saved privately when possible."),
+            stopInspection.Token);
     }
 
-    // privately: why the clip must be stored as at least private, said to the person instead of
-    // the usual notice.
-    private async Task StoreAsync(Copy copy, byte[]? thumb = null, string? ocr = null, string? privately = null)
+    private static Task StoreImageAsync(ImageSave save) => StoreAsync(save.Copy, save.ImportId, save.Details);
+
+    private static async Task StoreAsync(CaptureCopy copy, string? importId = null, ImageDetails? details = null)
     {
-        if (stop.IsCancellationRequested) return;
         var clip = copy.Clip;
+        bool uncheckedImage = copy.Image && details == null;
         var reply = await Core.CallAsync(new
         {
-            op = "capture", kind = clip.Kind, text = clip.Text, data = clip.Data, source = copy.Source, created = copy.Created, ocr, thumb,
-            @private = privately != null
+            op = "capture", kind = clip.Kind, text = clip.Text, data = clip.Data, source = copy.Source, created = copy.Created,
+            ocr = details?.Ocr, thumb = details?.Thumb, @private = uncheckedImage, importId
         });
+        if (reply.Flag("duplicate") && reply.Text("id").Length == 0) return;
         string verdict = reply.Text("class");
-        if (verdict == "private" && privately != null) App.Notice(privately);
+        if (verdict == "private" && uncheckedImage)
+            App.Notice("An image was kept on this computer only, masked, because its text could not be checked.");
         else if (CardText.ClassNotice(verdict) is { } notice) App.Notice(notice);
         App.Refresh();
     }
 
-    private static void Skipped(string message) =>
-        App.Problems.Tally(SkippedProblem, CoreCode.Error, count => count == 1 ? message : $"{count} copies were not saved. The last: {message}");
+    private static void RecoveryFailed(Exception ex) =>
+        App.Problems.Tally("capture-recovery", CoreCode.Error, count =>
+            $"{count} pending image(s) could not be recovered ({ex.GetType().Name}). Encrypted files remain for the next launch.");
+
+    private static void FormatFailed() =>
+        App.Problems.Tally("capture-format", CoreCode.Error, count =>
+            $"{count} clipboard format(s) could not be read. Other available formats were tried.");
+
+    private static void Missed(string reason) =>
+        App.Problems.Tally("capture-missed", CoreCode.Error, count =>
+            $"{count} clipboard change(s) could not be checked. {reason}");
+
+    private static void Skipped(string reason) =>
+        App.Problems.Tally("capture-skipped", CoreCode.Error, count => count == 1 ? $"A copy could not be saved. {reason}" : $"{count} copies could not be saved. {reason}");
 
     public void Dispose()
     {
-        if (stop.IsCancellationRequested) return;
+        if (stopInspection.IsCancellationRequested) return;
         clipboard.Changed -= Changed;
-        stop.Cancel();
-        if (!Task.WhenAll(reading, recognizing).Wait(TimeSpan.FromSeconds(3)))
-            failed(new TimeoutException("Saving a copy did not stop in time."));
+        stopInspection.Cancel();
+        // These tasks run entirely off the dispatcher. Saving never waits for a UI callback.
+        Task.WhenAll(queue.CompleteAsync(), recovery).GetAwaiter().GetResult();
     }
 }

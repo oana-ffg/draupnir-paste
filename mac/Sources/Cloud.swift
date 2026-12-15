@@ -47,6 +47,8 @@ final class Cloud {
     static let contention: TimeInterval = 5
 
     private unowned let app: App
+    private let call: (JSON) throws -> JSON
+    private let confirmForget: () -> Bool
     private let network = DispatchQueue(label: "Draupnir.cloud", qos: .utility)
     private let epoch = Epoch()
     private let now: () -> Date
@@ -74,12 +76,29 @@ final class Cloud {
     var enabled: Bool { state == .on }
     /// Whether maintenance may treat sync as on; nil while that is unknown,
     /// so maintenance waits instead of expiring what sync may still need.
-    var maintenance: Bool? { state == .unknown ? nil : enabled }
+    var maintenance: Bool? { state == .unknown || transitioning ? nil : enabled }
+
+    /// The mode can change while a batch waits behind an unrelated request.
+    func maintenanceBatch() -> (() throws -> JSON)? {
+        guard let maintenance else { return nil }
+        let started = epoch.current
+        return { [epoch, call] in
+            guard epoch.current == started else { throw Superseded() }
+            return try call(["op": "maintain", "syncEnabled": maintenance])
+        }
+    }
     /// When the next timed sync runs.
     var nextSync: Date? { timer?.fireDate }
     private var keys: KeyStore { app.profile.keys }
 
-    init(_ app: App, now: @escaping () -> Date = Date.init) {
+    init(_ app: App, now: @escaping () -> Date = Date.init, call: @escaping (JSON) throws -> JSON = Core.call,
+         confirmForget: @escaping () -> Bool = {
+             confirm("This Mac’s history belongs to an earlier pairing", "Forget that pairing here and continue? Its clips stay "
+                     + "local and pending changes wait for the same account. New unpaired clips can sync to the next account.",
+                     action: "Forget and Continue")
+         }) {
+        self.call = call
+        self.confirmForget = confirmForget
         self.app = app
         self.now = now
     }
@@ -105,6 +124,8 @@ final class Cloud {
     /// whether sync is on. When the Keychain cannot say, the state is
     /// unknown and nothing is written.
     func restore() {
+        guard !transitioning else { return }
+        epoch.advance()
         do {
             guard let config = try keys.read(.cloud) else {
                 enrolling = false
@@ -120,7 +141,10 @@ final class Cloud {
             case .forgetting?: stopped(.forget)
             case .enrolling?, nil:
                 let enabled = try keys.read(.cloudEnabled)
-                app.problems.clear(.sync)
+                // Keep a continuing outage's original deadline across restarts.
+                if enabled != tag && enabled != "enabled" || app.problems.entries[.sync]?.first?.action != nil {
+                    app.problems.clear(.sync)
+                }
                 // "enabled" is what versions before per-credential records stored.
                 set(enabled == tag || enabled == "enabled" ? .on : .off)
             }
@@ -142,7 +166,7 @@ final class Cloud {
 
     /// Sync after `delay`, but not before `notBefore`.
     private func schedule(_ delay: TimeInterval) {
-        guard state == .on else { return }
+        guard state == .on, !transitioning else { return }
         if syncing {
             again = true
             return
@@ -161,7 +185,7 @@ final class Cloud {
     }
 
     private func sync() {
-        guard state == .on, !syncing else { return }
+        guard state == .on, !syncing, !transitioning else { return }
         syncing = true
         again = false
         changed()
@@ -270,7 +294,8 @@ final class Cloud {
     /// `completion` runs on the main thread.
     private func request(_ op: String, _ fields: JSON = [:], epoch started: Int,
                          completion: @escaping (Result<JSON, Error>) -> Void) {
-        let keys = keys, epoch = epoch
+        guard !transitioning else { return completion(.failure(Superseded())) }
+        let keys = keys, epoch = epoch, call = call
         network.async {
             let result = Result { () throws -> JSON in
                 guard started == epoch.current else { throw Superseded() }
@@ -278,9 +303,9 @@ final class Cloud {
                 var request = fields
                 request["op"] = op
                 request["config"] = config
-                return try Core.call(request)
+                return try call(request)
             }
-            DispatchQueue.main.async { completion(result) }
+            DispatchQueue.main.async { completion(started == epoch.current ? result : .failure(Superseded())) }
         }
     }
 
@@ -388,13 +413,16 @@ final class Cloud {
     /// earlier pairing (one whose credential was lost), the user may forget
     /// it first.
     func connect(_ request: JSON, forgetFirst: Bool = false, then: @escaping () -> Void) {
+        guard !transitioning, state == .unpaired else { return }
         enum Outcome { case stored, unstored(CloudRecord.Pending, Error) }
-        transition({ keys -> Outcome in
+        let locks = app.locks
+        transition({ [call] keys -> Outcome in
+            guard try keys.read(.cloud) == nil else { throw Failure("Pairing changed. Check this Mac’s sync settings.") }
             // Records about an earlier pairing must not apply to this one.
             try keys.delete(.cloudEnabled)
             try keys.delete(.cloudState)
-            if forgetFirst { try Core.call(["op": "forgetAccount"]) }
-            let reply = try Core.call(request)
+            if forgetFirst { _ = try call(["op": "forgetAccount"]) }
+            let reply = try call(request)
             let pending = CloudRecord.Pending(config: try reply.required("config"),
                                               fingerprint: request.string("op") == "bootstrap" ? try reply.required("digest") : nil)
             do {
@@ -406,16 +434,15 @@ final class Cloud {
             switch result {
             case .success(.stored):
                 self.paired(enrolling: request.string("op") == "bootstrap")
-                then()
+                if locks == self.app.locks { then() }
             case .success(.unstored(let pending, let error)):
                 self.unstored = pending
                 self.enrolling = pending.fingerprint != nil
                 self.stopped(.store, error)
             case .failure(let error) where error.coreCode == .accountMismatch && !forgetFirst:
                 self.restore()
-                guard self.state == .unpaired,
-                      confirm("This Mac’s history belongs to an earlier pairing", "Forget that pairing on this Mac and "
-                              + "continue? Local history stays.", action: "Forget and Continue") else { return }
+                guard self.state == .unpaired, locks == self.app.locks,
+                      self.confirmForget(), locks == self.app.locks else { return }
                 self.connect(request, forgetFirst: true, then: then)
             case .failure(let error):
                 self.restore()
@@ -436,7 +463,7 @@ final class Cloud {
 
     /// Settings › Try Saving Again, after a credential could not be stored.
     func storeAgain() {
-        guard state == .cleanup(.store), let pending = unstored else { return }
+        guard !transitioning, state == .cleanup(.store), let pending = unstored else { return }
         do {
             try pending.store(keys)
             paired(enrolling: pending.fingerprint != nil)
@@ -474,6 +501,8 @@ final class Cloud {
         do {
             guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
             try keys.set(.cloudEnabled, KeyItem.tag(of: config))
+            epoch.advance()
+            app.problems.clear(.sync)
             set(.on)
             syncNow()
         } catch { app.alert(error.localizedDescription) }
@@ -486,7 +515,7 @@ final class Cloud {
 
     /// Turn sync off at once: nothing queued before runs afterwards.
     func disable() {
-        guard state == .on else { return }
+        guard state == .on, !transitioning else { return }
         epoch.advance()
         stop()
         set(.off)
@@ -500,6 +529,7 @@ final class Cloud {
     }
 
     private func saveDisabled() {
+        guard !transitioning, state == .off else { return }
         do {
             try keys.delete(.cloudEnabled)
             app.problems.clear(.sync)
@@ -565,11 +595,15 @@ final class Cloud {
 
     /// The core forgets the account once it revoked this Mac; then the
     /// credentials go. If removing them fails, forgetting is left to finish.
-    private func revokeThisMac(_ device: SyncDevice) {
+    func revokeThisMac(_ device: SyncDevice) {
+        guard !transitioning, device.current, state == .on || state == .off else { return }
         enum Outcome { case done, credentialsKept(Error) }
-        transition({ keys -> Outcome in
+        transition({ [call] keys -> Outcome in
             guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
-            try Core.call(["op": "revoke", "config": config, "deviceId": device.id])
+            // The core can unbind before the next Keychain write. A crash or
+            // uncertain network failure must not restart this pairing.
+            try keys.delete(.cloudEnabled)
+            _ = try call(["op": "revoke", "config": config, "deviceId": device.id])
             do {
                 try keys.set(.cloudState, CloudRecord(.forgetting, tag: KeyItem.tag(of: config)).stored)
                 try Cloud.deleteCredentials(keys)
@@ -580,8 +614,10 @@ final class Cloud {
             case .success(.done): self?.forgotten()
             case .success(.credentialsKept(let error)): self?.stopped(.forget, error)
             case .failure(let error):
-                self?.restore()
-                self?.app.alert(error.localizedDescription)
+                guard let self else { return }
+                self.restore()
+                if self.enabled { self.syncNow() }
+                self.app.alert(error.localizedDescription + (self.state == .off ? " Sync is off. Check the pairing before turning it on." : ""))
             }
         }
     }
@@ -589,7 +625,7 @@ final class Cloud {
     /// Unbind this Mac from its history so it can be paired again.
     func forget() {
         guard state != .unpaired, state != .unknown, !transitioning,
-              confirm("Forget the pairing on this Mac?", "Sync stops, local history stays, and this Mac can be paired again. "
+              confirm("Forget the pairing on this Mac?", "Sync stops. Clips and pending changes stay here for this account. New unpaired clips may sync to the next account. "
                       + "Its credential stays valid on the relay until another device revokes it.", action: "Forget")
         else { return }
         forgetPairing()
@@ -598,12 +634,13 @@ final class Cloud {
     /// Record the intent, unbind the core, then remove the credentials.
     /// Running it again finishes a forget that stopped half way.
     func forgetPairing() {
-        transition({ keys in
+        guard !transitioning, state != .unpaired, state != .unknown else { return }
+        transition({ [call] keys in
             if let config = try keys.read(.cloud) {
                 try keys.set(.cloudState, CloudRecord(.forgetting, tag: KeyItem.tag(of: config)).stored)
             }
             try keys.delete(.cloudEnabled)
-            try Core.call(["op": "forgetAccount"])
+            _ = try call(["op": "forgetAccount"])
             try Cloud.deleteCredentials(keys)
         }) { [weak self] result in
             switch result {

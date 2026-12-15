@@ -19,7 +19,15 @@ struct SyncReport {
         else { throw Failure("Invalid sync reply") }
         // The relay's clock decides when its grace period ends.
         let time = (reply["serverTime"] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } ?? now
-        var problems = Problems.parse(reply).map { problem in
+        var problems = Problems.parse(reply).map { problem -> Problems.Problem in
+            if problem.code == "attachment_unreadable" {
+                return .init(code: problem.code, message: "An upload or archive receipt could not be prepared. "
+                             + "Check storage access. Each affected item retries independently.")
+            }
+            if problem.code == "transfer_failed" {
+                return .init(code: problem.code, message: "An attachment download failed. Each affected download "
+                             + "retries independently, with up to 64 minutes between attempts.")
+            }
             guard problem.code == "archive_overdue", let since = reply["overdueSince"] as? NSNumber else { return problem }
             let days = Self.daysLeft(overdueSince: Date(timeIntervalSince1970: since.doubleValue), now: time)
             return Problems.Problem(code: problem.code, message: Self.overdue(daysLeft: days))

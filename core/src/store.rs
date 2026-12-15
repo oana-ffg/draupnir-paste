@@ -14,7 +14,7 @@ pub(crate) const KINDS: &[&str] = &[
 ];
 /// Kinds whose plain text agents may receive. Rich text arrives as its plain fallback.
 pub(crate) const READABLE: &[&str] = &["text", "url", "color", "html", "rtf"];
-const MAX_DATA: usize = 25 * 1024 * 1024;
+pub(super) const MAX_DATA: usize = 25 * 1024 * 1024;
 const MAX_TEXT: usize = 1024 * 1024;
 const MAX_LABEL: usize = 128;
 /// 9999-12-31T23:59:59Z, the latest date a peer accepts.
@@ -79,9 +79,89 @@ pub(crate) fn attachment_key(history: &[u8; 32]) -> Zeroizing<[u8; 32]> {
         history,
     ))
 }
+pub(super) const SPOOL_LIMIT: i64 = 512 * 1024 * 1024;
+
+/// The spool follows the encrypted database, including when an app group
+/// moves. It is independent of changes to the configured attachment drive.
+pub(super) fn spool(db: &Connection) -> Result<PathBuf> {
+    let mut name = std::ffi::OsString::from(db.path().context("missing database path")?);
+    name.push(".spool");
+    Ok(PathBuf::from(name))
+}
+
+pub(super) fn attachment(db: &Connection, blobs: &Path, id: &str) -> Result<PathBuf> {
+    let local: bool = db.query_row("SELECT spooled>0 FROM clips WHERE id=?", [id], |r| r.get(0))?;
+    Ok(if local {
+        spool(db)?.join(id)
+    } else {
+        blobs.join(id)
+    })
+}
+
+/// Keep an encrypted file charged against the cap until it is removed.
+pub(super) fn retire_attachment(db: &Connection, blobs: &Path, id: &str) -> Result<PathBuf> {
+    let path = attachment(db, blobs, id)?;
+    archive::defer(db, &path)?;
+    db.execute(
+        "UPDATE garbage SET spooled=(SELECT spooled FROM clips WHERE id=?1) WHERE path=?2",
+        params![id, archive::path_str(&path)?],
+    )?;
+    Ok(path)
+}
+
+pub(super) fn spool_used(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT sum(spooled) FROM clips WHERE spooled>0),0)
+                    +coalesce((SELECT sum(spooled) FROM garbage WHERE spooled>0),0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+impl Store {
+    fn stage_attachment(&self, id: &str, data: &[u8]) -> Result<(PathBuf, i64)> {
+        let sealed = encrypt(&self.key, data, id)?;
+        let mut size = 0;
+        let path = if self.blobs_ready() {
+            self.blobs.join(id)
+        } else {
+            size = sealed.len() as i64;
+            check(
+                spool_used(&self.db)? <= SPOOL_LIMIT - size,
+                sync::STORAGE,
+                "The local attachment spool is full. Reconnect storage.",
+            )?;
+            let root = spool(&self.db)?;
+            if !root.exists() {
+                fs::create_dir(&root)?;
+                archive::sync_dir(&root)?;
+            }
+            check(
+                fs::symlink_metadata(&root)?.is_dir(),
+                sync::STORAGE,
+                "Invalid attachment spool.",
+            )?;
+            root.join(id)
+        };
+        archive::stage(&self.db, &path, &[&sealed])?;
+        if size != 0 {
+            self.db.execute(
+                "UPDATE garbage SET spooled=? WHERE path=?",
+                params![size, archive::path_str(&path)?],
+            )?;
+        }
+        Ok((path, size))
+    }
+}
+
 /// Read and authenticate one attachment.
-pub(crate) fn read_attachment(blobs: &Path, key: &[u8; 32], id: &str) -> Result<Vec<u8>> {
-    let sealed = fs::read(blobs.join(id)).map_err(|_| {
+pub(crate) fn read_attachment(
+    db: &Connection,
+    blobs: &Path,
+    key: &[u8; 32],
+    id: &str,
+) -> Result<Vec<u8>> {
+    let sealed = fs::read(attachment(db, blobs, id)?).map_err(|_| {
         coded(
             "storage_unavailable",
             "Attachment unavailable. Reconnect the drive that holds it.",
@@ -251,10 +331,8 @@ struct Clip<'a> {
     kind: &'a str,
     text: &'a str,
     ocr: &'a str,
-    /// Decoded content, which may be a secret on its way to the vault.
-    data: Zeroizing<Vec<u8>>,
-    /// `data` as the caller encoded it, for a vault deposit without re-encoding.
-    encoded: &'a str,
+    /// Borrowed from a wiped JSON decode or directly from a native caller.
+    data: &'a [u8],
     source: &'a str,
     label: &'a str,
     pinned: bool,
@@ -276,7 +354,7 @@ struct Clip<'a> {
 }
 
 impl<'a> Clip<'a> {
-    fn parse(q: &'a Value, origin: Origin) -> Result<Self> {
+    fn parse(q: &'a Value, origin: Origin, data: &'a [u8]) -> Result<Self> {
         let created = match origin {
             Origin::Native | Origin::Remote => match q.get("created") {
                 None | Some(Value::Null) => now(),
@@ -321,8 +399,7 @@ impl<'a> Clip<'a> {
             kind: req(q, "kind")?,
             text: s(q, "text"),
             ocr: s(q, "ocr"),
-            data: Zeroizing::new(decode(s(q, "data"))?),
-            encoded: s(q, "data"),
+            data,
             source: s(q, "source"),
             label: s(q, "label"),
             pinned,
@@ -340,7 +417,7 @@ impl<'a> Clip<'a> {
             clip.kind,
             clip.text,
             clip.ocr,
-            &clip.data,
+            clip.data,
             clip.label,
             clip.source,
             clip.created,
@@ -363,7 +440,7 @@ impl<'a> Clip<'a> {
                 } else {
                     Class::Ordinary
                 };
-                verdict(self.kind, self.text, self.ocr, &self.data).max(floor)
+                verdict(self.kind, self.text, self.ocr, self.data).max(floor)
             }
         }
     }
@@ -560,8 +637,9 @@ impl Store {
             ),
         };
         let (created, anchor) = before(q)?;
+        let read_fields = agent::read_fields();
         let sql = format!(
-            "SELECT {FIELDS},text,declassified FROM clips WHERE {board} AND {filter}
+            "SELECT {FIELDS},{read_fields} FROM clips WHERE {board} AND {filter}
              AND (created,ord) < (?4, coalesce((SELECT ord FROM clips WHERE id=?5), 9223372036854775807))
              ORDER BY created DESC,ord DESC LIMIT ?3"
         );
@@ -570,11 +648,10 @@ impl Store {
             .prepare(&sql)?
             .query_map(params![label, term, limit, created, anchor], |row| {
                 let mut value = item(row)?;
-                let text = row.get_ref(13)?.as_str()?;
                 value["grantable"] = json!(
                     agent::read_rule(
                         s(&value, "kind"),
-                        text,
+                        row.get(13)?,
                         value["private"] == true,
                         row.get(14)?
                     )
@@ -613,7 +690,7 @@ impl Store {
     pub fn full(&self, id: &str) -> Result<Value> {
         let (mut value, blob) = self.metadata(id)?;
         if blob {
-            value["data"] = json!(b64(read_attachment(&self.blobs, &self.key, id)?));
+            value["data"] = json!(b64(read_attachment(&self.db, &self.blobs, &self.key, id)?));
         }
         Ok(value)
     }
@@ -672,13 +749,24 @@ impl Store {
 
     /// The class `capture` would give, without storing anything.
     pub(crate) fn capture_class(&self, q: &Value, origin: Origin) -> Result<&'static str> {
-        let clip = Clip::parse(q, origin)?;
+        let bytes = Zeroizing::new(decode(s(q, "data"))?);
+        let clip = Clip::parse(q, origin, &bytes)?;
         let class = clip.class(origin);
         Ok(self.placement(&clip, class, origin).class())
     }
 
     pub fn capture(&mut self, q: &Value, origin: Origin) -> Result<Value> {
-        let clip = Clip::parse(q, origin)?;
+        let bytes = Zeroizing::new(decode(s(q, "data"))?);
+        self.capture_bytes(q, origin, &bytes)
+    }
+
+    pub(super) fn capture_bytes(
+        &mut self,
+        q: &Value,
+        origin: Origin,
+        data: &[u8],
+    ) -> Result<Value> {
+        let clip = Clip::parse(q, origin, data)?;
         let class = clip.class(origin);
         self.store(clip, class, origin)
     }
@@ -706,7 +794,7 @@ impl Store {
                 Origin::Restore => clip.visible_before,
                 Origin::Remote | Origin::Rescue => false,
             };
-        let digest = digest(clip.kind, clip.text, &clip.data);
+        let digest = digest(clip.kind, clip.text, clip.data);
         // Only the clipboard repeats itself. A labelled or pinned capture is a
         // deliberate prefill, and a stage is attributed to its agent.
         if origin == Origin::Native
@@ -719,7 +807,8 @@ impl Store {
         if placement == Placement::Vault {
             let id = uuid::Uuid::new_v4().to_string();
             let mut item = json!({"kind":clip.kind,"text":clip.text,"ocr":clip.ocr,
-                "data":clip.encoded,"source":clip.source});
+                "source":clip.source});
+            item["data"] = Value::String(b64(clip.data));
             let stored = self.deposit_import(
                 &id,
                 clip.created,
@@ -739,24 +828,36 @@ impl Store {
         };
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
-        if blob {
-            archive::stage(
-                &self.db,
-                &self.blobs.join(&id),
-                &[&encrypt(&self.key, &clip.data, &id)?],
-            )?;
-        }
+        let staged = if blob {
+            Some(self.stage_attachment(&id, clip.data).map_err(|error| {
+                if error.downcast_ref::<std::io::Error>().is_some() {
+                    coded(
+                        sync::STORAGE,
+                        "Could not save an attachment. Check storage access and available space.",
+                    )
+                } else {
+                    error
+                }
+            })?)
+        } else {
+            None
+        };
         // An import keeps its original date for display and ordering, but its
         // retention counts from now, so an old import never expires at once.
         let grace = match self.days()? {
             days if days > 0 && !clip.import.is_empty() => now() + days * DAY,
             _ => 0,
         };
+        // Remote history keeps the sender's placement. Independently check
+        // the immutable text locally before making it available to agents.
+        let agent_blocked = origin == Origin::Remote
+            && READABLE.contains(&clip.kind)
+            && policy::classify(clip.text) != Class::Ordinary;
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,ord)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,agent_blocked,ord)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
             params![
                 id,
                 clip.kind,
@@ -780,11 +881,14 @@ impl Store {
                 origin == Origin::Rescue,
                 grace,
                 if visible { now() } else { 0 },
-                DETECTOR
+                DETECTOR,agent_blocked
             ],
         )?;
-        if blob {
-            archive::retain(&tx, &self.blobs.join(&id))?;
+        if let Some((path, size)) = staged {
+            if size > 0 {
+                tx.execute("UPDATE clips SET spooled=? WHERE id=?", params![size, id])?;
+            }
+            archive::retain(&tx, &path)?;
         }
         if !clip.import.is_empty() {
             tx.execute("INSERT INTO imports(origin) VALUES(?)", [clip.import])?;
@@ -859,7 +963,7 @@ impl Store {
             return Ok(None);
         };
         if blob {
-            self.repair_attachment(&id, digest, &clip.data)?;
+            self.repair_attachment(&id, digest, clip.data)?;
         }
         let tx = self.db.transaction()?;
         // Every copy of the content the user has not declared harmless.
@@ -919,10 +1023,11 @@ impl Store {
     /// attachment folder is offline nothing can be checked or written; the
     /// stored copy is assumed intact on the absent drive.
     fn repair_attachment(&self, id: &str, expected: &[u8; 32], data: &[u8]) -> Result<()> {
-        if !self.blobs_ready() {
+        let path = attachment(&self.db, &self.blobs, id)?;
+        if !path.parent().is_some_and(Path::is_dir) {
             return Ok(());
         }
-        if let Ok(stored) = read_attachment(&self.blobs, &self.key, id) {
+        if let Ok(stored) = read_attachment(&self.db, &self.blobs, &self.key, id) {
             let stored = Zeroizing::new(stored);
             let (kind, text): (String, String) =
                 self.db
@@ -933,11 +1038,7 @@ impl Store {
                 return Ok(());
             }
         }
-        archive::replace(
-            &self.db,
-            &self.blobs.join(id),
-            &[&encrypt(&self.key, data, id)?],
-        )
+        archive::replace(&self.db, &path, &[&encrypt(&self.key, data, id)?])
     }
 
     /// The storage folders in use: those of the last committed `paths`,
@@ -960,6 +1061,25 @@ impl Store {
             "thumbnail",
         )?;
         Ok(json!({"data":b64(data),"private":private}))
+    }
+
+    pub(super) fn attachment_snapshot(&self, id: &str) -> Result<(Value, Vec<u8>)> {
+        let (kind, private, blob): (String, bool, bool) = found(
+            self.db.query_row(
+                "SELECT kind,private,blob FROM clips WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ),
+            "clip",
+        )?;
+        check(blob, "invalid", "This clip has no attachment.")?;
+        let data = read_attachment(&self.db, &self.blobs, &self.key, id).map_err(|error| {
+            error.context(Coded {
+                code: "storage_unavailable",
+                message: "The attachment could not be read or verified.".into(),
+            })
+        })?;
+        Ok((json!({"id":id,"kind":kind,"private":private}), data))
     }
 
     pub fn privacy(&self, id: &str) -> Result<Value> {
@@ -1042,7 +1162,7 @@ impl Store {
             return Err(coded("invalid", "only private clips move to the vault"));
         }
         if blob {
-            match read_attachment(&self.blobs, &self.key, id) {
+            match read_attachment(&self.db, &self.blobs, &self.key, id) {
                 Ok(data) => item["data"] = Value::String(b64(Zeroizing::new(data).as_slice())),
                 Err(error) => {
                     wipe(&mut item);
@@ -1287,7 +1407,7 @@ pub(crate) const EDIT_ALL: i64 = 7;
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
-         ON CONFLICT(id) DO UPDATE SET nonce=?2,
+         ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
            edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
         params![id, uuid::Uuid::new_v4().to_string(), edits],
     )?;
@@ -1301,7 +1421,12 @@ mod tests {
     impl Store {
         /// Capture with a forced verdict, whatever the detector decides.
         fn capture_as(&mut self, q: &Value, class: Class) -> Result<Value> {
-            self.store(Clip::parse(q, Origin::Native)?, class, Origin::Native)
+            let bytes = Zeroizing::new(decode(s(q, "data"))?);
+            self.store(
+                Clip::parse(q, Origin::Native, &bytes)?,
+                class,
+                Origin::Native,
+            )
         }
         fn count(&self, sql: &str) -> Result<i64> {
             Ok(self.db.query_row(sql, [], |r| r.get(0))?)

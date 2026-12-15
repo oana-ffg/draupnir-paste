@@ -172,7 +172,7 @@ enum Startup {
     /// The completed record seeds the new database only. Once open, the core
     /// uses its committed paths, including any subsequent storage moves.
     private struct Move: Codable {
-        static let family = ["-journal", "-wal", "-shm", ""]
+        static let family = ["-journal", "-wal", "-shm", ".spool", ""]
         let stamp: String
         let suffixes: [String]
         let images: UUID
@@ -186,7 +186,7 @@ enum Startup {
                 if errno == ENOENT { return false }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-            guard info.st_mode & S_IFMT == S_IFREG else { throw Failure("Unexpected file type in the history set.") }
+            guard info.st_mode & S_IFMT == (url.pathExtension == "spool" ? S_IFDIR : S_IFREG) else { throw Failure("Unexpected file type in the history set.") }
             return true
         }
 
