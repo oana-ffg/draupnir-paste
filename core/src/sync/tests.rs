@@ -1010,6 +1010,11 @@ fn malformed_requests_are_invalid() {
         code_of(execute(&*a, "bootstrap", &json!({})).unwrap_err()),
         "invalid"
     );
+    for days in [-1, 36501] {
+        let error = a.native("retention", json!({"days":days})).unwrap_err();
+        assert_eq!(code_of(error), "invalid");
+    }
+    assert_eq!(a.native("retention", json!({"days":7})).unwrap()["days"], 7);
 }
 
 #[test]
