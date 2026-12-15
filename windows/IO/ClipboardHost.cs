@@ -141,7 +141,10 @@ internal sealed class ClipboardHost : IDisposable
         catch (Win32Exception ex)
         {
             placement.Unverified = true;
-            failed(ex);
+            // Another writer can grow the list between CountClipboardFormats and
+            // GetUpdatedClipboardFormats. Refuse input just as for a newer copy.
+            const int ErrorInsufficientBuffer = 122;
+            if (ex.NativeErrorCode != ErrorInsufficientBuffer) failed(ex);
         }
     }
 

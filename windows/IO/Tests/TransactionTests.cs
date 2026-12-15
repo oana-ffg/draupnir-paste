@@ -64,6 +64,7 @@ internal static class TransactionTests
 
     internal static async Task RunAsync()
     {
+        await TestRun.Portable(nameof(FormatQueryRace), FormatQueryRace);
         await TestRun.Portable(nameof(SynthesisMismatch), SynthesisMismatch);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
         await TestRun.Portable(nameof(Generations), Generations);
@@ -141,6 +142,24 @@ internal static class TransactionTests
                 Check(!f.Target.Sent && ex.CleanupFailed && ex.Code == (expired ? CoreCode.Expired : CoreCode.Refused),
                     "cancellation after publication keeps the cause and deferred cleanup");
             }
+        }
+    }
+
+    private static async Task FormatQueryRace()
+    {
+        foreach (int error in new[] { 122, 5 })
+        {
+            using var f = new Fixture();
+            f.Board.QueriedFormats = () =>
+            {
+                f.Board.QueriedFormats = null;
+                if (error == 122) f.Board.Amend(0xC456, 3);
+                throw new Win32Exception(error);
+            };
+            await Reject<PasteRefusedException>(() => f.Run());
+            Check(!f.Target.Sent && f.Board.Text == 1 && f.Board.Empties == 2, "an uncertain format list never authorizes input");
+            Check(f.Failures == (error == 122 ? 0 : 1) && f.Problems.Current.Count == 0,
+                "a growing format list is contention and other native failures are reported once");
         }
     }
 
