@@ -12,6 +12,10 @@ struct IOTests {
         let line: Int
         var description: String { "check failed at IOTests.swift:\(line)" }
     }
+    private struct Failure: Error, CustomStringConvertible {
+        let description: String
+        init(_ description: String) { self.description = description }
+    }
     private static func check(_ condition: Bool, line: Int = #line) throws {
         if !condition { throw Check(line: line) }
     }
@@ -53,10 +57,32 @@ struct IOTests {
     /// An app's lazy provider: supplies its data, or never does (the app quit).
     private final class Provider: NSObject, NSPasteboardItemDataProvider {
         let value: String?
-        init(_ value: String?) { self.value = value }
+        let delay: TimeInterval
+        /// Answers only through the main thread, as AppKit serves other processes' requests.
+        let needsMain: Bool
+        private(set) var requests = 0
+        init(_ value: String?, delay: TimeInterval = 0, needsMain: Bool = false) {
+            self.value = value
+            self.delay = delay
+            self.needsMain = needsMain
+        }
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            requests += 1
+            if needsMain && !Thread.isMainThread { DispatchQueue.main.sync {} }
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             if let value { item.setString(value, forType: type) }
         }
+    }
+
+    /// Text with a concealed marker flagged not-to-be-saved, as some password managers write it through Carbon.
+    private static func notSavedConcealed(_ board: NSPasteboard) throws {
+        var reference: Pasteboard?
+        try check(PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr)
+        guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
+        try check(PasteboardClear(reference) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData, []) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
+                                          .notSaved) == noErr)
     }
     private static func lazy(_ board: NSPasteboard, _ provider: Provider) throws {
         let item = NSPasteboardItem()
@@ -83,7 +109,7 @@ struct IOTests {
     private static func restored(_ snapshot: ClipboardSnapshot) throws -> [[String: Data]] {
         guard case .success(let items) = snapshot.contents else { throw Check(line: #line) }
         let copy = board()
-        try check(ClipboardSnapshot.write(items, to: copy) == copy.changeCount)
+        try check(ClipboardSnapshot.write(items, to: copy, over: copy.changeCount) { _ in } == .written(copy.changeCount))
         return contents(copy)
     }
 
@@ -96,13 +122,12 @@ struct IOTests {
             [chromium],
             [[("public.rtf", text("{\\rtf1 rich}")), ("com.apple.flat-rtfd", Data([0, 1, 2])),
               ("public.utf8-plain-text", text("rich"))]],
-            [[("public.utf8-plain-text", text("hunter2")), ("org.nspasteboard.ConcealedType", Data())]],
             [[("public.utf8-plain-text", text("from the phone")), ("com.apple.is-remote-clipboard", Data())]],
             [[("public.utf8-plain-text", text("first"))], [("public.utf8-plain-text", text("second"))]]
         ]
         for fixture in fixtures {
             try write(board, fixture)
-            let snapshot = ClipboardSnapshot.take(board, access: .allowed)
+            let snapshot = try snapshot(board, access: .allowed)
             try check(snapshot.unrestorable == nil && snapshot.changeCount == board.changeCount)
             let copy = try restored(snapshot)
             try check(copy.count == fixture.count)
@@ -113,11 +138,12 @@ struct IOTests {
 
         // Draupnir's own explicit copy is a real copy and can be put back.
         let copied = try Paste.copy(PasteContent(["kind": "text", "text": "explicit copy"]), concealed: false, to: board)
-        try check(board.changeCount == copied && board.string(forType: .string) == "explicit copy")
+        try check(board.changeCount == copied.generation && board.string(forType: .string) == "explicit copy")
+        try check(board.string(forType: .transaction) == copied.transaction)
         let types = Set(board.types ?? [])
         try check(types.contains(.transaction) && !types.contains(.transient) && !types.contains(.injected)
                   && !types.contains(.concealed))
-        try check(try restored(ClipboardSnapshot.take(board, access: .allowed))[0]["public.utf8-plain-text"] == text("explicit copy"))
+        try check(try restored(try snapshot(board, access: .allowed))[0]["public.utf8-plain-text"] == text("explicit copy"))
         _ = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
         try check(board.types?.contains(.concealed) == true)
         let concealed = board.changeCount
@@ -125,24 +151,64 @@ struct IOTests {
         try check(Paste.clear(board, ifStill: concealed) == nil && board.string(forType: .string) == "newer")
         try check(Paste.clear(board, ifStill: board.changeCount) != nil && board.string(forType: .string) == nil)
 
+        // Another app's concealed, transient or not-to-be-saved copy is refused
+        // before any of its data is read: its owner's cleanup cannot be recreated.
+        for marker in ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType", "com.agilebits.onepassword",
+                       "de.petermaurer.TransientPasteboardType", "net.antelle.keeweb"] {
+            let provider = Provider("hunter2")
+            let item = NSPasteboardItem()
+            try check(item.setDataProvider(provider, forTypes: [.string]) && item.setData(Data(), forType: .init(marker)))
+            board.clearContents()
+            try check(board.writeObjects([item]))
+            try check(try snapshot(board, access: .allowed).unrestorable == .protected && provider.requests == 0)
+        }
+        try notSavedConcealed(board)
+        try check(try snapshot(board, access: .allowed).unrestorable == .protected)
+
+        // Draupnir's own concealed copy is restorable while it is current and tracked.
+        let secret = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
+        let own = ConcealedCopy(transaction: secret.transaction, generation: secret.generation, expires: .now + 60)
+        let ownSnapshot = try snapshot(board, access: .allowed, own: own)
+        try check(ownSnapshot.unrestorable == nil && ownSnapshot.concealedCopy == own)
+        try check(try snapshot(board, access: .allowed).unrestorable == .protected)
+        let stale = ConcealedCopy(transaction: UUID().uuidString, generation: secret.generation, expires: .now + 60)
+        try check(try snapshot(board, access: .allowed, own: stale).unrestorable == .protected)
+
         // An app's lazy provider counts only by whether it still answers.
         let answering = Provider("lazy text")
         try lazy(board, answering)
-        try check(try restored(ClipboardSnapshot.take(board, access: .allowed))[0]["public.utf8-plain-text"] == text("lazy text"))
+        try check(try restored(try snapshot(board, access: .allowed))[0]["public.utf8-plain-text"] == text("lazy text"))
         let gone = Provider(nil)
         try lazy(board, gone)
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .providerGone)
+        try check(try snapshot(board, access: .allowed).unrestorable == .providerGone)
+
+        // A provider that stalls is cut off after the time budget, not when it finally answers.
+        let stalled = Provider("slow", delay: 1.25)
+        try lazy(board, stalled)
+        let timed = try offMain { () -> (ClipboardSnapshot.Unrestorable?, TimeInterval) in
+            let started = Date.now
+            let reason = ClipboardSnapshot.take(board, access: .allowed, timeBudget: 0.2).unrestorable
+            return (reason, Date.now.timeIntervalSince(started))
+        }
+        try check(timed.0 == .tooSlow && timed.1 < 0.8)
+        // Until the stalled read returns, later snapshots are too slow at once; then they work again.
+        let settled = Date.now + 5
+        try write(board, [[("public.utf8-plain-text", text("after the stall"))]])
+        while try snapshot(board, access: .allowed).unrestorable == .tooSlow, Date.now < settled {
+            RunLoop.main.run(until: .now + 0.05)
+        }
+        try check(try snapshot(board, access: .allowed).unrestorable == nil)
 
         let promise = Promise()
         board.clearContents()
         try check(board.writeObjects([NSFilePromiseProvider(fileType: "public.plain-text", delegate: promise)]))
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .promise)
+        try check(try snapshot(board, access: .allowed).unrestorable == .promise)
 
         try write(board, [[("public.utf8-plain-text", Data(count: 4096))]])
-        try check(ClipboardSnapshot.take(board, access: .allowed, byteBudget: 1024).unrestorable == .tooLarge)
-        try check(ClipboardSnapshot.take(board, access: .ask).unrestorable == .noAccess)
-        try check(ClipboardSnapshot.take(board, access: .denied).unrestorable == .noAccess)
-        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == nil)
+        try check(try snapshot(board, access: .allowed, byteBudget: 1024).unrestorable == .tooLarge)
+        try check(try snapshot(board, access: .ask).unrestorable == .noAccess)
+        try check(try snapshot(board, access: .denied).unrestorable == .noAccess)
+        try check(try snapshot(board, access: .allowed).unrestorable == nil)
     }
 
     // MARK: Paste transactions
@@ -164,6 +230,17 @@ struct IOTests {
         return try result.get()
     }
 
+    /// A snapshot taken off the main thread, as the pasteboard queue takes it.
+    /// AppKit answers this process's own providers on the reading thread (and
+    /// warns that it does), so the main run loop is kept free for the rest.
+    private static func snapshot(_ board: NSPasteboard, access: ClipboardAccess? = nil, own: ConcealedCopy? = nil,
+                                 byteBudget: Int = ClipboardSnapshot.byteBudget,
+                                 timeBudget: TimeInterval = ClipboardSnapshot.timeBudget) throws -> ClipboardSnapshot {
+        try offMain {
+            ClipboardSnapshot.take(board, access: access, own: own, byteBudget: byteBudget, timeBudget: timeBudget)
+        }
+    }
+
     /// Another process reading the board, as a paste target does on ⌘V.
     private final class Reader {
         private let process = Process()
@@ -181,25 +258,54 @@ struct IOTests {
     }
     fileprivate static let readerArgument = "--draupnir-test-read-pasteboard"
 
+    fileprivate static let writerArgument = "--draupnir-test-write-pasteboard"
+
     private static func readerIfNeeded() {
-        guard CommandLine.arguments.count == 3, CommandLine.arguments[1] == readerArgument else { return }
-        let board = NSPasteboard(name: .init(CommandLine.arguments[2]))
-        FileHandle.standardOutput.write(Data((board.string(forType: .string) ?? "<nothing>").utf8))
-        exit(0)
+        let arguments = CommandLine.arguments
+        if arguments.count == 3, arguments[1] == readerArgument {
+            let board = NSPasteboard(name: .init(arguments[2]))
+            FileHandle.standardOutput.write(Data((board.string(forType: .string) ?? "<nothing>").utf8))
+            exit(0)
+        }
+        if arguments.count == 4, arguments[1] == writerArgument {
+            let board = NSPasteboard(name: .init(arguments[2]))
+            board.clearContents()
+            exit(board.setString(arguments[3], forType: .string) ? 0 : 1)
+        }
     }
 
-    private static func transaction(_ board: NSPasteboard, text: String = "pasted", concealed: Bool = false,
-                                    prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool = false,
+    /// A copy made by another process, as a user's copy in another app is.
+    private static func copyElsewhere(_ board: NSPasteboard, _ text: String) {
+        let process = Process()
+        process.executableURL = Bundle.main.executableURL
+        process.arguments = [writerArgument, board.name.rawValue, text]
+        do { try process.run() } catch { fatalError("Could not start the writer process: \(error)") }
+        process.waitUntilExit()
+        precondition(process.terminationStatus == 0, "The writer process could not copy.")
+    }
+
+    private static func transaction(_ board: NSPasteboard, text: String = "pasted", protection: Paste.Protection = .ordinary,
+                                    prepared: ClipboardSnapshot? = nil, own: ConcealedCopy? = nil, allowUnrestorable: Bool = false,
                                     timing: PasteDelivery.Timing = unread,
                                     deadline: DispatchTime = .now() + 5, connected: @escaping () -> Bool = { true },
                                     verify: @escaping () -> Bool = { true },
+                                    changed: @escaping (Paste.Change) -> Void = { _ in },
                                     send: @escaping () -> Void) throws -> Paste.Outcome {
         try offMain {
-            try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), concealed: concealed,
-                                  prepared: prepared, allowUnrestorable: allowUnrestorable, deadline: deadline,
-                                  timing: timing, connected: connected, verify: verify, send: send,
-                                  restored: { precondition(board.changeCount >= $0) })
+            try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), protection: protection,
+                                  prepared: prepared, own: own, allowUnrestorable: allowUnrestorable, deadline: deadline,
+                                  timing: timing, connected: connected, verify: verify, send: send, changed: changed)
         }
+    }
+
+    /// The refusal `work` throws.
+    private static func abort(line: Int = #line, _ work: () throws -> Any) throws -> Paste.Abort {
+        do {
+            _ = try work()
+        } catch let abort as Paste.Abort {
+            return abort
+        }
+        throw Check(line: line)
     }
 
     private static func pasteTests() throws {
@@ -231,21 +337,72 @@ struct IOTests {
         }
         try check(outcome.status == .superseded && board.string(forType: .string) == "new copy")
 
+        // A copy made during the last target check is never pasted: ownership
+        // is checked after it, immediately before the keystroke.
+        try write(board, original)
+        var checks = 0
+        try expect(.clipboardChanged) {
+            try transaction(board, verify: {
+                checks += 1
+                if checks == 2 { copyElsewhere(board, "unrelated") }
+                return true
+            }) { fatalError("Sent with an unrelated copy on the clipboard.") }
+        }
+        try check(board.string(forType: .string) == "unrelated")
+
+        // A copy made while the clipboard is put back wins: no retry, no clear,
+        // and only Draupnir's own generations are reported.
+        try write(board, original)
+        var changes: [Paste.Change] = []
+        outcome = try transaction(board, changed: { change in
+            changes.append(change)
+            if changes.count == 2 { copyElsewhere(board, "new user copy") } // The restore's own clear.
+        }) {}
+        try check(outcome.status == .superseded && board.string(forType: .string) == "new user copy")
+        try check(changes.count == 2 && changes.allSatisfy { if case .own(let count) = $0 { return count < board.changeCount }; return false })
+
         // A concealed paste is marked concealed while it is on the clipboard.
         try write(board, original)
         var marked = false
-        outcome = try transaction(board, concealed: true, timing: read) {
+        outcome = try transaction(board, protection: .secret, timing: read) {
             marked = board.types?.contains(.concealed) == true && board.types?.contains(.transient) == true
             reader = try? Reader(board)
         }
         try check(marked && outcome == Paste.Outcome(status: .restored, delivered: true))
         try check(try reader?.text() == "pasted")
         try intact()
+        // Every agent paste is concealed, ordinary text included.
+        outcome = try transaction(board, protection: .concealed) { marked = board.types?.contains(.concealed) == true }
+        try check(marked && outcome == Paste.Outcome(status: .restored, delivered: false))
+        try intact()
+
+        // The provider is a timing hint: a request before the keystroke is not a delivery.
+        // A secret read before then is withdrawn and the paste undone.
+        checks = 0
+        var early: String?
+        let withdrawn = try abort {
+            try transaction(board, protection: .secret, verify: {
+                checks += 1
+                if checks == 2 { early = try? Reader(board).text() }
+                return true
+            }) { fatalError("Sent a secret another app had already read.") }
+        }
+        try check(withdrawn.code == .error && !withdrawn.previousLost && early == "<nothing>")
+        try intact()
+        // Ordinary agent text read early is served, but only a later request counts.
+        checks = 0
+        outcome = try transaction(board, protection: .concealed, verify: {
+            checks += 1
+            if checks == 2 { early = try? Reader(board).text() }
+            return true
+        }) {}
+        try check(early == "pasted" && outcome == Paste.Outcome(status: .restored, delivered: false))
+        try intact()
 
         // Refusals before anything is sent leave the clipboard as it was.
         try expect(.targetMismatch) { try transaction(board, verify: { false }) { fatalError("Sent to a changed target.") } }
         try intact()
-        var checks = 0
+        checks = 0
         try expect(.targetMismatch) {
             try transaction(board, verify: { checks += 1; return checks == 1 }) { fatalError("Sent after the target changed.") }
         }
@@ -268,21 +425,61 @@ struct IOTests {
         // thread, as the drawer's preflight does.
         let gone = Provider(nil)
         try lazy(board, gone)
-        var snapshot = ClipboardSnapshot.take(board, access: .allowed)
+        var snapshot = try IOTests.snapshot(board, access: .allowed)
         try check(snapshot.unrestorable == .providerGone)
         try expect(.unrestorable) { try transaction(board, prepared: snapshot) { fatalError("Sent over an unrestorable clipboard.") } }
         outcome = try transaction(board, prepared: snapshot, allowUnrestorable: true) {}
         try check(outcome == Paste.Outcome(status: .kept, delivered: nil))
         try check(board.string(forType: .string) == "pasted" && board.types?.contains(.transient) == false)
+        // The confirmed fallback checks the target again after writing, and sees a copy made meanwhile.
+        for (race, code) in [(false, Paste.Abort.Code.targetMismatch), (true, .clipboardChanged)] {
+            try lazy(board, gone)
+            snapshot = try IOTests.snapshot(board, access: .allowed)
+            checks = 0
+            let refused = try abort {
+                try transaction(board, prepared: snapshot, allowUnrestorable: true, verify: {
+                    checks += 1
+                    if checks == 2 && race { copyElsewhere(board, "racing copy") }
+                    return checks == 1 || race
+                }) { fatalError("Sent without checking the target again.") }
+            }
+            try check(refused.code == code && refused.previousLost == !race)
+        }
         try lazy(board, gone)
-        snapshot = ClipboardSnapshot.take(board, access: .allowed)
-        outcome = try transaction(board, concealed: true, prepared: snapshot, allowUnrestorable: true, timing: read) {
+        snapshot = try IOTests.snapshot(board, access: .allowed)
+        outcome = try transaction(board, protection: .secret, prepared: snapshot, allowUnrestorable: true, timing: read) {
             reader = try? Reader(board)
         }
         try check(outcome == Paste.Outcome(status: .cleared, delivered: true))
         try check(try reader?.text() == "pasted" && board.pasteboardItems?.isEmpty == true)
         try expect(.permissionRequired) {
-            try transaction(board, prepared: ClipboardSnapshot.take(board, access: .denied)) { fatalError("Sent without access.") }
+            try transaction(board, prepared: try IOTests.snapshot(board, access: .denied)) { fatalError("Sent without access.") }
+        }
+
+        // Concealed content whose marker cannot be recreated is never put back as plain text.
+        try notSavedConcealed(board)
+        try expect(.unrestorable) { try transaction(board) { fatalError("Sent over another app's secret.") } }
+        try check(board.string(forType: .string) == "hunter2" && board.types?.contains(.concealed) == true)
+        outcome = try transaction(board, allowUnrestorable: true) {}
+        try check(outcome.status == .kept && board.string(forType: .string) == "pasted")
+
+        // Draupnir's own concealed copy comes back concealed with its remaining
+        // lifetime, and never after it expired.
+        for expired in [false, true] {
+            let copied = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
+            let own = ConcealedCopy(transaction: copied.transaction, generation: copied.generation,
+                                    expires: expired ? .now + 0.2 : .now + 60)
+            var transferred: Int?
+            outcome = try transaction(board, own: own, changed: { change in
+                if case .restored(let count, from: copied.generation) = change { transferred = count }
+            }) { if expired { Thread.sleep(forTimeInterval: 0.3) } }
+            try check(outcome.status == .restored)
+            if expired {
+                try check(transferred == nil && board.pasteboardItems?.isEmpty == true)
+            } else {
+                try check(transferred == board.changeCount && board.string(forType: .string) == "password"
+                          && board.string(forType: .transaction) == copied.transaction && board.types?.contains(.concealed) == true)
+            }
         }
 
         // A failed restore after sending is reported, never as a refusal, and a
@@ -292,9 +489,63 @@ struct IOTests {
         try write(board, original)
         outcome = try transaction(board, prepared: broken(), timing: read) { reader = try? Reader(board) }
         try check(outcome == Paste.Outcome(status: .restoreFailed, delivered: true) && (try reader?.text()) == "pasted")
+        try check(board.pasteboardItems?.isEmpty == true) // The paste is never left behind.
         try write(board, original)
-        outcome = try transaction(board, concealed: true, prepared: broken()) {}
-        try check(outcome.status == .restoreFailed && board.string(forType: .string) == nil)
+        outcome = try transaction(board, protection: .secret, prepared: broken()) {}
+        try check(outcome.status == .restoreFailed && board.pasteboardItems?.isEmpty == true)
+        // A failed undo before sending is reported with the refusal.
+        try write(board, original)
+        checks = 0
+        let undone = try abort {
+            try transaction(board, prepared: broken(), verify: { checks += 1; return checks == 1 }) {
+                fatalError("Sent after the target changed.")
+            }
+        }
+        try check(undone.code == .targetMismatch && undone.previousLost && board.pasteboardItems?.isEmpty == true)
+    }
+
+    // MARK: Concealed copies
+
+    private static func concealedCopyTests() throws {
+        let board = board()
+        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) },
+                       concealedLifetime: 0.3)
+        func copy(_ text: String) throws {
+            var result: Result<Void, Error>?
+            io.copy(item: ["kind": "text", "text": text], concealed: true) { result = $0 }
+            while result == nil { RunLoop.main.run(until: .now + 0.01) }
+            try result?.get()
+            try check(board.string(forType: .string) == text && board.types?.contains(.concealed) == true)
+        }
+        // Cleared when its time is up.
+        try copy("expires")
+        let until = Date.now + 5
+        while board.pasteboardItems?.isEmpty == false, Date.now < until { RunLoop.main.run(until: .now + 0.02) }
+        try check(board.pasteboardItems?.isEmpty == true)
+        // Lock, sleep and quit clear it at once; a newer copy is left alone.
+        try copy("locked")
+        io.clearConcealed()
+        try check(board.pasteboardItems?.isEmpty == true)
+        try copy("replaced")
+        copyElsewhere(board, "newer")
+        io.clearConcealed()
+        try check(board.string(forType: .string) == "newer")
+        try copy("quitting")
+        io.stop()
+        try check(board.pasteboardItems?.isEmpty == true)
+
+        // Quitting never waits without limit on pasteboard work that needs the
+        // main thread (here: a snapshot of this process's own provider).
+        let other = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) })
+        let slow = Provider("main thread content", needsMain: true)
+        try lazy(board, slow)
+        var preflighted: ClipboardSnapshot?
+        other.preflight { preflighted = $0 }
+        let started = Date.now
+        other.stop()
+        try check(Date.now.timeIntervalSince(started) < 4)
+        while preflighted == nil { RunLoop.main.run(until: .now + 0.01) }
+        try check(preflighted?.unrestorable == .tooSlow)
     }
 
     // MARK: Content, keys and targets
@@ -329,16 +580,31 @@ struct IOTests {
                   == ["public.html", "public.utf8-plain-text"])
         try expect(.invalid) { try PasteContent(["kind": "text", "text": ""]) }
         try expect(.invalid) { try PasteContent(["kind": "gif", "data": png.base64EncodedString()]) }
+        // Conversions run before anything is written, so one that fails refuses the paste up front.
+        try expect(.invalid) { try content("webp", Data([1])) }
         // Apps that cannot read the original get a readable picture of the same size.
         let tiff = try content("png", png).flavors[1]
         try check(tiff.type == .tiff)
-        guard let tiffData = tiff.data() else { throw Check(line: #line) }
-        let (_, tiffWidth, tiffHeight) = try Images.source(tiffData)
+        let (_, tiffWidth, tiffHeight) = try Images.source(tiff.data)
         try check(tiffWidth == 256 && tiffHeight == 256)
         let fromWebP = try content("webp", webp)
         try check(fromWebP.flavors.map(\.type.rawValue) == ["org.webmproject.webp", "public.png", "public.tiff"])
-        guard let converted = fromWebP.flavors[1].data() else { throw Check(line: #line) }
+        let converted = fromWebP.flavors[1].data
         try check(converted.starts(with: [137, 80, 78, 71]) && (try Images.source(converted).1) == 1)
+        // Only a successful request that began after arming is a delivery.
+        let text = try PasteContent(["kind": "text", "text": "served"])
+        let early = NSPasteboardItem(), late = NSPasteboardItem()
+        let ordinary = PasteDelivery(text, secret: false)
+        ordinary.pasteboard(nil, item: early, provideDataForType: .string)
+        try check(early.string(forType: .string) == "served" && ordinary.arm() && !ordinary.waitForDelivery(unread))
+        ordinary.pasteboard(nil, item: late, provideDataForType: .string)
+        try check(late.string(forType: .string) == "served" && ordinary.waitForDelivery(unread))
+        let secret = PasteDelivery(text, secret: true), declined = NSPasteboardItem()
+        secret.pasteboard(nil, item: declined, provideDataForType: .string)
+        try check(declined.types.isEmpty && !secret.arm())
+        secret.pasteboard(nil, item: declined, provideDataForType: .string)
+        try check(declined.types.isEmpty && !secret.waitForDelivery(unread))
+
         // Copy writes every flavour at once; nothing lazy outlives Draupnir.
         let board = board()
         _ = try Paste.copy(content("webp", webp), concealed: false, to: board)
@@ -369,13 +635,67 @@ struct IOTests {
         let twin = Window(id: 4, bounds: main.bounds, layer: 0)
         // The focused panel wins over the app's normal window.
         try check(PasteTarget.choose(focused: CGRect(x: 100, y: 80.4, width: 300, height: 200), among: [main, panel]) == panel)
-        // Identical frames: the frontmost one.
-        try check(PasteTarget.choose(focused: main.bounds, among: [twin, main]) == twin)
+        // Identical frames are ambiguous: no target rather than a guess.
+        try check(PasteTarget.choose(focused: main.bounds, among: [twin, main]) == nil)
         // A focused window the window list does not show is no target.
         try check(PasteTarget.choose(focused: CGRect(x: 5, y: 5, width: 10, height: 10), among: [main]) == nil)
-        // Without Accessibility: the frontmost normal window.
-        try check(PasteTarget.choose(focused: nil, among: [panel, main]) == main)
-        try check(PasteTarget.choose(focused: nil, among: [panel]) == nil)
+
+        // Positive, current evidence only: Accessibility must name the focused
+        // window, and the front app must be the same after the queries.
+        var front: [pid_t] = []
+        var focused: CGRect? = panel.bounds
+        var listed = [main, panel]
+        let system = PasteTarget.System(frontmost: {
+            front.isEmpty ? nil : (front.removeFirst(), "com.example.editor")
+        }, focusedFrame: { _ in focused }, windows: { _ in listed })
+        front = [42, 42]
+        try check(PasteTarget.current(system) == PasteTarget(pid: 42, bundle: "com.example.editor", window: panel.id))
+        front = [42, 43]
+        try check(PasteTarget.current(system) == nil) // Another app came to the front during the queries.
+        front = [42, 42]
+        focused = nil
+        try check(PasteTarget.current(system) == nil) // No Accessibility answer, or it timed out.
+        front = [42, 42]
+        focused = main.bounds
+        listed = [twin, main]
+        try check(PasteTarget.current(system) == nil)
+
+        // The `target` operation checks the agent request fields before the
+        // query and the deadline again after it.
+        var clock: Int64 = 1_000_000
+        var asked = 0
+        let request: [String: Any] = ["op": "target", "agent": "dev", "requestId": UUID().uuidString,
+                                      "deadline": NSNumber(value: clock + 5_000)]
+        func answer(_ request: [String: Any], slow: Int64 = 0, window: String? = "editor#1") -> [String: Any] {
+            MacIO.answerTarget(request, now: { clock }, query: {
+                asked += 1
+                clock += slow
+                return window
+            })
+        }
+        func code(_ reply: [String: Any]) -> String? { reply["ok"] as? Bool == false ? reply["code"] as? String : nil }
+        let good = answer(request)
+        try check(good["ok"] as? Bool == true && good["target"] as? String == "editor#1" && asked == 1)
+        try check(code(answer(request, window: nil)) == "not_found")
+        asked = 0
+        let malformed: [(String, Any?)] = [
+            ("agent", nil), ("agent", "has space"), ("agent", ""), ("agent", String(repeating: "a", count: 65)),
+            ("agent", 7), ("requestId", nil), ("requestId", "not-a-uuid"), ("deadline", nil),
+            ("deadline", "soon"), ("deadline", NSNumber(value: 1_005_000.5)), ("deadline", NSNumber(value: true)),
+            ("deadline", NSNumber(value: clock + 60_001)),
+        ]
+        for (key, value) in malformed {
+            var bad = request
+            bad[key] = value
+            try check(code(answer(bad)) == "invalid")
+        }
+        var late = request
+        late["deadline"] = NSNumber(value: clock - 1)
+        try check(code(answer(late)) == "expired")
+        try check(asked == 0) // No malformed or expired request reaches the system.
+        // A query that outlasts the deadline answers nothing about a past moment.
+        let stale = answer(request, slow: 5_001)
+        try check(code(stale) == "expired" && stale["target"] == nil && asked == 1)
     }
 
     // MARK: Images
@@ -421,7 +741,7 @@ struct IOTests {
             throw Check(line: #line)
         } catch is OCR.Failed { /* Malformed image. */ }
 
-        // Stored formats: PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
+        // Stored formats: single-frame PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
         try check(try Images.prepare(png, kind: "png") == ("png", png))
         try check(try Images.prepare(webp, kind: "webp") == ("webp", webp))
         let tiff = try Images.convert(png, to: "public.tiff")
@@ -432,6 +752,24 @@ struct IOTests {
         try check(fromHEIC.kind == "jpeg" && fromHEIC.data.starts(with: [0xFF, 0xD8]))
         let jpeg = try Images.convert(png, to: "public.jpeg")
         try check(try Images.prepare(jpeg, kind: "jpeg") == ("jpeg", jpeg))
+
+        // Checks see the primary frame alone, so an animation is never kept as
+        // it is: only the still that was checked is stored.
+        let frames = NSMutableData()
+        let writer = CGImageDestinationCreateWithData(frames, "public.png" as CFString, 2, nil)!
+        for words in ["HELLO", "SECRET"] {
+            let frame = NSBitmapImageRep(data: picture(words: words))!.cgImage!
+            CGImageDestinationAddImage(writer, frame, [kCGImagePropertyPNGDictionary: [
+                kCGImagePropertyAPNGDelayTime: 0.5]] as CFDictionary)
+        }
+        try check(CGImageDestinationFinalize(writer))
+        let animation = frames as Data
+        try check(CGImageSourceGetCount(try Images.source(animation).0) == 2)
+        let still = try Images.prepare(animation, kind: "png")
+        try check(still.kind == "png" && still.data != animation)
+        let (stillSource, stillWidth, _) = try Images.source(still.data)
+        try check(CGImageSourceGetCount(stillSource) == 1 && stillWidth == 256)
+        try check(try OCR.text(in: still.data).uppercased().contains("HELLO"))
 
         // Above 24 MP: downscaled to fit.
         let stored = try Images.prepare(picture(width: 6000, height: 4100, words: ""), kind: "png")
@@ -473,6 +811,7 @@ struct IOTests {
         var ocrFails = false
         let ocrGate = DispatchSemaphore(value: 0)
         var holdOCR = false
+        var secure = false, fullscreen = false
         let png = picture()
         let formats: [(type: String, data: Data, kind: String)] = [
             ("public.png", png, "png"), ("public.jpeg", try Images.convert(png, to: "public.jpeg"), "jpeg"),
@@ -481,12 +820,14 @@ struct IOTests {
         ]
         // Room for the largest image and 100 bytes more.
         guard let largest = formats.max(by: { $0.data.count < $1.data.count }) else { throw Check(line: #line) }
-        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { false },
-                                       access: { _ in access }, ocr: { _ in
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { fullscreen },
+                                       secureInput: { secure }, access: { _ in access }, ocr: { _ in
             if lock.withLock({ holdOCR }) { ocrGate.wait() }
             if ocrFails { throw OCR.Failed() }
             return "recognised"
-        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150)) { event in lock.withLock { events.append(event) } }
+        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150), remoteTimeout: .milliseconds(400)) { event in
+            lock.withLock { events.append(event) }
+        }
         queue.sync {
             watcher.options = .init(paused: false, ignoreRemote: false, denied: ["com.example.vault"], suspendFullscreen: false)
             watcher.poll()
@@ -527,22 +868,55 @@ struct IOTests {
         try check(ordered.map { $0["text"] as? String } == ["one", "two", "three"])
         try check(ordered.allSatisfy { ($0["created"] as? Int ?? 0) >= before && $0["source"] as? String == "Editor" })
 
-        // Marked, excluded and own copies are skipped quietly; an unknown app is not excluded.
+        // Marked, excluded and own copies are skipped quietly. Both the front
+        // app and the source marker are checked; an empty marker names nobody.
+        let editor = front, vault = ClipboardWatcher.Origin(bundle: "com.example.vault", name: "Vault")
         try copy(text("secret", [("org.nspasteboard.ConcealedType", Data())]))
         try copy(text("transient", [("de.petermaurer.TransientPasteboardType", Data())]))
         try copy(text("from a helper", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
-        front = .init(bundle: "com.example.vault", name: "Vault")
+        front = vault
         try copy(text("from the vault app"))
+        try copy(text("with an empty marker", [("org.nspasteboard.source", Data())]))
+        try copy(text("naming an allowed helper", [("org.nspasteboard.source", Data("com.example.editor".utf8))]))
         let own = board.prepareForNewContents(with: [])
         board.setString("Draupnir's own write", forType: .string)
         queue.sync {
             watcher.own(own)
             watcher.poll()
         }
+        _ = try take(0)
+        // A marked copy is rejected before any of its data is read, the source marker included.
+        front = editor
+        let marked = Provider("com.example.editor"), item = NSPasteboardItem()
+        try check(item.setDataProvider(marked, forTypes: [.string, .source]) && item.setData(Data(), forType: .concealed))
+        board.clearContents()
+        try check(board.writeObjects([item]))
+        try offMain { queue.sync { watcher.poll() } }
+        try check(marked.requests == 0)
+        // With exclusions set, a copy no app can be named for is not kept, and that is reported.
         front = .init(bundle: nil, name: nil)
         try copy(text("unknown app"))
-        try check(try requests(1)[0]["source"] as? String == "Clipboard")
-        front = .init(bundle: "com.example.editor", name: "Editor")
+        guard case .skipped(.unknownOrigin) = try take(1)[0] else { throw Check(line: #line) }
+        try copy(text("named by its marker", [("org.nspasteboard.source", Data("com.example.helper".utf8))]))
+        try check(try requests(1)[0]["text"] as? String == "named by its marker")
+        front = editor
+
+        // Nothing is kept while secure input is on (a password field, Secure Keyboard Entry).
+        secure = true
+        try copy(text("typed securely"))
+        _ = try take(0)
+        secure = false
+        // The full-screen pause also applies to Universal Clipboard copies, when
+        // they are noticed and again when they are read.
+        queue.sync { watcher.options.suspendFullscreen = true }
+        fullscreen = true
+        try copy(text("phone in full screen", [("com.apple.is-remote-clipboard", Data())]))
+        fullscreen = false
+        try copy(text("phone, then full screen", [("com.apple.is-remote-clipboard", Data())]))
+        fullscreen = true
+        _ = try take(0)
+        fullscreen = false
+        queue.sync { watcher.options.suspendFullscreen = false }
 
         // Universal Clipboard: two quick copies keep the latest.
         try copy(text("phone one", [("com.apple.is-remote-clipboard", Data())]))
@@ -550,6 +924,45 @@ struct IOTests {
         let remote = try requests(1)[0]
         try check(remote["text"] as? String == "phone two" && remote["remote"] as? Bool == true
                   && remote["source"] as? String == "Universal Clipboard")
+
+        // A transfer that stalls (here: a provider waiting for the main thread,
+        // which this test keeps busy) is given up after a hard limit and
+        // reported. Local copies are kept meanwhile; the late result is dropped.
+        let phone = Provider("phone, late", needsMain: true), remoteItem = NSPasteboardItem()
+        try check(remoteItem.setDataProvider(phone, forTypes: [.string]) && remoteItem.setData(Data(), forType: .remote))
+        board.clearContents()
+        try check(board.writeObjects([remoteItem]))
+        queue.sync { watcher.poll() }
+        guard case .skipped(.remoteTimeout) = try take(1)[0] else { throw Check(line: #line) }
+        RunLoop.main.run(until: .now + 0.5) // The stalled read now gets its answer, too late.
+        _ = try take(0)
+        try check(phone.requests > 0)
+        try copy(text("local meanwhile"))
+        try check(try requests(1)[0]["text"] as? String == "local meanwhile")
+        try copy(text("phone three", [("com.apple.is-remote-clipboard", Data())]))
+        try check(try requests(1)[0]["text"] as? String == "phone three")
+
+        // A paste never hides a copy the watcher had not seen yet: it is captured
+        // before the paste replaces it, and once only.
+        func paste() throws {
+            _ = try queue.sync {
+                try watcher.pasting { changed in
+                    try Paste.transaction(board, content: PasteContent(["kind": "text", "text": "pasted"]),
+                                          protection: .concealed, allowUnrestorable: false, deadline: .now() + 5,
+                                          timing: unread, connected: { true }, verify: { true }, send: {}, changed: changed)
+                }
+            }
+        }
+        copyElsewhere(board, "unpolled")
+        try paste()
+        queue.sync { watcher.poll() }
+        try check(board.string(forType: .string) == "unpolled")
+        try check(try requests(1)[0]["text"] as? String == "unpolled")
+        // A Universal Clipboard copy waiting to be read follows the clipboard to its restored generation.
+        try write(board, text("phone, pasted over", [("com.apple.is-remote-clipboard", Data())]))
+        queue.sync { watcher.poll() }
+        try paste()
+        try check(try requests(1)[0]["text"] as? String == "phone, pasted over")
 
         // Images: stored formats, a preview, OCR, and Private when OCR fails.
         for format in formats {
@@ -581,6 +994,15 @@ struct IOTests {
         try check(saved.map { $0["kind"] as? String } == [largest.kind, "text", "text"])
         try check(saved.map { $0["text"] as? String } == ["", "rich", "plain"])
 
+        // Text waiting to be saved counts against the budget too (it is never dropped).
+        lock.withLock { holdOCR = true }
+        try copy([[(largest.type, largest.data)]])
+        try copy(text(String(repeating: "t", count: 150)))
+        try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 50))]))
+        lock.withLock { holdOCR = false }
+        ocrGate.signal()
+        try check(try requests(3).map { $0["kind"] as? String } == [largest.kind, "text", "text"])
+
         // Rich text too large to keep is kept as its plain text.
         try copy(text("huge", [("public.html", Data(count: Images.maxBytes + 1))]))
         let huge = try requests(1)[0]
@@ -606,12 +1028,42 @@ struct IOTests {
         queue.sync { watcher.options.paused = true }
         try copy(text("paused"))
         _ = try take(0)
+
+        // At quit, images still waiting skip OCR and are kept as private, and
+        // the queue is drained within a limit.
+        queue.sync { watcher.options.paused = false }
+        lock.withLock { holdOCR = true }
+        try copy([[("public.png", png)]])
+        try copy([[("public.png", picture(width: 16, height: 16, words: ""))]]) // Fits the small budget alongside.
+        var drained: Bool?
+        DispatchQueue.global().async {
+            let result = watcher.drain(within: .seconds(10))
+            lock.withLock { drained = result }
+        }
+        usleep(200_000)
+        lock.withLock { holdOCR = false }
+        ocrGate.signal()
+        let last = try requests(2)
+        try check(last[0]["ocr"] as? String == "recognised" && last[1]["private"] as? Bool == true && last[1]["ocr"] == nil)
+        try check(lock.withLock { drained } == true)
     }
 
     // MARK: IPC
 
-    private static func socketTests(_ root: URL) throws {
-        let directory = root.appendingPathComponent("io-\(getpid())/data")
+    /// The socket lives in `<root>/data`, and Darwin limits a socket path to
+    /// 104 bytes including the terminator: use the root that leaves the shortest path.
+    static func socketDirectory(among roots: [String]) throws -> URL {
+        let limit = MemoryLayout.size(ofValue: sockaddr_un().sun_path)
+        let candidates = roots.map { URL(fileURLWithPath: $0).appendingPathComponent("data") }
+        func bytes(_ url: URL) -> Int { url.appendingPathComponent("agent.sock").path.utf8.count + 1 }
+        guard let shortest = candidates.min(by: { bytes($0) < bytes($1) }), bytes(shortest) <= limit else {
+            throw Failure("Every fixture root makes the agent socket path longer than Darwin's \(limit)-byte limit "
+                          + "(shortest: \(candidates.map(bytes).min() ?? 0) bytes). Run from a shorter checkout or TMPDIR.")
+        }
+        return shortest
+    }
+
+    private static func socketTests(_ directory: URL) throws {
         let lock = try InstanceLock(directory: directory)
         do {
             _ = try InstanceLock(directory: directory)
@@ -628,14 +1080,14 @@ struct IOTests {
                 board.clearContents()
                 board.setString("original", forType: .string)
                 do {
-                    _ = try Paste.transaction(board, content: PasteContent(["text": "test"]), concealed: true,
+                    _ = try Paste.transaction(board, content: PasteContent(["text": "test"]), protection: .secret,
                                               allowUnrestorable: false, deadline: deadline, connected: connected, verify: {
                         if board.types?.contains(.injected) == true {
                             swapped.signal()
                             precondition(disconnected.wait(timeout: deadline) == .success)
                         }
                         return true
-                    }, send: { fatalError("Disconnected peer triggered a paste.") }, restored: { _ in })
+                    }, send: { fatalError("Disconnected peer triggered a paste.") }, changed: { _ in })
                 } catch let abort as Paste.Abort where abort.code == .disconnected {
                     try check(board.string(forType: .string) == "original")
                     aborted.signal()
@@ -682,12 +1134,13 @@ struct IOTests {
         do {
             try snapshotTests()
             try pasteTests()
+            try concealedCopyTests()
             try contentTests()
             try keyTests()
             try targetTests()
             try imageTests()
             try watcherTests()
-            try socketTests(URL(fileURLWithPath: CommandLine.arguments[1]))
+            try socketTests(socketDirectory(among: Array(CommandLine.arguments.dropFirst())))
             print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper, capture and IPC passed.")
         } catch {
             print("IO test failed:", error)
