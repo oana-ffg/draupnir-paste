@@ -326,7 +326,7 @@ fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn archive_path(root: &Path, id: &str) -> PathBuf {
+pub(super) fn archive_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.clip"))
 }
 
