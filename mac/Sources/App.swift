@@ -337,12 +337,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if profile.probe { finishProbe() }
     }
 
-    private func installEditMenu() {
+    func installEditMenu() {
         let bar = NSMenu(), edit = NSMenu(title: "Edit")
         let top = NSMenuItem()
         top.submenu = edit
         bar.addItem(NSMenuItem())
         bar.addItem(top)
+        edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        edit.addItem(.separator())
         for (name, action, key) in [("Cut", #selector(NSText.cut(_:)), "x"),
                                     ("Copy", #selector(NSText.copy(_:)), "c"),
                                     ("Paste", #selector(NSText.paste(_:)), "v"),
@@ -430,13 +433,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         action: .init(title: "Reset Sensitive Vault…") { [weak self] in self?.resetVault() })
     }
 
-    /// A vault operation found the private key missing or wrong. The vault
-    /// stays unavailable from now on, also after a restart, until it is reset.
+    /// Disable the current session. Launch checks key presence, tags and the
+    /// hardware binding again, so a restored Keychain can recover the vault.
     private func vaultDamaged(_ damage: VaultKeyDamage) {
         guard vaultKeys?.tag == damage.tag else { return }
         vault.end()
         vaultKeys = nil
-        preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
+        if damage.kind == .mismatched {
+            preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
+        }
         vaultChanged(reason: damage.localizedDescription + " New possible secrets stay Private.")
     }
 
@@ -595,6 +600,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func notify(_ message: String) {
         profile.notify(message) { [weak self] error in
             DispatchQueue.main.async {
+                guard let error else { self?.problems.clear(.notifications); return }
                 self?.problems.report(.notifications, code: "error", "Draupnir could not show a notification. \(error.localizedDescription)")
             }
         }
@@ -628,6 +634,14 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !found.isEmpty { problems.set(.deletion, found) }
         status(cloud.enabled ? "Deleted here. Sync pending." : "Deleted here.")
         cloud.modified()
+    }
+
+    func archiveApproval() -> (LAContext) -> Void {
+        let started = locks
+        return { [weak self] _ in
+            guard let self, self.locks == started else { return }
+            self.change(["op": "grantArchive"])
+        }
     }
 
     func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }

@@ -130,6 +130,9 @@ func verifyVaultSession() throws {
 func verifyDrawerKeys(_ workspace: URL) throws {
     _ = NSApplication.shared
     let app = App(profile: testProfile(workspace))
+    let oldMenu = NSApp.mainMenu
+    app.installEditMenu()
+    defer { NSApp.mainMenu = oldMenu }
     let drawer = Drawer(app)
     guard let content = drawer.contentView else { throw Failure("Missing drawer content") }
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
@@ -138,8 +141,8 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     func visible(_ title: String) -> Bool {
         descendants(content).contains { ($0 as? NSButton)?.title == title && !$0.isHiddenOrHasHiddenAncestor }
     }
-    func command(_ key: String, _ keyCode: UInt16, repeated: Bool = false) throws {
-        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+    func command(_ key: String, _ keyCode: UInt16, repeated: Bool = false, shift: Bool = false) throws {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shift ? [.command, .shift] : .command, timestamp: 0,
                                            windowNumber: drawer.windowNumber, context: nil, characters: key,
                                            charactersIgnoringModifiers: key, isARepeat: repeated, keyCode: keyCode)
         else { throw Failure("Cannot make a key event") }
@@ -201,11 +204,23 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     // ⌘⌫ removes the selected clip at once, ⌘Z brings it back, and the core
     // deletes it when the undo window ends, also after the drawer hides.
     let ids = try (1...3).map { try Core.call(["op": "capture", "kind": "text", "text": "Undo check \($0)", "source": "Test"]).required("id") }
-    drawer.show(ids.enumerated().map { ["id": $1, "kind": "text", "text": "Undo check", "created": 100 - $0, "source": "Test"] },
-                labels: [])
+    let rows: [JSON] = ids.enumerated().map { ["id": $1, "kind": "text", "text": "Undo check", "created": 100 - $0, "source": "Test"] }
+    drawer.show(rows, labels: [])
     try expect(selection() == ids[0])
     search.stringValue = ""
     try expect(drawer.makeFirstResponder(search))
+    editor.undoManager?.removeAllActions()
+    editor.insertText("hi", replacementRange: NSRange(location: 0, length: 0))
+    editor.breakUndoCoalescing()
+    try expect(editor.undoManager?.canUndo == true)
+    try command("z", 6)
+    try expect(editor.string.isEmpty)
+    try command("Z", 6, shift: true)
+    try expect(editor.string == "hi")
+    editor.insertText("", replacementRange: NSRange(location: 0, length: 2))
+    editor.breakUndoCoalescing()
+    try expect(editor.string.isEmpty && editor.undoManager?.canUndo == true)
+    drawer.show(rows, labels: []) // Results for the cleared search have arrived.
     try command("\u{7f}", 51, repeated: true)
     try expect(app.deletions.pending == nil)
     try command("\u{7f}", 51)
@@ -213,10 +228,10 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try expect(selection() == ids[1])
     try expect(visible("Undo"))
     try expect(cards().first?.number == 1)
-    // The field still owns undo for its earlier edits. After editing ends,
-    // undo applies to the card.
-    try expect(drawer.makeFirstResponder(nil))
+    // The more recent clip deletion can be undone without leaving the cleared field.
     try command("z", 6)
+    try expect(app.deletions.pending == nil && editor.string.isEmpty)
+    try expect(drawer.makeFirstResponder(nil))
     try expect(cards().count == 3 && selection() == ids[0] && !visible("Undo"))
     try expect(try Core.call(["op": "get", "id": ids[0]]).item().string("id") == ids[0])
     try command("\u{7f}", 51)
@@ -241,7 +256,7 @@ func verifyArchiveCore() throws {
     let page = try ArchiveIndex.search(query: "", before: nil, limit: 5)
     try expect(page.items.count <= 5)
     try expect(failure { try ArchiveIndex.restore("missing") }?.coreCode == .notFound)
-    try expect(failure { try ArchiveIndex.delete("missing") }?.coreCode == .notFound)
+    try expect(failure { try Core.call(ArchiveIndex.deleteRequest("missing")) }?.coreCode == .notFound)
 }
 
 /// Deletions stay hidden until the core answers, survive the drawer, come
@@ -294,8 +309,23 @@ func verifyLock(_ workspace: URL) throws {
     try waitFor { result != nil }
     try result?.get()
     try expect(board.types?.contains(.concealed) == true)
+    func archiveSearch(after approve: (LAContext) -> Void) throws -> JSON {
+        approve(LAContext())
+        var finished = false
+        Core.background({ () }, then: { _ in finished = true })
+        try waitFor { finished }
+        let query: JSON = ["op": "archive.search", "agent": "test", "query": "synthetic",
+                           "requestId": UUID().uuidString, "deadline": Int((Date.now.timeIntervalSince1970 + 5) * 1000)]
+        let data = Core.agent(try JSONSerialization.data(withJSONObject: query))
+        guard let reply = try JSONSerialization.jsonObject(with: data) as? JSON else { throw Failure("Invalid agent reply") }
+        return reply
+    }
+    let pending = app.archiveApproval()
     app.lock()
     try expect(board.pasteboardItems?.isEmpty == true)
+    try expect(try archiveSearch(after: pending).string("code") == "refused")
+    try expect(try archiveSearch(after: app.archiveApproval())["ok"] as? Bool == true)
+    try Core.call(["op": "revokeGrants"])
     result = nil
     app.io.copy(item: ["kind": "text", "text": "expired"], concealed: true, expires: .distantPast) { result = $0 }
     try waitFor { result != nil }

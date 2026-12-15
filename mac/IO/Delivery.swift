@@ -27,8 +27,9 @@ final class PasteDelivery: NSObject, NSPasteboardItemDataProvider {
     private let secret: Bool
     private let lock = NSLock()
     private var armed = false
-    /// A secret was asked for before arming.
+    /// The offer was read too early, cancelled or completed.
     private var withdrawn = false
+    private var delivered = false
     private let requests = DispatchSemaphore(value: 0)
 
     init(_ content: PasteContent, secret: Bool) {
@@ -49,24 +50,39 @@ final class PasteDelivery: NSObject, NSPasteboardItemDataProvider {
 
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
                     provideDataForType type: NSPasteboard.PasteboardType) {
-        // Decided when the request began, before any work.
-        let counted = lock.withLock { () -> Bool? in
-            if secret && (withdrawn || !armed) {
+        lock.withLock {
+            guard !withdrawn else { return }
+            if secret && !armed {
                 withdrawn = true
-                return nil
+                return
             }
-            return armed
+            guard let flavor = content.first(where: { $0.type == type }) else { return }
+            if item.setData(flavor.data, forType: type) && armed {
+                delivered = true
+                requests.signal()
+            }
         }
-        guard let counted, let flavor = content.first(where: { $0.type == type }) else { return }
-        if item.setData(flavor.data, forType: type) && counted { requests.signal() }
     }
 
-    /// Wait for the target to read the content. Returns whether a counted request arrived.
+    /// Close the offer under the same lock as publication. A cancellation
+    /// wakes the board queue but cannot count as a successful read.
+    @discardableResult
+    func withdraw() -> Bool {
+        lock.withLock {
+            guard !withdrawn else { return delivered }
+            withdrawn = true
+            armed = false
+            requests.signal()
+            return delivered
+        }
+    }
+
     func waitForDelivery(_ timing: Timing) -> Bool {
-        guard requests.wait(timeout: .now() + timing.request) == .success else { return false }
-        let finished = DispatchTime.now() + timing.reading
-        while DispatchTime.now() < finished,
-              requests.wait(timeout: min(.now() + timing.quiet, finished)) == .success {}
-        return true
+        if requests.wait(timeout: .now() + timing.request) == .success {
+            let finished = DispatchTime.now() + timing.reading
+            while !lock.withLock({ withdrawn }), DispatchTime.now() < finished,
+                  requests.wait(timeout: min(.now() + timing.quiet, finished)) == .success {}
+        }
+        return withdraw()
     }
 }

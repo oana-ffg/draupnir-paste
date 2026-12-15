@@ -116,6 +116,7 @@ final class ClipboardWatcher {
     func own(_ count: Int) {
         dispatchPrecondition(condition: .onQueue(queue))
         lastChange = count
+        remote = nil
     }
 
     /// Run a paste on `queue`. A copy not seen yet is captured before the
@@ -126,6 +127,9 @@ final class ClipboardWatcher {
     func pasting<T>(_ paste: (_ changed: (Paste.Change) -> Void) throws -> T) rethrows -> T {
         dispatchPrecondition(condition: .onQueue(queue))
         poll()
+        // Intermediate own writes may still be followed by a restore. Only
+        // the final generation decides whether the pending transfer survives.
+        defer { if remote?.count != lastChange { remote = nil } }
         return try paste { change in
             switch change {
             case .own(let count):
@@ -195,8 +199,11 @@ final class ClipboardWatcher {
     private func read(_ count: Int, observed: String?, remote: Bool, denied: Set<String>) -> Result<Clipboard.Clip?, Error> {
         func excluded(_ name: String) -> Bool { name == Bundle.main.bundleIdentifier || denied.contains(name) }
         if let observed, excluded(observed) { return .success(nil) }
-        guard board.changeCount == count, let items = board.pasteboardItems,
+        guard board.changeCount == count, let items = board.pasteboardItems, !items.isEmpty,
               items.allSatisfy({ Clipboard.excluded.isDisjoint(with: $0.types) }) else { return .success(nil) }
+        do {
+            if try ClipboardSnapshot.isProtected(board.name) { return .success(nil) }
+        } catch { return .failure(error) }
         var named = observed?.isEmpty == false
         for item in items where item.types.contains(.source) {
             guard board.changeCount == count else { return .success(nil) }

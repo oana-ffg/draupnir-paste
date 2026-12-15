@@ -20,7 +20,7 @@ final class AgentSocket {
     private let listener: DispatchSourceRead
     private static let limit = 1024 * 1024 - 1 // Reserve the newline.
 
-    init(lock: InstanceLock, handle: @escaping (Data, DispatchTime, () -> Bool) throws -> Data,
+    init(lock: InstanceLock, requestBudget: DispatchTimeInterval = .seconds(5), handle: @escaping (Data, DispatchTime, () -> Bool) throws -> Data,
          report: @escaping (String) -> Void) throws {
         let directory = lock.descriptor
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -73,7 +73,7 @@ final class AgentSocket {
                   fcntl(client, F_SETFD, FD_CLOEXEC) == 0, fcntl(client, F_SETFL, O_NONBLOCK) == 0,
                   setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, 4) == 0 else { return }
             autoreleasepool {
-                let deadline = DispatchTime.now() + 5
+                let deadline = DispatchTime.now() + requestBudget
                 let reply: Data
                 do {
                     let request = try Self.read(client, deadline)
@@ -91,9 +91,12 @@ final class AgentSocket {
                 } catch {
                     reply = Data(#"{"ok":false,"error":"Agent request failed or exceeded limits.","code":"error"}"#.utf8)
                 }
+                // An expired request still has a definite answer. Delivery and
+                // restoration may also have outlasted the request deadline.
+                let writeDeadline = DispatchTime.now() + .milliseconds(500)
                 (reply + [10]).withUnsafeBytes { bytes in
                     var offset = 0
-                    while offset < bytes.count && Self.ready(client, Int16(POLLOUT), deadline) {
+                    while offset < bytes.count && Self.ready(client, Int16(POLLOUT), writeDeadline) {
                         let count = send(client, bytes.baseAddress! + offset, bytes.count - offset, 0)
                         guard count > 0 else { return } // Peer disconnected.
                         offset += count

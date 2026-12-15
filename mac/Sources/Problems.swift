@@ -9,7 +9,7 @@ final class Problems {
     /// Where a problem comes from, in menu order. `sync` is a sync request
     /// that failed; `syncReport` holds the conditions the last sync reported.
     enum Source: String, CaseIterable {
-        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
+        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, capture, sync, syncReport, syncKeychain, maintenance, notifications
     }
 
     struct Action {
@@ -65,7 +65,7 @@ final class Problems {
             let code = String(parts[1])
             let summary = code == "storage_unavailable" ? "Reconnect storage to finish pending work."
                 : "An earlier \(source.rawValue) problem needs attention (\(code))."
-            entries[source, default: []].append(.init(code: code, message: summary))
+            entries[source, default: []].append(withDismiss(.init(code: code, message: summary), source))
         }
         schedule()
     }
@@ -74,14 +74,21 @@ final class Problems {
 
     var all: [Problem] { Source.allCases.flatMap { entries[$0] ?? [] } }
 
+    private func withDismiss(_ problem: Problem, _ source: Source) -> Problem {
+        guard source == .notifications || source == .syncKeychain else { return problem }
+        var result = problem
+        result.action = .init(title: "Dismiss") { [weak self] in self?.clear(source) }
+        return result
+    }
+
     func set(_ source: Source, _ problems: [Problem]) {
-        entries[source] = problems.isEmpty ? nil : problems
+        entries[source] = problems.isEmpty ? nil : problems.map { withDismiss($0, source) }
         let prefix = source.rawValue + ":"
         let previous = records.filter { $0.key.hasPrefix(prefix) }
         records = records.filter { !$0.key.hasPrefix(prefix) }
         for problem in problems {
             let key = key(source, problem)
-            let continuing = source == .sync && !immediate(problem)
+            let continuing = source == .sync && !immediate(source, problem)
                 ? previous.first { !$0.key.hasSuffix(":unauthorized") }?.value : nil
             records[key] = previous[key] ?? continuing ?? Record(firstSeen: now(), notified: false)
         }
@@ -89,13 +96,14 @@ final class Problems {
         changed()
     }
 
-    private func immediate(_ problem: Problem) -> Bool {
+    private func immediate(_ source: Source, _ problem: Problem) -> Bool {
         ["unauthorized", "vault_unavailable", "archive_overdue"].contains(problem.code)
+            || (source == .sync && CoreError.Code(rawValue: problem.code)?.stopsSync == true)
     }
 
     private func due(_ source: Source, _ problem: Problem) -> Date? {
         guard let record = records[key(source, problem)], !record.notified else { return nil }
-        if immediate(problem) { return record.firstSeen }
+        if immediate(source, problem) { return record.firstSeen }
         if source == .sync { return record.firstSeen + 6 * 3600 }
         if problem.code == "storage_unavailable" { return record.firstSeen + 24 * 3600 }
         return nil

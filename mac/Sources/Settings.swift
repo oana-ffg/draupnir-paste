@@ -89,7 +89,8 @@ final class SettingsWindow: NSWindow {
         ], spacing: 10)
 
         let grant = ActionButton("Allow CLI Archive Access for 15 Minutes") { [weak app] in
-            authenticate("Grant temporary archive search and restore access") { _ in app?.change(["op": "grantArchive"]) }
+            guard let app else { return }
+            authenticate("Grant temporary archive search and restore access", completion: app.archiveApproval())
         }
         let migrate = ActionButton("Import Pesty…") { [weak self] in self?.migrate() }
         let encrypted = column([
@@ -174,7 +175,7 @@ final class SettingsWindow: NSWindow {
     // MARK: General
 
     override func resignKey() { cancelRecording(); super.resignKey() }
-    override func close() { cancelRecording(); super.close() }
+    override func close() { cancelRecording(); sync.close(); super.close() }
     override func becomeKey() { super.becomeKey(); showLogin() }
 
     func showShortcut() {

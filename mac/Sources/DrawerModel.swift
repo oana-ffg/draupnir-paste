@@ -113,8 +113,9 @@ enum ArchiveIndex {
     }
 
     /// Delete an archived item here and on every synced device.
-    static func delete(_ id: String) throws -> [Problems.Problem] {
-        let reply = try Core.call(["op": "archiveDelete", "id": id])
+    static func deleteRequest(_ id: String) -> JSON { ["op": "archiveDelete", "id": id] }
+
+    static func deletionProblems(_ reply: JSON) throws -> [Problems.Problem] {
         guard reply["problems"] is [JSON] else { throw Failure("Invalid archive reply") }
         return Problems.parse(reply)
     }

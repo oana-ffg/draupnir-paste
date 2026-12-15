@@ -23,6 +23,19 @@ final class MacIO {
     private var concealedCopy: ConcealedCopy?
     private let sessionLock = NSLock()
     private var session = 0
+    private weak var activeDelivery: PasteDelivery?
+
+    func track(_ delivery: PasteDelivery) {
+        sessionLock.withLock { activeDelivery = delivery }
+    }
+
+    private func endSession() {
+        let active = sessionLock.withLock {
+            session += 1
+            return activeDelivery
+        }
+        active?.withdraw()
+    }
 
     /// A queued write or an in-progress preflight must not publish after a lock.
     private func sessionCheck() -> () -> Bool {
@@ -68,7 +81,7 @@ final class MacIO {
     /// without OCR, as private). Waits a bounded time; what is left then is
     /// logged, because the app is going away.
     func stop() {
-        sessionLock.withLock { session += 1 }
+        endSession()
         timer?.cancel()
         timer = nil
         server = nil
@@ -88,7 +101,7 @@ final class MacIO {
     /// progress delayed it; it then happens as soon as that paste ends.
     @discardableResult
     func clearConcealed() -> Bool {
-        sessionLock.withLock { session += 1 }
+        endSession()
         return onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
     }
 
@@ -231,7 +244,7 @@ final class MacIO {
         return try watcher.pasting { observe in
             try Paste.transaction(board, content: content, protection: protection, prepared: prepared, own: concealedCopy,
                                   allowUnrestorable: allowUnrestorable, deadline: deadline,
-                                  connected: connected, verify: {
+                                  track: track, connected: connected, verify: {
                 guard let current = PasteTarget.current() else { return false }
                 return current.name == target && current.pid == before.pid && valid()
             }, send: {

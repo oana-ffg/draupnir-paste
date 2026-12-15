@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import LocalAuthentication
 
 /// Synthetic text the core classifies as a secret.
@@ -27,7 +28,9 @@ func verifyVaultKeyChecks(_ pair: JSON) throws {
     let ready = Startup.VaultKey.ready(VaultKeys(slot: .a, publicKey: publicKey))
     // Keys from before tags existed are accepted; they are checked when used.
     try expect(try vault(keychain { _ in }) == ready)
-    try expect(try vault(keychain { $0.tags[.vaultPrivate] = VaultKeys.tag(publicKey) }) == ready)
+    let restored = keychain { $0.tags[.vaultPrivate] = VaultKeys.tag(publicKey) }
+    try expect(try vault(restored) == ready)
+    try expect(try vault(restored, damaged: [VaultKeys.tag(publicKey)]) == ready)
     let missing = try vault(keychain { $0.items[.vaultPrivate] = nil })
     try expect(unavailable(missing) == VaultKeyDamage(.missing, tag: "").localizedDescription)
     let mismatched = VaultKeyDamage(.mismatched, tag: "").localizedDescription
@@ -51,7 +54,7 @@ func verifyVaultKeyChecks(_ pair: JSON) throws {
     }
     try expect(try vault(complete) == .resuming(VaultKeys(slot: .b, publicKey: publicKey)) && complete.items[.vaultSlots] == "a>b")
 
-    try expect(unavailable(try vault(complete, damaged: [VaultKeys.tag(publicKey)])) != nil)
+    try expect(try vault(complete, damaged: [VaultKeys.tag(publicKey)]) == .resuming(VaultKeys(slot: .b, publicKey: publicKey)))
     try expect(complete.items[.vaultSlots] == "a>b" && complete.items[.vaultPrivateB] != nil)
 
     // A vault protected by the Secure Enclave is not reset without it.
@@ -86,11 +89,20 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     try run("missingPrivateKey", in: "missing")
     try run("damagedWhileRunning", in: "runtime")
     if #available(macOS 26, *) { try run("runtimeEnclave", in: "hybrid") }
+    if #available(macOS 26, *) {
+        try run("seedHybrid", in: "hybridPending")
+        try run("unfinishedHybrid", in: "hybridPending")
+    }
+    if #available(macOS 26, *) {
+        try run("commitHybrid", in: "committedHybrid")
+        try run("preserveHybrid", in: "committedHybrid")
+    }
     try run("archiveLifecycle", in: "archiving")
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
     }
+    try run("restoredKey", in: "seed")
     try run("incompleteReset", in: "incomplete")
     try run("unfinishedReset", in: "unfinished")
     try run("committedReset", in: "committed")
@@ -142,7 +154,17 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         let disconnected = try ArchiveIndex.search(query: "fixture", before: nil, limit: 4)
         try expect(disconnected.items.count == 3 && disconnected.problems.contains { $0.code == "storage_unavailable" })
         try expect(failure { try ArchiveIndex.restore(ids[1]) }?.coreCode == .storageUnavailable)
-        try expect(try ArchiveIndex.delete(ids[1]).contains { $0.code == "storage_unavailable" })
+        // Confirm and quit immediately, with unrelated core work still queued.
+        let app = App(profile: testProfile(directory, keychain: keychain))
+        let drawer = Drawer(app)
+        let release = DispatchSemaphore(value: 0)
+        Core.background({ release.wait() }, then: { _ in })
+        defer { release.signal() }
+        drawer.deleteConfirmedArchive(ids[1])
+        try expect(app.deletions.pending == nil && app.deletions.hidden.contains(ids[1]))
+        app.deletions.finish()
+        try expect(app.deletions.hidden.isEmpty)
+        try expect(app.problems.entries[.deletion]?.contains { $0.code == "storage_unavailable" } == true)
         try FileManager.default.moveItem(at: offline, to: root)
         try expect(Problems.parse(try Core.call(["op": "maintain", "syncEnabled": false])).isEmpty)
         try expect(failure { try ArchiveIndex.restore(ids[1]) }?.coreCode == .notFound)
@@ -179,6 +201,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(keys.slot == .a && opened.vaultReason == nil)
         try usable(keys)
         try keychain.save(saved)
+    case "restoredKey":
+        let profile = testProfile(directory, keychain: keychain)
+        guard let tag = keychain.tags[.vaultPrivate] else { throw Failure("Missing tag") }
+        profile.preferences.set([tag], .vaultDamaged)
+        guard let keys = try Startup.open(profile).vault else { throw Failure("Restored key still marked damaged") }
+        try expect(profile.preferences.strings(.vaultDamaged).isEmpty)
+        try usable(keys)
     case "incompleteReset":
         // Stopped after writing the new private key: the old keys stay in use.
         let pair = try Core.call(["op": "keypair"])
@@ -189,6 +218,34 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         guard let keys = opened.vault else { throw Failure("Lost the vault after an incomplete reset") }
         try expect(keys.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
         try usable(keys)
+    case "seedHybrid":
+        guard #available(macOS 26, *) else { throw Failure("No software ML-KEM") }
+        let recipient = try testRecipient()
+        let opened = try Startup.open(testProfile(directory, keychain: keychain, enclave: { store, account, check in
+            try check()
+            let encoded = recipient.representation.base64EncodedString()
+            try store.add(account, encoded, nil)
+            return (recipient.publicKey, KeyItem.tag(of: encoded))
+        }))
+        try expect(opened.vault?.slot == .a && (try secretClass()) == "secret")
+        let pair = try Core.call(["op": "keypair"])
+        keychain.items[.vaultPrivateB] = try pair.required("privateKey")
+        keychain.items[.vaultPublicB] = try pair.required("publicKey")
+        keychain.tags[.vaultPrivateB] = VaultKeys.tag(try pair.required("publicKey"))
+        keychain.items[.vaultEnclaveB] = try testRecipient().representation.base64EncodedString()
+        keychain.items[.vaultSlots] = "a>b"
+        try keychain.save(saved)
+    case "unfinishedHybrid":
+        guard #available(macOS 26, *) else { throw Failure("No software ML-KEM") }
+        let before = keychain.items[.vaultEnclave]
+        let opened = try Startup.open(testProfile(directory, keychain: keychain, enclave: { store, account, _ in
+            guard let value = try store.read(account), let data = Data(base64Encoded: value) else { throw Failure("Missing test key") }
+            let key = try MLKEM768.PrivateKey(integrityCheckedRepresentation: data)
+            return (key.publicKey.rawRepresentation, KeyItem.tag(of: value))
+        }))
+        try expect(opened.vault?.slot == .a && keychain.items[.vaultSlots] == "a")
+        try expect(keychain.items[.vaultEnclave] == before && keychain.items[.vaultEnclaveB] == nil)
+        try expect(try Core.call(["op": "vaultSummary"])["count"] as? Int == 1)
     case "unfinishedReset":
         // Complete new keys the core never switched to: the old binding still proves the original keys.
         let pair = try Core.call(["op": "keypair"])
@@ -202,6 +259,31 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(old.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPublicB] == nil)
         try usable(old)
         try expect(try secretClass() == "secret")
+    case "commitHybrid":
+        guard #available(macOS 26, *), let first = try open().vault else { throw Failure("Vault unavailable") }
+        var store = keychain.store
+        let set = store.set
+        store.set = { account, value in
+            if account == .vaultSlots && value == "b" { throw Failure("Simulated interruption") }
+            try set(account, value)
+        }
+        let reset = try Startup.resetVault(store: store, context: LAContext(), enclave: testRecipient, active: first)
+        try expect(reset.unfinished != nil && keychain.items[.vaultSlots] == "a>b")
+        try expect(try secretClass() == "secret")
+        try keychain.save(saved)
+    case "preserveHybrid":
+        try expect(try open().vault == nil)
+        let before = keychain.items, tags = keychain.tags
+        try expect(before[.vaultEnclaveB] != nil && before[.vaultEnclave] == nil)
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: nil) } != nil)
+        try expect(keychain.items == before && keychain.tags == tags)
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(),
+                                                    enclave: { throw Failure("Enclave busy") }) } != nil)
+        try expect(keychain.items == before && keychain.tags == tags)
+        if #available(macOS 26, *) {
+            try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: testRecipient) } is Failure)
+            try expect(keychain.items == before && keychain.tags == tags)
+        }
     case "committedReset":
         // The core switched, then selecting the new slot failed: the record still says a reset is running.
         guard let old = try open().vault else { throw Failure("Vault unavailable") }
@@ -217,6 +299,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try keychain.save(saved)
         // A second attempt must not discard the only live slot if selection still fails.
         try expect(failure { try Startup.resetVault(store: store, context: LAContext(), enclave: nil, active: reset.keys) } != nil)
+        try usable(reset.keys)
+        // The switch might have committed without the caller learning the outcome.
+        // Its cached "active" key would then be the old one until the next open.
+        let before = keychain.items
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(),
+                                                    enclave: { throw Failure("Unavailable") }, active: old) } != nil)
+        try expect(keychain.items == before)
         try usable(reset.keys)
     case "damagedReset":
         keychain.items[.vaultPrivateB] = nil

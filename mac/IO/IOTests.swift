@@ -61,6 +61,7 @@ struct IOTests {
         /// Answers only through the main thread, as AppKit serves other processes' requests.
         let needsMain: Bool
         private(set) var requests = 0
+        var onRequest: (() -> Void)?
         private let lock = NSLock()
         private var done = false
         var finished: Bool { lock.withLock { done } }
@@ -72,19 +73,22 @@ struct IOTests {
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
             defer { lock.withLock { done = true } }
             requests += 1
+            onRequest?()
             if needsMain && !Thread.isMainThread { DispatchQueue.main.sync {} }
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
             if let value { item.setString(value, forType: type) }
         }
     }
 
-    /// Text with a concealed marker flagged not-to-be-saved, as some password managers write it through Carbon.
-    private static func notSavedConcealed(_ board: NSPasteboard) throws {
+    /// Carbon protection on the text itself or on a concealed marker.
+    private static func notSaved(_ board: NSPasteboard, concealed: Bool = true) throws {
         var reference: Pasteboard?
         try check(PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr)
         guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
         try check(PasteboardClear(reference) == noErr)
-        try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData, []) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData,
+                                          concealed ? [] : .notSaved) == noErr)
+        guard concealed else { return }
         try check(PasteboardPutItemFlavor(reference, item, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
                                           text("synthetic transaction") as CFData, []) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
@@ -120,6 +124,17 @@ struct IOTests {
     }
 
     // MARK: Snapshots
+
+    private static func snapshotGeneration() throws {
+        let board = board()
+        let provider = Provider("first")
+        provider.onRequest = { board.clearContents() }
+        try lazy(board, provider)
+        let generation = board.changeCount
+        let result = try snapshot(board, access: .allowed)
+        try check(board.changeCount != generation)
+        try check(result.unrestorable == .changed && result.changeCount == board.changeCount)
+    }
 
     private static func snapshotTests() throws {
         let board = board()
@@ -168,7 +183,7 @@ struct IOTests {
             try check(board.writeObjects([item]))
             try check(try snapshot(board, access: .allowed).unrestorable == .protected && provider.requests == 0)
         }
-        try notSavedConcealed(board)
+        try notSaved(board)
         try check(try snapshot(board, access: .allowed).unrestorable == .protected)
 
         // Even a matching transaction cannot override an explicit Carbon not-saved flag.
@@ -467,11 +482,11 @@ struct IOTests {
         }
 
         // Concealed content whose marker cannot be recreated is never put back as plain text.
-        try notSavedConcealed(board)
+        try notSaved(board)
         try expect(.unrestorable) { try transaction(board) { fatalError("Sent over another app's secret.") } }
         try check(board.string(forType: .string) == "hunter2" && board.types?.contains(.concealed) == true)
         let staleConsent = try IOTests.snapshot(board, access: .allowed)
-        try notSavedConcealed(board)
+        try notSaved(board)
         try expect(.clipboardChanged) {
             try transaction(board, prepared: staleConsent, allowUnrestorable: true) { }
         }
@@ -618,13 +633,33 @@ struct IOTests {
         let ordinary = PasteDelivery(text, secret: false)
         ordinary.pasteboard(nil, item: early, provideDataForType: .string)
         try check(early.string(forType: .string) == "served" && ordinary.arm() && !ordinary.waitForDelivery(unread))
-        ordinary.pasteboard(nil, item: late, provideDataForType: .string)
-        try check(late.string(forType: .string) == "served" && ordinary.waitForDelivery(unread))
+        let next = PasteDelivery(text, secret: false)
+        try check(next.arm())
+        next.pasteboard(nil, item: late, provideDataForType: .string)
+        try check(late.string(forType: .string) == "served" && next.waitForDelivery(unread))
         let secret = PasteDelivery(text, secret: true), declined = NSPasteboardItem()
         secret.pasteboard(nil, item: declined, provideDataForType: .string)
         try check(declined.types.isEmpty && !secret.arm())
         secret.pasteboard(nil, item: declined, provideDataForType: .string)
         try check(declined.types.isEmpty && !secret.waitForDelivery(unread))
+
+        // A request first arriving during restoration cannot receive the secret.
+        let timedOut = PasteDelivery(text, secret: true)
+        try check(timedOut.arm() && !timedOut.waitForDelivery(.init(request: .milliseconds(0))))
+        let afterTimeout = NSPasteboardItem()
+        timedOut.pasteboard(nil, item: afterTimeout, provideDataForType: .string)
+        try check(afterTimeout.types.isEmpty && !timedOut.arm())
+
+        for quit in [false, true] {
+            let io = MacIO(board: Self.board(), agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in })
+            let active = PasteDelivery(text, secret: true)
+            io.track(active)
+            try check(active.arm())
+            if quit { io.stop() } else { try check(io.clearConcealed()) }
+            let afterLock = NSPasteboardItem()
+            active.pasteboard(nil, item: afterLock, provideDataForType: .string)
+            try check(afterLock.types.isEmpty && !active.waitForDelivery(unread))
+        }
 
         // Copy writes every flavour at once; nothing lazy outlives Draupnir.
         let board = board()
@@ -855,6 +890,20 @@ struct IOTests {
 
     // MARK: Capture
 
+    private static func watcherProtection() throws {
+        let board = board(), queue = DispatchQueue(label: "test.notSaved")
+        var captures = 0
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: "test", name: nil) },
+                                       fullscreen: { false }, secureInput: { false }, access: { _ in .allowed }, ocr: { _ in "" }) {
+            if case .captured = $0 { captures += 1 }
+        }
+        queue.sync { watcher.options.paused = false; watcher.poll() }
+        try notSaved(board, concealed: false)
+        try check(try snapshot(board, access: .allowed).unrestorable == .protected)
+        queue.sync { watcher.poll() }
+        try check(watcher.drain(within: .seconds(2)) && captures == 0)
+    }
+
     private static func watcherTests() throws {
         let board = board()
         let queue = DispatchQueue(label: "test.pasteboard")
@@ -863,7 +912,7 @@ struct IOTests {
         var front = ClipboardWatcher.Origin(bundle: "com.example.editor", name: "Editor")
         var access = ClipboardAccess.allowed
         var ocrFails = false
-        let ocrGate = DispatchSemaphore(value: 0)
+        let ocrStarted = DispatchSemaphore(value: 0), ocrGate = DispatchSemaphore(value: 0)
         var holdOCR = false
         var secure = false, fullscreen = false
         let png = picture()
@@ -876,7 +925,7 @@ struct IOTests {
         guard let largest = formats.max(by: { $0.data.count < $1.data.count }) else { throw Check(line: #line) }
         let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { fullscreen },
                                        secureInput: { secure }, access: { _ in access }, ocr: { _ in
-            if lock.withLock({ holdOCR }) { ocrGate.wait() }
+            if lock.withLock({ holdOCR }) { ocrStarted.signal(); ocrGate.wait() }
             if ocrFails { throw OCR.Failed() }
             return "recognised"
         }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150), remoteTimeout: .milliseconds(400)) { event in
@@ -1055,6 +1104,7 @@ struct IOTests {
         // A full queue skips images, keeps rich text as plain text and never drops text.
         lock.withLock { holdOCR = true }
         try copy([[(largest.type, largest.data)]])
+        try check(ocrStarted.wait(timeout: .now() + 10) == .success)
         try copy([[(largest.type, largest.data)]])
         try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 200))]))
         try copy(text("plain"))
@@ -1072,6 +1122,7 @@ struct IOTests {
         // Text waiting to be saved counts against the budget too (it is never dropped).
         lock.withLock { holdOCR = true }
         try copy([[(largest.type, largest.data)]])
+        try check(ocrStarted.wait(timeout: .now() + 10) == .success)
         try copy(text(String(repeating: "t", count: 150)))
         try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 50))]))
         lock.withLock { holdOCR = false }
@@ -1110,17 +1161,15 @@ struct IOTests {
         lock.withLock { holdOCR = true }
         try copy([[("public.png", png)]])
         try copy([[("public.png", picture(width: 16, height: 16, words: ""))]]) // Fits the small budget alongside.
-        var drained: Bool?
-        DispatchQueue.global().async {
-            let result = watcher.drain(within: .seconds(10))
-            lock.withLock { drained = result }
-        }
-        usleep(200_000)
+        try check(ocrStarted.wait(timeout: .now() + 10) == .success)
+        // The first OCR is running, the next is queued. Mark the queue as
+        // finishing before allowing the first one to return.
+        try check(!watcher.drain(within: .milliseconds(0)))
         lock.withLock { holdOCR = false }
         ocrGate.signal()
         let last = try requests(2)
         try check(last[0]["ocr"] as? String == "recognised" && last[1]["private"] as? Bool == true && last[1]["ocr"] == nil)
-        try check(lock.withLock { drained } == true)
+        try check(watcher.drain(within: .seconds(10)))
     }
 
     // MARK: IPC
@@ -1148,7 +1197,12 @@ struct IOTests {
         let swapped = DispatchSemaphore(value: 0)
         let disconnected = DispatchSemaphore(value: 0)
         let aborted = DispatchSemaphore(value: 0)
-        let service = try AgentSocket(lock: lock, handle: { request, deadline, connected in
+        let service = try AgentSocket(lock: lock, requestBudget: .seconds(1), handle: { request, deadline, connected in
+            if request == Data("expire".utf8) {
+                // Refuse only after the actual request deadline.
+                try check(DispatchSemaphore(value: 0).wait(timeout: deadline) == .timedOut)
+                return try JSONSerialization.data(withJSONObject: Paste.Abort(.expired, "Expired").refusal)
+            }
             if request == Data("cancel".utf8) {
                 let board = NSPasteboard.withUniqueName()
                 defer { board.releaseGlobally() }
@@ -1194,6 +1248,11 @@ struct IOTests {
         let handle = try connectClient()
         try handle.write(contentsOf: request)
         try check(try handle.readToEnd() == request)
+        let late = try connectClient()
+        try late.write(contentsOf: Data("expire\n".utf8))
+        guard let data = try late.readToEnd(), !data.isEmpty,
+              let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Check(line: #line) }
+        try check(reply["code"] as? String == "expired" && reply["status"] as? String == "aborted")
         let peer = try connectClient()
         try peer.write(contentsOf: Data("cancel\n".utf8))
         try check(swapped.wait(timeout: .now() + 5) == .success)
@@ -1206,13 +1265,14 @@ struct IOTests {
         let board = board(), queue = DispatchQueue(label: "test.remote")
         var secure = false, tasks: [() -> Void] = [], timers: [() -> Void] = []
         let lock = NSLock()
-        var delivered = 0, timeouts = 0
+        var delivered = 0, timeouts = 0, unknown = 0
         let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: nil, name: nil) },
             fullscreen: { false }, secureInput: { secure }, access: { _ in .allowed }, ocr: { _ in "" },
             schedule: { _, task in timers.append(task) }, transferRead: { tasks.append($0) }) { event in
             lock.withLock {
                 if case .captured = event { delivered += 1 }
                 if case .skipped(.remoteTimeout) = event { timeouts += 1 }
+                if case .skipped(.unknownOrigin) = event { unknown += 1 }
             }
         }
         queue.sync { watcher.options.paused = false; watcher.poll() }
@@ -1237,6 +1297,22 @@ struct IOTests {
         queue.sync { timers.removeLast()() }
         try remote("also waiting")
         queue.sync { timers.removeLast()() }
+        try check(lock.withLock { timeouts == 2 })
+        try remote("superseded by copy")
+        queue.sync { watcher.own(board.clearContents()); timers.removeLast()() }
+        let afterCopy = lock.withLock { timeouts }
+        try remote("superseded by paste")
+        queue.sync {
+            watcher.pasting { change in change(.own(board.clearContents())) }
+            timers.removeLast()()
+        }
+        queue.sync {
+            watcher.options.denied = ["test.denied"]
+            board.clearContents()
+            watcher.poll()
+        }
+        try check(lock.withLock { unknown == 0 })
+        try check(afterCopy == 2)
         try check(lock.withLock { timeouts == 2 })
         tasks.removeFirst()()
         queue.sync {}
@@ -1272,6 +1348,7 @@ struct IOTests {
         defer { boards.forEach { $0.releaseGlobally() } }
         do {
             try auditTests()
+            try snapshotGeneration()
             try snapshotTests()
             try remoteInterleavings()
             try pasteTests()
@@ -1280,6 +1357,7 @@ struct IOTests {
             try keyTests()
             try targetTests()
             try imageTests()
+            try watcherProtection()
             try watcherTests()
             try socketTests(socketDirectory(among: Array(CommandLine.arguments.dropFirst())))
             print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper, capture and IPC passed.")

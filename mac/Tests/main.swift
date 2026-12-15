@@ -79,7 +79,7 @@ func testProfile(_ directory: URL, keychain: FakeKeychain = FakeKeychain(),
                  enclave: Startup.Prepare? = nil, notify: @escaping (String) -> Void = { _ in }) -> Profile {
     Profile(directory: directory, preferences: .memory(), keys: keychain.store, enclave: enclave,
             pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)),
-            notify: { message, _ in notify(message) }, probe: false)
+            notify: { message, completed in notify(message); completed(nil) }, probe: false)
 }
 
 /// A blank PNG.
@@ -174,11 +174,21 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
         throw Failure("Used an unavailable vault")
     } catch let error as CoreError where error.code == .vaultUnavailable {}
     let previous = keychain.items[.vaultPublic]
+    // A pre-commit write failure must not block a subsequent reset with no active slot.
+    var partial = keychain.store
+    let add = partial.add
+    partial.add = { account, value, tag in
+        if account == .vaultPublicB { throw Failure("Public key write failed") }
+        try add(account, value, tag)
+    }
+    try expect(failure { try Startup.resetVault(store: partial, context: LAContext(), enclave: recipient) } != nil)
+    try expect(try !VaultSlot.b.exists(keychain.store))
     if let key = try recipient?() {
         let wrong = Startup.EnclaveKey(representation: key.representation, publicKey: key.publicKey,
                                        decapsulate: { _ in SymmetricKey(size: .bits256) })
         try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: { wrong }) }?.coreCode == .unauthorized)
         try expect(keychain.items[.vaultPublic] == previous)
+        try expect(keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
     }
     let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: recipient)
     try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
@@ -242,6 +252,11 @@ func verifyProblems() throws {
     problems.checkDeadlines()
     problems.checkDeadlines()
     try expect(notified.count == 6 && notified.last == "Never store this text")
+    problems.report(.notifications, code: "error", "Synthetic failure")
+    let fresh = problems.entries[.notifications]?.first?.action
+    problems = make()
+    problems.entries[.notifications]?.first?.action?.perform()
+    try expect(fresh != nil && problems.entries[.notifications] == nil)
     try expect(Problems.parse(["problems": [["code": "storage_unavailable", "message": "m"]]]).map(\.code) == ["storage_unavailable"])
 }
 
