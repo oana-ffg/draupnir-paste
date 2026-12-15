@@ -1,0 +1,6 @@
+# CI and local builds use this exact toolchain. Raise it deliberately, together with
+# `rust-version` in Cargo.toml, after `cargo clippy` and the tests pass on it.
+[toolchain]
+channel = "1.99.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

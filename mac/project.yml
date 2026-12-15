@@ -9,7 +9,7 @@ targets:
     sources:
       - Sources
       - IO
-      - path: build/Sparkle/LICENSE
+      - path: ../THIRD_PARTY_NOTICES.txt
         buildPhase: resources
     dependencies:
       - framework: build/Sparkle/Sparkle.xcframework
@@ -27,8 +27,10 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Draupnir.entitlements
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
+        # Cargo.toml holds the version. CURRENT_PROJECT_VERSION is derived from it
+        # (major·10000 + minor·100 + patch); scripts/release.py versions checks both.
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 1
+        CURRENT_PROJECT_VERSION: 100
         RUST_DIR: $(SRCROOT)/../target/release
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(RUST_DIR)']
         OTHER_LDFLAGS: ['$(inherited)', '$(RUST_DIR)/libdraupnir_paste_core.a']
