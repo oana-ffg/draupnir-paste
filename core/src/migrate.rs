@@ -318,16 +318,13 @@ impl Store {
                 let class = if markup {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
                         Ok(data) => store::verdict(kind, text, ocr, &Zeroizing::new(data)),
-                        Err(_) => policy::Class::Private,
+                        Err(error) if code_of(&error) == sync::STORAGE => policy::Class::Private,
+                        Err(error) => return Err(error),
                     }
                 } else {
                     store::verdict(kind, text, ocr, &[])
                 };
                 if class != policy::Class::Ordinary {
-                    tx.execute(
-                        "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
-                        [id],
-                    )?;
                     Store::withdraw(&tx, self.archive.as_deref(), id)?;
                 }
                 tx.execute(

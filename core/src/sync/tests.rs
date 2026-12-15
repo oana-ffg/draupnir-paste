@@ -950,8 +950,6 @@ impl Node {
         let mut store = self.store.borrow_mut();
         let store = &mut *store;
         let tx = store.db.transaction().unwrap();
-        tx.execute("UPDATE clips SET private=1,visible=0 WHERE id=?", [id])
-            .unwrap();
         Store::withdraw(&tx, store.archive.as_deref(), id).unwrap();
         tx.commit().unwrap();
     }
@@ -3115,5 +3113,43 @@ fn spool_budget_includes_rekeys_before_the_row_moves() -> Result<()> {
     a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
     assert_eq!(used()?, before);
     assert_eq!(a.store.borrow().full(&id)?["data"], b64(b"frame"));
+    Ok(())
+}
+
+#[test]
+fn private_repeat_with_a_failed_repair_still_withdraws_all_ordinary_copies() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    std::fs::rename(&blobs, a.dir.path().join("unplugged"))?;
+    let image = photo("frame");
+    let first = a.capture(image.clone());
+    let mut pinned = image.clone();
+    pinned["pinned"] = json!(true);
+    let recent = a.capture(pinned);
+    a.sync()?;
+    let path = a.store(|s| store::attachment(&s.db, &s.blobs, &recent))?;
+    std::fs::write(&path, b"broken")?;
+    a.execute_sql(
+        "UPDATE clips SET spooled=? WHERE id=?",
+        params![store::SPOOL_LIMIT - 45, &first],
+    );
+    let mut repeat = image.clone();
+    repeat["private"] = json!(true);
+    repeat["importId"] = json!("picture-1");
+    assert_eq!(
+        code_of(a.native("capture", repeat.clone()).unwrap_err()),
+        STORAGE
+    );
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM clips WHERE private AND NOT syncable"),
+        2
+    );
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM imports"), 0);
+    a.sync()?;
+    assert!(relay.row(&first).unwrap().deleted && relay.row(&recent).unwrap().deleted);
+    a.execute_sql("UPDATE clips SET spooled=45", []);
+    assert_eq!(a.native("capture", repeat)?["class"], "private");
+    assert_eq!(a.store.borrow().full(&recent)?["data"], image["data"]);
     Ok(())
 }

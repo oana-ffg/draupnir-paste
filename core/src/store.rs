@@ -951,27 +951,31 @@ impl Store {
         else {
             return Ok(None);
         };
+        // A stronger privacy verdict must survive even if repairing a
+        // damaged attachment then fails or the app stops mid-write. Leave
+        // the import receipt and recency update for a successful retry.
+        let mut private = private;
+        if placement != Placement::Ordinary {
+            let tx = self.db.transaction()?;
+            let demoted = tx
+                .prepare(
+                    "SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified",
+                )?
+                .query_map([digest], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for copy in &demoted {
+                Store::withdraw(&tx, self.archive.as_deref(), copy)?;
+            }
+            tx.commit()?;
+            for copy in demoted {
+                private |= copy == id;
+                self.grants.remove(&copy);
+            }
+        }
         if blob {
             self.repair_attachment(&id, digest, clip.data)?;
         }
         let tx = self.db.transaction()?;
-        // Every copy of the content the user has not declared harmless.
-        let demoted = if placement == Placement::Ordinary {
-            Vec::new()
-        } else {
-            tx.prepare("SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified")?
-                .query_map([digest], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for copy in &demoted {
-            tx.execute(
-                "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
-                [copy],
-            )?;
-            Store::withdraw(&tx, self.archive.as_deref(), copy)?;
-        }
-        let demote = demoted.contains(&id);
-        let private = private || demote;
         // An import keeps its original date, so it never moves a newer copy
         // down. A copy within the same second still moves to the top here.
         if !kept && clip.created >= created {
@@ -979,7 +983,7 @@ impl Store {
                 "UPDATE clips SET created=?1,ord=(SELECT max(ord)+1 FROM clips) WHERE id=?2",
                 params![clip.created, id],
             )?;
-            if syncable && !demote && clip.created > created {
+            if syncable && !private && clip.created > created {
                 queue_put(&tx, &id, EDIT_DATE)?;
             }
         }
@@ -999,9 +1003,6 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        for copy in &demoted {
-            self.grants.remove(copy);
-        }
         let class = if private { "private" } else { "ordinary" };
         Ok(Some((id, class)))
     }

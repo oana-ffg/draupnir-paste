@@ -689,13 +689,13 @@ impl Store {
         Ok(())
     }
 
-    /// Make a clip local-only inside the caller's transaction, for example
+    /// Make a clip private inside the caller's transaction, for example
     /// when it is reclassified as private or moved to the vault. Uploads still
     /// queued for it are dropped. If it may have reached the relay, a signed
     /// deletion removes it there and on every peer, archives included, and the
     /// archived copy here goes now. Even an unacknowledged put may already
     /// be in flight, so treat syncable history as potentially replicated.
-    /// Call it before removing the clip or after changing its class:
+    /// Call it before removing the clip or to demote it in place:
     /// `Store::withdraw(&tx, self.archive.as_deref(), id)`.
     pub(crate) fn withdraw(
         tx: &rusqlite::Connection,
@@ -709,7 +709,10 @@ impl Store {
                  UNION ALL SELECT 1 FROM pending WHERE id=?1",
             )?
             .exists([id])?;
-        tx.execute("UPDATE clips SET syncable=0,hoardable=0 WHERE id=?", [id])?;
+        tx.execute(
+            "UPDATE clips SET private=1,visible=0,seen=0,syncable=0,hoardable=0 WHERE id=?",
+            [id],
+        )?;
         tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
             let root = archive.context("archive unconfigured")?;
