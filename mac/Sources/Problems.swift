@@ -8,7 +8,7 @@ import Foundation
 final class Problems {
     /// Where a problem comes from, in menu order.
     enum Source: String, CaseIterable {
-        case history, vault, shortcut, agents, capture, sync, maintenance, notifications
+        case history, vault, shortcut, agents, clipboard, capture, sync, maintenance, notifications
     }
 
     struct Action {

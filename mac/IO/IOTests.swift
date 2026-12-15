@@ -450,6 +450,153 @@ struct IOTests {
         try check(try Images.thumbnail(png).starts(with: [137, 80, 78, 71]))
     }
 
+    // MARK: Capture
+
+    private static func watcherTests() throws {
+        let board = board()
+        let queue = DispatchQueue(label: "test.pasteboard")
+        let lock = NSLock()
+        var events: [ClipboardWatcher.Event] = []
+        var front = ClipboardWatcher.Origin(bundle: "com.example.editor", name: "Editor")
+        var access = ClipboardAccess.allowed
+        var ocrFails = false
+        let ocrGate = DispatchSemaphore(value: 0)
+        var holdOCR = false
+        let png = picture()
+        let formats: [(type: String, data: Data, kind: String)] = [
+            ("public.png", png, "png"), ("public.jpeg", try Images.convert(png, to: "public.jpeg"), "jpeg"),
+            ("public.tiff", try Images.convert(png, to: "public.tiff"), "png"),
+            ("public.heic", try Images.convert(png, to: "public.heic"), "jpeg")
+        ]
+        // Room for the largest image and 100 bytes more.
+        guard let largest = formats.max(by: { $0.data.count < $1.data.count }) else { throw Check(line: #line) }
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { false },
+                                       access: { _ in access }, ocr: { _ in
+            if lock.withLock({ holdOCR }) { ocrGate.wait() }
+            if ocrFails { throw OCR.Failed() }
+            return "recognised"
+        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150)) { event in lock.withLock { events.append(event) } }
+        queue.sync {
+            watcher.options = .init(paused: false, ignoreRemote: false, denied: ["com.example.vault"], suspendFullscreen: false)
+            watcher.poll()
+        }
+        func copy(_ items: [Item]) throws {
+            try write(board, items)
+            queue.sync { watcher.poll() }
+        }
+        func text(_ value: String, _ extra: Item = []) -> [Item] { [[("public.utf8-plain-text", Data(value.utf8))] + extra] }
+        /// Wait until `count` events arrived, then take them.
+        func take(_ count: Int, line: Int = #line) throws -> [ClipboardWatcher.Event] {
+            let deadline = Date.now + 20
+            while lock.withLock({ events.count }) < count, Date.now < deadline { usleep(5000) }
+            usleep(200_000) // Nothing more may arrive.
+            return try lock.withLock {
+                defer { events = [] }
+                try check(events.count == count, line: line)
+                return events
+            }
+        }
+        func requests(_ count: Int, line: Int = #line) throws -> [[String: Any]] {
+            try take(count, line: line).map {
+                guard case .captured(let request) = $0 else { throw Check(line: line) }
+                return request
+            }
+        }
+
+        // The first copy reports the access state. Copies reach history in
+        // order, dated when they were copied.
+        let before = Int(Date().timeIntervalSince1970)
+        for word in ["one", "two", "three"] { try copy(text(word)) }
+        let first = try take(4)
+        guard case .access(.allowed) = first[0] else { throw Check(line: #line) }
+        let ordered = try first.dropFirst().map { event -> [String: Any] in
+            guard case .captured(let request) = event else { throw Check(line: #line) }
+            return request
+        }
+        try check(ordered.map { $0["text"] as? String } == ["one", "two", "three"])
+        try check(ordered.allSatisfy { ($0["created"] as? Int ?? 0) >= before && $0["source"] as? String == "Editor" })
+
+        // Marked, excluded and own copies are skipped quietly; an unknown app is not excluded.
+        try copy(text("secret", [("org.nspasteboard.ConcealedType", Data())]))
+        try copy(text("transient", [("de.petermaurer.TransientPasteboardType", Data())]))
+        try copy(text("from a helper", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
+        front = .init(bundle: "com.example.vault", name: "Vault")
+        try copy(text("from the vault app"))
+        let own = board.prepareForNewContents(with: [])
+        board.setString("Draupnir's own write", forType: .string)
+        queue.sync {
+            watcher.own(own)
+            watcher.poll()
+        }
+        front = .init(bundle: nil, name: nil)
+        try copy(text("unknown app"))
+        try check(try requests(1)[0]["source"] as? String == "Clipboard")
+        front = .init(bundle: "com.example.editor", name: "Editor")
+
+        // Universal Clipboard: two quick copies keep the latest.
+        try copy(text("phone one", [("com.apple.is-remote-clipboard", Data())]))
+        try copy(text("phone two", [("com.apple.is-remote-clipboard", Data())]))
+        let remote = try requests(1)[0]
+        try check(remote["text"] as? String == "phone two" && remote["remote"] as? Bool == true
+                  && remote["source"] as? String == "Universal Clipboard")
+
+        // Images: stored formats, a preview, OCR, and Private when OCR fails.
+        for format in formats {
+            try copy([[(format.type, format.data)]])
+            let image = try requests(1)[0]
+            try check(image["kind"] as? String == format.kind && image["thumb"] is String
+                      && image["ocr"] as? String == "recognised" && image["private"] == nil)
+        }
+        ocrFails = true
+        try copy([[("public.png", png)]])
+        let unchecked = try requests(1)[0]
+        try check(unchecked["private"] as? Bool == true && unchecked["ocr"] == nil)
+        ocrFails = false
+
+        // A full queue skips images, keeps rich text as plain text and never drops text.
+        lock.withLock { holdOCR = true }
+        try copy([[(largest.type, largest.data)]])
+        try copy([[(largest.type, largest.data)]])
+        try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 200))]))
+        try copy(text("plain"))
+        lock.withLock { holdOCR = false }
+        ocrGate.signal()
+        let queued = try take(4)
+        guard case .skipped(.backlog) = queued[0] else { throw Check(line: #line) }
+        let saved = try queued.dropFirst().map { event -> [String: Any] in
+            guard case .captured(let request) = event else { throw Check(line: #line) }
+            return request
+        }
+        try check(saved.map { $0["kind"] as? String } == [largest.kind, "text", "text"])
+        try check(saved.map { $0["text"] as? String } == ["", "rich", "plain"])
+
+        // Rich text too large to keep is kept as its plain text.
+        try copy(text("huge", [("public.html", Data(count: Images.maxBytes + 1))]))
+        let huge = try requests(1)[0]
+        try check(huge["kind"] as? String == "text" && huge["data"] == nil)
+
+        // Content Draupnir does not read is reported; an empty clipboard is not.
+        try copy([[("com.example.private-format", Data([1, 2, 3]))]])
+        guard case .skipped(.unsupported) = try take(1)[0] else { throw Check(line: #line) }
+        board.clearContents()
+        queue.sync { watcher.poll() }
+        _ = try take(0)
+
+        // Without access nothing is read, and the state is reported once per change.
+        access = .ask
+        try copy(text("not read"))
+        try copy(text("not read either"))
+        guard case .access(.ask) = try take(1)[0] else { throw Check(line: #line) }
+        access = .allowed
+        try copy(text("read again"))
+        let resumed = try take(2)
+        guard case .access(.allowed) = resumed[0], case .captured = resumed[1] else { throw Check(line: #line) }
+
+        queue.sync { watcher.options.paused = true }
+        try copy(text("paused"))
+        _ = try take(0)
+    }
+
     // MARK: IPC
 
     private static func socketTests(_ root: URL) throws {
@@ -528,8 +675,9 @@ struct IOTests {
             try keyTests()
             try targetTests()
             try imageTests()
+            try watcherTests()
             try socketTests(URL(fileURLWithPath: CommandLine.arguments[1]))
-            print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper and IPC passed.")
+            print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper, capture and IPC passed.")
         } catch {
             print("IO test failed:", error)
             exit(1)

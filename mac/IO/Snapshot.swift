@@ -5,6 +5,9 @@ import Carbon
 /// (System Settings › Privacy & Security › Paste from Other Apps).
 enum ClipboardAccess {
     case allowed, ask, denied
+    /// The general pasteboard before its first access alert: the next read
+    /// asks, after which the setting is Ask and Draupnir is listed in System Settings.
+    case undecided
 
     static func of(_ board: NSPasteboard) -> Self {
         guard #available(macOS 15.4, *) else { return .allowed }
@@ -12,8 +15,8 @@ enum ClipboardAccess {
         case .alwaysAllow: return .allowed
         case .alwaysDeny: return .denied
         case .ask: return .ask
-        // Until the first access alert, the general pasteboard asks; other pasteboards allow.
-        case .default: return board.name == .general ? .ask : .allowed
+        // Other pasteboards allow by default.
+        case .default: return board.name == .general ? .undecided : .allowed
         @unknown default: return .ask
         }
     }
@@ -37,7 +40,7 @@ struct ClipboardSnapshot {
         case providerGone
         case tooLarge
         case tooSlow
-        /// Paste from Other Apps is set to Ask or Deny for Draupnir.
+        /// Paste from Other Apps is not set to Allow for Draupnir.
         case noAccess
 
         var explanation: String {

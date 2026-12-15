@@ -20,6 +20,16 @@ A paste puts the clip on the clipboard, sends ⌘V to the target and puts the pr
 
 An explicit Copy is a real copy: the clip's formats and the transaction ID only, kept to this Mac, so other clipboard managers record it. Vault and Private clips are copied concealed and cleared after 60 seconds if they are still on the clipboard.
 
+## Capture (Mac)
+
+- The general pasteboard is polled every 240 ms on the same queue that pastes and copies; nothing else touches it.
+- Skipped quietly, by design: copies marked transient, concealed or auto-generated (nspasteboard.org markers and the older `de.petermaurer.TransientPasteboardType`, `com.typeit4me.clipping`, `Pasteboard generator type`, `com.agilebits.onepassword` and `net.antelle.keeweb`), Draupnir's own writes, and copies from excluded apps. The app is the one named in `org.nspasteboard.source`, else the frontmost app; a copy from an unknown app is kept. Common password managers are added to the excluded apps once. "Pause in full screen apps" (off by default) skips only while the front window is known to be full screen.
+- Copies are saved one at a time, oldest first, dated when they were copied. Images waiting to be saved may use at most 256 MB; beyond that an image is skipped, rich text keeps its plain text and text always waits its turn.
+- Universal Clipboard copies are read after 450 ms on the same queue; when a newer copy replaces one meanwhile, only the newer one is kept.
+- Images: PNG, WebP and JPEG are stored as they are when they fit; HEIC becomes JPEG, TIFF becomes PNG, anything above 24 MP is downscaled, and the 25 MiB limit applies to the result. Each capture carries a preview (`thumb`) and its OCR text; when OCR fails the image is stored as a possible secret (`private: true`). Rich text that cannot be read or is over 25 MiB is kept as plain text.
+- A copy that cannot be saved (too large, unreadable, an unsupported format, a full queue, or refused by history) is counted in the Problems list until dismissed. A copy kept as a possible secret or moved to the vault says so in the status line.
+- When Paste from Other Apps is set to Ask or Deny for Draupnir, nothing is read and a problem explains how to allow it. Before the first access alert, the next copy is read so macOS asks once and lists Draupnir in System Settings.
+
 ## Startup (Mac)
 
 - The single-instance lock (an exclusive `flock` on the 0700 data directory) is taken before history opens; the agent socket lives in that locked directory.

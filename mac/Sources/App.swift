@@ -86,25 +86,77 @@ final class App: NSObject, NSApplicationDelegate {
                 reply["accessibility"] = AXIsProcessTrusted()
                 return try JSONSerialization.data(withJSONObject: reply)
             }
-            if operation == "stage" || operation == "archive.restore" {
-                DispatchQueue.main.async { [weak self] in self?.localChange() }
-            } else {
-                DispatchQueue.main.async { [weak self] in self?.drawer?.refresh() }
+            // Only changes refresh the drawer; reads leave it as it is.
+            switch operation {
+            case "stage", "archive.restore": DispatchQueue.main.async { [weak self] in self?.localChange() }
+            case "slot.put", "slot.delete", "paste-once": DispatchQueue.main.async { [weak self] in self?.drawer?.refresh() }
+            default: break
             }
             return result
         } catch {
             return Data(#"{"ok":false,"error":"Invalid agent message","code":"invalid"}"#.utf8)
         }
-    }, capture: { [weak self] request in
-        do {
-            try Core.call(request)
-            DispatchQueue.main.async { [weak self] in self?.localChange() }
-        } catch {
-            DispatchQueue.main.async { [weak self] in
-                self?.problems.report(.capture, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
-            }
+    }, capture: { [weak self] event in
+        guard case .captured(let request) = event else {
+            return DispatchQueue.main.async { [weak self] in self?.captureChanged(event) }
         }
-    }, report: { [weak self] message in self?.problems.report(.capture, code: "error", message) })
+        // On the capture queue, so captures reach history in copy order.
+        let result = Result { try Core.call(request) }
+        DispatchQueue.main.async { [weak self] in self?.captured(result) }
+    }, agentProblem: { [weak self] message in
+        DispatchQueue.main.async { [weak self] in self?.problems.report(.agents, code: "error", message) }
+    })
+
+    /// Copies not saved since the user last dismissed them, by reason.
+    private var skipped: [String: Int] = [:]
+
+    private func captured(_ result: Result<JSON, Error>) {
+        do {
+            // Say where a copy went when it is not ordinary history, so it never just disappears.
+            switch try result.get().string("class") {
+            case "private": status("Kept on this Mac only, as a possible secret.")
+            case "secret": status("Moved to the Sensitive Vault.")
+            default: break
+            }
+            localChange()
+        } catch {
+            skip(error.localizedDescription)
+        }
+    }
+
+    private func captureChanged(_ event: ClipboardWatcher.Event) {
+        switch event {
+        case .captured: break
+        case .skipped(let reason):
+            switch reason {
+            case .tooLarge: skip("Too large to keep.")
+            case .unreadable: skip("Could not be read.")
+            case .unsupported: skip("In a format Draupnir does not keep.")
+            case .backlog: skip("Arrived while earlier images were still being saved.")
+            }
+        case .access(.allowed), .access(.undecided): problems.clear(.clipboard)
+        case .access(let state):
+            let setting = state == .ask ? "Ask" : "Deny"
+            problems.report(.clipboard, code: "error",
+                            "Draupnir cannot save copies: Paste from Other Apps is set to \(setting) for Draupnir. "
+                            + "Choose Allow in System Settings › Privacy & Security.",
+                            action: .init(title: "Open Privacy & Security…") {
+                // The pane's own address; a direct link to the setting is not documented.
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security") { NSWorkspace.shared.open(url) }
+            })
+        }
+    }
+
+    /// Count a copy that was not saved, until the user dismisses the list.
+    private func skip(_ reason: String) {
+        skipped[reason, default: 0] += 1
+        let lines = skipped.sorted { $0.key < $1.key }.map { "\($0.value) × \($0.key)" }
+        problems.report(.capture, code: "error", "Copies not saved: " + lines.joined(separator: " "),
+                        action: .init(title: "Dismiss") { [weak self] in
+            self?.skipped = [:]
+            self?.problems.clear(.capture)
+        })
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem.button?.image = NSImage(systemSymbolName: "circle.hexagongrid.circle", accessibilityDescription: "Draupnir")
@@ -179,6 +231,7 @@ final class App: NSObject, NSApplicationDelegate {
         problems.set(.history, opened.problems)
         vaultChanged(reason: opened.vaultReason)
         cloud.restore()
+        seedExcludedApps()
         configureIO()
         io.startCapture()
         if let instance {
@@ -305,8 +358,20 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func configureIO() {
-        io.configure(paused: paused, ignoreRemote: defaults.bool(forKey: "ignoreRemote"),
-                     deniedBundles: denied, suspendFullscreen: defaults.bool(forKey: "fullscreen"))
+        io.configure(.init(paused: paused, ignoreRemote: defaults.bool(forKey: "ignoreRemote"), denied: denied,
+                           suspendFullscreen: defaults.bool(forKey: "fullscreen")))
+    }
+
+    /// Password managers whose copies are never kept, added once to the excluded apps.
+    static let passwordManagers = [
+        "com.1password.1password", "com.agilebits.onepassword7", "com.bitwarden.desktop", "org.keepassxc.keepassxc",
+        "com.apple.keychainaccess", "com.apple.Passwords", "net.antelle.keeweb"
+    ]
+
+    private func seedExcludedApps() {
+        guard !defaults.bool(forKey: "deniedSeeded") else { return }
+        defaults.set(Array(denied.union(Self.passwordManagers)).sorted(), forKey: "denied")
+        defaults.set(true, forKey: "deniedSeeded")
     }
 
     func togglePause() {
