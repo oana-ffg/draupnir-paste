@@ -57,7 +57,7 @@ Require OS authentication before reading the private key. Prefer `draupnir_vault
 - `vault {privateKey}` → `{items:[{id, created, source, kind}]}`. `reveal {privateKey, id}` → `{item:{kind, text, ocr?, data?, source?}}`. `rescue {privateKey, id}` → the capture reply of the clip moved back to history (generated passwords are `refused`). A wrong key fails with `unauthorized`.
 - `vaultChallenge {id}` → `{encapsulation?}`. When present, decapsulate the 1088-byte ciphertext in the Secure Enclave with user presence and pass the 32-byte result as `entryKey`. Pass a null entry key for listing and for entries without an encapsulation.
 - `generate {length?}` (12–128, default 24) → `{id}`; the password goes straight into the vault.
-- `forget {id}` → `{}`. `vaultMove {id}` → `{id}` moves a private clip into the vault; its 30 days start now.
+- `forget {id}` → `{}`. `vaultMove {id}` → `{id, problems}` moves a private clip into the vault; its 30 days start now. A copy that reached the relay is withdrawn from every device and archive by a signed deletion, and this device's archived copy goes too. The entry, the withdrawal and the removal from history happen together or not at all; `problems` reports files that cannot be removed yet, like `delete`.
 - `vaultSummary {}` → `{count, newest?}` without any key, for the vault tab badge.
 - `vaultReset {publicKey, vaultMLKEM768?}` → `{}` deletes every vault entry and epoch key and binds the new keys. Authenticate the user first.
 - While the vault is unavailable, every operation in this section except `forget`, `vaultSummary` and `vaultReset` fails with `vault_unavailable`, and secrets are captured as private clips.

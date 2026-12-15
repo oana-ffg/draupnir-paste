@@ -244,7 +244,7 @@ fn remove(path: &Path) -> bool {
 
 /// Remove files an operation just journalled, while it holds the lock: at
 /// most an attachment and an archive file. Returns how many still wait.
-fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
+pub(super) fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
     let mut pending = 0;
     for path in paths {
         // A claimed file is cleanup's already.
@@ -416,7 +416,7 @@ fn index(db: &Connection, id: &str, hash: &str, item: &Value) -> Result<()> {
 
 /// Remove a clip, its attachment and, when purged, its archived copy.
 /// Returns the files journalled for removal.
-fn remove_clip(
+pub(super) fn remove_clip(
     db: &Connection,
     blobs: &Path,
     archive: Option<&Path>,

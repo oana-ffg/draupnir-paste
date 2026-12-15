@@ -471,13 +471,6 @@ impl Store {
     /// sent by another device still removes it. Call it before removing the
     /// clip or after changing its class:
     /// `Store::withdraw(&tx, self.archive.as_deref(), id)`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "vaultMove and legacy reclassification call it; drop this once they do"
-        )
-    )]
     pub(crate) fn withdraw(
         tx: &rusqlite::Connection,
         archive: Option<&Path>,

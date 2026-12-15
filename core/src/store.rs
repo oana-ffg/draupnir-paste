@@ -859,28 +859,76 @@ impl Store {
             .ok_or_else(|| coded("vault_unavailable", "The Sensitive Vault is unavailable."))
     }
 
-    /// The user's "Move to Vault" for a private clip. The vault's 30 days start now.
+    /// The user's "Move to Vault" for a private clip. The vault's 30 days
+    /// start now. The entry, the withdrawal of any copy that reached the relay
+    /// and the removal from history commit together; files that cannot be
+    /// removed yet are reported like `delete` does.
     pub fn vault_move(&mut self, id: &str) -> Result<Value> {
-        self.vault_ready()?;
-        let mut clip = self.full(id)?;
+        let public = self.vault_ready()?;
+        let mut item = self.vault_item(id)?;
+        let vault = uuid::Uuid::new_v4().to_string();
+        let moved = self.move_to_vault(public, id, &vault, &item);
+        wipe(&mut item);
+        let waiting = moved?;
+        let problems = if waiting > 0 {
+            vec![archive::storage_problem(waiting)]
+        } else {
+            Vec::new()
+        };
+        Ok(json!({"id":vault,"problems":problems}))
+    }
+
+    /// The vault item for a private clip: its content and source.
+    fn vault_item(&self, id: &str) -> Result<Value> {
+        let (mut clip, blob) = self.metadata(id)?;
+        let private = clip["private"] == true;
         let mut item = json!({});
-        for field in ["kind", "text", "ocr", "source", "data"] {
-            if let Some(value) = clip.get_mut(field) {
-                item[field] = value.take();
+        for field in ["kind", "text", "ocr", "source"] {
+            item[field] = clip[field].take();
+        }
+        wipe(&mut clip);
+        if !private {
+            wipe(&mut item);
+            return Err(coded("invalid", "only private clips move to the vault"));
+        }
+        if blob {
+            match read_attachment(&self.blobs, &self.key, id) {
+                Ok(data) => item["data"] = Value::String(b64(Zeroizing::new(data).as_slice())),
+                Err(error) => {
+                    wipe(&mut item);
+                    return Err(error);
+                }
             }
         }
-        let stored = if clip["private"] == true {
-            let vault = uuid::Uuid::new_v4().to_string();
-            self.deposit(&vault, now(), s(&item, "source"), s(&item, "kind"), &item)
-                .map(|()| vault)
-        } else {
-            Err(coded("invalid", "only private clips move to the vault"))
-        };
-        wipe(&mut item);
-        wipe(&mut clip);
-        let vault = stored?;
-        self.delete(id, false)?;
-        Ok(json!({"id":vault}))
+        Ok(item)
+    }
+
+    /// Deposit `item` as vault entry `vault` and remove clip `id` in one
+    /// transaction. Returns how many of its files wait for removal.
+    fn move_to_vault(
+        &mut self,
+        public: [u8; 32],
+        id: &str,
+        vault: &str,
+        item: &Value,
+    ) -> Result<i64> {
+        let tx = self.db.transaction()?;
+        seal_entry(
+            &tx,
+            public,
+            self.kem.as_ref(),
+            vault,
+            now(),
+            s(item, "source"),
+            s(item, "kind"),
+            item,
+        )?;
+        Store::withdraw(&tx, self.archive.as_deref(), id)?;
+        let paths =
+            archive::remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        tx.commit()?;
+        self.grants.remove(id);
+        archive::remove_now(&self.db, &paths)
     }
 
     /// Count vault entries without any key, so a shell can show the count.
@@ -961,25 +1009,16 @@ impl Store {
         import: &str,
     ) -> Result<()> {
         let public = self.vault_ready()?;
-        let epoch = created / DAY;
         let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO epochs VALUES(?,?)",
-            params![epoch, OsRng.r#gen::<[u8; 32]>().as_slice()],
-        )?;
-        let k: Zeroizing<[u8; 32]> = Zeroizing::new(tx.query_row(
-            "SELECT key FROM epochs WHERE epoch=?",
-            [epoch],
-            |r| r.get(0),
-        )?);
-        let boxed = encrypt(&k, &seal(public, &encode_exact(item, 0))?, id)?;
-        let boxed = match &self.kem {
-            Some(pk) => vault::protect(pk, &boxed, id)?,
-            None => boxed,
-        };
-        tx.execute(
-            "INSERT INTO vault VALUES(?,?,?,?,?,?)",
-            params![id, created, source, kind, boxed, epoch],
+        seal_entry(
+            &tx,
+            public,
+            self.kem.as_ref(),
+            id,
+            created,
+            source,
+            kind,
+            item,
         )?;
         if !import.is_empty() {
             tx.execute("INSERT INTO imports(origin) VALUES(?)", [import])?;
@@ -1055,6 +1094,41 @@ impl Store {
         Ok(json!({}))
     }
 }
+/// Write one vault entry inside the caller's transaction, under the epoch
+/// key of its creation day and, when bound, the enclave key.
+#[allow(clippy::too_many_arguments)]
+fn seal_entry(
+    tx: &Connection,
+    public: [u8; 32],
+    kem: Option<&aws_lc_rs::kem::EncapsulationKey>,
+    id: &str,
+    created: i64,
+    source: &str,
+    kind: &str,
+    item: &Value,
+) -> Result<()> {
+    let epoch = created / DAY;
+    tx.execute(
+        "INSERT OR IGNORE INTO epochs VALUES(?,?)",
+        params![epoch, OsRng.r#gen::<[u8; 32]>().as_slice()],
+    )?;
+    let k: Zeroizing<[u8; 32]> = Zeroizing::new(tx.query_row(
+        "SELECT key FROM epochs WHERE epoch=?",
+        [epoch],
+        |r| r.get(0),
+    )?);
+    let boxed = encrypt(&k, &seal(public, &encode_exact(item, 0))?, id)?;
+    let boxed = match kem {
+        Some(pk) => vault::protect(pk, &boxed, id)?,
+        None => boxed,
+    };
+    tx.execute(
+        "INSERT INTO vault VALUES(?,?,?,?,?,?)",
+        params![id, created, source, kind, boxed, epoch],
+    )?;
+    Ok(())
+}
+
 pub fn queue(db: &Connection, id: &str, op: &str) -> Result<()> {
     db.execute(
         "INSERT OR REPLACE INTO pending VALUES(?,?,?)",
@@ -1472,6 +1546,73 @@ mod tests {
             failure(db.native("generate", &json!({}))),
             "vault_unavailable"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_synced_clip_moved_to_the_vault_is_withdrawn_everywhere() -> Result<()> {
+        let (root, mut db) = test_store();
+        db.paths(&json!({"blobs":db.blobs,"archive":root.path().join("archive")}))?;
+        let keys = pair();
+        db.public = Some(key(req(&keys, "publicKey")?)?);
+        let note = json!({"kind":"text","text":"bank note","source":"editor"});
+        let id = req(&db.native("capture", &note)?, "id")?.to_owned();
+        // It reached the relay and this device's archive before it was
+        // found to be private.
+        db.archive_one(&id)?;
+        db.db.execute("DELETE FROM pending", [])?;
+        db.db
+            .execute("INSERT INTO versions(id,nonce) VALUES(?,'relay')", [&id])?;
+        db.db.execute(
+            "UPDATE clips SET private=1,visible=0,syncable=0,hoardable=0 WHERE id=?",
+            [&id],
+        )?;
+        let moved = db.native("vaultMove", &json!({"id":id}))?;
+        assert_eq!(moved["problems"], json!([]));
+        assert_eq!(failure(db.native("get", &json!({"id":id}))), "not_found");
+        assert_eq!(db.count("SELECT count(*) FROM archives")?, 0);
+        // A signed deletion removes it from the relay and every peer.
+        let (op, withdrawn): (String, bool) = db.db.query_row(
+            "SELECT op,EXISTS(SELECT 1 FROM withdrawals w WHERE w.nonce=p.nonce) FROM pending p WHERE id=?",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((op.as_str(), withdrawn), ("delete", true));
+        let access = json!({"privateKey":keys["privateKey"],"id":moved["id"]});
+        assert_eq!(db.native("reveal", &access)?["item"]["text"], "bank note");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_vault_move_changes_nothing_and_cleanup_is_reported() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let keys = pair();
+        db.public = Some(key(req(&keys, "publicKey")?)?);
+        let private = db.capture_as(
+            &json!({"kind":"png","text":"card","source":"camera","data":b64(png(8, 8))}),
+            Class::Private,
+        )?;
+        let id = req(&private, "id")?.to_owned();
+        db.db.execute_batch(
+            "CREATE TEMP TRIGGER broken BEFORE DELETE ON clips BEGIN SELECT RAISE(FAIL,'test failure'); END;",
+        )?;
+        for _ in 0..2 {
+            assert!(db.native("vaultMove", &json!({"id":id})).is_err());
+        }
+        assert_eq!(db.count("SELECT count(*) FROM vault")?, 0);
+        assert_eq!(db.count("SELECT count(*) FROM clips WHERE private")?, 1);
+        db.db.execute_batch("DROP TRIGGER broken")?;
+        // An attachment that cannot be removed yet is reported.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db.blobs, fs::Permissions::from_mode(0o500))?;
+            let moved = db.native("vaultMove", &json!({"id":id}));
+            fs::set_permissions(&db.blobs, fs::Permissions::from_mode(0o700))?;
+            assert_eq!(moved?["problems"][0]["code"], "storage_unavailable");
+            assert_eq!(db.count("SELECT count(*) FROM vault")?, 1);
+            assert_eq!(db.count("SELECT count(*) FROM clips")?, 0);
+        }
         Ok(())
     }
 
