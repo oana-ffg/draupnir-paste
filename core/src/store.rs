@@ -916,12 +916,7 @@ impl Store {
             tx.execute("INSERT INTO thumbs VALUES(?,?)", params![id, thumb])?;
         }
         if origin == Origin::Remote && private {
-            // A reimport may have merged an expired edit. It now belongs
-            // to a live private row and can only travel after clearance.
-            tx.execute(
-                "UPDATE pending SET expired_created=NULL,expired_grace=NULL WHERE id=? AND op='put'",
-                [&id],
-            )?;
+            hold_private_edits(&tx, &id)?;
         }
         if origin != Origin::Remote && syncable {
             queue_put(&tx, &id, EDIT_ALL)?;
@@ -1468,6 +1463,17 @@ pub(crate) const EDIT_LEGACY: i64 = 8;
 /// The owner's clearance, retained even after local history expires.
 pub(crate) const EDIT_CLEARED: i64 = 16;
 
+/// A live private row retains its field edits, but has no expired upload
+/// or retry in progress. Never interrupt a signed deletion.
+pub(super) fn hold_private_edits(db: &Connection, id: &str) -> Result<()> {
+    db.execute(
+        "UPDATE pending SET expired_created=NULL,expired_grace=NULL,
+            conflicts=0,failures=0,retry_at=0 WHERE id=? AND op='put'",
+        [id],
+    )?;
+    Ok(())
+}
+
 /// Remember edits on a private remote copy so a pull merges only the
 /// fields the owner changed here. The upload gate in next_pending
 /// requires a non-private, syncable clip before it can send them.
@@ -1685,6 +1691,28 @@ mod tests {
         db.db.execute("UPDATE clips SET grace=?", [now() - 1])?;
         db.maintain(&json!({"syncEnabled":false}))?;
         assert_eq!(db.count("SELECT count(*) FROM clips")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn unpin_preserves_the_longer_import_grace() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let clip = db.native(
+            "capture",
+            &json!({"kind":"text","source":"editor","text":"old note",
+            "created":now()-40*DAY,"importId":"note","pinned":true}),
+        )?;
+        let grace: i64 = db
+            .db
+            .query_row("SELECT grace FROM clips WHERE pinned", [], |row| row.get(0))?;
+        assert!(grace > now() + DAY);
+        db.native("edit", &json!({"id":clip["id"],"pinned":false,"label":""}))?;
+        let after: i64 =
+            db.db
+                .query_row("SELECT grace FROM clips WHERE NOT pinned", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(after, grace);
         Ok(())
     }
 

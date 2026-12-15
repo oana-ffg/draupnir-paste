@@ -1487,6 +1487,194 @@ fn private_clearance_while_detached_keeps_the_peers_pin_and_the_local_label() ->
     Ok(())
 }
 
+fn expire_while_private(relay: &Relay, b: &Node, id: &str) -> Result<()> {
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.state.borrow_mut().time = now();
+    assert!(relay.row(id).unwrap().expired);
+    let head = relay.head();
+    b.sync()?;
+    assert_eq!(relay.head(), head);
+    assert!(b.has(id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM tombstones WHERE NOT manual"),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn private_edits_survive_relay_expiry_and_merge_into_the_peers_replacement() -> Result<()> {
+    for pin_here in [true, false] {
+        let (relay, a, b, id) = private_import()?;
+        let pin = json!({"id":id,"pinned":true,"label":""});
+        let label = json!({"id":id,"pinned":false,"label":"Keep"});
+        let (local, peer) = if pin_here { (pin, label) } else { (label, pin) };
+        b.native("edit", local)?;
+        expire_while_private(&relay, &b, &id)?;
+        a.native("edit", peer)?;
+        a.sync()?;
+        let replacement = replacement_id(&a.root(), &id);
+        b.sync()?;
+        assert!(b.has(&replacement) && b.has(&id));
+        b.native("declassify", json!({"id":id}))?;
+        b.sync()?;
+        a.sync()?;
+        for node in [&a, &b] {
+            assert!(node.has(&replacement) && !node.has(&id));
+            assert!(
+                node.query::<bool>("SELECT pinned AND label='Keep' AND declassified FROM clips")
+            );
+            assert_eq!(node.query::<i64>("SELECT count(*) FROM pending"), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_edits_end_with_local_removal_after_relay_expiry() -> Result<()> {
+    for (manual, detached) in [(true, false), (false, false), (false, true)] {
+        let (relay, a, b, id) = private_import()?;
+        b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        if !manual {
+            b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+            // Local retention and grace have both elapsed before the pull.
+            b.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+        }
+        expire_while_private(&relay, &b, &id)?;
+        assert_eq!(
+            b.query::<i64>(
+                "SELECT count(*) FROM pending WHERE op='put' AND expired_created IS NULL"
+            ),
+            1
+        );
+        let head = relay.head();
+        if detached {
+            b.call("forgetAccount", json!({}))?;
+            assert_eq!(b.query::<i64>("SELECT count(*) FROM parked"), 1);
+        }
+        if manual {
+            b.native("delete", json!({"id":id}))?;
+        } else {
+            b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+        }
+        assert!(!b.has(&id));
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM parked"), 0);
+        if detached {
+            b.join(s(&a.call("pair", json!({}))?, "code"))?;
+        }
+        b.sync()?;
+        assert_eq!(relay.head(), head);
+    }
+    Ok(())
+}
+
+fn expired_unpin_for_private_reimport() -> Result<SyncedCapture> {
+    let (relay, a, b, id) = private_import()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(!a.has(&id));
+    assert!(a.query::<bool>(
+        "SELECT expired_created IS NOT NULL AND expired_grace IS NOT NULL FROM pending"
+    ));
+    a.store(|s| s.rescan())?;
+    Ok((relay, a, b, id))
+}
+
+#[test]
+fn private_reimport_keeps_the_offline_unpin_until_peer_clearance() -> Result<()> {
+    let (relay, a, b, id) = expired_unpin_for_private_reimport()?;
+    a.sync()?;
+    assert!(a.query::<bool>("SELECT private AND NOT pinned FROM clips"));
+    assert!(relay.row(&id).unwrap().keep);
+    // A peer still has the pin. Its clearance permits the waiting unpin
+    // to travel, without erasing the label it added in the meantime.
+    b.native("edit", json!({"id":id,"pinned":true,"label":"New"}))?;
+    b.native("declassify", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    b.sync()?;
+    for node in [&a, &b] {
+        assert!(node.query::<bool>("SELECT NOT private AND NOT pinned AND label='New' FROM clips"));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_reimport_resets_backoff_before_the_next_snapshot() -> Result<()> {
+    let (_relay, a, _, id) = expired_unpin_for_private_reimport()?;
+    a.execute_sql(
+        "UPDATE pending SET conflicts=3,failures=1,retry_at=?",
+        [now() + DAY],
+    );
+    let report = a.sync()?;
+    assert!(a.query::<bool>("SELECT private AND NOT syncable FROM clips"));
+    assert!(a.query::<bool>("SELECT conflicts=0 AND failures=0 AND retry_at=0 FROM pending"));
+    assert!(codes(&report).is_empty());
+    a.execute_sql("UPDATE versions SET stale=1", []);
+    let root = a.root();
+    a.store(|s| s.finish_snapshot(&root))?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert!(a.has(&id));
+    Ok(())
+}
+
+#[test]
+fn private_storage_mask_suspends_retries_until_the_source_verifies() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(
+        json!({"kind":"html","text":"fallback","data":b64(b"<b>old</b>"),"source":"editor"}),
+    );
+    a.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.execute_sql(
+        "UPDATE pending SET conflicts=3,failures=1,retry_at=?",
+        [now() + DAY],
+    );
+    let path = a.store.borrow().blobs.join(&id);
+    let away = a.dir.path().join("away");
+    std::fs::rename(&path, &away)?;
+    a.execute_sql("UPDATE clips SET checked=0", []);
+    a.store(Store::reclassify)?;
+    assert!(a.query::<bool>("SELECT private AND checked<0 FROM clips"));
+    assert!(a.query::<bool>("SELECT conflicts=0 AND failures=0 AND retry_at=0 FROM pending"));
+    // A missing snapshot version still cannot rekey the masked copy.
+    let root = a.root();
+    a.execute_sql("UPDATE versions SET stale=1", []);
+    a.store(|s| s.finish_snapshot(&root))?;
+    assert!(a.query::<bool>("SELECT retry_at=0 AND failures=0 FROM pending"));
+    std::fs::rename(away, path)?;
+    a.store(Store::reclassify)?;
+    a.store(|s| s.finish_snapshot(&root))?;
+    assert!(!a.has(&id) && a.has(&replacement_id(&root, &id)));
+    Ok(())
+}
+
+#[test]
+fn private_puts_do_not_report_upload_problems_but_deletions_still_do() -> Result<()> {
+    let (_relay, _, b, id) = private_import()?;
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    // Even stale counters must not report a problem for an ineligible put.
+    b.execute_sql("UPDATE pending SET conflicts=3,failures=1", []);
+    let problems = |s: &mut Store| -> Result<Vec<String>> {
+        let mut problems = Vec::new();
+        s.sync_problems(&mut problems)?;
+        Ok(codes(&json!({"problems":problems})))
+    };
+    assert!(b.store(problems)?.is_empty());
+    b.store(|s| store::queue_delete(&s.db, &id))?;
+    b.execute_sql("UPDATE pending SET conflicts=3", []);
+    assert_eq!(b.store(problems)?, ["conflict"]);
+    Ok(())
+}
+
 #[test]
 fn classification_keeps_a_private_import_local_until_cleared_after_peer_deletion() -> Result<()> {
     let (relay, a, b, id) = private_import()?;
@@ -2043,6 +2231,49 @@ fn a_restored_relay_never_resurrects_a_manual_deletion() -> Result<()> {
             .row(&id)
             .is_some_and(|row| row.deleted && !row.expired)
     );
+    Ok(())
+}
+
+#[test]
+fn restore_on_a_private_import_keeps_protection_without_claiming_peer_edits() -> Result<()> {
+    for repeat in [false, true] {
+        let (relay, a, b, id) = private_import()?;
+        let backup = relay.row(&id).unwrap();
+        a.native("edit", json!({"id":id,"pinned":true,"label":"Old"}))?;
+        a.sync()?;
+        if repeat {
+            b.native("capture", text("Huginn2026!"))?;
+        }
+        b.sync()?;
+        let before = b.query::<i64>("SELECT coalesce(sum(edits),0) FROM pending");
+        assert_eq!(before, if repeat { store::EDIT_DATE } else { 0 });
+        restore_relay(&relay, &id, backup);
+        b.sync()?;
+        assert!(b.query::<bool>("SELECT private AND pinned AND label='Old' FROM clips"));
+        assert!(!relay.row(&id).unwrap().keep);
+        assert_eq!(
+            b.query::<i64>("SELECT count(*) FROM pending"),
+            i64::from(repeat)
+        );
+        assert_eq!(
+            b.query::<i64>("SELECT coalesce(sum(edits),0) FROM pending"),
+            before
+        );
+        // The publishing peer recovers its own protection, then changes it.
+        a.sync()?;
+        a.native("edit", json!({"id":id,"pinned":false,"label":"New"}))?;
+        a.sync()?;
+        b.sync()?;
+        assert!(b.query::<bool>("SELECT private AND NOT pinned AND label='New' FROM clips"));
+        b.native("declassify", json!({"id":id}))?;
+        b.sync()?;
+        a.sync()?;
+        for node in [&a, &b] {
+            assert!(
+                node.query::<bool>("SELECT declassified AND NOT pinned AND label='New' FROM clips")
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3311,6 +3542,32 @@ fn intent_offline_unpin_after_local_expiry_without_an_active_copy() -> Result<()
     assert!(!relay.row(&id).unwrap().keep);
     assert!(!a.query::<bool>("SELECT pinned FROM clips"));
     assert!(!b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    Ok(())
+}
+
+#[test]
+fn pull_without_local_edits_preserves_a_later_grace() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id =
+        a.capture(json!({"kind":"text","source":"editor","text":"past note","importId":"old"}));
+    a.sync()?;
+    b.sync()?;
+    let grace = b.query::<i64>("SELECT grace FROM clips");
+    assert!(grace > 0);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    // Simulate a sender carrying a shorter deadline on a real metadata edit.
+    a.execute_sql("UPDATE clips SET grace=0", []);
+    a.native("edit", json!({"id":id,"pinned":false,"label":"New"}))?;
+    a.sync()?;
+    assert_eq!(relay.row(&id).unwrap().grace, 0);
+    b.sync()?;
+    assert_eq!(
+        b.query::<i64>("SELECT grace FROM clips WHERE label='New'"),
+        grace
+    );
     assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
     Ok(())
 }

@@ -409,11 +409,13 @@ impl Store {
                         Err(error) if code_of(&error) == sync::STORAGE => {
                             // Earlier rows in this batch may already have
                             // withdrawn this entire lineage.
-                            tx.execute(
+                            if tx.execute(
                                 "UPDATE clips SET checked=-1,private=1,hoardable=0,visible=0,seen=0
                                  WHERE id=? AND NOT private AND checked>=0 AND checked<? AND NOT declassified",
                                 params![id,store::DETECTOR],
-                            )?;
+                            )? == 1 {
+                                store::hold_private_edits(&tx, id)?;
+                            }
                             continue;
                         }
                         Err(error) => return Err(error),
