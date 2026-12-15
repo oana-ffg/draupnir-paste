@@ -55,7 +55,7 @@ final class Cloud {
     private var timer: Timer?
     private var syncing = false
     /// Keep sync retention rules while automatic relay requests are suspended.
-    private var halted = false
+    private(set) var halted = false
     /// The drawer opened or history changed while a sync ran.
     private var again = false
     /// The wait after a failed sync: 30 s, doubling to 15 minutes.

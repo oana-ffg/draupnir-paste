@@ -163,7 +163,7 @@ final class SyncSection {
         }
         if !paired {
             show([])
-        } else if presented && state == .on && listedFor == nil && !cloud.transitioning {
+        } else if presented && state == .on && listedFor == nil && !cloud.transitioning && !cloud.halted {
             loadDevices()
         } else if listedFor == nil {
             show([ActionButton("Show Devices") { [weak self] in self?.loadDevices() }])
