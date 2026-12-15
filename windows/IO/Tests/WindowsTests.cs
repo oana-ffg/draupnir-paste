@@ -20,8 +20,27 @@ internal static class WindowsTests
 
     internal static async Task RunAsync()
     {
+        await WindowAsync();
         await ClipboardAsync();
         await PipeAsync();
+    }
+
+    private static async Task WindowAsync()
+    {
+        var failures = new List<Exception>();
+        using var window = new ClipboardWindow(failures.Add);
+        using var cancelled = new CancellationTokenSource();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var blocker = window.InvokeAsync(() => { started.SetResult(); return release.Wait(Budget); }, default);
+        await started.Task.WaitAsync(Budget);
+        int writes = 0;
+        var queued = window.InvokeAsync(() => ++writes, cancelled.Token);
+        cancelled.Cancel();
+        release.Set();
+        await Reject<OperationCanceledException>(() => queued);
+        Check(await blocker && await window.InvokeAsync(() => ++writes, default) == 1 && failures.Count == 0,
+            "a cancelled job never executes on the Win32 message pump");
     }
 
     private static ClipboardData Text(string text) => new([(ClipboardFormats.Unicode, Content.Utf16.GetBytes(text + "\0"))]);

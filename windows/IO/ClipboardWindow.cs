@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -27,7 +26,7 @@ internal sealed class ClipboardWindow : IDisposable
 {
     private const uint WmDestroy = 0x0002, WmClose = 0x0010, WmRenderFormat = 0x0305, WmRenderAllFormats = 0x0306,
         WmDestroyClipboard = 0x0307, WmClipboardUpdate = 0x031D, WmWork = 0x8002;
-    private readonly ConcurrentQueue<Action> work = new();
+    private readonly ClipboardQueue work;
     private readonly TaskCompletionSource<nint> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly WindowProcedure procedure;
     private readonly Thread thread;
@@ -43,6 +42,7 @@ internal sealed class ClipboardWindow : IDisposable
     internal ClipboardWindow(Action<Exception> failed)
     {
         this.failed = failed;
+        work = new ClipboardQueue(() => PostMessageW(Handle, WmWork, 0, 0));
         procedure = Receive; // The delegate must outlive the window.
         thread = new Thread(Run) { IsBackground = true, Name = "Draupnir clipboard" };
         thread.SetApartmentState(ApartmentState.STA);
@@ -72,26 +72,20 @@ internal sealed class ClipboardWindow : IDisposable
             return;
         }
         created.SetResult(window);
-        while (GetMessageW(out var message, 0, 0, 0) > 0)
+        int result;
+        while ((result = GetMessageW(out var message, 0, 0, 0)) > 0)
         {
             TranslateMessage(ref message);
             DispatchMessageW(ref message);
         }
+        var reason = new ClipboardStoppedException(result < 0
+            ? $"The clipboard message loop failed (error {Marshal.GetLastPInvokeError()})."
+            : "The clipboard window closed.");
+        work.Stop(reason);
+        if (!closing || result < 0) failed(reason);
     }
 
-    // Run short clipboard work on the clipboard thread.
-    internal Task<T> InvokeAsync<T>(Func<T> action)
-    {
-        ObjectDisposedException.ThrowIf(closing, this);
-        var result = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        work.Enqueue(() =>
-        {
-            try { result.SetResult(action()); }
-            catch (Exception ex) { result.SetException(ex); }
-        });
-        if (!PostMessageW(Handle, WmWork, 0, 0)) throw new Win32Exception(Marshal.GetLastWin32Error());
-        return result.Task;
-    }
+    internal Task<T> InvokeAsync<T>(Func<T> action, CancellationToken token) => work.InvokeAsync(action, token);
 
     private nint Receive(nint window, uint message, nint wParam, nint lParam)
     {
@@ -101,7 +95,7 @@ internal sealed class ClipboardWindow : IDisposable
             switch (message)
             {
                 case WmWork:
-                    while (work.TryDequeue(out var action)) action();
+                    work.Drain();
                     return 0;
                 case WmClipboardUpdate:
                     Changed?.Invoke();
@@ -120,8 +114,7 @@ internal sealed class ClipboardWindow : IDisposable
                     if (!DestroyWindow(window)) failed(new Win32Exception(Marshal.GetLastWin32Error()));
                     return 0;
                 case WmDestroy:
-                    // Finish work queued before closing began, so no caller waits forever.
-                    while (work.TryDequeue(out var pending)) pending();
+                    work.Stop(new ClipboardStoppedException("The clipboard window was destroyed."));
                     PostQuitMessage(0);
                     return 0;
             }
@@ -135,6 +128,7 @@ internal sealed class ClipboardWindow : IDisposable
     {
         if (closing) return;
         closing = true;
+        work.Stop(new ClipboardStoppedException("Draupnir is closing its clipboard window."));
         if (!PostMessageW(Handle, WmClose, 0, 0)) failed(new Win32Exception(Marshal.GetLastWin32Error()));
         else if (!thread.Join(TimeSpan.FromSeconds(3))) failed(new TimeoutException("The clipboard window did not close."));
     }

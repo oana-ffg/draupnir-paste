@@ -49,12 +49,16 @@ internal sealed class ClipboardHost : IClipboardHost, IDisposable
             var (opened, value) = await window.InvokeAsync(() =>
             {
                 if (!NativeClipboard.TryOpen(window.Handle)) return (false, default(T)!);
-                try { return (true, body()); }
+                try
+                {
+                    token.ThrowIfCancellationRequested();
+                    return (true, body());
+                }
                 finally
                 {
                     if (!NativeClipboard.Close()) failed(new Win32Exception("Windows did not release the clipboard."));
                 }
-            });
+            }, token);
             if (opened) return value;
             if (clock.Elapsed >= budget) throw new ClipboardBusyException();
             await Task.Delay(OpenRetry, token);

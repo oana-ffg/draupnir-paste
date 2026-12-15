@@ -66,6 +66,7 @@ await Reject<DecoderFallbackException>(() => Parse([0xff, 10]));
 await Reject<EndOfStreamException>(() => Parse("{}"u8.ToArray()));
 Check(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>("""{"deadline":"soon"}""").Number("deadline") == 0,
     "a non-numeric field reads as absent");
+await Draupnir.Tests.QueueTests.RunAsync();
 await Draupnir.Tests.PasteTests.RunAsync();
 // The real-clipboard tests briefly replace this machine's clipboard before putting it back, so
 // they run only where DRAUPNIR_DISPOSABLE_RUNNER=1 marks a throwaway CI machine; CI=true alone
