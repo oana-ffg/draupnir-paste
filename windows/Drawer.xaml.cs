@@ -205,6 +205,12 @@ internal partial class Drawer : Window
         Dialogs.Attention(message);
     }
 
+    private static void ClearFeedback()
+    {
+        Dialogs.ClearAttention();
+        App.ShelfFeedback(null);
+    }
+
     private PixelRect placed;
     internal void Toggle()
     {
@@ -216,12 +222,12 @@ internal partial class Drawer : Window
             case ShelfAction.DialogDenied:
                 Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
                 break;
-            case ShelfAction.DialogRaised: break;
+            case ShelfAction.DialogRaised: ClearFeedback(); break;
             case ShelfAction.AfterPaste:
                 openAfterPaste = true;
                 Attention("The shelf will open when the current paste finishes.");
                 break;
-            case ShelfAction.Hide: Dismiss(); break;
+            case ShelfAction.Hide: ClearFeedback(); Dismiss(); break;
             case ShelfAction.RetryFocus:
             case ShelfAction.Open: Run(OpenAsync); break;
         }
@@ -230,7 +236,8 @@ internal partial class Drawer : Window
     internal async Task OpenAsync()
     {
         bool retry = IsVisible;
-        if (!ShelfActivation.TryOpen(() => ShowShelf(retry), App.Problems, Attention) || retry) return;
+        if (!ShelfActivation.TryOpen(() => ShowShelf(retry), App.Problems, Attention,
+            () => { if (IsVisible) Dismiss(); }) || retry) return;
         App.RequestSync(SyncTrigger.Now);
         await LoadAsync();
     }
@@ -261,11 +268,7 @@ internal partial class Drawer : Window
         if (focused) ShowSearch();
         if (!focused) Attention("Windows kept focus in another app. Click the shelf or press the shortcut again.");
         else if (!DrawerPlacement.Exposed(handle, bounds)) Attention("Another window covers the shelf. Leave full screen and press the shortcut again.");
-        else
-        {
-            Dialogs.ClearAttention();
-            App.ShelfFeedback(null);
-        }
+        else ClearFeedback();
     }
 
     // With no verified target the user can still choose Copy.
@@ -1287,7 +1290,7 @@ internal partial class Drawer : Window
                 openAfterPaste = false;
                 if (!IsVisible || Modal.Active) Toggle();
                 else if (!Modal.Foreground(this)) Run(OpenAsync);
-                else App.ShelfFeedback(null);
+                else ClearFeedback();
             }
         }
     }

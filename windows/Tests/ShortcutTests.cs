@@ -78,9 +78,18 @@ internal static class ShortcutTests
             notices == 1 && incidents.Current.Count == 1, "Pre-show failure is visible without notifications");
         Require(ShelfActivation.TryOpen(() => { }, incidents, _ => notices++) && incidents.Current.Count == 0,
             "Successful placement resolves the opening problem");
+        bool halfOpen = false;
+        int placements = 0;
+        void Place()
+        {
+            if (++placements == 2) throw new Win32Exception(5);
+        }
+        Require(!ShelfActivation.TryOpen(() => ShelfActivation.Raise(() => { }, Place, () => halfOpen = true, () => true),
+            incidents, _ => notices++, () => halfOpen = false) && !halfOpen && placements == 2,
+            "A placement failure after Show must allow a full fresh open");
         var menu = new TrayMenu();
         Require(menu.Begin() && !menu.Begin(), "Nested popup cannot steal menu state");
-        Require(menu.CloseForShelf(() => false, () => notices++) && notices == 2 && !menu.Finish(0),
+        Require(menu.CloseForShelf(() => false, () => notices++) && notices == 3 && !menu.Finish(0),
             "Failed EndMenu cannot queue a shelf toggle");
         Require(menu.Begin() && menu.CloseForShelf(() => true, Deny) && !menu.Finish(3), "A real command wins");
         Require(menu.Begin() && !menu.Finish(0) && menu.Begin() && menu.CloseForShelf(() => true, Deny) && menu.Finish(0),

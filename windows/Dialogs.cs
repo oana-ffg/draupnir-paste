@@ -53,11 +53,14 @@ internal static class Dialogs
         timer.Tick += (_, _) => note.Close();
         note.Closed += (_, _) => { timer.Stop(); attention = null; };
         note.MouseLeftButtonDown += (_, _) => note.Close();
+        // Let WPF finish initial sizing before Win32 places it in physical
+        // coordinates on a monitor that may have a different DPI.
+        note.Show();
         try
         {
             var (work, scale) = DrawerPlacement.PointerMonitor();
             var (x, y) = DrawerPlacement.AttentionOrigin(work, scale);
-            var handle = new WindowInteropHelper(note).EnsureHandle();
+            var handle = new WindowInteropHelper(note).Handle;
             if (!SetWindowPos(handle, -1, x, y, 0, 0, 0x0011)) // HWND_TOPMOST, no activate or resize
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             App.Problems.Clear("attention-position");
@@ -67,7 +70,6 @@ internal static class Dialogs
             App.Problems.Report("attention-position", CoreCode.Error,
                 "Draupnir is showing notices on the primary display. " + ex.Message, App.Problems.Dismiss("attention-position"));
         }
-        note.Show();
         timer.Start();
     }
 
