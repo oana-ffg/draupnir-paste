@@ -49,8 +49,8 @@ internal sealed class App : Application
         VelopackApp.Build()
             // A package is applied only through CheckUpdates, after SignedUpdateSource verified it.
             .SetAutoApplyOnStartup(false)
+            // Updates leave the PATH alone: the user may have removed the folder (CliPath).
             .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder))
-            .OnAfterUpdateFastCallback(_ => CliPath.Add(InstallFolder))
             .OnBeforeUninstallFastCallback(_ => Uninstall())
             .Run();
         // One instance per user, decided before anything touches the history database.
@@ -68,6 +68,9 @@ internal sealed class App : Application
         };
         return app.Run();
     }
+
+    // Installed by Velopack's setup, so it has an install folder and can update; not a portable copy.
+    internal static bool Installed => VelopackLocator.Current is { CurrentlyInstalledVersion: not null, IsPortable: false };
 
     // The installed app's stable "current" folder, which also holds draupnir.exe across updates.
     private static string InstallFolder =>
@@ -176,15 +179,14 @@ internal sealed class App : Application
         }
     }
 
-    // The setup program puts draupnir.exe on the user PATH; say so when it is missing there.
+    // Setup puts draupnir.exe on the user PATH once; say so only when that never happened. A
+    // folder missing after that was removed by the user, who can add it again in Settings.
     private static void CheckCliPath()
     {
-        var locator = VelopackLocator.Current;
-        if (locator.CurrentlyInstalledVersion == null || locator.IsPortable) return;
-        string folder = InstallFolder;
+        if (!Installed) return;
         try
         {
-            if (CliPath.Listed(folder))
+            if (CliPath.SetUp || CliPath.Listed(InstallFolder))
             {
                 Problems.Clear(CliPathProblem);
                 return;
@@ -199,12 +201,23 @@ internal sealed class App : Application
         Problems.Report(CliPathProblem, CoreCode.Error, "The draupnir command is not on your PATH, so terminals and agents cannot find it.",
             new("Add CLI to PATH", () =>
             {
-                CliPath.Add(folder);
-                Problems.Clear(CliPathProblem);
-                Notice("The draupnir command is on your PATH. Terminals opened from now on can use it.");
+                AddCliPath();
+                Notice(CliPathAdded);
                 return Task.CompletedTask;
             }));
     }
+
+    internal const string CliPathAdded = "The draupnir command is on your PATH. Terminals opened from now on can use it.";
+
+    // Add CLI to PATH, from the problem or Settings: also the user's choice to keep it there.
+    internal static void AddCliPath()
+    {
+        CliPath.Add(InstallFolder);
+        Problems.Clear(CliPathProblem);
+    }
+
+    // Whether the folder is on the PATH now. Only for an installed copy.
+    internal static bool CliPathListed => CliPath.Listed(InstallFolder);
 
     private static Preferences LoadPreferences()
     {

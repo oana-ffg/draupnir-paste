@@ -45,7 +45,7 @@ mkdir -p ~/.local/bin
 ln -sf /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
 ```
 
-On Windows, setup and each update add the stable `current` directory to your user `PATH`, and uninstalling removes it; open a new terminal afterwards. When the directory is missing from `PATH`, the app lists a problem with **Add CLI to PATH**. The portable build leaves `PATH` alone; add its `current` directory yourself.
+On Windows, setup adds the stable `current` directory to your user `PATH` on first install, and uninstalling removes it; open a new terminal afterwards. Updates leave `PATH` alone, so a directory you removed stays removed; **Add CLI to PATH** in Settings › General adds it again. The portable build leaves `PATH` alone; add its `current` directory yourself.
 
 Check with `draupnir --help`. The commands need the desktop app running.
 

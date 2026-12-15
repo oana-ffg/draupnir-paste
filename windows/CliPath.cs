@@ -42,13 +42,18 @@ internal static class PathList
     }
 }
 
-// The installed CLI's folder on the user PATH (HKCU\Environment\Path). Never uses setx, which
-// truncates long values and expands variables.
+// The installed CLI's folder on the user PATH (HKCU\Environment\Path). Setup adds it on first
+// install only; from then on the PATH is the user's. The SetUp mark records that it was added
+// once, so a folder missing later was removed by the user: updates do not add it back and no
+// problem asks to, until the user chooses Add CLI to PATH. Uninstall removes the folder and the
+// mark, so a new install starts over. Never uses setx, which truncates long values and expands
+// variables.
 [SupportedOSPlatform("windows")]
 internal static class CliPath
 {
     private const string Key = "Environment", Name = "Path";
     private const string MachineKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+    private const string StateKey = @"Software\Draupnir.Paste", SetUpName = "CliPathSetUp";
 
     // Whether a new terminal finds the CLI: folder is on the user or the machine PATH.
     internal static bool Listed(string folder)
@@ -60,21 +65,50 @@ internal static class CliPath
                 folder, Environment.ExpandEnvironmentVariables));
     }
 
-    internal static void Add(string folder) => Change(value => PathList.Add(value, folder, Environment.ExpandEnvironmentVariables));
+    // Whether setup or Add CLI to PATH has put the folder on the PATH before.
+    internal static bool SetUp
+    {
+        get
+        {
+            using var state = Registry.CurrentUser.OpenSubKey(StateKey);
+            return state?.GetValue(SetUpName) is 1;
+        }
+    }
 
-    internal static void Remove(string folder) => Change(value => PathList.Remove(value, folder, Environment.ExpandEnvironmentVariables));
+    // On first install, and when the user chooses Add CLI to PATH.
+    internal static void Add(string folder)
+    {
+        bool changed = Change(value => PathList.Add(value, folder, Environment.ExpandEnvironmentVariables));
+        using (var state = Registry.CurrentUser.CreateSubKey(StateKey, writable: true))
+            state.SetValue(SetUpName, 1, RegistryValueKind.DWord);
+        if (changed) Broadcast();
+    }
 
-    // Rewrite the user PATH, keeping its value kind, then tell running programs it changed.
-    private static void Change(Func<string?, string?> edit)
+    // On uninstall.
+    internal static void Remove(string folder)
+    {
+        bool changed = Change(value => PathList.Remove(value, folder, Environment.ExpandEnvironmentVariables));
+        bool empty;
+        using (var state = Registry.CurrentUser.OpenSubKey(StateKey, writable: true))
+        {
+            state?.DeleteValue(SetUpName, throwOnMissingValue: false);
+            empty = state is { ValueCount: 0, SubKeyCount: 0 };
+        }
+        if (empty) Registry.CurrentUser.DeleteSubKey(StateKey, throwOnMissingSubKey: false);
+        if (changed) Broadcast();
+    }
+
+    // Rewrite the user PATH, keeping its value kind; false when it needed no change.
+    private static bool Change(Func<string?, string?> edit)
     {
         using var key = Registry.CurrentUser.CreateSubKey(Key, writable: true);
         var value = key.GetValue(Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
         if (value is not (null or string)) throw new InvalidOperationException("The user PATH in the registry is not text.");
         var kind = value == null ? RegistryValueKind.ExpandString : key.GetValueKind(Name);
-        if (edit((string?)value) is not { } next) return;
+        if (edit((string?)value) is not { } next) return false;
         if (next.Length == 0) key.DeleteValue(Name);
         else key.SetValue(Name, next, kind);
-        Broadcast();
+        return true;
     }
 
     // Explorer reloads the environment for programs it starts later; running terminals keep theirs.

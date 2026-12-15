@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Linq;
 using System.Text.Json;
 using static Draupnir.Tests.Expect;
@@ -19,6 +20,10 @@ internal static class CardTests
         Check(CardText.LabelProblem("Work") == null && CardText.LabelProblem("") == null, "ordinary and empty labels pass");
         Check(CardText.LabelProblem(new string('a', 128)) == null, "128 bytes pass");
         Check(CardText.LabelProblem(new string('æ', 65)) != null, "the limit counts UTF-8 bytes");
+        Check(Enumerable.Range(12, 117).All(length => CardText.PasswordLength(length.ToString(CultureInfo.InvariantCulture)) == length)
+            && CardText.PasswordLength(" 24 ") == 24, "every password length from 12 to 128 is accepted");
+        foreach (var text in new[] { "11", "129", "0", "", " ", "-12", "+24", "24.0", "1e2", "024x", "\u0662\u0664" })
+            Check(CardText.PasswordLength(text) == null, $"password length “{text}” is refused");
     }
 
     private static void Cards()

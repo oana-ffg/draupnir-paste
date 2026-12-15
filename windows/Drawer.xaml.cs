@@ -26,8 +26,6 @@ internal partial class Drawer : Window
     private const string HotkeyProblem = "hotkey", OldHotkeyProblem = "hotkey-old", DesktopProblem = "desktop",
         ExclusionProblem = "capture-exclusion";
     private const int MaxThumbnailSide = 512;
-    private static readonly int[] GeneratorLengths = [16, 20, 24, 32, 48, 64];
-    private const int DefaultLength = 24;
     private readonly ShelfList shelf = new();
     private readonly List<(Pane Pane, string? Board)> tabs = [];
     private readonly Dictionary<string, BitmapSource> thumbnails = [];
@@ -513,24 +511,22 @@ internal partial class Drawer : Window
         return button;
     }
 
-    // The macOS lengths; the new password is selected so Enter pastes it and Ctrl+C copies it.
+    // Any length from 12 to 128, 24 by default; the new password is selected so Enter pastes it
+    // and Ctrl+C copies it.
     private Button GenerateButton()
     {
         var generate = new Button { Content = "＋ Generate password", Foreground = Gold };
-        var lengths = new ContextMenu { PlacementTarget = generate, Placement = PlacementMode.Bottom };
-        foreach (int length in GeneratorLengths)
+        generate.Click += (_, _) =>
         {
-            var entry = new MenuItem { Header = $"{length} characters", FontWeight = length == DefaultLength ? FontWeights.SemiBold : FontWeights.Normal };
-            entry.Click += (_, _) => Run(async () =>
+            if (Dialogs.PasswordLength(this) is not { } length) return;
+            Run(async () =>
             {
                 string id = (await Core.CallAsync(new { op = "generate", length })).Text("id");
                 await LoadAsync(keepSelection: false);
                 SelectId(id);
                 Status.Text = "Password generated. Enter pastes it and Ctrl+C copies it, as often as needed until the vault locks.";
             });
-            lengths.Items.Add(entry);
-        }
-        generate.Click += (_, _) => lengths.IsOpen = true;
+        };
         return generate;
     }
 

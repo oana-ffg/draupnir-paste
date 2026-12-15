@@ -59,8 +59,12 @@ internal partial class SettingsWindow : Window
         timer.Tick += (_, _) => RefreshSync();
         void ProblemsChanged() => Dispatcher.InvokeAsync(ShowProblems);
         App.Problems.Changed += ProblemsChanged;
-        // Task Manager can change the startup state while this window is open.
-        Activated += (_, _) => ShowStartup();
+        // Task Manager and the Windows environment editor can change these while this window is open.
+        Activated += (_, _) =>
+        {
+            ShowStartup();
+            ShowCliPath();
+        };
         Deactivated += (_, _) => CancelRecording();
         PreviewKeyDown += KeyRecorded;
         // Closing with an invalid device label keeps the window open to say why.
@@ -85,6 +89,7 @@ internal partial class SettingsWindow : Window
         };
         ShowProblems();
         ShowStartup();
+        ShowCliPath();
         ShowShortcut();
         ShowStorage();
         RefreshSync();
@@ -318,6 +323,44 @@ internal partial class SettingsWindow : Window
             Status.Text = "The startup setting could not be changed. " + ex.Message;
         }
         ShowStartup();
+    }
+
+    // The PATH as it is now, never a saved preference.
+    private void ShowCliPath()
+    {
+        if (!App.Installed)
+        {
+            CliPathButton.IsEnabled = false;
+            CliPathNote.Text = "This copy was not installed with Draupnir's setup program. Add the folder that holds draupnir.exe to your PATH yourself.";
+            return;
+        }
+        try
+        {
+            bool listed = App.CliPathListed;
+            CliPathButton.IsEnabled = !listed;
+            CliPathNote.Text = listed ? "The draupnir command is on your PATH." : "The draupnir command is not on your PATH, so terminals and agents cannot find it.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            CliPathButton.IsEnabled = true;
+            CliPathNote.Text = "Could not check whether the draupnir command is on your PATH. " + ex.Message;
+        }
+    }
+
+    // The explicit repair after the user removed the folder; updates never add it back.
+    private void AddCliPath(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            App.AddCliPath();
+            Status.Text = App.CliPathAdded;
+        }
+        catch (Win32Exception ex) { Status.Text = ex.Message; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or InvalidOperationException)
+        {
+            Status.Text = "The draupnir command could not be added to your PATH. " + ex.Message;
+        }
+        ShowCliPath();
     }
 
     private void SetUpVault(object sender, RoutedEventArgs e) => Run(async () =>

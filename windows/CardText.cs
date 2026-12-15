@@ -14,6 +14,14 @@ internal static class CardText
     internal static string? LabelProblem(string label) =>
         Encoding.UTF8.GetByteCount(label) > MaxLabelBytes ? $"A label can have at most {MaxLabelBytes} bytes." : null;
 
+    // Generate password takes any length the core's `generate` accepts.
+    internal const int MinPasswordLength = 12, MaxPasswordLength = 128, DefaultPasswordLength = 24;
+
+    // A typed password length: plain digits within the core's range, or null.
+    internal static int? PasswordLength(string text) =>
+        int.TryParse(text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int length) &&
+        length is >= MinPasswordLength and <= MaxPasswordLength ? length : null;
+
     internal static bool IsImage(string kind) => kind is "png" or "webp" or "jpeg";
 
     // The core shares only text clips that are not private with agents (`grant`).

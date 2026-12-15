@@ -31,6 +31,8 @@
           <StackPanel>
             <CheckBox Name="StartAtSignIn" Content="Start with Windows" Click="ToggleStartup" Margin="0,4,0,0"/>
             <TextBlock Name="StartupNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <Button Name="CliPathButton" Content="Add CLI to PATH" Click="AddCliPath" HorizontalAlignment="Left"/>
+            <TextBlock Name="CliPathNote" Foreground="#A9B6CE"/>
             <TextBlock Text="Drawer shortcut"/>
             <WrapPanel>
               <ComboBox Name="ShortcutChoice" MinWidth="180" Padding="7" VerticalAlignment="Center" SelectionChanged="ShortcutChosen"/>

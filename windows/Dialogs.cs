@@ -77,6 +77,19 @@ internal static class Dialogs
         return concealed ? password.Password : box.Text;
     }
 
+    // The length for Generate password, 24 unless the user types another.
+    internal static int? PasswordLength(Window? owner)
+    {
+        var (dialog, stack) = Dialog(owner, "Generate password");
+        stack.Children.Add(Note($"Length in characters, {CardText.MinPasswordLength} to {CardText.MaxPasswordLength}"));
+        var box = new TextBox { Text = CardText.DefaultPasswordLength.ToString(System.Globalization.CultureInfo.InvariantCulture), Padding = new Thickness(6), MaxLength = 3 };
+        stack.Children.Add(box);
+        dialog.Loaded += (_, _) => { box.Focus(); box.SelectAll(); };
+        string? Problem() => CardText.PasswordLength(box.Text) == null
+            ? $"Enter a whole number from {CardText.MinPasswordLength} to {CardText.MaxPasswordLength}." : null;
+        return Form(dialog, stack, "Generate", Problem) ? CardText.PasswordLength(box.Text) : null;
+    }
+
     // Pin or label a clip. No authentication: both only keep a clip longer.
     internal static (string Label, bool Pinned)? PinOrLabel(Window? owner, string label, bool pinned)
     {
