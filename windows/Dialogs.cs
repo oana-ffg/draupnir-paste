@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using QRCoder;
 
 namespace Draupnir;
@@ -76,46 +77,86 @@ internal static class Dialogs
         return protect ? password.Password : box.Text;
     }
 
-    internal static void Transfer(Window? owner, DesktopIO io, string id, string value, bool pairing)
+    // The first device's ID and enrollment fingerprint, for the Worker's enroll command. Neither is a
+    // secret; the fingerprint is a digest of the bearer token, which is never shown.
+    internal static void Enrollment(Window? owner, DesktopIO io, string id, string digest)
     {
-        var (dialog, stack) = Dialog(owner, pairing ? "Private pairing code" : "Operator enrollment", true);
+        var (dialog, stack) = Dialog(owner, "Operator enrollment", true);
         stack.Children.Add(new TextBlock
         {
-            Text = pairing ? "Scan only with the device you are adding. The code grants access to your history."
-                : "On your Worker, run npm run enroll -- followed by the device ID below. Supply the enrollment fingerprint on standard input, then enable sync.",
+            Text = "On your Worker, run npm run enroll -- followed by the device ID below. Supply the enrollment fingerprint on standard input, then turn on sync.",
             TextWrapping = TextWrapping.Wrap
         });
         stack.Children.Add(new TextBox { Text = id, IsReadOnly = true, Margin = new Thickness(0, 12, 0, 12) });
-        if (!pairing)
-            stack.Children.Add(new TextBox { Text = value, IsReadOnly = true, Margin = new Thickness(0, 0, 0, 12) });
-        if (pairing)
+        stack.Children.Add(new TextBox { Text = digest, IsReadOnly = true, Margin = new Thickness(0, 0, 0, 12) });
+        stack.Children.Add(CopyButton(io, digest, "Copy enrollment fingerprint"));
+        Modal.Show(dialog);
+    }
+
+    // A one-time pairing code as a QR code only (never as selectable text), with the time left
+    // until it expires. Copy puts it on the clipboard concealed, cleared after 60 seconds.
+    internal static void Pairing(Window? owner, DesktopIO io, string code, DateTimeOffset expires)
+    {
+        var (dialog, stack) = Dialog(owner, "Pair another device", true);
+        stack.Children.Add(new TextBlock
         {
-            using var qr = QRCodeGenerator.GenerateQrCode(value, QRCodeGenerator.ECCLevel.M);
-            using var png = new PngByteQRCode(qr);
-            using var stream = new MemoryStream(png.GetGraphic(5));
-            var image = new BitmapImage();
-            image.BeginInit();
-            image.CacheOption = BitmapCacheOption.OnLoad;
-            image.StreamSource = stream;
-            image.EndInit();
-            stack.Children.Add(new Image { Source = image, Height = 360 });
+            Text = "On the other device, choose Join and scan this code, or paste it there after Copy pairing code. " +
+                "It works once and gives that device access to your synced history.",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var picture = new Image { Source = QrCode(code), Height = 360, Margin = new Thickness(0, 12, 0, 12) };
+        var left = new TextBlock { Margin = new Thickness(0, 0, 0, 12) };
+        var copy = CopyButton(io, code, "Copy pairing code");
+        stack.Children.Add(picture);
+        stack.Children.Add(left);
+        stack.Children.Add(copy);
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        void Tick()
+        {
+            var remaining = expires - DateTimeOffset.UtcNow;
+            if (remaining > TimeSpan.Zero)
+            {
+                left.Text = $"Expires in {(int)remaining.TotalMinutes}:{remaining.Seconds:00}";
+                return;
+            }
+            timer.Stop();
+            picture.Visibility = Visibility.Collapsed;
+            copy.IsEnabled = false;
+            left.Text = "This pairing code expired. Close this window and pair again.";
         }
-        var copy = new Button
-        {
-            Content = pairing ? "Copy private pairing code for 60 seconds" : "Copy enrollment fingerprint for 60 seconds",
-            Padding = new Thickness(8)
-        };
+        timer.Tick += (_, _) => Tick();
+        Tick();
+        timer.Start();
+        dialog.Closed += (_, _) => timer.Stop();
+        Modal.Show(dialog);
+    }
+
+    private static BitmapImage QrCode(string value)
+    {
+        using var qr = QRCodeGenerator.GenerateQrCode(value, QRCodeGenerator.ECCLevel.M);
+        using var png = new PngByteQRCode(qr);
+        using var stream = new MemoryStream(png.GetGraphic(5));
+        var image = new BitmapImage();
+        image.BeginInit();
+        image.CacheOption = BitmapCacheOption.OnLoad;
+        image.StreamSource = stream;
+        image.EndInit();
+        image.Freeze();
+        return image;
+    }
+
+    private static Button CopyButton(DesktopIO io, string value, string label)
+    {
+        var copy = new Button { Content = label, Padding = new Thickness(8) };
         copy.Click += async (_, _) =>
         {
-            if (!Confirm(dialog, "Put this value on the local clipboard? Other apps may read or transmit it before it clears.")) return;
             try
             {
                 await io.CopyConcealedAsync(new Content("text", value));
-                copy.Content = "Copied. Paste into the trusted destination now.";
+                copy.Content = "Copied. It clears from the clipboard in 60 seconds.";
             }
             catch (Exception ex) { copy.Content = "Copy failed. " + ex.Message; }
         };
-        stack.Children.Add(copy);
-        Modal.Show(dialog);
+        return copy;
     }
 }

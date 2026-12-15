@@ -59,27 +59,35 @@
           </StackPanel>
         </ScrollViewer>
       </TabItem>
-      <TabItem Header="Cloud Sync">
+      <TabItem Header="Sync">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
-            <TextBlock Text="Sync encrypted history only. Other devices’ live clipboards stay unchanged. Vault items, local files and agent slots stay on this computer."/>
+            <TextBlock Text="Sync history between your devices (end-to-end encrypted). Copies from your other devices appear in this drawer. Sensitive Vault items, possible secrets, local files and agent slots never leave this device."/>
             <TextBlock Name="SyncStatus" Foreground="#FFCE73"/>
-            <TextBlock Name="SyncDevice"/>
             <StackPanel Name="NewSync">
               <TextBlock Text="Set up your first device with a self-hosted HTTPS Worker"/>
               <TextBox Name="Worker"/>
               <WrapPanel>
                 <Button Content="Create enrollment" Click="Bootstrap"/>
-                <Button Content="Join with a private code" Click="Join"/>
+                <Button Content="Join with a pairing code" Click="Join"/>
               </WrapPanel>
             </StackPanel>
-            <WrapPanel Name="Paired">
-              <Button Name="Enable" Click="ToggleSync"/>
-              <Button Name="Enrollment" Content="Enrollment fingerprint" Click="ShowEnrollment"/>
-              <Button Content="Pair another device" Click="Pair"/>
-              <Button Content="Revoke device" Click="Revoke"/>
-              <Button Content="Forget local credentials" Click="Forget"/>
-            </WrapPanel>
+            <StackPanel Name="Paired">
+              <TextBlock Name="SyncDevice"/>
+              <WrapPanel Name="PairedActions">
+                <Button Name="Enable" Click="ToggleSync"/>
+                <Button Name="Enrollment" Content="Enrollment fingerprint" Click="ShowEnrollment"/>
+                <Button Content="Pair another device" Click="Pair"/>
+              </WrapPanel>
+              <StackPanel Name="DeviceSection">
+                <DockPanel Margin="0,14,0,0">
+                  <Button DockPanel.Dock="Right" Content="Refresh" Click="RefreshDevices" Margin="0"/>
+                  <TextBlock Text="Devices" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0"/>
+                </DockPanel>
+                <StackPanel Name="Devices"/>
+              </StackPanel>
+              <Button Content="Forget pairing on this device…" Click="Forget" HorizontalAlignment="Left"/>
+            </StackPanel>
           </StackPanel>
         </ScrollViewer>
       </TabItem>

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
@@ -17,6 +18,7 @@ internal partial class SettingsWindow : Window
     private readonly DesktopIO? io;
     private bool busy;
     private static Preferences Current => App.Preferences;
+    private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
     private SettingsWindow(Drawer drawer, DesktopIO? io)
     {
@@ -33,7 +35,8 @@ internal partial class SettingsWindow : Window
         Packaging.Text = Identity.Available ? "OCR identity package included." :
             "Local OCR uses bundled English and Danish models when Windows OCR is unavailable.";
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
-        timer.Tick += (_, _) => SyncStatus.Text = App.SyncStatus;
+        // Sync runs in the background; its status and a revocation show up here as they happen.
+        timer.Tick += (_, _) => RefreshSync();
         void ProblemsChanged() => Dispatcher.InvokeAsync(ShowProblems);
         App.Problems.Changed += ProblemsChanged;
         Closing += (_, e) => e.Cancel = busy;
@@ -43,10 +46,11 @@ internal partial class SettingsWindow : Window
             App.Problems.Changed -= ProblemsChanged;
             open = null;
         };
-        Loaded += (_, _) =>
+        Loaded += async (_, _) =>
         {
             timer.Start();
             if (App.Keys != null) Run(async () => Days.Text = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").ToString());
+            await LoadDevicesAsync();
         };
         ShowProblems();
         RefreshSync();
@@ -93,7 +97,7 @@ internal partial class SettingsWindow : Window
             if (Status.Text == "Working…") Status.Text = "";
         }
         catch (OperationCanceledException) { Status.Text = "Cancelled."; }
-        catch (JsonException) { Status.Text = "Check your private pairing code."; }
+        catch (JsonException) { Status.Text = "That is not a pairing code."; }
         catch (Exception ex) { Status.Text = ex.Message; }
         finally
         {
@@ -180,9 +184,12 @@ internal partial class SettingsWindow : Window
         bool paired = Current.SyncConfig != null;
         NewSync.Visibility = paired ? Visibility.Collapsed : Visibility.Visible;
         Paired.Visibility = paired ? Visibility.Visible : Visibility.Collapsed;
+        // A revoked device can only forget its pairing.
+        var usable = App.SyncRevoked ? Visibility.Collapsed : Visibility.Visible;
+        PairedActions.Visibility = DeviceSection.Visibility = usable;
         Enrollment.Visibility = Current.EnrollmentDigest == null ? Visibility.Collapsed : Visibility.Visible;
-        SyncStatus.Text = App.SyncStatus;
-        SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nDevice ID  {Current.DeviceId}" : "";
+        SyncStatus.Text = App.SyncRevoked ? "This device was revoked. Forget the pairing on this device to pair it again." : App.SyncStatus;
+        SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nThis device  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
         VaultButton.Content = App.Keys?.Vault == null ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
         VaultButton.IsEnabled = App.Keys != null;
@@ -209,25 +216,28 @@ internal partial class SettingsWindow : Window
         var result = await Core.SyncAsync(new { op = "bootstrap", url });
         var id = result.Text("deviceId");
         App.Save(Current with { DeviceId = id, EnrollmentDigest = result.Text("digest"), SyncConfig = result.Text("config"), SyncEnabled = false });
-        Dialogs.Transfer(this, Desktop, id, result.Text("digest"), false);
+        Dialogs.Enrollment(this, Desktop, id, result.Text("digest"));
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
     private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
     {
         if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
-            Dialogs.Transfer(this, Desktop, id, digest, false);
+            Dialogs.Enrollment(this, Desktop, id, digest);
         return Task.CompletedTask;
     });
 
+    // The pairing code (or a full configuration from a recovery copy) is only the input: the core
+    // creates this device's own credential and returns the configuration to keep.
     private void Join(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        var config = Dialogs.Input(this, "Paste a private pairing code", "", true)?.Trim();
-        if (config == null || !Dialogs.Confirm(this, $"Validate this device with {Origin(config)}? History sync will stay off.")) return;
+        var code = Dialogs.Input(this, "Paste the pairing code from your other device", "", true)?.Trim();
+        if (code == null || !Dialogs.Confirm(this, $"Join the synced history at {Origin(code)}? Sync stays off until you turn it on.")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "join", config });
-        App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = config, SyncEnabled = false });
-        Status.Text = "Paired. Enable sync when ready.";
+        var result = await Core.SyncAsync(new { op = "join", config = code });
+        App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = result.Text("config"), EnrollmentDigest = null, SyncEnabled = false });
+        Status.Text = "Paired. Turn on sync when you are ready.";
+        await LoadDevicesAsync();
     });
 
     private void ToggleSync(object sender, RoutedEventArgs e) => Run(async () =>
@@ -241,35 +251,78 @@ internal partial class SettingsWindow : Window
         Status.Text = Current.SyncEnabled ? "Sync enabled." : "Sync disabled. A request already running may finish.";
     });
 
+    // A one-time pairing code, valid for ten minutes, shown as a QR code only.
     private void Pair(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        if (!Dialogs.Confirm(this, "Issue a new credential that grants access to your encrypted history?")) return;
+        if (!Dialogs.Confirm(this, "Create a one-time pairing code? The device that uses it gets access to your synced history.")) return;
         await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "pair", config = Current.SyncConfig });
-        Status.Text = $"Issued device ID  {result.Text("deviceId")}";
-        Dialogs.Transfer(this, Desktop, result.Text("deviceId"), result.Text("config"), true);
+        Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")));
+        await LoadDevicesAsync();
     });
 
-    private void Revoke(object sender, RoutedEventArgs e) => Run(async () =>
+    private void RefreshDevices(object sender, RoutedEventArgs e) => _ = LoadDevicesAsync();
+
+    // The account's devices from the relay, each with Revoke. Loading never blocks other actions.
+    private async Task LoadDevicesAsync()
     {
-        var id = Dialogs.Input(this, "Revoke device ID", "")?.Trim();
-        if (id == null) return;
-        if (!Guid.TryParseExact(id, "D", out _)) throw new FormatException("Enter a valid device ID.");
-        if (!Dialogs.Confirm(this, $"Revoke device {id}? It may still have local history.")) return;
+        Devices.Children.Clear();
+        if (Current.SyncConfig is not { } config || App.SyncRevoked) return;
+        Devices.Children.Add(new TextBlock { Text = "Loading…", Foreground = Muted });
+        try
+        {
+            var items = (await Core.SyncAsync(new { op = "devices", config })).GetProperty("items").EnumerateArray().ToList();
+            if (config != Current.SyncConfig) return;
+            Devices.Children.Clear();
+            foreach (var device in items.OrderByDescending(item => item.Flag("current") || IsThisDevice(item.Text("id"))))
+                Devices.Children.Add(DeviceRow(device));
+        }
+        catch (Exception ex)
+        {
+            // Shown in place of the list; nothing else depends on it.
+            Devices.Children.Clear();
+            Devices.Children.Add(new TextBlock { Text = "The devices could not be loaded. " + ex.Message, Foreground = Muted });
+        }
+    }
+
+    // Device IDs may come back in another letter case than the one stored here.
+    private static bool IsThisDevice(string id) => string.Equals(id, Current.DeviceId, StringComparison.OrdinalIgnoreCase);
+
+    private DockPanel DeviceRow(JsonElement device)
+    {
+        string id = device.Text("id");
+        bool self = device.Flag("current") || IsThisDevice(id);
+        string name = device.Text("label") is { Length: > 0 } label ? label : "Unnamed device";
+        string seen = device.Number("lastSeen") is > 0 and var lastSeen ? "last seen " + When(lastSeen) : "last seen unknown";
+        string added = device.Number("created") is > 0 and var created ? ", added " + When(created) : "";
+        var row = new DockPanel { Margin = new Thickness(0, 6, 0, 0) };
+        var revoke = new Button { Content = "Revoke…", Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        revoke.Click += (_, _) => Run(() => RevokeAsync(id, name, self));
+        DockPanel.SetDock(revoke, Dock.Right);
+        row.Children.Add(revoke);
+        row.Children.Add(new TextBlock { Text = $"{name}{(self ? "  ·  this device" : "")}\n{seen}{added}", Margin = new Thickness(0) });
+        return row;
+    }
+
+    private static string When(long seconds) => DateTimeOffset.FromUnixTimeSeconds(seconds).LocalDateTime.ToString("g");
+
+    private async Task RevokeAsync(string id, string name, bool self)
+    {
+        string question = self
+            ? "Revoke this device? It stops syncing and forgets its pairing. Its local history stays here."
+            : $"Revoke {name}? It can no longer sync. The history already on it stays there.";
+        if (!Dialogs.Confirm(this, question, "Revoke", "Cancel")) return;
         await AuthenticateAsync();
         await Core.SyncAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
-        if (string.Equals(id, Current.DeviceId, StringComparison.OrdinalIgnoreCase)) ClearCredentials();
-        Status.Text = "Device revoked.";
-    });
+        // Revoking this device also forgot the account in the core.
+        if (self) App.ForgetCredentials();
+        Status.Text = self ? "This device was revoked and its pairing forgotten." : $"{name} was revoked.";
+        await LoadDevicesAsync();
+    }
 
     private void Forget(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        if (Dialogs.Confirm(this, "Forget credentials on this device? This does not revoke them on the Worker. Keep another paired device for recovery."))
-        {
-            await AuthenticateAsync();
-            ClearCredentials();
-        }
+        await App.ForgetPairingAsync(this);
+        if (Current.SyncConfig == null) Status.Text = "The pairing on this device was forgotten.";
     });
-
-    private static void ClearCredentials() => App.Save(Current with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
 }

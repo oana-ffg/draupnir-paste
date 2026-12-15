@@ -20,14 +20,14 @@ internal sealed class App : Application
 {
     internal const string StartupProblem = "startup";
     private const string VaultProblem = "vault", SyncProblem = "sync",
-        OverdueProblem = "archive-overdue", MaintainProblem = "maintain", UpdateProblem = "updates", OldHelloKeyProblem = "old-hello-key";
+        MaintainProblem = "maintain-failed", UpdateProblem = "updates", OldHelloKeyProblem = "old-hello-key";
 
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
     private static TrayIcon? tray;
-    private static readonly DispatcherTimer syncTimer = new();
-    private static int failures;
-    private static bool syncing, updating, servicesStarted;
+    private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
+    private static readonly SyncSchedule sync = new(TimeProvider.System);
+    private static bool updating, servicesStarted;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
     internal static Preferences Preferences { get; private set; } = new();
@@ -35,6 +35,9 @@ internal sealed class App : Application
     internal static Keys? Keys { get; private set; }
     internal static bool VaultReady { get; private set; }
     internal static string SyncStatus { get; private set; } = "Off";
+    // Sync is turned on, paired, and the relay has not rejected this device.
+    internal static bool SyncActive => Preferences.SyncEnabled && Preferences.SyncConfig != null && !sync.Revoked;
+    internal static bool SyncRevoked => sync.Revoked;
 
     [STAThread]
     public static int Main(string[] args)
@@ -194,7 +197,7 @@ internal sealed class App : Application
                 await Problems.RunAsync(vault);
             if (starting)
             {
-                await Maintain();
+                await MaintainAsync();
                 await Identity.RegisterAsync();
             }
         }
@@ -291,10 +294,9 @@ internal sealed class App : Application
         drawer.Start();
         SystemEvents.PowerModeChanged += PowerChanged;
         syncTimer.Tick += async (_, _) => await SyncAsync();
-        ScheduleSync(1);
-        var maintenance = new DispatcherTimer { Interval = TimeSpan.FromHours(1) };
-        maintenance.Tick += async (_, _) => await Maintain();
-        maintenance.Start();
+        RequestSync(SyncTrigger.Now);
+        maintenanceTimer.Tick += async (_, _) => await MaintainAsync();
+        maintenanceTimer.Start();
     }
 
     // Clear temporary copies and unregister the icon while the shelf still owns its HWND.
@@ -324,10 +326,15 @@ internal sealed class App : Application
         bool changed = Preferences.SyncEnabled != settings.SyncEnabled || Preferences.SyncConfig != settings.SyncConfig;
         Preferences = settings;
         Problems.Clear("settings");
-        if (changed)
+        if (!changed) return;
+        sync.Reset();
+        Problems.Clear(SyncProblem);
+        if (SyncActive) RequestSync(SyncTrigger.Now);
+        else
         {
-            failures = 0;
-            ScheduleSync(1);
+            syncTimer.Stop();
+            SyncStatus = "Off";
+            Problems.ReportGroup("sync", []);
         }
     }
 
@@ -335,7 +342,7 @@ internal sealed class App : Application
     public static void Refresh() => Current.Dispatcher.InvokeAsync(() =>
     {
         drawer.Refresh();
-        if (failures == 0) ScheduleSync(3);
+        RequestSync(SyncTrigger.Change);
     });
 
     // A short message about something the person just did: in the drawer while it is open,
@@ -348,66 +355,107 @@ internal sealed class App : Application
 
     private static void PowerChanged(object sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Resume) Current.Dispatcher.InvokeAsync(() => ScheduleSync(1));
+        if (e.Mode == PowerModes.Resume) Current.Dispatcher.InvokeAsync(() => RequestSync(SyncTrigger.Now));
     }
 
-    private static async Task Maintain()
+    // Expire, archive and clean up. Each call does a bounded batch; while more work waits, the
+    // next batch follows a second later, otherwise in an hour.
+    private static async Task MaintainAsync()
     {
+        maintenanceTimer.Stop();
+        bool more = false;
         try
         {
-            var result = await Core.CallAsync(new { op = "maintain" });
-            if (result.Text("warning") is { Length: > 0 } warning) Problems.Report(MaintainProblem, CoreCode.StorageUnavailable, warning);
-            else Problems.Clear(MaintainProblem);
+            var reply = await Core.CallAsync(new { op = "maintain", syncEnabled = SyncActive });
+            Problems.Clear(MaintainProblem);
+            Problems.ReportGroup("maintain", Reported(reply));
+            more = reply.Flag("more");
         }
         catch (Exception ex)
         {
             Problems.Report(MaintainProblem, ex is CoreException core ? core.Code : CoreCode.Error, "History maintenance failed. " + ex.Message);
         }
+        finally
+        {
+            maintenanceTimer.Interval = more ? TimeSpan.FromSeconds(1) : TimeSpan.FromHours(1);
+            maintenanceTimer.Start();
+        }
     }
 
-    private static void ScheduleSync(int seconds)
+    // Ask for a sync: when the shelf opens, after a local change, on resume and when sync is
+    // turned on. The schedule decides when it runs.
+    internal static void RequestSync(SyncTrigger trigger)
     {
+        if (servicesStarted && SyncActive) Arm(sync.Request(trigger));
+    }
+
+    private static void Arm(TimeSpan? delay)
+    {
+        if (delay is not { } wait) return;
         syncTimer.Stop();
-        if (!Preferences.SyncEnabled)
-        {
-            SyncStatus = "Off";
-            Problems.Clear(SyncProblem);
-            return;
-        }
-        syncTimer.Interval = TimeSpan.FromSeconds(seconds);
+        syncTimer.Interval = wait;
         syncTimer.Start();
     }
 
     private static async Task SyncAsync()
     {
-        if (syncing || !Preferences.SyncEnabled) return;
-        string? config = Preferences.SyncConfig;
-        syncing = true;
         syncTimer.Stop();
+        if (!SyncActive || Preferences.SyncConfig is not { } config || !sync.Start()) return;
         SyncStatus = "Syncing…";
         try
         {
             var reply = await Core.SyncAsync(new { op = "sync", config });
-            if (!Preferences.SyncEnabled || config != Preferences.SyncConfig) return;
-            failures = 0;
+            if (Superseded(config)) return;
             Problems.Clear(SyncProblem);
-            if (reply.Text("warning") is { Length: > 0 } warning) Problems.Report(OverdueProblem, ProblemCode.ArchiveOverdue, warning);
-            else Problems.Clear(OverdueProblem);
+            Problems.ReportGroup("sync", SyncReport.Problems(reply, DateTimeOffset.UtcNow));
             SyncStatus = $"Last synced at {DateTime.Now:t}";
             drawer.Refresh();
-            ScheduleSync(reply.Flag("more") ? 2 : 60);
+            Arm(sync.Succeeded(reply.Flag("more"), SyncReport.RetryAfter(reply)));
         }
         catch (Exception ex)
         {
-            if (!Preferences.SyncEnabled || config != Preferences.SyncConfig) return;
-            int seconds = Math.Min(900, 30 << Math.Min(failures++, 5));
-            SyncStatus = $"Sync failed. Retrying in {seconds}s.";
-            string code = ex is CoreException { Code: CoreCode.Unauthorized } ? CoreCode.Unauthorized : ProblemCode.SyncFailing;
-            Problems.Report(SyncProblem, code, "Sync is failing. " + ex.Message);
-            ScheduleSync(seconds);
+            if (Superseded(config)) return;
+            string code = ex is CoreException core ? core.Code : CoreCode.Error;
+            var next = sync.Failed(code);
+            if (sync.Revoked)
+            {
+                SyncStatus = "This device was revoked.";
+                Problems.Report(SyncProblem, CoreCode.Unauthorized,
+                    "This device was revoked, so it no longer syncs. Forget the pairing on this device to pair it again.",
+                    new("Forget pairing…", () => ForgetPairingAsync(null)));
+            }
+            else if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
+            else
+            {
+                SyncStatus = $"Sync failed. Retrying in {next?.TotalSeconds:0} s.";
+                Problems.Report(SyncProblem, ProblemCode.SyncFailing, "Sync is failing. " + ex.Message);
+            }
+            Arm(next);
         }
-        finally { syncing = false; }
     }
+
+    // The sync settings changed while this sync ran: its result belongs to the old settings.
+    private static bool Superseded(string config)
+    {
+        if (Preferences.SyncEnabled && config == Preferences.SyncConfig) return false;
+        var next = sync.Superseded();
+        if (SyncActive) Arm(next);
+        return true;
+    }
+
+    // Drop the account binding so this device can be paired again. The credential stays valid on
+    // the relay until another device revokes it.
+    internal static async Task ForgetPairingAsync(Window? owner)
+    {
+        if (!Dialogs.Confirm(owner, "Forget the pairing on this device? It stops syncing and can be paired again. Its local history stays. " +
+            "Its credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
+        await Core.SyncAsync(new { op = "forgetAccount" });
+        ForgetCredentials();
+    }
+
+    // The account is no longer bound here (forgotten, or this device revoked itself).
+    internal static void ForgetCredentials() =>
+        Save(Preferences with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
 
     internal static async Task CheckUpdates(bool manual = false)
     {

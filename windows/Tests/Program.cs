@@ -119,4 +119,11 @@ while (true)
     before = new { created = page[^1].Number("created"), id = page[^1].Text("id") };
 }
 Require(seen.Count == seen.Distinct().Count() && seen.Count >= 45, "Keyset paging");
-Console.WriteLine("C# bridge passed history, classes, private clips, the native vault entry point, thumbnails, paging and failure codes.");
+
+// Maintenance as the shell calls it hourly, and the local unbind behind "Forget pairing".
+var maintained = await Core.CallAsync(new { op = "maintain", syncEnabled = false });
+Require(maintained.GetProperty("problems").ValueKind == JsonValueKind.Array &&
+    maintained.GetProperty("more").ValueKind is JsonValueKind.True or JsonValueKind.False, "Maintain reply shape");
+Require(await FailureCode(() => Core.CallAsync(new { op = "maintain" })) == CoreCode.Invalid, "Maintain requires syncEnabled");
+await Core.SyncAsync(new { op = "forgetAccount" });
+Console.WriteLine("C# bridge passed history, classes, private clips, the native vault entry point, thumbnails, paging, maintenance, forgetting the account and failure codes.");

@@ -161,6 +161,7 @@ internal partial class Drawer : Window
         Place(bounds);
         Activate();
         Search.Focus();
+        App.RequestSync(SyncTrigger.Now);
         await LoadAsync();
     }
 
