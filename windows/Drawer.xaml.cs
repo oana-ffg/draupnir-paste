@@ -39,7 +39,8 @@ internal partial class Drawer : Window
     private readonly ForegroundTracker? foreground;
     private DesktopIO? io;
     private int revision;
-    private string? board, confirmUnrestorable;
+    private string? board;
+    private (string Id, uint Sequence)? confirmUnrestorable;
     private string query = "", archiveState = "";
     private Pane pane;
     private VaultKey? vaultKey;
@@ -131,7 +132,7 @@ internal partial class Drawer : Window
     {
         try
         {
-            io = new DesktopIO(() => shortcut.Registered);
+            io = new DesktopIO(() => shortcut.Registered, foreground);
             App.Problems.Clear(DesktopProblem);
         }
         catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
@@ -197,7 +198,7 @@ internal partial class Drawer : Window
         await LoadAsync();
     }
 
-    // Null when no window can be verified; a paste then falls back to Copy and says so.
+    // With no verified target the user can still choose Copy.
     private WindowTarget? PasteTarget() => foreground != null ? foreground.Target() : WindowTarget.Foreground();
 
     private void Place(PixelRect bounds)
@@ -958,18 +959,31 @@ internal partial class Drawer : Window
         try
         {
             int version = revision;
+            var intent = Desktop.Intent();
             var (content, concealed) = await FetchContentAsync(item, mode);
             if (version != revision) return;
-            bool accept = confirmUnrestorable == item.Id;
+            uint? consent = confirmUnrestorable is { } confirmed && confirmed.Id == item.Id ? confirmed.Sequence : null;
             confirmUnrestorable = null;
-            try { await Desktop.PasteAsync(target, content, concealed, accept, Dismiss); }
+            try
+            {
+                await Desktop.PasteAsync(target, content, concealed, consent, intent, () =>
+                {
+                    if (version != revision || !IsVisible || !IsActive)
+                        throw new PasteRefusedException(PasteRefusal.TargetChanged, "The shelf changed during paste preparation.");
+                    Dismiss();
+                });
+            }
             catch (PasteRefusedException ex) when (ex.Reason == PasteRefusal.Unrestorable && IsVisible)
             {
                 // Asked inline, never in a modal: Enter on the same card confirms.
-                confirmUnrestorable = item.Id;
+                confirmUnrestorable = (item.Id, ex.Sequence);
                 Status.Text = ex.Message + (concealed
                     ? " Press Enter again to paste anyway; the clipboard is left empty afterwards."
                     : " Press Enter again to paste and keep this clip on the clipboard.");
+            }
+            catch (PasteRefusedException ex)
+            {
+                App.Notice(ex.Message + (ex.CleanupFailed ? " Check the clipboard before pasting again." : " Use Copy on the shelf to copy explicitly."));
             }
         }
         finally

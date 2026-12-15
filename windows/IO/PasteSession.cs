@@ -18,11 +18,10 @@ internal sealed class ClipboardData(List<(uint Format, byte[] Data)> formats)
     }
 }
 
-// The clipboard as it was before a paste. Unrestorable says why it cannot be put back.
-internal sealed record ClipboardSnapshot(ClipboardData Data, string? Unrestorable)
-{
-    internal static ClipboardSnapshot Empty() => new(new([]), null);
-}
+// The clipboard as it was before a paste. Unrestorable says why it cannot be put back. Sequence is
+// the clipboard's sequence number when it was read; ConcealedUntil is set when it was Draupnir's
+// own concealed copy, which keeps its expiry when it is put back.
+internal sealed record ClipboardSnapshot(ClipboardData Data, string? Unrestorable, uint Sequence, nint OwnerWindow, DateTimeOffset? ConcealedUntil = null);
 
 // What to leave on the clipboard after a paste.
 internal enum Settlement
@@ -31,49 +30,37 @@ internal enum Settlement
     Restore,
     // The snapshot could not be taken and the person chose to paste anyway: leave the clip as an ordinary copy.
     Keep,
-    // Concealed content over an unrestorable clipboard: leave the clipboard empty.
+    // Sensitive content over an unrestorable clipboard: leave the clipboard empty.
     Clear
 }
 
-internal enum SettleResult { Done, Superseded, Failed }
-
-// Something that went wrong around a paste that the person must know about.
-internal enum PasteProblem
+internal enum SettleResult
 {
-    // The previous clipboard could not be put back.
-    RestoreFailed,
-    // Ctrl or V may still be held down.
-    KeysStuck
-}
-
-// The pasted content, offered with delayed rendering. Delivered completes at the first request
-// for it after Arm, from the target process (or from an unknown window).
-internal interface IPasteOffer
-{
-    void Arm();
-    Task Delivered { get; }
-}
-
-// The clipboard operations a paste needs; the real one is DesktopIO on its clipboard thread.
-internal interface IClipboardHost
-{
-    // Throws PasteRefusedException(ClipboardBusy) when another app keeps the clipboard open.
-    Task<IPasteOffer> OfferAsync(ClipboardData payload, bool concealed, uint targetProcess, CancellationToken token);
-    // Replace the offer if it is still on the clipboard, retrying for at most budget.
-    Task<SettleResult> SettleAsync(IPasteOffer offer, ClipboardSnapshot prior, Settlement settlement, TimeSpan budget);
-    // Wait, at most for timeout, until no app holds the clipboard open.
-    Task WaitClosedAsync(TimeSpan timeout);
+    // The settlement was written.
+    Done,
+    // Someone else replaced the offer; it was left alone.
+    Superseded,
+    // The settlement could not be written; a sensitive offer was cleared instead.
+    Failed,
+    // Another app holds the clipboard; Draupnir keeps retrying and shows a problem meanwhile.
+    Pending
 }
 
 internal interface IPasteTarget
 {
     uint ProcessId { get; }
-    // Bring the target forward (or only confirm it is foreground) and wait for modifier keys to be released.
+    // A target that runs with higher privileges than Draupnir cannot receive its keystrokes.
+    bool Elevated();
+    // activate: bring the target forward and wait until it is in front. Otherwise it must already
+    // be in front. Either way, wait until no modifier key is held. Throws PasteRefusedException.
     Task FocusAsync(bool activate, CancellationToken token);
-    // Throws PasteRefusedException when the target changed, is elevated, or a modifier key is held.
+    // Work out the keystroke now, so nothing slow runs between the last check and sending it.
+    void PrepareInput();
+    // Throws PasteRefusedException(TargetChanged) unless the target is still in front, in the same
+    // process, and no relevant key is held.
     void Verify();
-    // Type Ctrl+V. Throws PasteRefusedException(InputBlocked) when Windows refused the keystroke
-    // before V went down. False: the keystroke went out but a key could not be released.
+    // Type the prepared Ctrl+V. Throws PasteRefusedException(InputBlocked) when Windows refused the
+    // keystroke before V went down. False: the keystroke went out but a key could not be released.
     bool SendPaste();
 }
 
@@ -104,38 +91,82 @@ internal sealed record PasteTimings(TimeSpan Delivery, TimeSpan Settle, TimeSpan
 
 // One guarded paste: offer the content, type Ctrl+V into the target, wait for the target to ask
 // for the content, then put the previous clipboard back if the offer is still there.
-internal sealed class PasteSession(IClipboardHost clipboard, PasteTimings timings, Action<PasteProblem> problem)
+//
+// The offer is written only if the clipboard is still the snapshot, under the same opening. Right
+// before the keystroke the offer is armed on the clipboard thread and the target, the offer, the
+// cancellation and the deadline are all checked again. What remains is the moment between that
+// last check and SendInput, which Windows offers no way to close: a window switch or a copy in that
+// moment still meets the keystroke.
+// keysStuck: Ctrl or V may still be held down after the keystroke.
+internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings, TimeProvider time, Action keysStuck)
 {
-    internal async Task<PasteOutcome> RunAsync(ClipboardSnapshot prior, ClipboardData payload, bool concealed,
-        IPasteTarget target, bool activate, CancellationToken token)
+    // Takes ownership of prior and payload: they are wiped when the paste ends, or once its
+    // clipboard cleanup finishes.
+    internal async Task<PasteOutcome> RunAsync(ClipboardSnapshot prior, ClipboardData payload, bool sensitive,
+        IPasteTarget target, bool activate, DateTimeOffset deadline, CancellationToken token)
     {
-        var settlement = prior.Unrestorable == null ? Settlement.Restore : concealed ? Settlement.Clear : Settlement.Keep;
-        await target.FocusAsync(activate, token);
-        var offer = await clipboard.OfferAsync(payload, concealed, target.ProcessId, token);
+        var settlement = prior.Unrestorable == null ? Settlement.Restore : sensitive ? Settlement.Clear : Settlement.Keep;
+        var offer = clipboard.Prepare(prior, payload, sensitive, target.ProcessId);
         try
         {
             token.ThrowIfCancellationRequested();
-            target.Verify();
-            offer.Arm();
-            if (!target.SendPaste()) problem(PasteProblem.KeysStuck);
+            if (target.Elevated())
+                throw new PasteRefusedException(PasteRefusal.Elevated, "The target window runs as administrator.");
+            await target.FocusAsync(activate, token);
+            target.PrepareInput();
+            await clipboard.PublishAsync(offer, deadline, token);
+            bool sent = false, delivered = false;
+            SettleResult cleanup = SettleResult.Failed;
+            try
+            {
+                try
+                {
+                    target.Verify();
+                    if (!await clipboard.ArmAsync(offer, token))
+                        throw offer.ReadEarly
+                            ? new PasteRefusedException(PasteRefusal.Intercepted, "Another app requested the clipboard before the paste.")
+                            : Changed();
+                    Ready(offer, target, deadline, token);
+                    bool released = target.SendPaste();
+                    sent = true;
+                    if (!released) keysStuck();
+                    // After V-down cancellation must not interrupt settlement.
+                    delivered = await Task.WhenAny(offer.Delivered, Task.Delay(timings.Delivery)) == offer.Delivered;
+                    if (delivered) await Task.Delay(timings.Settle);
+                    await clipboard.WaitClosedAsync(timings.Closed);
+                }
+                finally
+                {
+                    if (!sent && settlement == Settlement.Keep) settlement = Settlement.Clear;
+                    cleanup = await clipboard.SettleAsync(offer, settlement, timings.Restore);
+                }
+            }
+            catch (PasteRefusedException ex) when (!sent) { throw ex.After(cleanup); }
+            catch (OperationCanceledException) when (!sent && cleanup is SettleResult.Failed or SettleResult.Pending)
+            {
+                throw new PasteRefusedException(PasteRefusal.Expired, "The paste was cancelled and the clipboard could not be restored.", cleanup);
+            }
+            return new(cleanup switch
+            {
+                SettleResult.Done when settlement == Settlement.Keep => "kept",
+                SettleResult.Done when settlement == Settlement.Clear => "cleared",
+                SettleResult.Done => "restored",
+                SettleResult.Superseded => "superseded",
+                _ => "restore_failed"
+            }, delivered);
         }
-        catch (Exception ex) when (ex is PasteRefusedException or OperationCanceledException)
-        {
-            // Nothing was typed: put the clipboard back, then refuse.
-            if (await clipboard.SettleAsync(offer, prior, settlement, timings.Restore) == SettleResult.Failed) problem(PasteProblem.RestoreFailed);
-            throw;
-        }
-        // From here on the paste may have happened, so nothing cancels the restore.
-        bool delivered = await Task.WhenAny(offer.Delivered, Task.Delay(timings.Delivery)) == offer.Delivered;
-        if (delivered) await Task.Delay(timings.Settle);
-        await clipboard.WaitClosedAsync(timings.Closed);
-        var result = await clipboard.SettleAsync(offer, prior, settlement, timings.Restore);
-        if (result == SettleResult.Failed) problem(PasteProblem.RestoreFailed);
-        return new(result switch
-        {
-            SettleResult.Done => "restored",
-            SettleResult.Superseded => "superseded",
-            _ => "restore_failed"
-        }, delivered);
+        finally { offer.Release(); }
     }
+
+    // Everything together, immediately before the keystroke.
+    private void Ready(ClipboardHost.Offer offer, IPasteTarget target, DateTimeOffset deadline, CancellationToken token)
+    {
+        target.Verify();
+        token.ThrowIfCancellationRequested();
+        if (time.GetUtcNow() >= deadline) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
+        if (!clipboard.Current(offer)) throw Changed();
+    }
+
+    private static PasteRefusedException Changed() =>
+        new(PasteRefusal.ClipboardChanged, "The clipboard changed while the paste was prepared. Nothing was pasted.");
 }
