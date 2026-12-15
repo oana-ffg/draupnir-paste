@@ -86,7 +86,7 @@ See [sync](docs/sync.md) for the protocol and what the relay can see.
 
 ## Using it
 
-Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels and on-device OCR. Use arrows and Return, click a card, or press ⌘/Ctrl and a number from 1 to 9. On Mac this shortcut overlaps Finder’s Move Item Here action. Pick another shortcut in Settings if needed.
+Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels and on-device OCR. Use arrows and Return, click a card on Mac (double-click on Windows, where one click selects), or press ⌘/Ctrl and a number from 1 to 9. On Mac this shortcut overlaps Finder’s Move Item Here action. Pick another shortcut in Settings if needed.
 
 - Right-click for plain text, markup removal, pinning and labels. Pinned and labeled clips outlive normal retention.
 - Settings controls capture, excluded apps, storage, retention and optional sync. History defaults to 30 days. Set zero for indefinite ordinary history.
