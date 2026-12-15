@@ -1127,7 +1127,8 @@ impl Store {
                  FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
                  WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?2
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND ((c.syncable AND NOT c.private) OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
+                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND ((c.syncable AND NOT c.private)
+                      OR (c.id IS NULL AND p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",

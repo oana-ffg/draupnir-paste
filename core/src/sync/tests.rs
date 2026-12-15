@@ -3247,6 +3247,13 @@ fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> R
     );
     let nonce = relay.row(&id).unwrap().nonce;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    // A restore interrupted after inserting the active row can leave the
+    // pending dates from local expiry alongside a now-masked live clip.
+    a.execute_sql(
+        "UPDATE pending SET expired_created=1,expired_grace=0 WHERE id=?",
+        [&id],
+    );
+    assert!(a.store.borrow().next_pending()?.is_none());
     a.sync()?;
     b.sync()?;
     assert_eq!(relay.row(&id).unwrap().nonce, nonce);

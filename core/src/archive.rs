@@ -74,14 +74,15 @@ pub(super) enum Preserved {
     Lost,
 }
 
-/// Archive files without a database row, found by listing the archive folder
-/// once per launch and after the archive moves.
+/// Progress through files awaiting indexing or reclassification.
 #[derive(Default)]
 pub(crate) struct Scan {
     /// Files still to index, or None before the folder was listed.
     unknown: Option<Vec<String>>,
     /// Files listed this launch that could not be read.
     unreadable: usize,
+    /// Last masked row tried this pass, including missing or damaged files.
+    masked_after: i64,
 }
 
 /// Who reads archive search results. Agents get visible text only, and their
@@ -1034,19 +1035,13 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     };
     let time = now();
     let (files, days) = session.with(|store| {
-        if store
-            .db
-            .prepare("SELECT 1 FROM clips WHERE checked<0")?
-            .exists([])?
-        {
-            store.reclassify()?;
-        }
         store.housekeep(time)?;
         Ok((store.snapshot(), store.days()?))
     })?;
     let mut work = Work::default();
     work.more |= drain(&session)?;
     work.more |= drain_spool(&session, &files)?;
+    work.more |= recheck_markup(&session, &files)?;
     index_archive(&session, &files, &mut work)?;
     if days > 0 {
         if files.archive.is_some() {
@@ -1121,6 +1116,77 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     })
 }
 
+/// A detector upgrade can leave an entire drive of markup to verify.
+/// Retry one bounded pass, reading and classifying outside the history lock.
+/// A failed file stays masked and reported until a later pass can read it.
+fn recheck_markup<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
+    let online = session.with(|s| Ok(s.blobs_ready()))?;
+    let mut budget = Work::default();
+    loop {
+        // Fetch just one body at a time. A page of large plain-text
+        // fallbacks can alone exceed a mobile extension's memory budget.
+        let Some((row, id, kind, text, ocr, path)) = session.with(|s| {
+            let next =
+                s.db.query_row(
+                    "SELECT rowid,id,kind,text,ocr FROM clips
+                 WHERE checked<0 AND rowid>?1 AND (?2 OR spooled>0)
+                 ORDER BY rowid LIMIT 1",
+                    params![s.scan.masked_after, online],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((row, id, kind, text, ocr)) = next else {
+                s.scan.masked_after = 0;
+                return Ok(None);
+            };
+            let path = store::attachment(&s.db, &s.blobs, &id)?;
+            Ok(Some((row, id, kind, text, ocr, path)))
+        })?
+        else {
+            return Ok(false);
+        };
+        let size =
+            text.len() as u64 + ocr.len() as u64 + fs::metadata(&path).map_or(0, |m| m.len());
+        if !budget.afford(size) {
+            return Ok(true);
+        }
+        let verdict = match store::read_attachment_at(&path, &files.key, &id) {
+            Ok(data) => {
+                let data = Zeroizing::new(data);
+                Some((
+                    store::verdict(&kind, &text, &ocr, &data),
+                    store::digest(&kind, &text, &data),
+                ))
+            }
+            Err(error) if code_of(&error) == sync::STORAGE => None,
+            Err(error) => return Err(error),
+        };
+        session.with(|s| {
+            if let Some((class, digest)) = verdict {
+                let tx = s.db.transaction()?;
+                if tx.execute(
+                    "UPDATE clips SET digest=coalesce(digest,?1) WHERE id=?2 AND checked<0",
+                    params![digest, id],
+                )? == 1
+                {
+                    Store::apply_verdict(&tx, s.archive.as_deref(), &id, class)?;
+                }
+                tx.commit()?;
+            }
+            s.scan.masked_after = row;
+            Ok(())
+        })?;
+    }
+}
+
 /// Index archive files that search cannot find yet: items archived before
 /// the index existed and files without a row, such as those of a database
 /// restored from an older copy. Unreadable files are counted and skipped.
@@ -1150,10 +1216,8 @@ fn index_archive<S: Shared>(session: &Session<S>, files: &Files, work: &mut Work
                 }
             }
             drop(known);
-            store.scan = Scan {
-                unknown: Some(unknown),
-                unreadable: 0,
-            };
+            store.scan.unknown = Some(unknown);
+            store.scan.unreadable = 0;
             Ok(())
         })?;
     }
@@ -1996,6 +2060,48 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_markup_checks_are_bounded_and_get_past_unreadable_files() -> Result<()> {
+        let (root, mut store) = test_store();
+        let mut ids = Vec::new();
+        for n in 0..=ARCHIVE_FILES {
+            let item=store.native("capture",&json!({"kind":"html","text":format!("entry {n}"),"source":"app","data":b64(format!("<b>{n}</b>"))}))?;
+            ids.push(req(&item, "id")?.to_owned());
+        }
+        let away = root.path().join("unplugged");
+        fs::rename(&store.blobs, &away)?;
+        store
+            .db
+            .execute("UPDATE clips SET checked=0,digest=NULL", [])?;
+        store.reclassify()?;
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        fs::rename(&away, &store.blobs)?;
+        let first = store.blobs.join(&ids[0]);
+        let missing = root.path().join("missing");
+        fs::rename(&first, &missing)?;
+        let waiting = |s: &Store| {
+            s.db.query_row(
+                "SELECT count(*) FROM clips WHERE checked<0 AND private",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(store.maintain(&unsynced())?["more"], true);
+        assert_eq!(waiting(&store)?, 2);
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        assert_eq!(waiting(&store)?, 1);
+        fs::rename(missing, first)?;
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        assert_eq!(waiting(&store)?, 0);
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM clips WHERE digest IS NULL")?
+                .exists([])?
+        );
+        Ok(())
+    }
+
     #[test]
     fn spool_is_reserved_at_open_and_on_path_changes() -> Result<()> {
         let home = tempfile::tempdir()?;

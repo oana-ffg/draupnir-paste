@@ -286,6 +286,26 @@ impl Store {
 const RECLASSIFY_BATCH: usize = 256;
 
 impl Store {
+    /// Only a still-masked clip can return to ordinary history. A concurrent
+    /// demotion, including one through its lineage, must never be undone.
+    pub(super) fn apply_verdict(
+        db: &Connection,
+        archive: Option<&Path>,
+        id: &str,
+        class: policy::Class,
+    ) -> Result<()> {
+        if class != policy::Class::Ordinary {
+            Self::withdraw(db, archive, id)?;
+        }
+        db.execute(
+            "UPDATE clips SET checked=?, agent_blocked=0,
+             private=CASE WHEN checked<0 THEN 0 ELSE private END,
+             hoardable=CASE WHEN checked<0 THEN syncable ELSE hoardable END WHERE id=?",
+            params![store::DETECTOR, id],
+        )?;
+        Ok(())
+    }
+
     /// A negative checked generation masks formerly ordinary markup until
     /// its source authenticates. Preserve sync intent, including edits made
     /// meanwhile. Only positive evidence can withdraw another device's copy.
@@ -333,18 +353,7 @@ impl Store {
                         Err(error) => return Err(error),
                     }
                 }
-                if class != policy::Class::Ordinary {
-                    Store::withdraw(&tx, self.archive.as_deref(), id)?;
-                } else if *waiting {
-                    tx.execute(
-                        "UPDATE clips SET private=0,hoardable=syncable WHERE id=?",
-                        [id],
-                    )?;
-                }
-                tx.execute(
-                    "UPDATE clips SET checked=?,agent_blocked=0 WHERE id=?",
-                    params![store::DETECTOR, id],
-                )?;
+                Self::apply_verdict(&tx, self.archive.as_deref(), id, class)?;
             }
             if rows.len() < RECLASSIFY_BATCH {
                 tx.execute("UPDATE clips SET checked=?1 WHERE checked>=0 AND checked<?1 AND (private OR declassified)",[store::DETECTOR])?;

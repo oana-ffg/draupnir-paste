@@ -148,7 +148,11 @@ pub(crate) fn read_attachment(
     key: &[u8; 32],
     id: &str,
 ) -> Result<Vec<u8>> {
-    let sealed = fs::read(attachment(db, blobs, id)?).map_err(|_| {
+    read_attachment_at(&attachment(db, blobs, id)?, key, id)
+}
+
+pub(super) fn read_attachment_at(path: &Path, key: &[u8; 32], id: &str) -> Result<Vec<u8>> {
+    let sealed = fs::read(path).map_err(|_| {
         coded(
             "storage_unavailable",
             "Attachment unavailable. Reconnect the drive that holds it.",
