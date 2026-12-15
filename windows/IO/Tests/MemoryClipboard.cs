@@ -94,7 +94,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
         Check(opened, "writes must hold the clipboard");
         Empties++;
         if (Fail?.Invoke(Empties, 0) == true) throw new Win32Exception(5);
-        Owner?.Destroyed();
+        if (Owned) DeliverDestroy();
         Data.Clear();
         Owned = true;
         written = true;
@@ -130,12 +130,17 @@ internal sealed class MemoryClipboard : IClipboardSystem
         return bytes.Length == 0 ? new(ReadStatus.Empty) : new(ReadStatus.Data, bytes.ToArray());
     }
 
-    internal void Foreign(byte value, bool sameOwner = false)
+    internal void DeliverDestroy() => IClipboardSystem.RetireIfDisplaced(this);
+
+    internal void Foreign(byte value, bool sameOwner = false, bool delayDestroy = false)
     {
         Check(!opened, "another app cannot replace an open clipboard");
-        // EmptyClipboard notifies the old owner even if the HWND is reused.
-        Owner?.Destroyed();
-        if (!sameOwner) Owned = false;
+        if (sameOwner) Owner?.Destroyed(); // replacement by another write on our own window
+        else
+        {
+            Owned = false;
+            if (!delayDestroy) DeliverDestroy();
+        }
         Data.Clear();
         Data[13] = [value];
         Sequence++;

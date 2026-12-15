@@ -68,6 +68,7 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(SynthesisMismatch), SynthesisMismatch);
         await TestRun.Portable(nameof(RestoredConversions), RestoredConversions);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
+        await TestRun.Portable(nameof(DestroyNotifications), DestroyNotifications);
         await TestRun.Portable(nameof(Generations), Generations);
         await TestRun.Portable(nameof(Faults), Faults);
         await TestRun.Portable(nameof(ExplicitCopy), ExplicitCopy);
@@ -327,6 +328,49 @@ internal static class TransactionTests
             Check(!f.Target.Sent && f.Board.Text == 1 && f.Problems.Current.Single().Key == ClipboardHost.RestoreProblem,
                 "adding or rewriting a format without emptying blocks input but leaves the offer ours to restore");
         }
+    }
+
+    private static async Task DestroyNotifications()
+    {
+        foreach (var cleanup in new[] { "lock", "expiry", "quit" })
+        {
+            using var f = new Fixture();
+            await f.Host.CopyAsync(Payload(), false, null, default);
+            var first = (ClipboardHost.Placed)f.Board.Owner!;
+            f.Board.Foreign(7, delayDestroy: true);
+            await f.Host.CopyAsync(Payload(), true, null, default);
+            var secret = (ClipboardHost.Placed)f.Board.Owner!;
+            f.Board.DeliverDestroy();
+            if (cleanup == "lock") await f.Host.RevokeAsync();
+            else if (cleanup == "expiry") await ExpireCopyAsync(f);
+            else f.Host.Dispose();
+            Check(f.Board.Data.Count == 0 && f.Board.Owner == null && first.Gone && secret.Gone,
+                $"a late destroy notification leaves the new concealed copy eligible for {cleanup}");
+        }
+
+        using var same = new Fixture();
+        await same.Host.CopyAsync(Payload(), false, null, default);
+        var previous = (ClipboardHost.Placed)same.Board.Owner!;
+        same.Board.Fail = (_, format) => format == 0;
+        await Reject<PasteRefusedException>(() => same.Host.CopyAsync(Payload(), false, null, default));
+        Check(!previous.Gone && same.Board.Owner == previous, "a failed empty leaves the original placement alive");
+        same.Board.Fail = null;
+        await same.Host.CopyAsync(Payload(), true, null, default);
+        var next = (ClipboardHost.Placed)same.Board.Owner!;
+        same.Board.DeliverDestroy();
+        Check(previous.Gone && !next.Gone, "same-window replacement retires just the original placement");
+        same.Board.Foreign(9, delayDestroy: true);
+        same.Board.DeliverDestroy();
+        await same.Host.RevokeAsync();
+        Check(next.Gone && same.Board.Text == 9, "a foreign empty retires the displaced copy and preserves its replacement");
+
+        using var partial = new Fixture();
+        partial.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
+        Check((await partial.Run()).Status == "restore_failed", "the partial restoration is awaiting cleanup");
+        partial.Board.DeliverDestroy();
+        partial.Board.Fail = null;
+        Check((await partial.Snapshot()).Unrestorable == null && partial.Board.Text == 1,
+            "a stale destroy cannot disown the partial placement before retry");
     }
 
     private static async Task Generations()

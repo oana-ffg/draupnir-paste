@@ -110,7 +110,7 @@ internal sealed class ClipboardWindow : IClipboardSystem
                     Owner?.RenderAll();
                     return 0;
                 case WmDestroyClipboard:
-                    Owner?.Destroyed();
+                    IClipboardSystem.RetireIfDisplaced(this);
                     return 0;
                 case WmClose:
                     if (!RemoveClipboardFormatListener(window)) failed(new Win32Exception(Marshal.GetLastWin32Error()));

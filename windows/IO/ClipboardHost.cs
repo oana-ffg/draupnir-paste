@@ -25,7 +25,7 @@ internal sealed class ClipboardWriteException(bool emptied, Exception inner) : I
 // back on failure) happens within one opening of the clipboard.
 //
 // Acting on a placement requires the exact generation. Cleanup requires the same live placement
-// and window: EmptyClipboard sends WM_DESTROYCLIPBOARD even when the next owner is the same HWND.
+// and window. Each successful EmptyClipboard retires our previous placement, even on the same HWND.
 // An unexpected conversion or a format added without emptying must not strand protected bytes.
 //
 // Cleanup that another app blocks (it holds the clipboard open) is not given up: it stays pending,
@@ -165,14 +165,16 @@ internal sealed class ClipboardHost : IDisposable
     private bool Held(Placed placed) => system.Owner == placed && !placed.Gone && system.Owned;
 
     // Replace the clipboard with formats owned by next. Clipboard thread, clipboard open. The
-    // previous owner learns it is gone through WM_DESTROYCLIPBOARD inside EmptyClipboard; when
-    // emptying fails nothing changed, the previous owner included.
+    // exact predecessor is displaced on success, regardless of notification timing.
+    // When emptying fails nothing changed, the previous owner included.
     private void Write(IEnumerable<(uint Format, byte[]? Data)> formats, Placed? next, Action? check = null)
     {
         var supplied = new HashSet<uint>();
         check?.Invoke();
+        var previous = system.Owner;
         try { system.Empty(); }
         catch (Win32Exception ex) { throw new ClipboardWriteException(emptied: false, ex); }
+        previous?.Destroyed();
         system.Owner = next;
         try
         {

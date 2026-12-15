@@ -13,7 +13,7 @@ internal interface IClipboardOwner
     void Render(uint format);
     // WM_RENDERALLFORMATS: the clipboard window is closing while it still owns delayed formats.
     void RenderAll();
-    // WM_DESTROYCLIPBOARD: the clipboard was emptied, by this app or another one.
+    // The placement was displaced by an empty, by this app or another one.
     void Destroyed();
 }
 
@@ -38,6 +38,15 @@ internal interface IClipboardSystem : IDisposable
     event Action? Changed;
     // What this app currently has on the clipboard; clipboard thread only.
     IClipboardOwner? Owner { get; set; }
+
+    // WM_DESTROYCLIPBOARD carries no identity. A notification from an earlier
+    // empty can arrive after this window has published another item. Our own
+    // successful empties retire their exact predecessor in ClipboardHost.Write.
+    static void RetireIfDisplaced(IClipboardSystem clipboard)
+    {
+        if (!clipboard.Owned) clipboard.Owner?.Destroyed();
+    }
+
     // Run short clipboard work on the clipboard thread. The work does not start once token is
     // cancelled; work that has started runs to completion.
     Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token);
