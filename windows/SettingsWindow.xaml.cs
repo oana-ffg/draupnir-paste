@@ -25,6 +25,7 @@ internal partial class SettingsWindow : Window
     private static SettingsWindow? open;
     private readonly Drawer drawer;
     private readonly DesktopIO? io;
+    private readonly DispatcherTimer recordTimeout = new() { Interval = TimeSpan.FromSeconds(15) };
     private bool busy, recording, showingShortcut;
     private int? retention;
     private long deviceRequest;
@@ -66,6 +67,7 @@ internal partial class SettingsWindow : Window
             ShowStartup();
             ShowCliPath();
         };
+        recordTimeout.Tick += (_, _) => CancelRecording();
         Deactivated += (_, _) => CancelRecording();
         PreviewKeyDown += KeyRecorded;
         // Closing with an invalid device label keeps the window open to say why.
@@ -92,15 +94,20 @@ internal partial class SettingsWindow : Window
     }
 
     // Show the settings window, or bring the open one to the front.
-    internal static void Open(Drawer drawer, DesktopIO? io)
+    internal static void Open(Drawer drawer, DesktopIO? io, bool shortcut = false)
     {
         if (open == null)
         {
             open = new SettingsWindow(drawer, io);
             open.Show();
         }
-        if (open.WindowState == WindowState.Minimized) open.WindowState = WindowState.Normal;
-        open.Activate();
+        if (!Modal.Activate(open)) Dialogs.Attention("Use Alt+Tab to switch to Draupnir Settings.");
+        if (shortcut)
+        {
+            open.Sections.SelectedIndex = 0;
+            open.ShortcutChoice.BringIntoView();
+            open.ShortcutChoice.Focus();
+        }
     }
 
     private void ShowProblems()
@@ -188,13 +195,13 @@ internal partial class SettingsWindow : Window
     }
 
     // A shortcut Windows refuses leaves the saved one working and says why.
-    private void UseShortcut(string name)
+    private void UseShortcut(string name, bool suspended = false)
     {
         try { drawer.ChangeShortcut(name); }
         catch (Win32Exception ex)
         {
-            ShowShortcutNote($"{name} is unavailable: {ex.Message} Close the app that uses it, or choose another shortcut.");
-            drawer.RegisterShortcut();
+            ShowShortcutNote($"{name} is unavailable. {Shortcut.Reason(ex)} Choose another shortcut.");
+            if (suspended) drawer.RegisterShortcut();
             ShowShortcut();
             return;
         }
@@ -209,6 +216,8 @@ internal partial class SettingsWindow : Window
     {
         if (recording) return;
         recording = true;
+        recordTimeout.Start();
+        ShortcutChoice.IsEnabled = false;
         drawer.SuspendShortcut();
         RecordButton.Content = "Type the shortcut…";
         ShowShortcutNote("Press the keys together, with Ctrl, Alt or Win. Esc cancels.");
@@ -234,7 +243,7 @@ internal partial class SettingsWindow : Window
             drawer.RegisterShortcut();
             return;
         }
-        UseShortcut(name);
+        UseShortcut(name, suspended: true);
     }
 
     // Esc, leaving Settings or closing it while recording brings the saved shortcut back.
@@ -249,6 +258,8 @@ internal partial class SettingsWindow : Window
     private void StopRecording()
     {
         recording = false;
+        recordTimeout.Stop();
+        ShortcutChoice.IsEnabled = true;
         RecordButton.Content = "Record shortcut…";
     }
 
@@ -433,7 +444,7 @@ internal partial class SettingsWindow : Window
     private string? ChooseFolder(string title)
     {
         var picker = new OpenFolderDialog { Title = title };
-        return picker.ShowDialog(this) == true ? picker.FolderName : null;
+        return Modal.ShowPicker(this, () => picker.ShowDialog(this)) == true ? picker.FolderName : null;
     }
 
     // Behind the same check as a sync credential, as on macOS.
@@ -531,7 +542,7 @@ internal partial class SettingsWindow : Window
     private void Join(object sender, RoutedEventArgs e) => Run(async () =>
     {
         long generation = App.Account.Generation;
-        var code = Dialogs.Input(this, "Paste the pairing code from your other device", "", true)?.Trim();
+        var code = Dialogs.PairingInput(this)?.Trim();
         if (code == null || !Dialogs.Confirm(this, $"Join the synced history at {Origin(code)}? Sync stays off until you turn it on.")) return;
         await AuthenticateAsync();
         await App.Account.EnrollAsync(code, join: true, generation);

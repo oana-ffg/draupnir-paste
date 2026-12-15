@@ -86,10 +86,7 @@ internal partial class Drawer : Window
     {
         if (message != 0x0312) return 0; // WM_HOTKEY
         handled = true;
-        if (Modal.BringForward()) return 0;
-        if (Modal.PromptOpen) App.Notice("Finish the Windows Security prompt first.");
-        else if (pasting) openAfterPaste = true;
-        else Toggle();
+        if (!App.CloseMenuForShelf()) Toggle();
         return 0;
     }
 
@@ -98,13 +95,15 @@ internal partial class Drawer : Window
         try { ChangeShortcut(App.Preferences.Shortcut); }
         catch (Exception ex) when (ex is Win32Exception or FormatException)
         {
-            App.Problems.Report(HotkeyProblem, ProblemCode.HotkeyUnavailable,
-                $"The shortcut {App.Preferences.Shortcut} does not work ({ex.Message}). Choose another one in Settings, or open the shelf from the tray icon.",
-                new("Open Settings", () =>
+            string why = ex is Win32Exception error ? Shortcut.Reason(error) : ex.Message;
+            string message = $"{App.Preferences.Shortcut} is unavailable. {why} Choose another shortcut in Settings › General.";
+            App.Problems.Report(HotkeyProblem, ProblemCode.HotkeyUnavailable, message,
+                new("Change shortcut…", () =>
                 {
-                    Settings();
+                    SettingsWindow.Open(this, io, shortcut: true);
                     return Task.CompletedTask;
                 }));
+            Dialogs.Attention(message);
         }
     }
 
@@ -168,8 +167,29 @@ internal partial class Drawer : Window
 
     internal void Toggle()
     {
-        if (IsVisible) Dismiss();
-        else Run(OpenAsync);
+        switch (ShelfActivation.Route(Modal.PromptOpen, Modal.Top, pasting, IsVisible, Modal.Foreground(this)))
+        {
+            case ShelfAction.Security:
+                Dialogs.Attention("Finish the Windows Security prompt to continue.");
+                break;
+            case ShelfAction.DialogDenied:
+                Dialogs.Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
+                break;
+            case ShelfAction.DialogRaised: break;
+            case ShelfAction.AfterPaste:
+                openAfterPaste = true;
+                Dialogs.Attention("The shelf will open when the current paste finishes.");
+                break;
+            case ShelfAction.Hide: Dismiss(); break;
+            case ShelfAction.RetryFocus: FocusShelf(); break;
+            case ShelfAction.Open: Run(OpenAsync); break;
+        }
+    }
+
+    private void FocusShelf()
+    {
+        if (Modal.Activate(this)) ShowSearch();
+        else Dialogs.Attention("Windows kept focus in another app. Click the Draupnir shelf or press the shortcut again.");
     }
 
     internal async Task OpenAsync()
@@ -191,8 +211,7 @@ internal partial class Drawer : Window
         Show();
         // The first show and a move to a monitor with another scale can resize the window.
         Place(bounds);
-        Activate();
-        ShowSearch();
+        FocusShelf();
         App.RequestSync(SyncTrigger.Now);
         await LoadAsync();
     }
@@ -992,7 +1011,8 @@ internal partial class Drawer : Window
             if (openAfterPaste)
             {
                 openAfterPaste = false;
-                if (!IsVisible) Run(OpenAsync);
+                if (!IsVisible || Modal.Active) Toggle();
+                else FocusShelf();
             }
         }
     }

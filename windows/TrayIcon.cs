@@ -58,10 +58,15 @@ internal sealed class TrayIcon : IDisposable
         var data = Data(Message | Icon | Tip | ShowTip);
         data.Version = 4;
         // Explorer can also send TaskbarCreated after a DPI change when the icon still exists.
-        if (!Shell_NotifyIconW(Add, ref data) && !Shell_NotifyIconW(Modify, ref data))
-            MessageBox.Show("Tray icon unavailable. Use the shelf shortcut.", "Draupnir Paste");
-        else if (!Shell_NotifyIconW(SetVersion, ref data))
-            Balloon("Tray controls unavailable. Use the shelf shortcut.", warning: true);
+        if ((!Shell_NotifyIconW(Add, ref data) && !Shell_NotifyIconW(Modify, ref data)) ||
+            !Shell_NotifyIconW(SetVersion, ref data))
+        {
+            App.Problems.Report("tray", CoreCode.Error, "The tray icon is unavailable. Use the drawer shortcut or retry.",
+                new("Try again", () => { Register(); return System.Threading.Tasks.Task.CompletedTask; }));
+            // The shortcut may be unavailable too. Always provide an independent way in.
+            drawer.Dispatcher.InvokeAsync(() => { if (!Modal.Active) drawer.Settings(); });
+        }
+        else App.Problems.Clear("tray");
     }
 
     // Show the current problem count on the icon.
@@ -78,7 +83,12 @@ internal sealed class TrayIcon : IDisposable
         data.Body = message.Length > 255 ? message[..254] + "…" : message;
         data.InfoFlags = (warning ? 2u : 1u) | 0x80; // NIIF_WARNING or NIIF_INFO, NIIF_RESPECT_QUIET_TIME
         if (!Shell_NotifyIconW(Modify, ref data))
-            MessageBox.Show(message, data.Title, MessageBoxButton.OK, warning ? MessageBoxImage.Warning : MessageBoxImage.Information);
+        {
+            App.Problems.Report("notification", CoreCode.Error, "Windows could not show a notification. " + message,
+                App.Problems.Dismiss("notification"));
+            Dialogs.Attention("Draupnir could not show a notification. Check Problems in Settings.");
+        }
+        else App.Problems.Clear("notification");
     }
 
     private nint Receive(nint hwnd, int message, nint w, nint l, ref bool handled)
@@ -89,14 +99,26 @@ internal sealed class TrayIcon : IDisposable
         switch ((int)l & 0xffff)
         {
             case 0x0203: // WM_LBUTTONDBLCLK
-            case 0x0401 when !drawer.IsVisible: // NIN_KEYSELECT
+            case 0x0401: // NIN_KEYSELECT
                 drawer.Toggle();
                 break;
             case 0x007b: // WM_CONTEXTMENU
-                ShowMenu();
+                if (Modal.Active) drawer.Toggle();
+                else ShowMenu();
                 break;
         }
         return 0;
+    }
+
+    [DllImport("user32")] private static extern bool EndMenu();
+    private bool menuOpen, openAfterMenu;
+
+    internal bool CloseMenuForShelf()
+    {
+        if (!menuOpen) return false;
+        openAfterMenu = true;
+        if (!EndMenu()) Dialogs.Attention("Close the tray menu to open the shelf.");
+        return true;
     }
 
     private async void ShowMenu()
@@ -125,7 +147,9 @@ internal sealed class TrayIcon : IDisposable
             if (!GetCursorPos(out var point)) throw new Win32Exception(Marshal.GetLastWin32Error());
             SetForegroundWindow(window);
             const uint flags = 0x100 | 0x02; // TPM_RETURNCMD | TPM_RIGHTBUTTON
-            command = TrackPopupMenu(menu, flags, point.X, point.Y, 0, window, 0);
+            menuOpen = true;
+            try { command = TrackPopupMenu(menu, flags, point.X, point.Y, 0, window, 0); }
+            finally { menuOpen = false; }
             PostMessageW(window, 0, 0, 0); // WM_NULL lets the next popup dismiss correctly.
         }
         catch (Win32Exception ex)
@@ -134,6 +158,12 @@ internal sealed class TrayIcon : IDisposable
             return;
         }
         finally { if (menu != 0) DestroyMenu(menu); }
+        if (openAfterMenu || Modal.Active)
+        {
+            openAfterMenu = false;
+            drawer.Toggle();
+            return;
+        }
         switch (command)
         {
             case 1: drawer.Toggle(); break;

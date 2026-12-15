@@ -27,6 +27,7 @@ internal sealed class App : Application
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
     private static TrayIcon? tray;
+    internal static bool CloseMenuForShelf() => tray?.CloseMenuForShelf() == true;
     private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
     private static readonly SyncSchedule sync = new(TimeProvider.System);
     private static readonly HttpClient web = new();

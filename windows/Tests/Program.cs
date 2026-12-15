@@ -19,6 +19,7 @@ const string Secret = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVA
 switch (args)
 {
     case []:
+        ShortcutTests.Run();
         await AccountTests.RunAsync();
         return await RunSuitesAsync();
     case ["archive", var archiveFolder]:
