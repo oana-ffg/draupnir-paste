@@ -13,7 +13,11 @@ const GRACE: i64 = 14 * DAY;
 struct Row {
     cursor: i64,
     nonce: String,
+    /// Protocol v1 expiry. A v2 row has an anchor instead.
     expires: i64,
+    keep: bool,
+    anchor: Option<i64>,
+    grace: i64,
     cipher: Option<Vec<u8>>,
     object: Option<String>,
     deleted: bool,
@@ -27,9 +31,40 @@ impl Row {
     fn wire(&self, id: &str, size: Option<usize>) -> Value {
         json!({
             "cursor":self.cursor,"id":id,"nonce":self.nonce,"expires":self.expires,
+            "keep":self.keep,"anchor":self.anchor,"grace":self.grace,
             "deleted":self.deleted,"expired":self.expired,"proof":self.proof,
             "blob":self.object.is_some(),"cipher":self.cipher.as_ref().map(b64),"size":size,
         })
+    }
+    fn tombstone(cursor: i64, time: i64) -> Self {
+        Self {
+            cursor,
+            nonce: Uuid::new_v4().to_string(),
+            expires: 0,
+            keep: false,
+            anchor: None,
+            grace: 0,
+            cipher: None,
+            object: None,
+            deleted: true,
+            expired: true,
+            proof: None,
+            preserved: false,
+            received: time,
+        }
+    }
+    /// When the row falls due under the account policy, if it can expire.
+    fn due(&self, days: Option<i64>) -> Option<i64> {
+        let days = days.filter(|days| *days > 0)?;
+        if self.deleted {
+            return None;
+        }
+        match self.anchor {
+            None => (self.expires > 0).then(|| self.expires.max(self.received)),
+            Some(anchor) => {
+                (!self.keep).then(|| (anchor + days * DAY).max(self.grace).max(self.received))
+            }
+        }
     }
 }
 
@@ -62,6 +97,8 @@ struct State {
     objects: HashMap<String, Vec<u8>>,
     uploads: HashMap<String, (String, usize)>,
     tickets: HashMap<String, Ticket>,
+    policy: Option<Value>,
+    keycheck: Option<String>,
     routes: Vec<String>,
     throttle: bool,
 }
@@ -96,6 +133,10 @@ impl State {
         self.next
     }
 
+    fn days(&self) -> Option<i64> {
+        self.policy.as_ref().and_then(|p| p["days"].as_i64())
+    }
+
     fn handle(&mut self, route: &str, request: &Request<'_>) -> Reply {
         if std::mem::take(&mut self.throttle) {
             return Reply {
@@ -103,13 +144,19 @@ impl State {
                 ..status(429)
             };
         }
-        if route == "/v1/join" {
+        if route.starts_with("/v1/") {
+            return Reply {
+                body: br#"{"ok":false,"error":"update_required"}"#.to_vec(),
+                ..status(426)
+            };
+        }
+        if route == "/v2/join" {
             return self.join(&serde_json::from_slice(request.body).unwrap());
         }
         let Some(device) = self.authenticate(request) else {
             return status(401);
         };
-        if route == "/v1/stream" {
+        if route == "/v2/stream" {
             let key = header(request, "X-Object").unwrap().to_owned();
             return match self.uploads.get(&key) {
                 Some((_, size))
@@ -123,16 +170,16 @@ impl State {
         }
         let body: Value = serde_json::from_slice(request.body).unwrap();
         match route {
-            "/v1/pull" => self.pull(&device, &body),
-            "/v1/push" => self.push(&body),
-            "/v1/upload" => {
+            "/v2/pull" => self.pull(&body),
+            "/v2/push" => self.push(&body),
+            "/v2/upload" => {
                 let key = Uuid::new_v4().to_string();
                 let size = body["size"].as_u64().unwrap() as usize;
                 self.uploads
                     .insert(key.clone(), (s(&body, "nonce").to_owned(), size));
                 reply(json!({"key":key,"url":null}))
             }
-            "/v1/blob" => match self.history.get(s(&body, "id")) {
+            "/v2/blob" => match self.history.get(s(&body, "id")) {
                 Some(row) if row.nonce == s(&body, "nonce") && row.object.is_some() => {
                     match self.objects.get(row.object.as_ref().unwrap()) {
                         Some(bytes) => Reply {
@@ -145,7 +192,7 @@ impl State {
                 }
                 _ => status(409),
             },
-            "/v1/record" => {
+            "/v2/record" => {
                 let (id, nonce) = (s(&body, "id"), s(&body, "nonce"));
                 let row = self
                     .history
@@ -154,7 +201,7 @@ impl State {
                     .filter(|row| row.nonce == nonce);
                 reply(json!({"change":row.map(|row| row.wire(id, self.size(row)))}))
             }
-            "/v1/receipt" => {
+            "/v2/receipt" => {
                 for item in body["items"].as_array().unwrap() {
                     if let Some(row) = self.history.get_mut(s(item, "id"))
                         && row.nonce == s(item, "nonce")
@@ -165,12 +212,22 @@ impl State {
                 }
                 status(204)
             }
-            "/v1/label" => {
+            "/v2/policy" => {
+                self.policy = Some(body);
+                status(204)
+            }
+            "/v2/keycheck" => {
+                let check = self
+                    .keycheck
+                    .get_or_insert_with(|| s(&body, "check").to_owned());
+                reply(json!({"check":check}))
+            }
+            "/v2/label" => {
                 self.devices.get_mut(&device).unwrap().label =
                     body["label"].as_str().map(Into::into);
                 status(204)
             }
-            "/v1/devices" => {
+            "/v2/devices" => {
                 let devices = self
                     .devices
                     .iter()
@@ -181,7 +238,7 @@ impl State {
                     .collect::<Vec<_>>();
                 reply(json!({"devices":devices}))
             }
-            "/v1/revoke" => match self.devices.get_mut(s(&body, "device")) {
+            "/v2/revoke" => match self.devices.get_mut(s(&body, "device")) {
                 Some(target) => {
                     target.revoked = true;
                     let issuer = s(&body, "device").to_owned();
@@ -191,13 +248,13 @@ impl State {
                 }
                 None => status(404),
             },
-            "/v1/ticket" => {
+            "/v2/ticket" => {
                 let open = self
                     .tickets
                     .values()
                     .filter(|t| t.issuer == device && t.device.is_none() && t.expires > self.time)
                     .count();
-                if open >= 4 {
+                if open >= 4 || self.devices[&device].revoked {
                     return status(409);
                 }
                 let expires = self.time + 600;
@@ -212,7 +269,6 @@ impl State {
                 );
                 reply(json!({"expires":expires}))
             }
-            "/v1/pair" => status(410),
             _ => status(404),
         }
     }
@@ -236,18 +292,22 @@ impl State {
             .map(|(_, size)| *size)
     }
 
-    fn pull(&mut self, _device: &str, body: &Value) -> Reply {
-        let cursor = body["cursor"].as_i64().unwrap();
-        let from = cursor.abs();
+    fn head(&self) -> i64 {
         let floor = self.retired.values().copied().max().unwrap_or(0);
-        let head = self
-            .history
+        self.history
             .values()
             .map(|r| r.cursor)
             .max()
             .unwrap_or(0)
-            .max(floor);
-        let reset = cursor != 0 && (from > head || (cursor > 0 && cursor < floor));
+            .max(floor)
+    }
+
+    fn pull(&mut self, body: &Value) -> Reply {
+        let cursor = body["cursor"].as_i64().unwrap();
+        let from = cursor.abs();
+        let floor = self.retired.values().copied().max().unwrap_or(0);
+        let restore = cursor != 0 && from > self.head();
+        let reset = restore || (cursor > 0 && cursor < floor);
         let mut rows = self
             .history
             .iter()
@@ -273,12 +333,13 @@ impl State {
         let due = self
             .history
             .values()
-            .filter(|r| r.expires > 0 && !r.preserved && !r.deleted)
-            .map(|r| r.expires.max(r.received))
+            .filter(|r| !r.preserved)
+            .filter_map(|r| r.due(self.days()))
             .min();
         let overdue = due.filter(|due| *due <= self.time - 2 * DAY);
         reply(json!({
-            "changes":changes,"reset":reset,"overdue":overdue.is_some(),"overdueSince":overdue,
+            "changes":changes,"reset":reset,"restore":restore,"overdueSince":overdue,
+            "policy":self.policy,"keycheck":self.keycheck,
             "epoch":self.epoch,"serverTime":self.time,
             "cursor":if reset { 0 } else if next < floor { -next } else { next },
         }))
@@ -290,11 +351,12 @@ impl State {
         let expected = body["expected"].as_str();
         let key = body["key"].as_str();
         let row = self.history.get(&id);
-        let admitted = !self.deletions.contains_key(&id)
-            && (deleted || !self.retired.contains_key(&id))
-            && !row.is_some_and(|r| r.deleted && (!r.expired || !deleted))
-            && !self.operations.contains_key(&nonce)
-            && (deleted || expected == row.map(|r| r.nonce.as_str()))
+        let admitted = !self.operations.contains_key(&nonce)
+            && (deleted
+                || (!self.deletions.contains_key(&id)
+                    && !self.retired.contains_key(&id)
+                    && !row.is_some_and(|r| r.deleted)
+                    && expected == row.map(|r| r.nonce.as_str())))
             && key.is_none_or(|key| {
                 self.objects.contains_key(key)
                     && self.uploads.get(key).is_some_and(|(n, _)| *n == nonce)
@@ -307,7 +369,10 @@ impl State {
                 Row {
                     cursor,
                     nonce: nonce.clone(),
-                    expires: body["expires"].as_i64().unwrap(),
+                    expires: 0,
+                    keep: body["keep"].as_bool().unwrap(),
+                    anchor: Some(body["anchor"].as_i64().unwrap()),
+                    grace: body["grace"].as_i64().unwrap(),
                     cipher,
                     object: key.map(Into::into),
                     deleted,
@@ -318,6 +383,7 @@ impl State {
                 },
             );
             self.operations.insert(nonce.clone(), id.clone());
+            self.deletions.remove(&id);
         }
         let row = self.history.get(&id);
         let manual =
@@ -329,7 +395,10 @@ impl State {
         if !(deleted || !manual) || !(owner == Some(&id) || (owner.is_none() && dead)) {
             return status(409);
         }
-        reply(json!({"accepted":deleted || !dead}))
+        let current = row
+            .or_else(|| self.deletions.get(&id))
+            .map(|r| r.nonce.clone());
+        reply(json!({"accepted":deleted || !dead,"current":current}))
     }
 
     fn join(&mut self, body: &Value) -> Reply {
@@ -337,25 +406,25 @@ impl State {
         let device = s(body, "device").to_owned();
         let digest = s(body, "digest").to_owned();
         let time = self.time;
+        let registered = self.devices.contains_key(&device);
         if let Some(ticket) = self.tickets.get_mut(&id)
             && ticket.check == s(body, "check")
             && ticket.expires > time
             && ticket.device.is_none()
+            && self.devices.get(&ticket.issuer).is_some_and(|d| !d.revoked)
+            && !registered
         {
-            self.devices.entry(device.clone()).or_insert(Registered {
-                digest: digest.clone(),
-                revoked: false,
-                label: body["label"].as_str().map(Into::into),
-                created: time,
-                last_seen: time,
-            });
-            if self
-                .devices
-                .get(&device)
-                .is_some_and(|d| d.digest == digest && !d.revoked)
-            {
-                ticket.device = Some(device.clone());
-            }
+            ticket.device = Some(device.clone());
+            self.devices.insert(
+                device.clone(),
+                Registered {
+                    digest: digest.clone(),
+                    revoked: false,
+                    label: body["label"].as_str().map(Into::into),
+                    created: time,
+                    last_seen: time,
+                },
+            );
         }
         let joined = self.tickets.get(&id).is_some_and(|t| {
             t.check == s(body, "check") && t.device.as_deref() == Some(device.as_str())
@@ -397,36 +466,23 @@ impl Relay {
     fn advance(&self, seconds: i64) {
         self.state.borrow_mut().time += seconds;
     }
-    /// The scheduled sweep: expire due items, preserved ones first.
+    /// The scheduled sweep: expire due items under the account policy,
+    /// preserved ones first.
     fn sweep(&self) {
         let mut state = self.state.borrow_mut();
-        let time = state.time;
+        let (time, days) = (state.time, state.days());
         let due = state
             .history
             .iter()
             .filter(|(_, r)| {
-                let at = r.expires.max(r.received);
-                !r.deleted && r.expires > 0 && at + if r.preserved { 0 } else { GRACE } <= time
+                r.due(days)
+                    .is_some_and(|at| at + if r.preserved { 0 } else { GRACE } <= time)
             })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in due {
             let cursor = state.cursor();
-            state.history.insert(
-                id,
-                Row {
-                    cursor,
-                    nonce: Uuid::new_v4().to_string(),
-                    expires: 0,
-                    cipher: None,
-                    object: None,
-                    deleted: true,
-                    expired: true,
-                    proof: None,
-                    preserved: false,
-                    received: time,
-                },
-            );
+            state.history.insert(id, Row::tombstone(cursor, time));
         }
     }
     /// Drop every tombstone, as after the tombstone lifetime.
@@ -446,7 +502,8 @@ impl Relay {
             state.history.remove(&id);
         }
     }
-    fn insert(&self, id: &str, nonce: &str, expires: i64, cipher: Vec<u8>) {
+    /// A version as protocol v1 wrote it, with a fixed expiry.
+    fn insert_v1(&self, id: &str, nonce: &str, expires: i64, cipher: Vec<u8>) {
         let mut state = self.state.borrow_mut();
         let (cursor, time) = (state.cursor(), state.time);
         state.history.insert(
@@ -455,6 +512,9 @@ impl Relay {
                 cursor,
                 nonce: nonce.to_owned(),
                 expires,
+                keep: false,
+                anchor: None,
+                grace: 0,
                 cipher: Some(cipher),
                 object: None,
                 deleted: false,
@@ -490,7 +550,7 @@ impl Http for Link {
             .strip_prefix(ORIGIN)
             .context("unexpected host")?
             .to_owned();
-        if route == "/v1/push" {
+        if route == "/v2/push" {
             let hook = self.0.before_push.borrow_mut().take();
             if let Some(hook) = hook {
                 hook();
@@ -644,11 +704,16 @@ fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
         Some(cipher) => Payload::Data(cipher),
         None => Payload::Deleted(deletion_proof(root, &u.id, &u.nonce)),
     };
+    let (keep, anchor, grace) = u.retention;
     Ok(Change {
         cursor: 1,
         id: u.id,
         nonce: u.nonce,
-        expires: u.expires,
+        retention: Retention::V2 {
+            keep,
+            anchor,
+            grace,
+        },
         payload,
     })
 }
@@ -658,7 +723,7 @@ fn tombstone(id: &str, payload: Payload) -> Change {
         cursor: 2,
         id: id.to_owned(),
         nonce: Uuid::new_v4().to_string(),
-        expires: 0,
+        retention: Retention::V1 { expires: 0 },
         payload,
     }
 }
@@ -742,7 +807,7 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
     let recovered = db.next_upload(&root, None)?.unwrap();
     assert_eq!(recovered.id, new_id);
     assert_eq!(recovered.expected, None);
-    assert_eq!(recovered.expires, 0);
+    assert!(recovered.retention.0, "a pinned clip is kept");
     db.finish_upload(&root, &recovered, true)?;
     assert!(db.next_upload(&root, None)?.is_none());
     // A signed deletion of the old ID still reaches its archived copy.
@@ -790,7 +855,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     let merged = right.next_upload(&root, None)?.unwrap();
     assert_eq!(merged.expected, Some(nonce));
     assert_eq!(merged.id, new_id);
-    assert_eq!(merged.expires, 0);
+    assert!(merged.retention.0, "a labelled clip is kept");
     for db in [left, right] {
         assert_eq!(
             db.list(&json!({"board":"Board"}))?["items"]
@@ -1023,7 +1088,7 @@ type Edit = fn(&mut Value);
 
 /// The same change with its clip edited.
 fn edited(change: &Change, root: &[u8; 32], edit: Edit) -> Result<Change> {
-    let aad = aad(&change.id, &change.nonce, change.expires);
+    let aad = aad(&change.id, &change.nonce, change.retention);
     let Payload::Data(cipher) = &change.payload else {
         anyhow::bail!("not a clip");
     };
@@ -1033,7 +1098,7 @@ fn edited(change: &Change, root: &[u8; 32], edit: Edit) -> Result<Change> {
         cursor: change.cursor,
         id: change.id.clone(),
         nonce: change.nonce.clone(),
-        expires: change.expires,
+        retention: change.retention,
         payload: Payload::Data(encrypt(root, &serde_json::to_vec(&data)?, &aad)?),
     })
 }
@@ -1115,7 +1180,7 @@ fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Resul
     malformed.payload = Payload::Data(encrypt(
         &root,
         &serde_json::to_vec(&data)?,
-        &aad(&malformed.id, &malformed.nonce, malformed.expires),
+        &aad(&malformed.id, &malformed.nonce, malformed.retention),
     )?);
     let id = malformed.id.clone();
     assert!(!b.receive(&root, malformed)?);
@@ -1135,7 +1200,7 @@ fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Resul
 }
 
 #[test]
-fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
+fn a_policy_change_uploads_no_clip_and_cannot_unpin_an_offline_edit() -> Result<()> {
     let (_a, mut a) = test_store();
     let (_b, mut b) = test_store();
     let root = [6; 32];
@@ -1143,14 +1208,10 @@ fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
     let id = ids(&a)[0].clone();
     b.receive(&root, next(&a, &root)?)?;
     b.set_days(10, true)?;
+    assert!(b.next_upload(&root, None)?.is_none());
     a.native("edit", &json!({"id":id,"pinned":true,"label":"Board"}))?;
-    let change = next(&a, &root)?;
-    let nonce = change.nonce.clone();
-    b.receive(&root, change)?;
-    b.db.execute("DELETE FROM pending WHERE id=?", [POLICY])?;
-    let update = b.next_upload(&root, None)?.unwrap();
-    assert_eq!(update.expected, Some(nonce));
-    assert_eq!(update.expires, 0);
+    b.receive(&root, next(&a, &root)?)?;
+    assert!(b.next_upload(&root, None)?.is_none());
     assert_eq!(
         b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
         true
@@ -1159,12 +1220,16 @@ fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
 }
 
 #[test]
-fn expiry_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
+fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
     let (_a, mut a) = test_store();
     a.capture(&text("rounded"), Origin::Local)?;
-    let upload = a.next_upload(&[1; 32], None)?.unwrap();
-    assert_eq!(upload.expires % DAY, 0);
-    assert!(upload.expires >= now() + 30 * DAY);
+    let created: i64 =
+        a.db.query_row("SELECT created FROM clips", [], |r| r.get(0))?;
+    let (keep, anchor, grace) = a.next_upload(&[1; 32], None)?.unwrap().retention;
+    assert!(!keep);
+    assert_eq!(anchor % DAY, 0);
+    assert!((created..created + DAY).contains(&anchor));
+    assert_eq!(grace, 0);
     Ok(())
 }
 
@@ -1270,7 +1335,7 @@ fn bad_records_are_set_aside_and_the_stream_continues() -> Result<()> {
     let b = Node::joined(&relay, &a, "Laptop");
     let before = a.capture(text("before"));
     a.sync()?;
-    relay.insert(
+    relay.insert_v1(
         &Uuid::new_v4().to_string(),
         &Uuid::new_v4().to_string(),
         0,
@@ -1280,14 +1345,14 @@ fn bad_records_are_set_aside_and_the_stream_continues() -> Result<()> {
     let nonce = Uuid::new_v4().to_string();
     let clip = json!({"id":future,"kind":"hologram","text":"","ocr":"","purpose":"","agent":"",
         "source":"app","device":"Desk","created":now(),"grace":0,"label":"","pinned":true});
-    relay.insert(
+    relay.insert_v1(
         &future,
         &nonce,
         0,
         encrypt(
             &a.root(),
             &serde_json::to_vec(&clip)?,
-            &aad(&future, &nonce, 0),
+            &aad(&future, &nonce, Retention::V1 { expires: 0 }),
         )?,
     );
     let image = a.capture(json!({"kind":"png","text":"large","source":"app",
@@ -1314,9 +1379,9 @@ fn bad_records_are_set_aside_and_the_stream_continues() -> Result<()> {
     );
     // A different core version retries quarantined changes once.
     b.execute_sql("UPDATE unapplied SET version='0.0.0' WHERE id=?", [&future]);
-    let records = relay.routes("/v1/record");
+    let records = relay.routes("/v2/record");
     b.sync()?;
-    assert_eq!(relay.routes("/v1/record"), records + 1);
+    assert_eq!(relay.routes("/v2/record"), records + 1);
     assert_eq!(
         b.query::<String>(&format!(
             "SELECT version FROM unapplied WHERE id='{future}'"
@@ -1389,6 +1454,315 @@ fn a_restored_relay_is_rescanned_and_gets_lost_items_back() -> Result<()> {
         assert!(node.has(&first) && node.has(&second));
         assert_eq!(node.query::<i64>("SELECT count(*) FROM pending"), 0);
     }
+    Ok(())
+}
+
+/// AR-S7: a relay restored from an older copy.
+fn restore_relay(relay: &Relay, id: &str, row: Row) {
+    let mut state = relay.state.borrow_mut();
+    state.epoch = Uuid::new_v4().to_string();
+    state.history.insert(id.to_owned(), row);
+}
+
+#[test]
+fn a_restored_relay_never_resurrects_a_manual_deletion() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("deleted before the backup was restored"));
+    a.sync()?;
+    b.sync()?;
+    let old = relay.row(&id).unwrap();
+    a.native("delete", json!({"id":id}))?;
+    a.sync()?;
+    b.sync()?;
+    restore_relay(&relay, &id, old);
+    a.sync()?;
+    b.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    assert!(!a.has(&id) && !b.has(&id) && !c.has(&id));
+    assert!(
+        relay
+            .row(&id)
+            .is_some_and(|row| row.deleted && !row.expired)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restored_relay_never_drops_a_pin() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("pinned after the backup"));
+    a.sync()?;
+    b.sync()?;
+    let old = relay.row(&id).unwrap();
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    restore_relay(&relay, &id, old);
+    a.sync()?;
+    b.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    for node in [&a, &b, &c] {
+        assert!(node.query::<bool>("SELECT pinned FROM clips"));
+    }
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn a_relay_reset_under_the_same_epoch_is_a_restore() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(text("recent row"));
+    a.sync()?;
+    // The second sync reads the upload back.
+    a.sync()?;
+    assert!(a.store.borrow().cursor()? > 0);
+    {
+        let mut state = relay.state.borrow_mut();
+        state.history.clear();
+        state.operations.clear();
+    }
+    a.sync()?;
+    assert!(a.has(&id));
+    assert!(relay.row(&id).is_some_and(|row| !row.deleted));
+    let c = Node::joined(&relay, &a, "Phone");
+    assert!(c.has(&id));
+    Ok(())
+}
+
+#[test]
+fn a_policy_change_applies_to_clips_its_device_never_saw() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = b.capture(text("captured on the laptop"));
+    b.sync()?;
+    a.native("retention", json!({"days":0}))?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(b.store.borrow().days()?, 0);
+    relay.advance(46 * DAY);
+    relay.sweep();
+    a.sync()?;
+    b.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    assert!(a.has(&id) && b.has(&id) && c.has(&id));
+    assert_eq!(c.store.borrow().days()?, 0);
+    // A shorter policy expires the same clips on the relay, again without
+    // uploading any of them.
+    b.native("retention", json!({"days":30}))?;
+    let pushes = relay.routes("/v2/push");
+    b.sync()?;
+    assert_eq!(relay.routes("/v2/push"), pushes);
+    relay.sweep();
+    assert!(relay.row(&id).unwrap().expired);
+    Ok(())
+}
+
+#[test]
+fn only_an_authenticated_newer_policy_is_adopted() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    a.native("retention", json!({"days":7}))?;
+    a.sync()?;
+    let adopted = relay.state.borrow().policy.clone().unwrap();
+    b.sync()?;
+    assert_eq!(b.store.borrow().days()?, 7);
+    // A relay cannot set a policy without the account key...
+    let mut forged = adopted.clone();
+    forged["days"] = json!(1);
+    relay.state.borrow_mut().policy = Some(forged);
+    b.sync()?;
+    assert_eq!(b.store.borrow().days()?, 7);
+    // ...nor hand back an older one a device of the account set.
+    a.native("retention", json!({"days":90}))?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(b.store.borrow().days()?, 90);
+    relay.state.borrow_mut().policy = Some(adopted);
+    b.sync()?;
+    assert_eq!(b.store.borrow().days()?, 90);
+    assert_eq!(relay.state.borrow().days(), Some(90));
+    Ok(())
+}
+
+#[test]
+fn a_new_policy_never_overwrites_a_version_this_device_could_not_read() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(json!({"kind":"png","text":"","source":"app","data":b64(vec![1; 50_000])}));
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    relay.state.borrow_mut().objects.remove(&key);
+    assert_eq!(b.sync()?["quarantined"], 1);
+    b.native("retention", json!({"days":2}))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(a.query::<bool>("SELECT pinned FROM clips"));
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn an_edit_waits_while_the_current_version_is_unread() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("clip"));
+    a.sync()?;
+    b.sync()?;
+    let nonce = Uuid::new_v4().to_string();
+    relay.insert_v1(&id, &nonce, 0, vec![4; 68]);
+    assert_eq!(b.sync()?["quarantined"], 1);
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    b.sync()?;
+    assert_eq!(b.sync()?["quarantined"], 1);
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 1);
+    assert_eq!(a.sync()?["quarantined"], 1);
+    // A deletion is still sent: it needs no version to build on.
+    b.native("delete", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(!a.has(&id) && !b.has(&id));
+    Ok(())
+}
+
+#[test]
+fn a_lost_push_response_reapplies_the_version_that_replaced_it() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("normal"));
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    let item = a.store.borrow().next_upload(&a.root(), None)?.unwrap();
+    let session = Session::open(&*a, Config::parse(a.config.borrow().as_ref().unwrap())?)?;
+    let pushed = session.client.push(
+        &id,
+        &item.nonce,
+        item.cipher.as_deref(),
+        item.retention,
+        None,
+        item.expected.as_deref(),
+    )?;
+    assert!(matches!(pushed, Push::Accepted));
+    // The reply was lost: no `finish_upload`.
+    b.sync()?;
+    assert!(b.query::<bool>("SELECT pinned FROM clips"));
+    b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    b.sync()?;
+    a.sync()?;
+    b.sync()?;
+    for node in [&a, &b] {
+        assert!(!node.query::<bool>("SELECT pinned FROM clips"));
+    }
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM unapplied"), 0);
+    assert_eq!(
+        a.query::<String>("SELECT nonce FROM versions"),
+        relay.row(&id).unwrap().nonce
+    );
+    Ok(())
+}
+
+#[test]
+fn a_forged_deletion_proof_changes_nothing_and_a_genuine_one_still_wins() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("normal"));
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    let session = Session::open(&*b, Config::parse(b.config.borrow().as_ref().unwrap())?)?;
+    let forged = session.client.push(
+        &id,
+        &Uuid::new_v4().to_string(),
+        None,
+        (false, 0, 0),
+        Some(&b64([2; 32])),
+        None,
+    )?;
+    assert!(matches!(forged, Push::Accepted));
+    assert_eq!(a.sync()?["quarantined"], 1);
+    assert!(a.has(&id));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 1);
+    // A genuine deletion replaces the forged one on the relay.
+    b.sync()?;
+    b.native("delete", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(!a.has(&id) && !b.has(&id));
+    assert!(a.store.borrow().deleted_manually(&id)?);
+    Ok(())
+}
+
+#[test]
+fn a_wrong_account_key_cannot_join_even_when_the_first_record_is_an_attachment() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(json!({"kind":"png","text":"","source":"app","data":b64(vec![1; 50_000])}));
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().object.is_some());
+    let b = Node::new(&relay, "Laptop");
+    let mut config = Config::parse(a.config.borrow().as_ref().unwrap())?;
+    config.root = b64([123; 32]);
+    let wrong = serde_json::to_string(&config)?;
+    assert_eq!(code_of(b.join(&wrong).unwrap_err()), "invalid_pairing");
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM settings WHERE k='account'"),
+        0
+    );
+    Ok(())
+}
+
+#[test]
+fn an_account_without_a_key_check_gets_one_only_from_a_trusted_device() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let check = relay.state.borrow().keycheck.clone();
+    assert_eq!(check, Some(key_check(&a.root())));
+    // An account from before the check: only a device bound to it vouches.
+    relay.state.borrow_mut().keycheck = None;
+    let config = a.config.borrow().clone().unwrap();
+    let b = Node::new(&relay, "Laptop");
+    assert_eq!(code_of(b.join(&config).unwrap_err()), "account_unverified");
+    a.sync()?;
+    assert_eq!(relay.state.borrow().keycheck, check);
+    b.join(&config)?;
+    b.sync()?;
+    Ok(())
+}
+
+#[test]
+fn a_failed_first_contact_keeps_the_earlier_binding() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let legacy = legacy_account_id(&a.root(), ORIGIN);
+    a.execute_sql("UPDATE settings SET v=? WHERE k='account'", [&legacy]);
+    relay
+        .state
+        .borrow_mut()
+        .devices
+        .get_mut(&a.device_id())
+        .unwrap()
+        .revoked = true;
+    assert!(a.sync().is_err());
+    assert_eq!(
+        a.query::<String>("SELECT v FROM settings WHERE k='account'"),
+        legacy
+    );
     Ok(())
 }
 
@@ -1631,9 +2005,9 @@ fn archive_receipts_and_a_manual_delete_after_relay_expiry() -> Result<()> {
     a.store
         .borrow_mut()
         .maintain(&json!({"syncEnabled":true}))?;
-    let receipts = relay.routes("/v1/receipt");
+    let receipts = relay.routes("/v2/receipt");
     a.sync()?;
-    assert_eq!(relay.routes("/v1/receipt"), receipts + 1);
+    assert_eq!(relay.routes("/v2/receipt"), receipts + 1);
     assert!(relay.row(&id).unwrap().preserved);
     a.execute_sql(
         "UPDATE clips SET created=? WHERE id=?",
