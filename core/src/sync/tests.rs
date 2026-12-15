@@ -363,9 +363,11 @@ impl State {
         if metadata.is_some()
             && row.is_some_and(|r| {
                 Some(r.nonce.as_str()) == expected
-                    && r.object
-                        .as_ref()
-                        .is_some_and(|key| !self.objects.contains_key(key))
+                    && r.object.as_ref().is_some_and(|key| {
+                        self.objects.get(key).is_none_or(|object| {
+                            self.size(r).is_some_and(|size| object.len() != size)
+                        })
+                    })
             })
         {
             return status(410);
@@ -3151,5 +3153,33 @@ fn private_repeat_with_a_failed_repair_still_withdraws_all_ordinary_copies() -> 
     a.execute_sql("UPDATE clips SET spooled=45", []);
     assert_eq!(a.native("capture", repeat)?["class"], "private");
     assert_eq!(a.store.borrow().full(&recent)?["data"], image["data"]);
+    Ok(())
+}
+
+#[test]
+fn metadata_wrong_size_object_is_replaced_before_the_edit_is_acknowledged() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let image = photo(&"frame ".repeat(7500));
+    let id = a.capture(image.clone());
+    a.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    relay
+        .state
+        .borrow_mut()
+        .objects
+        .get_mut(&key)
+        .unwrap()
+        .pop();
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Art"}))?;
+    a.sync()?;
+    let repaired = relay.row(&id).unwrap();
+    assert_ne!(repaired.object.as_deref(), Some(key.as_str()));
+    assert!(repaired.metadata.is_none());
+    b.sync()?;
+    let item = b.store.borrow().full(&id)?;
+    assert_eq!(item["data"], image["data"]);
+    assert_eq!(item["label"], "Art");
     Ok(())
 }

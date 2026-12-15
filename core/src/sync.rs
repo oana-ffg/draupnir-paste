@@ -1097,13 +1097,30 @@ impl Store {
     // remove are known to be unpinned and unlabelled. A concurrent change
     // to the other field still wins.
     fn merge_expired(&self, id: &str, value: &mut Value) -> Result<()> {
-        if let Some((edits,created,grace))=self.db.query_row(
-            "SELECT edits,expired_created,expired_grace FROM pending WHERE id=? AND op='put' AND expired_created IS NOT NULL",
-            [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional()? {
-            if edits & store::EDIT_PIN!=0 {value["pinned"]=json!(false);}
-            if edits & store::EDIT_LABEL!=0 {value["label"]=json!("");}
-            value["created"]=json!(created.max(value["created"].as_i64().unwrap_or_default()));
-            value["grace"]=json!(grace.max(value["grace"].as_i64().unwrap_or_default()));
+        let remaining = self
+            .db
+            .query_row(
+                "SELECT edits,expired_created,expired_grace FROM pending
+             WHERE id=? AND op='put' AND expired_created IS NOT NULL",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((edits, created, grace)) = remaining {
+            if edits & store::EDIT_PIN != 0 {
+                value["pinned"] = json!(false);
+            }
+            if edits & store::EDIT_LABEL != 0 {
+                value["label"] = json!("");
+            }
+            value["created"] = json!(created.max(value["created"].as_i64().unwrap_or_default()));
+            value["grace"] = json!(grace.max(value["grace"].as_i64().unwrap_or_default()));
         }
         Ok(())
     }
@@ -1891,15 +1908,26 @@ impl<'h, H: Host> Session<'h, H> {
                 None => return Err(error),
             },
         };
-        let (quarantined,overdue)=self.host.store(|db|{
+        let (quarantined, overdue) = self.host.store(|db| {
             if db.clock_skewed()? {
-                report.problems.push(problem("clock_skew","This device's clock differs from the relay's by more than an hour. Local expiry is paused until a sync confirms the time."));
+                report.problems.push(problem(
+                    "clock_skew",
+                    "This device's clock differs from the relay's by more than an hour. \
+                     Local expiry is paused until a sync confirms the time.",
+                ));
             }
-            let overdue=db.setting("overdueSince")?.map(|v|v.parse::<i64>()).transpose()?;
+            let overdue = db
+                .setting("overdueSince")?
+                .map(|v| v.parse::<i64>())
+                .transpose()?;
             if overdue.is_some() {
-                report.problems.push(problem("archive_overdue","The relay last reported items more than two days overdue for archiving. It deletes unconfirmed items 14 days after they fall due."));
+                report.problems.push(problem(
+                    "archive_overdue",
+                    "The relay last reported items more than two days overdue for archiving. \
+                     It deletes unconfirmed items 14 days after they fall due.",
+                ));
             }
-            Ok((db.sync_problems(&mut report.problems)?,overdue))
+            Ok((db.sync_problems(&mut report.problems)?, overdue))
         })?;
         let mut out = json!({
             "more":more,"problems":report.problems,"quarantined":quarantined,
@@ -2190,10 +2218,17 @@ impl<'h, H: Host> Session<'h, H> {
                 upload.expected.as_deref(),
             )? {
                 Push::MissingContent => {
-                    self.host.store(|db|{
-                        db.db.execute("UPDATE versions SET content=NULL WHERE id=? AND nonce=?",params![upload.id,upload.expected])?;
+                    self.host.store(|db| {
+                        db.db.execute(
+                            "UPDATE versions SET content=NULL WHERE id=? AND nonce=?",
+                            params![upload.id, upload.expected],
+                        )?;
                         if !db.has_clip(&upload.id)? {
-                            db.db.execute("INSERT OR REPLACE INTO unapplied(id,nonce,cursor,reason,version,at) VALUES(?,?,0,'missing_blob',?,?)",params![upload.id,upload.expected,env!("CARGO_PKG_VERSION"),now()])?;
+                            db.db.execute(
+                                "INSERT OR REPLACE INTO unapplied(id,nonce,cursor,reason,version,at)
+                                 VALUES(?,?,0,'missing_blob',?,?)",
+                                params![upload.id, upload.expected, env!("CARGO_PKG_VERSION"), now()],
+                            )?;
                         }
                         Ok(())
                     })?;
