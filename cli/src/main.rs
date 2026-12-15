@@ -313,11 +313,7 @@ fn report(
             return Ok(NOT_DONE);
         }
         Err(Failure::Unknown(e)) => {
-            writeln!(
-                err,
-                "draupnir: {e:#}. The request may have run. Check before retrying, \
-                 or retry with --request-id {request} so it cannot run twice."
-            )?;
+            writeln!(err, "draupnir: {e:#}. {}", unknown(request))?;
             return Ok(UNKNOWN);
         }
     };
@@ -340,7 +336,19 @@ fn report(
     // An unclassified failure inside the app may have happened after a change.
     let definite =
         reply["status"] == "aborted" || reply["code"].as_str().is_some_and(|code| code != "error");
-    Ok(if definite { NOT_DONE } else { UNKNOWN })
+    if definite {
+        return Ok(NOT_DONE);
+    }
+    writeln!(err, "draupnir: {}", unknown(request))?;
+    Ok(UNKNOWN)
+}
+
+/// Advice for an outcome nobody can know.
+fn unknown(request: &str) -> String {
+    format!(
+        "The request may have run. Check before retrying, \
+         or retry with --request-id {request} so it cannot run twice."
+    )
 }
 
 fn main() -> ExitCode {
@@ -473,11 +481,14 @@ mod tests {
         ] {
             assert_eq!(status(Ok(refused)).0, NOT_DONE);
         }
-        assert_eq!(
-            status(Ok(json!({"ok":false,"code":"error","error":"?"}))).0,
-            UNKNOWN
-        );
-        assert_eq!(status(Ok(json!({"ok":false,"error":"?"}))).0, UNKNOWN);
+        for unclassified in [
+            json!({"ok":false,"code":"error","error":"?"}),
+            json!({"ok":false,"error":"?"}),
+        ] {
+            let (code, advice) = status(Ok(unclassified));
+            assert_eq!(code, UNKNOWN);
+            assert!(advice.contains("--request-id id"));
+        }
         assert_eq!(status(Err(Failure::NotSent(anyhow!("down")))).0, NOT_DONE);
         let (code, advice) = status(Err(Failure::Unknown(anyhow!("lost"))));
         assert_eq!(code, UNKNOWN);

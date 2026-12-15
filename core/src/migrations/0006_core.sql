@@ -24,3 +24,19 @@ CREATE INDEX by_ord ON clips(ord);
 -- before this version is classified again at open, in resumable batches.
 ALTER TABLE clips ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX by_checked ON clips(checked);
+
+-- Mutating agent requests of the last 15 minutes, so a retry with the same
+-- request ID gets the first reply, also after a restart. No payload: a keyed
+-- fingerprint of the request, and a reply only when it carries no clip text.
+-- A paste's receipt has no reply and refuses every retry.
+CREATE TABLE receipts(
+  agent TEXT NOT NULL,
+  request TEXT NOT NULL,
+  op TEXT NOT NULL,
+  fingerprint BLOB NOT NULL,
+  created INTEGER NOT NULL,
+  reply TEXT,
+  item TEXT NOT NULL,
+  PRIMARY KEY(agent, request)
+) WITHOUT ROWID;
+CREATE INDEX receipts_by_created ON receipts(created);

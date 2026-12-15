@@ -17,8 +17,9 @@ const MAX_DEADLINE_MS: i64 = 60_000;
 /// Stages per agent, and in total, within [`WINDOW`]. Each stage is synced history.
 const STAGES_PER_AGENT: usize = 30;
 const STAGES_TOTAL: usize = 120;
-/// Replies kept for retries of the same request within [`WINDOW`].
-const MAX_REPLIES: usize = 4096;
+/// Receipts kept for retries of the same request within [`WINDOW`]. When
+/// they are all unexpired, new mutating requests wait rather than lose one.
+const MAX_RECEIPTS: i64 = 4096;
 const AUDIT_DAYS: i64 = 90;
 const AUDIT_ROWS: i64 = 20_000;
 /// Operations that change state. A retry with the same `requestId` gets the
@@ -125,59 +126,76 @@ impl Stages {
     }
 }
 
-struct Reply {
-    created: i64,
+/// The record of a mutating agent request, kept for [`WINDOW`] so a retry
+/// with the same `requestId` gets the first reply instead of running again.
+/// It holds no payload: a keyed fingerprint of the request, and the reply
+/// only when it carries no clip text. A paste's receipt has no reply: it is
+/// never injected twice, even after a restart.
+#[derive(Clone)]
+pub(crate) struct Receipt {
+    agent: String,
+    request: String,
     op: String,
     fingerprint: [u8; 32],
-    /// None for a paste: its text is never kept, and it must not be injected twice.
-    value: Option<Value>,
-    /// The audited item, recorded again for the replay.
-    item: String,
+    created: i64,
 }
 
-/// Replies to recent mutating requests, by agent and request ID.
-#[derive(Default)]
-pub struct Replies(HashMap<(String, String), Reply>);
-
-impl Replies {
-    fn prune(&mut self, time: i64) {
-        self.0.retain(|_, reply| reply.created + WINDOW > time);
-    }
-
-    fn find(
-        &self,
-        key: &(String, String),
-        op: &str,
-        fingerprint: &[u8; 32],
-    ) -> Result<Option<(Value, String)>> {
-        let Some(reply) = self.0.get(key) else {
+impl Receipt {
+    /// The first reply and audited item for this request, if it ran.
+    fn find(&self, db: &rusqlite::Connection) -> Result<Option<(Value, String)>> {
+        let Some((op, fingerprint, reply, item)) = db
+            .query_row(
+                "SELECT op,fingerprint,reply,item FROM receipts
+                 WHERE agent=? AND request=? AND created>?",
+                params![self.agent, self.request, self.created - WINDOW],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, [u8; 32]>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
             return Ok(None);
         };
         check(
-            reply.op == op && &reply.fingerprint == fingerprint,
+            op == self.op && fingerprint == self.fingerprint,
             "invalid",
             "requestId was already used for a different request",
         )?;
-        let value = reply.value.clone().ok_or_else(|| {
+        let reply = reply.ok_or_else(|| {
             coded(
                 "refused",
                 "this request was already delivered for pasting; check the destination before pasting again",
             )
         })?;
-        Ok(Some((value, reply.item.clone())))
+        Ok(Some((serde_json::from_str(&reply)?, item)))
     }
 
-    fn record(&mut self, key: (String, String), reply: Reply) {
-        if self.0.len() >= MAX_REPLIES
-            && let Some(oldest) = self
-                .0
-                .iter()
-                .min_by_key(|(_, reply)| reply.created)
-                .map(|(key, _)| key.clone())
-        {
-            self.0.remove(&oldest);
-        }
-        self.0.insert(key, reply);
+    /// Record the request inside the transaction that commits its effect.
+    pub(crate) fn record(
+        &self,
+        db: &rusqlite::Connection,
+        reply: Option<&Value>,
+        item: &str,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO receipts(agent,request,op,fingerprint,created,reply,item)
+             VALUES(?,?,?,?,?,?,?)",
+            params![
+                self.agent,
+                self.request,
+                self.op,
+                self.fingerprint,
+                self.created,
+                reply.map(Value::to_string),
+                item
+            ],
+        )?;
+        Ok(())
     }
 }
 
@@ -188,12 +206,14 @@ enum Readable {
 }
 
 /// Identity of a request apart from its delivery fields, so a retry is
-/// recognised and a reused ID with different content is not.
-fn fingerprint(q: &Value) -> Result<[u8; 32]> {
+/// recognised and a reused ID with different content is not. Keyed, so a
+/// stored fingerprint cannot be tested against guessed text.
+fn fingerprint(key: &[u8; 32], q: &Value) -> Result<[u8; 32]> {
     let mut fields = q.as_object().context("invalid request")?.clone();
     fields.remove("deadline");
     fields.remove("requestId");
-    let mut hasher = blake3::Hasher::new_derive_key("Draupnir agent request v1");
+    let key = Zeroizing::new(blake3::derive_key("Draupnir agent request receipt v1", key));
+    let mut hasher = blake3::Hasher::new_keyed(&key);
     serde_json::to_writer(&mut hasher, &fields)?;
     let mut request = Value::Object(fields);
     wipe(&mut request);
@@ -271,7 +291,8 @@ impl Store {
         let time = now();
         self.slots.prune(time);
         self.grants.retain(|_, until| *until > time);
-        self.replies.prune(time);
+        self.db
+            .execute("DELETE FROM receipts WHERE created<=?", [time - WINDOW])?;
         self.stages.prune(time);
         // Log attempts before disclosure or mutation. Never persist payloads or search terms.
         self.db.execute(
@@ -319,23 +340,41 @@ impl Store {
         if !MUTATING.contains(&op) {
             return self.agent_op(op, agent, purpose, q, time);
         }
-        let key = (agent.to_owned(), request);
-        let fingerprint = fingerprint(q)?;
-        if let Some(replayed) = self.replies.find(&key, op, &fingerprint)? {
+        let receipt = Receipt {
+            agent: agent.into(),
+            request,
+            op: op.into(),
+            fingerprint: fingerprint(&self.key, q)?,
+            created: time,
+        };
+        if let Some(replayed) = receipt.find(&self.db)? {
             return Ok(replayed);
         }
-        let (reply, item) = self.agent_op(op, agent, purpose, q, time)?;
-        let kept = (op != "paste-once").then(|| reply.clone());
-        self.replies.record(
-            key,
-            Reply {
-                created: time,
-                op: op.into(),
-                fingerprint,
-                value: kept,
-                item: item.clone(),
-            },
-        );
+        let kept: i64 = self
+            .db
+            .query_row("SELECT count(*) FROM receipts", [], |r| r.get(0))?;
+        check(
+            kept < MAX_RECEIPTS,
+            "rate_limited",
+            "too many agent requests in the last 15 minutes; try again later",
+        )?;
+        // A clip's receipt commits with the clip, so a crash leaves both or
+        // neither.
+        let with_clip = matches!(op, "stage" | "archive.restore");
+        if with_clip {
+            self.receipt = Some(receipt.clone());
+        }
+        let result = self.agent_op(op, agent, purpose, q, time);
+        let unrecorded = self.receipt.take();
+        let (reply, item) = result?;
+        if with_clip {
+            ensure!(unrecorded.is_none(), "the request was not recorded");
+        } else {
+            // Recorded before the reply leaves: a paste whose outcome is
+            // unknown stays refused.
+            let kept = (op != "paste-once").then_some(&reply);
+            receipt.record(&self.db, kept, &item)?;
+        }
         Ok((reply, item))
     }
 
@@ -955,6 +994,77 @@ mod tests {
         let history = request(json!({"op":"history","agent":"dev"}));
         store.agent(&history)?;
         store.agent(&history)?;
+        Ok(())
+    }
+
+    #[test]
+    fn retries_stay_safe_across_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = json!({"db":dir.path().join("db"),"blobs":dir.path().join("blobs"),
+            "device":"test","key":b64([42;32])});
+        let (mut store, _) = Store::open(&options)?;
+        let stage =
+            request(json!({"op":"stage","agent":"dev","purpose":"Notes","text":"draft words"}));
+        let staged = store.agent(&stage)?;
+        let paste = request(json!({"op":"paste-once","agent":"dev","purpose":"Notes",
+            "text":"pasted words","target":"Editor#1"}));
+        assert_eq!(store.agent(&paste)?["inject"], true);
+        let slot = request(
+            json!({"op":"slot.put","agent":"dev","purpose":"Notes","name":"s",
+            "text":"slot words"}),
+        );
+        store.agent(&slot)?;
+        // Receipts keep no payload.
+        let stored: Vec<(Option<String>, String)> = store
+            .db
+            .prepare("SELECT reply,item FROM receipts")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(!format!("{stored:?}").contains("words"));
+        drop(store);
+        let (mut store, _) = Store::open(&options)?;
+        // The stage replays with its first reply: one clip, one upload.
+        assert_eq!(store.agent(&stage)?, staged);
+        assert_eq!(audit(&store)["item"], staged["id"]);
+        for table in ["clips", "pending"] {
+            let rows: i64 =
+                store
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(rows, 1, "{table}");
+        }
+        // A paste whose outcome is unknown is never injected again.
+        assert_eq!(failure(store.agent(&paste)), "refused");
+        // The slot is gone with the restart, so its request runs again.
+        let get = json!({"op":"slot.get","agent":"dev","name":"s"});
+        assert_eq!(failure(call(&mut store, get.clone())), "not_found");
+        store.agent(&slot)?;
+        assert_eq!(call(&mut store, get)?["text"], "slot words");
+        Ok(())
+    }
+
+    #[test]
+    fn receipts_are_bounded_without_losing_one() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let stage = request(json!({"op":"stage","agent":"dev","purpose":"Notes","text":"first"}));
+        let staged = store.agent(&stage)?;
+        // As if the table were full of unexpired receipts.
+        store.db.execute(
+            "INSERT INTO receipts SELECT 'other',request||n,op,fingerprint,created,reply,item
+             FROM receipts, (WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM k WHERE n<?)
+             SELECT n FROM k)",
+            [MAX_RECEIPTS - 1],
+        )?;
+        let next = request(json!({"op":"stage","agent":"dev","purpose":"Notes","text":"second"}));
+        assert_eq!(failure(store.agent(&next)), "rate_limited");
+        // Every kept receipt still answers its retry.
+        assert_eq!(store.agent(&stage)?, staged);
+        // Expired receipts make room.
+        store.db.execute(
+            "UPDATE receipts SET created=created-? WHERE agent='other'",
+            [WINDOW],
+        )?;
+        store.agent(&next)?;
         Ok(())
     }
 

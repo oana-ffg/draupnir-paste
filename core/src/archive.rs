@@ -1725,11 +1725,16 @@ mod tests {
             json!({"items":[{"id":id,"kind":"png","text":"pic\u{202e}ture","created":0,
                 "device":"test","source":"test","label":""}],"problems":[]})
         );
-        let capture = store.agent(&agent::request(
+        let restore = agent::request(
             json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}),
-        ))?;
+        );
+        let capture = store.agent(&restore)?;
         let restored = req(&capture, "id")?;
         assert_ne!(id, restored);
+        // A retry restores nothing twice.
+        let clips = count(&store, "clips")?;
+        assert_eq!(store.agent(&restore)?, capture);
+        assert_eq!(count(&store, "clips")?, clips);
         assert_eq!(store.full(restored)?["data"], b64(b"image contents"));
         // The item left history, yet deleting it from the archive still
         // deletes it on every device.

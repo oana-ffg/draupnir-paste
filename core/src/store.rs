@@ -38,7 +38,9 @@ pub(crate) struct Store {
     pub device: String,
     pub slots: agent::Slots,
     pub grants: std::collections::HashMap<String, i64>,
-    pub replies: agent::Replies,
+    /// The receipt of the agent request being run, recorded by the
+    /// transaction that stores its clip.
+    pub(crate) receipt: Option<agent::Receipt>,
     pub stages: agent::Stages,
     pub reset: Option<vault::Reset>,
     pub scan: archive::Scan,
@@ -503,12 +505,16 @@ impl Store {
             device: req(q, "device")?.into(),
             slots: Default::default(),
             grants: Default::default(),
-            replies: Default::default(),
+            receipt: None,
             stages: Default::default(),
             reset: None,
             scan: Default::default(),
             file_work: Default::default(),
         };
+        // Slots live in memory only, so their receipts must not outlive them.
+        store
+            .db
+            .execute("DELETE FROM receipts WHERE op LIKE 'slot.%'", [])?;
         problems.extend(store.fill_digests()?);
         store.reclassify()?;
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});
@@ -771,6 +777,9 @@ impl Store {
         }
         if origin != Origin::Remote && syncable {
             queue(&tx, &id, "put")?;
+        }
+        if let Some(receipt) = self.receipt.take() {
+            receipt.record(&tx, Some(&json!({"id":id})), &id)?;
         }
         tx.commit()?;
         Ok(json!({"id":id,"class":placement.class()}))
