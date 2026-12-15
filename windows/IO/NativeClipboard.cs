@@ -37,13 +37,6 @@ internal static class NativeClipboard
     internal static nint Owner => GetClipboardOwner();
     internal static uint Sequence => GetClipboardSequenceNumber();
 
-    // The process of the window that has the clipboard open, or 0 when it was opened without one.
-    internal static uint Requester()
-    {
-        nint window = GetOpenClipboardWindow();
-        return window != 0 && GetWindowThreadProcessId(window, out uint process) != 0 ? process : 0;
-    }
-
     private static string? Name(uint format)
     {
         if (format < 0xC000) return null;
@@ -254,7 +247,6 @@ internal static class NativeClipboard
     [DllImport("user32")] private static extern nint GetClipboardOwner();
     [DllImport("user32")] private static extern nint GetOpenClipboardWindow();
     [DllImport("user32")] private static extern uint GetClipboardSequenceNumber();
-    [DllImport("user32")] private static extern uint GetWindowThreadProcessId(nint window, out uint process);
     [DllImport("user32", SetLastError = true)] private static extern bool OpenClipboard(nint window);
     [DllImport("user32", SetLastError = true)] private static extern bool CloseClipboard();
     [DllImport("user32", SetLastError = true)] private static extern bool EmptyClipboard();

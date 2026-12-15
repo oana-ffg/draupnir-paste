@@ -28,7 +28,7 @@ internal static class WindowsTests
         await PipeAsync();
     }
 
-    private static async Task JobAsync()
+    private static Process StartChild(string argument)
     {
         var start = new ProcessStartInfo(Environment.ProcessPath!)
         {
@@ -36,8 +36,13 @@ internal static class WindowsTests
         };
         if (System.IO.Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             start.ArgumentList.Add(typeof(WindowsTests).Assembly.Location);
-        start.ArgumentList.Add("--job-child");
-        using var child = Process.Start(start) ?? throw new Exception("Test worker did not start.");
+        start.ArgumentList.Add(argument);
+        return Process.Start(start) ?? throw new Exception("Test worker did not start.");
+    }
+
+    private static async Task JobAsync()
+    {
+        using var child = StartChild("--job-child");
         try
         {
             using (WorkerJob.Attach(child))
@@ -76,32 +81,59 @@ internal static class WindowsTests
     private static string Unicode(ClipboardData data) =>
         Content.DecodeText(data.Formats.First(entry => entry.Format == ClipboardFormats.Unicode).Data);
 
-    // A target app in this process: Ctrl+V makes it read the whole clipboard on its own window.
-    private sealed class ReadingTarget(ClipboardHost reader) : IPasteTarget
+    // The foreground frame delegates the read to another process with its own HWND.
+    private sealed class ReadingTarget(Process helper) : IPasteTarget
     {
-        internal Task<string>? Reading { get; private set; }
         public bool Elevated() => false;
         public void PrepareInput() { }
-        public uint ProcessId => (uint)Environment.ProcessId;
         public Task FocusAsync(bool activate, CancellationToken token) => Task.CompletedTask;
         public void Verify() { }
 
         public bool SendPaste()
         {
-            Reading = Task.Run(() => reader.LockedAsync(() =>
-            {
-                var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
-                Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
-                    NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
-                // SetLastError=true clears the incoming error, so inject after publication,
-                // using the same verifier and actual Windows availability as NativeClipboard.Set.
-                NativeClipboard.VerifyDelayed(ClipboardFormats.Unicode, lastError: 5);
-                var read = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
-                Check(read.Status == ReadStatus.Data, "GetClipboardData completed the WM_RENDERFORMAT round trip");
-                return Content.DecodeText(read.Data!);
-            }, Budget, default));
+            helper.StandardInput.WriteLine("read");
+            helper.StandardInput.Flush();
             return true;
         }
+    }
+
+    internal static async Task ReadAsHelperAsync()
+    {
+        var failures = new ConcurrentQueue<Exception>();
+        using var reader = new ClipboardHost(new ClipboardWindow(failures.Enqueue), new Problems(TimeProvider.System),
+            TimeProvider.System, failures.Enqueue, () => false);
+        Console.WriteLine("ready");
+        Check(await Console.In.ReadLineAsync() == "read", "the frame requested a paste");
+        var text = await reader.LockedAsync(() =>
+        {
+            var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
+            Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
+                NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
+            // SetLastError=true clears the incoming error, so inject after publication,
+            // using the same verifier and actual Windows availability as NativeClipboard.Set.
+            NativeClipboard.VerifyDelayed(ClipboardFormats.Unicode, lastError: 5);
+            var read = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
+            Check(read.Status == ReadStatus.Data, "GetClipboardData completed the WM_RENDERFORMAT round trip");
+            return Content.DecodeText(read.Data!);
+        }, Budget, default);
+        Check(text == "Draupnir test: pasted" && failures.IsEmpty, "the helper received the delayed text");
+    }
+
+    private static async Task HostedPasteAsync(ClipboardHost host, ClipboardSnapshot prior)
+    {
+        using var child = StartChild("--reader-child");
+        try
+        {
+            Check(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)) == "ready",
+                "the helper is ready before the offer is published");
+            var outcome = await new PasteSession(host, PasteTimings.Default, TimeProvider.System,
+                () => throw new Exception("unreleased key"))
+                .RunAsync(prior, Text("Draupnir test: pasted"), true, new ReadingTarget(child), true, DateTimeOffset.MaxValue, default);
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Check(child.ExitCode == 0 && outcome is { Status: "restored", Delivery: "delivered" },
+                "the helper read the sensitive offer and its render advanced the expected generation");
+        }
+        finally { if (!child.HasExited) child.Kill(); }
     }
 
     private static async Task ClipboardAsync()
@@ -125,13 +157,7 @@ internal static class WindowsTests
             var prior = await host.SnapshotAsync(Budget, default);
             Check(prior.Unrestorable == null && Unicode(prior.Data) == "Draupnir test: previous clipboard", "a plain copy is restorable");
 
-            var target = new ReadingTarget(reader);
-            var outcome = await new PasteSession(host, PasteTimings.Default, TimeProvider.System,
-                () => throw new Exception("unreleased key"))
-                .RunAsync(prior, Text("Draupnir test: pasted"), true, target, true, DateTimeOffset.MaxValue, default);
-            Check(await target.Reading! == "Draupnir test: pasted", "the target receives the delayed text");
-            Check(outcome is { Status: "restored", Delivery: "delivered" }, "the actual render advanced the expected generation");
-
+            await HostedPasteAsync(host, prior);
             var after = await host.SnapshotAsync(Budget, default);
             Check(Unicode(after.Data) == "Draupnir test: previous clipboard", "the previous clipboard is back");
             Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
@@ -147,7 +173,7 @@ internal static class WindowsTests
             Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
             var timed = await host.SnapshotAsync(Budget, default);
             Check(timed.ConcealedUntil != null && Unicode(timed.Data) == "Draupnir test: concealed", "owned concealment survives a snapshot");
-            var stale = host.Prepare(timed, Text("stale"), true, target.ProcessId);
+            var stale = host.Prepare(timed, Text("stale"), true);
             try
             {
                 await reader.CopyAsync(Text("newer"), false, null, default);
@@ -175,7 +201,7 @@ internal static class WindowsTests
 
     private static async Task EarlyAndBusyAsync(ClipboardHost host, ClipboardHost reader, ClipboardSnapshot previous)
     {
-        var offer = host.Prepare(previous, Text("never release this offer"), true, (uint)Environment.ProcessId);
+        var offer = host.Prepare(previous, Text("never release this offer"), true);
         try
         {
             await host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
@@ -187,7 +213,7 @@ internal static class WindowsTests
         finally { offer.Release(); }
 
         var prior = await host.SnapshotAsync(Budget, default);
-        var held = host.Prepare(prior, Text("held"), true, (uint)Environment.ProcessId);
+        var held = host.Prepare(prior, Text("held"), true);
         using var release = new ManualResetEventSlim();
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try

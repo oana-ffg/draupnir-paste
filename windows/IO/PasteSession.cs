@@ -48,7 +48,6 @@ internal enum SettleResult
 
 internal interface IPasteTarget
 {
-    uint ProcessId { get; }
     // A target that runs with higher privileges than Draupnir cannot receive its keystrokes.
     bool Elevated();
     // activate: bring the target forward and wait until it is in front. Otherwise it must already
@@ -106,7 +105,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
         IPasteTarget target, bool activate, DateTimeOffset deadline, CancellationToken token)
     {
         var settlement = prior.Unrestorable == null ? Settlement.Restore : sensitive ? Settlement.Clear : Settlement.Keep;
-        var offer = clipboard.Prepare(prior, payload, sensitive, target.ProcessId);
+        var offer = clipboard.Prepare(prior, payload, sensitive);
         try
         {
             token.ThrowIfCancellationRequested();

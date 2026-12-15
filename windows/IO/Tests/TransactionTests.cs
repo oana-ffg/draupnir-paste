@@ -18,9 +18,9 @@ internal static class TransactionTests
         internal Action? Focus, Prepared, VerifyAction, AfterSend;
         internal bool Higher, Sent;
         internal bool Released = true;
-        internal uint? Reader = 42;
+        internal uint? Reader = FrameProcess;
         internal byte? Received;
-        public uint ProcessId => 42;
+        internal const uint FrameProcess = 42;
         public bool Elevated() => Higher;
         public Task FocusAsync(bool activate, CancellationToken token) { Focus?.Invoke(); return Task.CompletedTask; }
         public void PrepareInput() => Prepared?.Invoke();
@@ -233,7 +233,9 @@ internal static class TransactionTests
         await Reject<PasteRefusedException>(() => f.Flow.AgentPasteAsync(f.Target, Payload(), f.Board.Sequence, f.Clock.Now.AddSeconds(10), default));
         Check(!f.Target.Sent && f.Board.Text == 1, "an early reader invalidates even ordinary agent text");
         f.Target.Reader = 88;
-        Check(!(await f.Run()).Delivered && f.Target.Received == null, "a known foreign reader cannot claim or materialize protected text");
+        Check((await f.Run()) is { Status: "restored", Delivery: "delivered" } &&
+            f.Board.LastReader == 88 && f.Board.LastReader != Target.FrameProcess && f.Target.Received == 2 && f.Board.Text == 1,
+            "a helper in a different process can read the sensitive offer after arming");
         f.Target.Reader = 0;
         f.Target.Released = false;
         Check((await f.Run()) is { Status: "restored", Delivery: "delivered" } && f.Stuck == 1 && f.Board.Text == 1,
@@ -307,7 +309,7 @@ internal static class TransactionTests
             Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
         }
         using var revoked = new Fixture();
-        var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true, 42);
+        var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true);
         try
         {
             await revoked.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);

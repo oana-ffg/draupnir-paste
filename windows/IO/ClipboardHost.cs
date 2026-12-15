@@ -231,8 +231,8 @@ internal sealed class ClipboardHost : IDisposable
 
     // The paste offer for a snapshot and payload. It takes ownership of both: they are wiped once
     // the paste ends (Release) and any clipboard cleanup it needs has finished.
-    internal Offer Prepare(ClipboardSnapshot prior, ClipboardData payload, bool sensitive, uint targetProcess) =>
-        new(this, prior, payload, sensitive, targetProcess);
+    internal Offer Prepare(ClipboardSnapshot prior, ClipboardData payload, bool sensitive) =>
+        new(this, prior, payload, sensitive);
 
     // Offer the payload with delayed rendering, under one opening that first checks the request is
     // still wanted and that the clipboard is still the snapshot. A failed write is rolled back to
@@ -404,7 +404,7 @@ internal sealed class ClipboardHost : IDisposable
                     throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
                 var prior = Snapshot();
                 if (expected != null && prior.Unrestorable != null) throw UnsafeFallback();
-                var transaction = Prepare(prior, new ClipboardData([]), concealed, 0);
+                var transaction = Prepare(prior, new ClipboardData([]), concealed);
                 try
                 {
                     var clearAt = expires;
@@ -651,21 +651,19 @@ internal sealed class ClipboardHost : IDisposable
         internal Placed? Partial { get; set; }
         internal bool Revoked => host.closing || Session != host.Session;
 
-        internal Offer(ClipboardHost host, ClipboardSnapshot prior, ClipboardData payload, bool sensitive, uint targetProcess)
+        internal Offer(ClipboardHost host, ClipboardSnapshot prior, ClipboardData payload, bool sensitive)
             : base(host.Session)
         {
             this.host = host;
             Prior = prior;
             Payload = payload;
             Sensitive = sensitive;
-            TargetProcess = targetProcess;
         }
 
         internal ClipboardSnapshot Prior { get; }
         internal ClipboardData Payload { get; }
         // Sensitive content is never served to a request that came before arming.
         internal bool Sensitive { get; }
-        internal uint TargetProcess { get; }
         // Clipboard thread only.
         internal bool Armed { get; set; }
         // A request came before arming.
@@ -679,8 +677,8 @@ internal sealed class ClipboardHost : IDisposable
             set => invalidated = value;
         }
 
-        // Completes at the first request after arming that was served, from the target's process
-        // or from a window-less opener. A timing hint, not proof of delivery.
+        // The first successful render after arming is a timing hint. A hosted window can
+        // use another process to read the clipboard, and any reader can open it without a HWND.
         internal Task Delivered => delivered.Task;
 
         // The state is read once, at entry: a request that began unarmed is answered as unarmed.
@@ -688,7 +686,6 @@ internal sealed class ClipboardHost : IDisposable
         {
             bool armed = Armed;
             if (Invalidated || !host.Ours(this)) return;
-            uint requester = host.system.Requester();
             if (!armed && Sensitive)
             {
                 // Another app asked before the keystroke. Release nothing, and give up the paste.
@@ -696,14 +693,13 @@ internal sealed class ClipboardHost : IDisposable
                 invalidated = true;
                 return;
             }
-            if (Sensitive && requester != 0 && requester != TargetProcess) return;
             foreach (var (offered, data) in Payload.Formats)
             {
                 if (offered != format) continue;
                 host.system.Set(format, data);
                 // Rendering changes the sequence number too.
                 Generation = host.system.Sequence;
-                if (armed && (requester == 0 || requester == TargetProcess)) delivered.TrySetResult();
+                if (armed) delivered.TrySetResult();
                 return;
             }
         }
