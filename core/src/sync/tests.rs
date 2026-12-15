@@ -570,7 +570,7 @@ impl Node {
                 return Ok(result);
             }
         }
-        bail!("sync did not settle")
+        anyhow::bail!("sync did not settle")
     }
     fn root(&self) -> [u8; 32] {
         let config = Config::parse(self.config.borrow().as_deref().unwrap()).unwrap();
@@ -686,7 +686,7 @@ fn encrypted_roundtrip_and_authenticated_deletion() -> Result<()> {
     assert_eq!(reason_of(&b, &id), None);
     assert_eq!(b.list(&json!({"query":"lph"}))?["items"][0]["remote"], true);
     assert_eq!(
-        b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+        b.agent(&agent::request(json!({"op":"history","agent":"reader"})))?["items"],
         json!([])
     );
     a.delete(&id, true)?;
@@ -731,13 +731,10 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
     assert!(!source.exists());
     assert_eq!(db.archive_search(&json!({}))?["items"][0]["id"], id);
     assert_eq!(db.full(&new_id)?["data"], image);
-    assert_eq!(
+    assert!(
         db.db
-            .query_row("SELECT id FROM imports WHERE origin='item'", [], |r| r
-                .get::<_, String>(
-                0
-            ))?,
-        new_id
+            .prepare("SELECT 1 FROM imports WHERE origin='item'")?
+            .exists([])?
     );
     let recovered = db.next_upload(&root, None)?.unwrap();
     assert_eq!(recovered.id, new_id);
@@ -809,7 +806,7 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
     let keys = pair();
     a.public = Some(key(req(&keys, "publicKey")?)?);
     let generated = a.native("generate", &json!({}))?;
-    a.capture(&text("PASSWORD=synthetic"), Origin::Local)?;
+    a.capture(&text(TEST_SECRET), Origin::Local)?;
     let local = json!({"privateKey": keys["privateKey"], "id": generated["id"]});
     assert_eq!(
         a.vault("vault", &local)?["items"].as_array().unwrap().len(),
@@ -858,7 +855,7 @@ fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Resul
     let root = [9; 32];
     let keys = pair();
     a.public = Some(key(req(&keys, "publicKey")?)?);
-    a.capture(&text("PASSWORD=synthetic"), Origin::Local)?;
+    a.capture(&text(TEST_SECRET), Origin::Local)?;
     let flagged: String = a.db.query_row("SELECT id FROM vault", [], |r| r.get(0))?;
     let rescued = a.vault(
         "rescue",
@@ -880,11 +877,11 @@ fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Resul
     b.receive(&root, next(&a, &root)?)?;
     b.receive(&root, next(&a, &root)?)?;
     assert_eq!(reason_of(&b, &id), None);
-    assert_eq!(b.full(req(&rescued, "id")?)?["text"], "PASSWORD=synthetic");
+    assert_eq!(b.full(req(&rescued, "id")?)?["text"], TEST_SECRET);
     assert_eq!(b.list(&json!({}))?["items"].as_array().unwrap().len(), 1);
     assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
     assert_eq!(
-        b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+        b.agent(&agent::request(json!({"op":"history","agent":"reader"})))?["items"],
         json!([])
     );
     Ok(())

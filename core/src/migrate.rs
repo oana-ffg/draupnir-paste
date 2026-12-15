@@ -19,57 +19,132 @@ fn backup(path: &Path, version: i64) -> std::path::PathBuf {
 
 /// Bring a new or existing database to the current schema. An existing
 /// database is copied aside first so a failed upgrade never costs history.
-pub fn apply(db: &mut Connection, path: &Path) -> Result<()> {
+/// Returns problems that need attention but do not block history.
+pub fn apply(db: &mut Connection, path: &Path) -> Result<Vec<Value>> {
     let existing = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clips'")?
         .exists([])?;
-    db.execute_batch(include_str!("schema.sql"))?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let current = MIGRATIONS.last().map_or(1, |(target, _)| *target);
-    ensure!(
+    check(
         version <= current,
-        "this history was written by a newer Draupnir. Update the app."
-    );
-    let pending = MIGRATIONS.iter().filter(|(target, _)| *target > version);
+        "newer_schema",
+        "This history was written by a newer Draupnir. Update the app.",
+    )?;
     if existing && version < current {
-        fs::copy(path, backup(path, version.max(1))).context("could not back up history")?;
+        fs::copy(path, backup(path, version.max(1))).map_err(|_| {
+            coded(
+                "storage_unavailable",
+                "Could not back up history before upgrading it. Free some disk space and restart.",
+            )
+        })?;
     }
-    for (target, sql) in pending {
+    // Only a database from before versioning needs the version 1 schema. Running
+    // it later would recreate what a migration deliberately dropped.
+    if version <= 1 {
+        db.execute_batch(include_str!("schema.sql"))?;
+    }
+    for (target, sql) in MIGRATIONS.iter().filter(|(target, _)| *target > version) {
         let tx = db.transaction()?;
         tx.execute_batch(sql)?;
         tx.pragma_update(None, "user_version", target)?;
         tx.commit()?;
     }
-    prune(path);
-    Ok(())
+    Ok(prune(path))
 }
 
 /// Upgrade backups hold deleted clips too, so they must not outlive their use.
-fn prune(path: &Path) {
+fn prune(path: &Path) -> Vec<Value> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return;
+        return Vec::new();
     };
     let prefix = format!("{}.before-v", name.to_string_lossy());
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+    let failed = || {
+        vec![problem(
+            "storage_unavailable",
+            "An expired history backup could not be removed. Check access to the Draupnir data folder.",
+        )]
     };
-    for entry in entries.flatten() {
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-            .is_some_and(|age| age > Duration::from_secs(BACKUP_DAYS * 86400));
-        if old && entry.file_name().to_string_lossy().starts_with(&prefix) {
-            // A leftover backup is retried at the next start.
-            let _ = fs::remove_file(entry.path());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return failed();
+    };
+    let mut failures = 0;
+    for entry in entries {
+        let removed = entry.and_then(|entry| {
+            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+                return Ok(());
+            }
+            // A modification time in the future reads as new, so the backup is kept.
+            let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
+            if age > Duration::from_secs(BACKUP_DAYS * 86400) {
+                fs::remove_file(entry.path())?;
+            }
+            Ok(())
+        });
+        failures += usize::from(removed.is_err());
+    }
+    if failures == 0 { Vec::new() } else { failed() }
+}
+
+impl Store {
+    /// Version 2 added `clips.digest` for duplicate suppression. SQL cannot
+    /// hash decrypted attachments, so rows written before it are filled in
+    /// here, at each open until none is missing. A row whose attachment cannot
+    /// be read yet (an unplugged drive) is left out of duplicate matching and
+    /// reported until it can be read.
+    pub(crate) fn fill_digests(&mut self) -> Result<Vec<Value>> {
+        let rows = self
+            .db
+            .prepare("SELECT id,kind,text,blob FROM clips WHERE digest IS NULL")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
         }
+        let mut unreadable = 0;
+        let tx = self.db.transaction()?;
+        for (id, kind, text, blob) in rows {
+            let data = if blob {
+                match store::read_attachment(&self.blobs, &self.key, &id) {
+                    Ok(data) => data,
+                    Err(_) => {
+                        unreadable += 1;
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            tx.execute(
+                "UPDATE clips SET digest=? WHERE id=?",
+                params![store::digest(&kind, &text, &data), id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(if unreadable == 0 {
+            Vec::new()
+        } else {
+            vec![problem(
+                "storage_unavailable",
+                format!(
+                    "{unreadable} clips have attachments that cannot be read. Reconnect the drive that holds them."
+                ),
+            )]
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     #[test]
     fn upgrades_once_and_keeps_a_backup_of_existing_history() -> Result<()> {
@@ -78,7 +153,7 @@ mod tests {
         let mut db = Connection::open(&path)?;
         db.execute_batch(include_str!("schema.sql"))?;
         db.execute("INSERT INTO settings VALUES('marker','kept')", [])?;
-        apply(&mut db, &path)?;
+        assert_eq!(apply(&mut db, &path)?, Vec::<Value>::new());
         let current = MIGRATIONS.last().unwrap().0;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, current);
@@ -89,8 +164,14 @@ mod tests {
         fs::remove_file(backup(&path, 1))?;
         apply(&mut db, &path)?;
         assert!(!backup(&path, 1).exists() && !backup(&path, current).exists());
+        // A dropped index must stay dropped on later opens.
+        assert!(
+            !db.prepare("SELECT 1 FROM sqlite_master WHERE name='by_time'")?
+                .exists([])?
+        );
         db.pragma_update(None, "user_version", current + 1)?;
-        assert!(apply(&mut db, &path).is_err());
+        let newer = apply(&mut db, &path).unwrap_err();
+        assert_eq!(code_of(&newer), "newer_schema");
         Ok(())
     }
 
@@ -100,6 +181,307 @@ mod tests {
         let path = dir.path().join("db");
         apply(&mut Connection::open(&path)?, &path)?;
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_expired_backup_that_cannot_be_removed_is_reported() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        fs::create_dir(&data)?;
+        let path = data.join("db");
+        let old = backup(&path, 1);
+        fs::write(&old, b"old")?;
+        File::options()
+            .write(true)
+            .open(&old)?
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86400))?;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o500))?;
+        let problems = prune(&path);
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+        assert_eq!(problems[0]["code"], "storage_unavailable");
+        assert!(old.exists());
+        assert_eq!(prune(&path), Vec::<Value>::new());
+        assert!(!old.exists());
+        Ok(())
+    }
+    use std::fs::File;
+
+    /// Everything a version 1 install holds, written the way version 1 wrote it.
+    struct Legacy {
+        dir: tempfile::TempDir,
+        options: Value,
+        keys: Value,
+        text: String,
+        image: String,
+        pinned: String,
+        html: String,
+        vault: String,
+    }
+
+    fn legacy() -> Result<Legacy> {
+        let dir = tempfile::tempdir()?;
+        let blobs = dir.path().join("blobs");
+        let keys = pair();
+        let options = json!({"db":dir.path().join("db"),"blobs":blobs,"device":"mac","key":b64([7;32]),
+            "publicKey":keys["publicKey"]});
+        let (db, history) = Store::connect(&options, rusqlite::OpenFlags::default())?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        let attachments = store::attachment_key(&history);
+        let blobs = store::dir(blobs.to_str().unwrap())?;
+        db.execute(
+            "INSERT INTO settings VALUES('paths',?)",
+            [serde_json::to_string(&(&blobs, None::<PathBuf>))?],
+        )?;
+        db.execute(
+            "INSERT INTO settings VALUES('public',?)",
+            [s(&keys, "publicKey")],
+        )?;
+        db.execute("INSERT INTO settings VALUES('account','fingerprint')", [])?;
+        let time = now();
+        let clip = |kind: &str, text: &str, ocr: &str, data: &[u8], extra: (bool, &str, bool)| {
+            let id = uuid::Uuid::new_v4().to_string();
+            let (pinned, label, remote) = extra;
+            if !data.is_empty() {
+                fs::write(blobs.join(&id), encrypt(&attachments, data, &id)?)?;
+            }
+            db.execute(
+                "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,visible,syncable,hoardable,blob)
+                 VALUES(?,?,?,?,?,'Editor',?,?,?,?,'','',?,?,?,?)",
+                params![id, kind, text, ocr, time - 100, if remote { "pc" } else { "mac" }, remote,
+                    pinned, label, kind == "text" && !remote, kind != "file", kind != "file", !data.is_empty()],
+            )?;
+            Ok::<_, anyhow::Error>(id)
+        };
+        let text = clip("text", "alpha release note", "", b"", (false, "", false))?;
+        let image = clip(
+            "png",
+            "Screenshot",
+            "Blue landscape",
+            b"\x89PNG synthetic",
+            (false, "", false),
+        )?;
+        let pinned = clip(
+            "text",
+            "Company number 1234",
+            "",
+            b"",
+            (true, "Company", false),
+        )?;
+        let html = clip(
+            "html",
+            "bold words",
+            "",
+            b"<b>bold</b> words",
+            (false, "", false),
+        )?;
+        clip(
+            "text",
+            "from the other computer",
+            "",
+            b"",
+            (false, "", true),
+        )?;
+        clip("file", "/tmp/report.pdf", "", b"", (false, "", false))?;
+        // Deleted before the upgrade, while the search index kept deleted terms.
+        let gone = clip("text", "zqxjkvbw deleted", "", b"", (false, "", false))?;
+        db.execute("DELETE FROM clips WHERE id=?", [&gone])?;
+        // A vault entry exactly as version 1 deposited it.
+        let vault = uuid::Uuid::new_v4().to_string();
+        let epoch_key = [3u8; 32];
+        let public = key(s(&keys, "publicKey"))?;
+        let item = json!({"kind":"text","text":"legacy vault secret","ocr":"","source":"Editor"});
+        let boxed = encrypt(
+            &epoch_key,
+            &seal(public, &serde_json::to_vec(&item)?)?,
+            &vault,
+        )?;
+        db.execute(
+            "INSERT INTO epochs VALUES(?,?)",
+            params![time / DAY, epoch_key.as_slice()],
+        )?;
+        db.execute(
+            "INSERT INTO vault VALUES(?,?,'Editor','text',?,?)",
+            params![vault, time, boxed, time / DAY],
+        )?;
+        db.execute(
+            "INSERT INTO imports VALUES('pesty-1',?),('pesty-2',?)",
+            params![pinned, vault],
+        )?;
+        db.execute(
+            "INSERT INTO pending VALUES(?,'put','nonce-1'),('gone','delete','nonce-2')",
+            [&text],
+        )?;
+        db.execute("INSERT INTO versions VALUES(?,'nonce-0',1,0)", [&text])?;
+        db.execute(
+            "INSERT INTO archives VALUES('archived','digest',?)",
+            [time - 40 * DAY],
+        )?;
+        db.execute("INSERT INTO garbage VALUES('/tmp/leftover')", [])?;
+        db.execute(
+            "INSERT INTO audit VALUES(?,'stage','dev','Notes')",
+            [time - 10],
+        )?;
+        Ok(Legacy {
+            dir,
+            options,
+            keys,
+            text,
+            image,
+            pinned,
+            html,
+            vault,
+        })
+    }
+
+    /// Every version 1 column of every table, in a stable order.
+    fn snapshot(db: &Connection) -> Result<Vec<String>> {
+        let mut rows = Vec::new();
+        for sql in [
+            "SELECT id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,visible,syncable,hoardable,grace,blob FROM clips ORDER BY id",
+            "SELECT origin FROM imports ORDER BY origin",
+            "SELECT id,created,source,kind,hex(boxed),epoch FROM vault",
+            "SELECT epoch,hex(key) FROM epochs",
+            "SELECT created,op,agent,purpose FROM audit",
+            "SELECT id,op,nonce FROM pending ORDER BY id",
+            "SELECT id,digest,created FROM archives",
+            "SELECT path FROM garbage",
+            "SELECT id,nonce,received,stale FROM versions",
+            "SELECT k,v FROM settings ORDER BY k",
+        ] {
+            let mut statement = db.prepare(sql)?;
+            let width = statement.column_count();
+            let mut cursor = statement.query([])?;
+            while let Some(row) = cursor.next()? {
+                let fields = (0..width)
+                    .map(|i| Ok(format!("{:?}", row.get_ref(i)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                rows.push(format!("{sql}: {}", fields.join("|")));
+            }
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    fn version_one_history_upgrades_without_losing_a_row() -> Result<()> {
+        let legacy = legacy()?;
+        // The trigram index stores three-character terms.
+        let trace = "SELECT count(*) FROM search_data WHERE instr(block, CAST('zqx' AS BLOB))>0";
+        let before = {
+            let (db, _) = Store::connect(&legacy.options, rusqlite::OpenFlags::default())?;
+            assert!(db.query_row(trace, [], |r| r.get::<_, i64>(0))? > 0);
+            snapshot(&db)?
+        };
+        let (mut store, opened) = Store::open(&legacy.options)?;
+        assert_eq!(opened, json!({"vault":"ready"}));
+        assert_eq!(snapshot(&store.db)?, before);
+        let version: i64 = store
+            .db
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(version, MIGRATIONS.last().unwrap().0);
+        let path = PathBuf::from(s(&legacy.options, "db"));
+        assert!(backup(&path, 1).exists());
+        // New columns start out ordinary, and every digest matches its content.
+        let mut digests = store
+            .db
+            .prepare("SELECT id,kind,text,private,digest FROM clips")?;
+        let rows = digests
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<[u8; 32]>>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(digests);
+        assert_eq!(rows.len(), 6);
+        for (id, kind, text, private, digest) in rows {
+            assert!(!private);
+            let data = match id.as_str() {
+                id if id == legacy.image => b"\x89PNG synthetic".to_vec(),
+                id if id == legacy.html => b"<b>bold</b> words".to_vec(),
+                _ => Vec::new(),
+            };
+            assert_eq!(digest, Some(store::digest(&kind, &text, &data)), "{kind}");
+        }
+        // Search, attachments, the vault and imports still work.
+        let found = store.list(&json!({"query":"landscape"}))?;
+        assert_eq!(found["items"][0]["id"], legacy.image);
+        assert_eq!(
+            store.full(&legacy.image)?["data"],
+            b64(b"\x89PNG synthetic")
+        );
+        let pinned = store.list(&json!({"board":"Company"}))?;
+        assert_eq!(pinned["items"][0]["id"], legacy.pinned);
+        assert_eq!(pinned["items"][0]["pinned"], true);
+        let private = key(s(&legacy.keys, "privateKey"))?;
+        let revealed = store.unlock_vault("reveal", &legacy.vault, &private, None)?;
+        assert_eq!(revealed["item"]["text"], "legacy vault secret");
+        let again = store.capture(
+            &json!({"kind":"text","text":"x","source":"Editor","importId":"pesty-1"}),
+            Origin::Native,
+        )?;
+        assert_eq!(again["duplicate"], true);
+        let secure: i64 = store.db.query_row(
+            "SELECT v FROM search_config WHERE k='secure-delete'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(secure, 1);
+        assert_eq!(store.db.query_row(trace, [], |r| r.get::<_, i64>(0))?, 0);
+        // Copying the old text again finds the migrated clip.
+        let copy = store.capture(
+            &json!({"kind":"text","text":"alpha release note","source":"Editor"}),
+            Origin::Native,
+        )?;
+        assert_eq!(copy["id"], legacy.text);
+        assert_eq!(copy["duplicate"], true);
+        drop(store);
+        // A second open changes nothing and makes no new backup.
+        fs::remove_file(backup(&path, 1))?;
+        let before = {
+            let (db, _) = Store::connect(&legacy.options, rusqlite::OpenFlags::default())?;
+            snapshot(&db)?
+        };
+        let (store, opened) = Store::open(&legacy.options)?;
+        assert_eq!(opened, json!({"vault":"ready"}));
+        assert_eq!(snapshot(&store.db)?, before);
+        assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 2);
+        drop(legacy.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_attachments_are_reported_and_retried() -> Result<()> {
+        let legacy = legacy()?;
+        let blobs = PathBuf::from(s(&legacy.options, "blobs"));
+        let parked = legacy.dir.path().join("parked");
+        fs::rename(&blobs, &parked)?;
+        let (store, opened) = Store::open(&legacy.options)?;
+        assert_eq!(opened["problems"][0]["code"], "storage_unavailable");
+        let missing: i64 =
+            store
+                .db
+                .query_row("SELECT count(*) FROM clips WHERE digest IS NULL", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(missing, 2);
+        drop(store);
+        fs::rename(&parked, &blobs)?;
+        let (store, opened) = Store::open(&legacy.options)?;
+        assert!(opened.get("problems").is_none());
+        let missing: i64 =
+            store
+                .db
+                .query_row("SELECT count(*) FROM clips WHERE digest IS NULL", [], |r| {
+                    r.get(0)
+                })?;
+        assert_eq!(missing, 0);
         Ok(())
     }
 }

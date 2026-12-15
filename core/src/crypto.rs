@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
 use crypto_box::{PublicKey, SecretKey};
@@ -9,10 +9,14 @@ pub fn b64(v: impl AsRef<[u8]>) -> String {
     STANDARD.encode(v)
 }
 pub fn decode(v: &str) -> Result<Vec<u8>> {
-    Ok(STANDARD.decode(v)?)
+    STANDARD
+        .decode(v)
+        .map_err(|_| crate::coded("invalid", "invalid Base64"))
 }
 pub fn key(v: &str) -> Result<[u8; 32]> {
-    decode(v)?.try_into().ok().context("expected 32-byte key")
+    decode(v)?
+        .try_into()
+        .map_err(|_| crate::coded("invalid", "expected a 32-byte key"))
 }
 pub fn pair() -> Value {
     let sk = SecretKey::generate(&mut OsRng);

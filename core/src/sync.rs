@@ -378,7 +378,6 @@ impl Store {
             archive::retain(&tx, &dest)?;
             archive::defer(&tx, &source)?;
         }
-        tx.execute("UPDATE imports SET id=? WHERE id=?", params![new_id, id])?;
         tx.execute("DELETE FROM versions WHERE id=?", [id])?;
         tx.execute("DELETE FROM pending WHERE id=?", [id])?;
         queue(&tx, &new_id, "put")?;

@@ -26,7 +26,7 @@ On macOS 26 and later with Secure Enclave support, new vault records gain an add
 
 Each record uses a fresh encapsulation. Its shared secret is the single-use 256-bit XChaCha20-Poly1305 key wrapping the existing epoch-encrypted Curve25519 sealed box. The record ID is authenticated. The versioned envelope contains the ML-KEM ciphertext and authenticated encrypted payload. The CLI, relay and archive never receive these records. Earlier records keep their original protection until they expire.
 
-Opening a database with hardware protection pins both public keys. A different or absent key, including a downgrade to an older app, blocks opening the database. Keep the original Mac and Keychain. Replacing the hardware or losing the enclave key can make protected entries unrecoverable. Save permanent credentials in a password manager.
+Opening a database with hardware protection pins both public keys. With a different or absent key the history still opens, but the vault stays unavailable and new secrets are kept as private clips until the original key returns or you reset the vault. An older app refuses to open the database. Keep the original Mac and Keychain. Replacing the hardware or losing the enclave key can make protected entries unrecoverable. Save permanent credentials in a password manager.
 
 ## Archive format and access
 

@@ -35,7 +35,12 @@ internal static class Identity
             var result = await new PackageManager().AddPackageByUriAsync(new Uri(FileName), options);
             if (result.ExtendedErrorCode != null) throw result.ExtendedErrorCode;
         }
-        catch (Exception ex) { App.Report($"Windows OCR identity registration failed (0x{ex.HResult:X8})."); }
+        catch (Exception ex)
+        {
+            App.Problems.Report("ocr-identity", CoreCode.Error,
+                $"Windows OCR is unavailable because its app identity could not be registered (0x{ex.HResult:X8}). Local OCR is used instead.",
+                App.Problems.Dismiss("ocr-identity"));
+        }
     }
 
     internal static void Remove()

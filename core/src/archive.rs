@@ -345,6 +345,7 @@ impl Store {
         let time = now();
         self.slots.prune(time);
         self.grants.retain(|_, expires| *expires > time);
+        self.prune_audit(time)?;
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM vault WHERE created<=?", [time - 30 * DAY])?;
         tx.execute(
@@ -616,7 +617,7 @@ impl Store {
             self.db
                 .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0))?;
         let item = self.read_archive(id, &hash, ReadMode::Restore)?;
-        self.capture(&item, Origin::Local)
+        self.capture(&item, Origin::Restore)
     }
 }
 
@@ -661,10 +662,10 @@ mod tests {
         for term in ["image contents", "Blue landscape"] {
             assert!(!bytes.windows(term.len()).any(|x| x == term.as_bytes()));
         }
-        let query = json!({"op":"archive.search","agent":"test","query":"PIC"});
+        let query = agent::request(json!({"op":"archive.search","agent":"test","query":"PIC"}));
         assert!(store.agent(&query).is_err());
         store.native("grantArchive", &json!({}))?;
-        let matches = store.agent(&query)?;
+        let matches = store.agent(&agent::request(query))?;
         assert_eq!(
             matches,
             json!({"items":[{"id":id,"created":0,"text":"picture"}]})
@@ -673,8 +674,9 @@ mod tests {
             store.archive_search(&json!({"query":"landscape"}))?,
             json!({"items":[]})
         );
-        let capture = store
-            .agent(&json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}))?;
+        let capture = store.agent(&agent::request(
+            json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}),
+        ))?;
         let restored = req(&capture, "id")?;
         assert_ne!(id, restored);
         assert_eq!(store.full(restored)?["data"], b64(b"image contents"));

@@ -65,14 +65,15 @@ final class ActionItem: NSMenuItem {
 }
 
 @discardableResult
-func confirm(_ title: String, _ body: String, action: String? = nil, accessory: NSView? = nil) -> Bool {
+func confirm(_ title: String, _ body: String, action: String? = nil, cancel: String = "Cancel",
+             accessory: NSView? = nil) -> Bool {
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = body
     alert.accessoryView = accessory
     alert.window.sharingType = .none
     alert.addButton(withTitle: action ?? "OK")
-    if action != nil { alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}" }
+    if action != nil { alert.addButton(withTitle: cancel).keyEquivalent = "\u{1b}" }
     if let field = accessory as? NSTextField { alert.window.initialFirstResponder = field }
     return alert.runModal() == .alertFirstButtonReturn
 }
@@ -91,17 +92,49 @@ func authenticate(_ reason: String, completion: @escaping (LAContext) -> Void) {
 }
 
 final class Card: NSView {
+    static let imageKinds: Set<String> = ["png", "webp", "jpeg"]
+    /// The preview's longest side: the content area's width at 2× scale.
+    static let previewSide = 392
+    let clip: JSON
+    /// The number shown for ⌘1–⌘9, if any.
+    let number: Int?
+    /// A private clip, shown masked until revealed.
+    let masked: Bool
+    /// Builds the context menu each time it opens, so it shows the current state.
+    var actions: (() -> NSMenu)?
     var selected = false {
         didSet { layer?.borderColor = (selected ? NSColor.gold : NSColor.clear).cgColor }
     }
-    let activate: () -> Void
-    private var preview: NSImageView?
-    private var loading = false
-    private let id: String
+    /// Whether a masked clip shows its content.
+    var revealed = false { didSet { update() } }
+    private let activate: () -> Void
+    private let thumbnails: Thumbnails
+    private let source: String, detail: String, mask: String, metadata: String
+    private let text = label("", 14, .ice)
+    private let preview: NSImageView?
+    private var requested = false
 
-    init(_ clip: JSON, index: Int, locked: Bool, activate: @escaping () -> Void) {
+    init(_ clip: JSON, number: Int?, locked: Bool, thumbnails: Thumbnails, activate: @escaping () -> Void) {
+        self.clip = clip
+        self.number = number
+        self.thumbnails = thumbnails
         self.activate = activate
-        id = clip.string("id")
+        let kind = clip.string("kind")
+        masked = !locked && clip["private"] as? Bool == true
+        source = [clip.string("source"), clip.string("op"), clip.string("name")].first { !$0.isEmpty } ?? "Draupnir"
+        mask = Card.mask(kind: kind, text: clip.string("text"))
+        var detail = clip.string("text")
+        if locked { detail = kind == "password" ? "Generated password" : "Protected \(kind)" }
+        else if detail.isEmpty { detail = clip.string("purpose") }
+        self.detail = detail
+        metadata = [clip.string("label"), clip.string("agent"), clip.string("purpose") == detail ? "" : clip.string("purpose")]
+            .filter { !$0.isEmpty }.joined(separator: " • ")
+        if !locked && Card.imageKinds.contains(kind) {
+            let image = NSImageView()
+            image.imageScaling = .scaleProportionallyDown
+            image.image = NSImage(systemSymbolName: "photo", accessibilityDescription: "Image")
+            preview = image
+        } else { preview = nil }
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.tile.cgColor
@@ -110,82 +143,70 @@ final class Card: NSView {
         let date = Date(timeIntervalSince1970: clip["created"] as? Double ?? 0)
         let age = RelativeDateTimeFormatter()
         age.unitsStyle = .abbreviated
-        let source = [clip.string("source"), clip.string("op"), clip.string("name")].first { !$0.isEmpty } ?? "Draupnir"
         let header = row([label(source, 12, .ice, .semibold), NSView(),
                           label(age.localizedString(for: date, relativeTo: Date()), 11, .muted)])
-        let kind = clip.string("kind")
-        var detail = clip.string("text")
-        if locked { detail = kind == "password" ? "Generated password" : "Protected \(kind)" }
-        else if detail.isEmpty { detail = clip.string("purpose") }
-        let content: NSView
-        if !locked && ["png", "webp"].contains(kind) {
-            let image = NSImageView()
-            image.imageScaling = .scaleProportionallyDown
-            image.image = NSImage(systemSymbolName: "photo", accessibilityDescription: "Image")
-            preview = image
-            content = image
-        } else {
-            let text = label(detail, 14, .ice)
-            text.maximumNumberOfLines = 4
-            text.cell?.wraps = true
-            text.lineBreakMode = .byWordWrapping
-            content = text
-        }
-        let metadata = [clip.string("label"), clip.string("agent"), clip.string("purpose") == detail ? "" : clip.string("purpose")]
-            .filter { !$0.isEmpty }.joined(separator: " • ")
+        text.maximumNumberOfLines = 4
+        text.cell?.wraps = true
+        text.lineBreakMode = .byWordWrapping
         let device = clip.string("device")
         let hue = device.utf8.reduce(0) { ($0 * 31 + Int($1)) % 360 }
         let dot = NSColor(calibratedHue: CGFloat(hue) / 360, saturation: 0.55, brightness: 1, alpha: 1)
         let footer = row([label(device.isEmpty ? "" : "●", 10, dot),
                           label(device.isEmpty ? kind.capitalized : device, 11, .muted), NSView(),
-                          label(!id.isEmpty && index < 9 ? "⌘\(index + 1)" : "", 12, .gold)], spacing: 5)
+                          label(number.map { "⌘\($0)" } ?? "", 12, .gold)], spacing: 5)
         let info = label((clip["pinned"] as? Bool == true ? "⚑ " : "") + metadata, 11, .gold)
-        let stack = column([header, content, info, footer], spacing: 5)
+        // The stack leaves out whichever of the text and the preview is hidden.
+        let content = [text] + [preview].compactMap { $0 }
+        let stack = column([header] + content + [info, footer], spacing: 5)
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: 222), heightAnchor.constraint(equalToConstant: 158),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 13),
             stack.topAnchor.constraint(equalTo: topAnchor, constant: 12),
-            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12),
-            content.heightAnchor.constraint(equalToConstant: 69)
-        ] + stack.arrangedSubviews.map { $0.widthAnchor.constraint(equalToConstant: 196) })
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -12)
+        ] + content.map { $0.heightAnchor.constraint(equalToConstant: 69) }
+          + stack.arrangedSubviews.map { $0.widthAnchor.constraint(equalToConstant: 196) })
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
-        setAccessibilityLabel("\(source) • \(detail) • \(metadata)")
+        update()
+    }
+
+    /// What a private clip shows instead of its content. Previews stop at 512
+    /// characters, so a longer clip is described as such.
+    static func mask(kind: String, text: String) -> String {
+        if imageKinds.contains(kind) { return "•••••• · Image · Possible secret" }
+        let count = text.count < 512 ? "\(text.count)" : "512+"
+        return "•••••• · \(count) characters · Possible secret"
     }
 
     required init?(coder: NSCoder) { fatalError() }
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
     override func mouseDown(with event: NSEvent) { activate() }
+    override func menu(for event: NSEvent) -> NSMenu? { actions?() }
     override func accessibilityPerformPress() -> Bool { activate(); return true }
 
-    func updateImage() {
-        guard let preview, !loading else { return }
-        guard !visibleRect.isEmpty else { preview.image = nil; return }
-        guard preview.image == nil || preview.image?.isTemplate == true else { return }
-        loading = true
-        Core.background({ [weak self, id] () -> CGImage? in
-            guard self != nil else { return nil }
-            let item = try Core.call(["op": "get", "id": id]).item()
-            guard let data = Data(base64Encoded: item.string("data")),
-                  let source = CGImageSourceCreateWithData(data as CFData, nil),
-                  let image = CGImageSourceCreateThumbnailAtIndex(source, 0,
-                    [kCGImageSourceCreateThumbnailFromImageAlways: true,
-                     kCGImageSourceCreateThumbnailWithTransform: true,
-                     kCGImageSourceThumbnailMaxPixelSize: 384] as CFDictionary)
-            else { throw Failure("Preview unavailable") }
-            return image
-        }) { [weak self] result in
-            guard let self else { return }
-            self.loading = false
-            guard !self.visibleRect.isEmpty else { preview.image = nil; return }
-            switch result {
-            case .success(let image):
-                if let image { preview.image = NSImage(cgImage: image, size: .zero) }
-            case .failure(let error):
-                preview.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Unavailable")
-                self.toolTip = error.localizedDescription
+    private func update() {
+        let hidden = masked && !revealed
+        let picture = preview != nil && !hidden
+        preview?.isHidden = !picture
+        text.isHidden = picture
+        text.stringValue = hidden ? mask : detail
+        setAccessibilityLabel("\(source) • \(hidden ? mask : detail) • \(metadata)")
+        loadPreview()
+    }
+
+    /// Load the preview the first time it is on screen. It stays while the
+    /// card lives, so scrolling back never fetches it again.
+    func loadPreview() {
+        guard let preview, !preview.isHidden, !requested, !visibleRect.isEmpty else { return }
+        requested = true
+        thumbnails.preview(of: clip) { [weak self] result in
+            do {
+                preview.image = NSImage(cgImage: try Images.preview(result.get(), side: Card.previewSide), size: .zero)
+            } catch {
+                preview.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Preview unavailable")
+                self?.toolTip = error.localizedDescription
             }
         }
     }

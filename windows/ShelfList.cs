@@ -1,0 +1,73 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.Json;
+
+namespace Draupnir;
+
+internal sealed record ShelfItem(string Id, long Created, JsonElement Row)
+{
+    internal static ShelfItem From(JsonElement row) => new(row.Text("id"), row.Number("created"), row);
+}
+
+// The cards on the shelf, in core order, with the selection tracked by clip ID so a reload or
+// an appended page never moves it. Ctrl+1–9 resolve to the IDs on the first nine cards.
+internal sealed class ShelfList
+{
+    internal const int PageSize = 40;
+    private readonly List<ShelfItem> items = [];
+
+    internal IReadOnlyList<ShelfItem> Items => items;
+    internal string? SelectedId { get; private set; }
+    internal int SelectedIndex => SelectedId == null ? -1 : items.FindIndex(item => item.Id == SelectedId);
+
+    // Replace the cards. The selected clip stays selected; if it is gone, the card now at its
+    // position is selected instead.
+    internal void Reset(IEnumerable<ShelfItem> page)
+    {
+        int previous = SelectedIndex;
+        items.Clear();
+        Append(page);
+        if (SelectedId != null && SelectedIndex < 0)
+            SelectedId = items.Count == 0 ? null : items[Math.Clamp(previous, 0, items.Count - 1)].Id;
+    }
+
+    // Add a following page, skipping clips already shown (keyset paging restarts a page when
+    // its anchor was deleted). Returns the cards actually added.
+    internal IReadOnlyList<ShelfItem> Append(IEnumerable<ShelfItem> page)
+    {
+        var known = items.Select(item => item.Id).ToHashSet();
+        var added = page.Where(item => known.Add(item.Id)).ToList();
+        items.AddRange(added);
+        SelectedId ??= items.FirstOrDefault()?.Id;
+        return added;
+    }
+
+    internal void Clear()
+    {
+        items.Clear();
+        SelectedId = null;
+    }
+
+    internal void Select(int index)
+    {
+        if (items.Count > 0) SelectedId = items[Math.Clamp(index, 0, items.Count - 1)].Id;
+    }
+
+    internal ShelfItem? Selected => SelectedIndex is int index and >= 0 ? items[index] : null;
+
+    // The clip whose card shows Ctrl+number.
+    internal ShelfItem? Shortcut(int number) => number is >= 1 and <= 9 && number <= items.Count ? items[number - 1] : null;
+
+    // The keyset anchor for the next page.
+    internal object? Before => items.Count == 0 ? null : new { created = items[^1].Created, id = items[^1].Id };
+
+    // How many cards a fresh first page has before the current first card: new captures and
+    // repeats moved to the top. A full page without the current first card counts as all new.
+    internal int NewerCount(IReadOnlyList<ShelfItem> fresh)
+    {
+        if (items.Count == 0) return fresh.Count;
+        int index = fresh.ToList().FindIndex(item => item.Id == items[0].Id);
+        return index >= 0 ? index : fresh.Count;
+    }
+}

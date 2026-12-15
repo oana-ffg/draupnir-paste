@@ -1,10 +1,10 @@
 # Draupnir CLI and desktop agent bridge
 
-Start the desktop app first. Run `draupnir --help` for commands. Requests use the local [desktop IPC transport](bridge.md). The CLI checks the socket or pipe owner before sending. The Windows client limits the server to identification. A server running as the same user can still impersonate the app.
+Start the desktop app first. Run `draupnir --help` for commands. Requests use the local [desktop IPC transport](bridge.md#desktop-ipc). The CLI checks the socket or pipe owner, and on Mac and Linux the peer process, before sending. It finds the socket through the account's home directory in the user database, not `$HOME`. The Windows client limits the server to identification. A server running as the same user can still impersonate the app.
 
 ## Using the CLI
 
-Pipe ordinary UTF-8 text to stdin. A trailing newline is part of the text. Do not send secrets, including in arguments or audit metadata. The sensitive-content detector is a heuristic.
+Pipe UTF-8 text to stdin, never in arguments. A trailing newline is part of the text. Tabs and line breaks are allowed; other control characters are refused.
 
 ```sh
 printf '%s' 'Release notes reviewed.' | draupnir slot put note --agent review --purpose 'Draft a review note'
@@ -13,15 +13,26 @@ draupnir stage --slot note --agent review --purpose 'Leave the note for the user
 draupnir slot delete note --agent review --purpose 'Review complete'
 ```
 
-Staging deliberately adds regular history that may sync and be archived. Slot writes alone never touch history, sync or the OS clipboard. Slot names and agent names are case-sensitive, 1–64 ASCII letters, numbers, dots, underscores or hyphens. Agent names separate tasks by convention. Any process running as the user can claim the same name or use a GUI grant. Use a short, public purpose of up to 256 UTF-8 bytes.
+Slots live in memory only and may hold secrets: a slot whose text looks like a secret is marked concealed, and the app never displays it. Staging adds regular history that may sync and be archived, so `stage` refuses text that is not ordinary (`refused`). Slot writes never touch history, sync or the OS clipboard. Slot and agent names are case-sensitive, 1–64 ASCII letters, numbers, dots, underscores or hyphens; a name that looks like a credential is refused. Agent names separate tasks by convention. Any process running as the user can claim the same name or use a GUI grant. Give a short, public purpose of up to 256 UTF-8 bytes on one line; invisible formatting characters are removed before it is recorded.
 
-For a paste, use `draupnir target --agent review` while the intended window is foreground. Confirm that window independently. Supply the returned value verbatim with `paste-once --target` and provide `--agent`, `--purpose` and either stdin or `--slot`. The app checks the foreground window again. Clipboard restoration cannot confirm delivery. Check the destination before retrying any failed or timed-out operation.
+For a paste, use `draupnir target --agent review` while the intended window is foreground. Confirm that window independently. Supply the returned value verbatim with `paste-once --target` and provide `--agent`, `--purpose` and either stdin or `--slot`. The app checks the foreground window again. A paste of secret text is marked concealed so the app pastes it without showing or keeping it.
 
-Responses on stdout are single JSON objects. The exit code is zero on `ok:true`. A CLI or transport failure can produce only a diagnostic on stderr. The five-second IPC deadline includes connection setup. Windows retries opening a busy or temporarily absent pipe within that deadline. The CLI never resends a request.
+## Results and exit statuses
+
+The CLI prints the reply as one JSON object on stdout and diagnostics on stderr. Each request gets a fresh `requestId` and a deadline five seconds ahead, which also covers connection setup. The app refuses a request that reaches it after its deadline, and the CLI never resends a request.
+
+| exit | meaning |
+| --- | --- |
+| 0 | done (`ok:true`) |
+| 1 | refused or failed; nothing changed (`ok:false` with a definite `code`, an aborted paste, or nothing was sent) |
+| 2 | usage error: bad arguments, missing `--agent`, or unusable stdin |
+| 75 | outcome unknown: the request may have run (timeout after sending, lost contact, or an unclassified failure in the app) |
+
+After exit 75, check the result first. To retry safely within 15 minutes, run the same command with `--request-id <id>` from the diagnostic: the app replays the first reply of a stage, slot write, slot deletion or archive restore instead of running it again, and refuses to repeat a paste. A paste that succeeded with `status:"restore_failed"` (the previous clipboard could not be put back) or `delivery:"not_requested"` (the target never asked for the text) exits 0 with a warning on stderr; check the destination.
 
 ## Wire operations
 
-Each request includes `op` and `agent`. Every write also includes `purpose`. The application records agent operations that pass metadata validation, including failed attempts. The audit stores the operation, timestamp, agent and purpose. It excludes payloads and search queries. The native shell handles `target` directly. Always route other IPC requests exclusively to `draupnir_agent`.
+Each request includes `op`, `agent`, `requestId` (a UUID) and `deadline` (Unix milliseconds, at most 60 seconds ahead). Every write also includes `purpose`. A reused `requestId` with different content is `invalid`. Failures are `{"ok":false,"error":...,"code":...}` with the codes in the [native bridge](bridge.md#conventions). The native shell handles `target` directly. Always route other IPC requests exclusively to `draupnir_agent`.
 
 | op | Additional fields | Result besides ok |
 | --- | --- | --- |
@@ -30,22 +41,23 @@ Each request includes `op` and `agent`. Every write also includes `purpose`. The
 | slot.delete | name | deleted (boolean) |
 | stage | text or slot | id |
 | target | none | target (application#window) |
-| paste-once | target, text or slot | [Guarded paste status](bridge.md) |
+| paste-once | target, text or slot | `status` and `delivery` ([guarded paste](bridge.md#desktop-ipc)) |
 | history | none | items with id, created and up to 512 characters of text |
 | get | id | item with id, created and text |
-| config | none | retentionDays, recentItems, recentSeconds, slotSeconds, slotBytes, slotsPerAgent |
+| config | none | retentionDays, vaultMLKEM768, recentItems, recentSeconds, slotSeconds, slotBytes, slotsPerAgent, stagesPerAgent |
 | archive.search | query (stdin, up to 256 bytes after trimming) | items with id, created and text |
 | archive.restore | id | id |
 
-The native shell consumes `inject:true`, `text` and `target` internally on a successful paste request. Never return this private instruction to the client. The client rejects replies containing `inject`.
+The native shell consumes `inject:true`, `text`, `target` and `concealed` internally on a successful paste request. Never return this private instruction to the client. The client rejects replies containing `inject`.
 
-Input text is limited to 64 KiB. Up to eight slots per agent and 64 total are available. Each write resets the slot's 15-minute expiration. Reads do not extend it. Expired contents are zeroed on the next agent operation, slot metadata refresh or maintenance pass. Slot values also disappear when the resident app exits.
+Input text is limited to 64 KiB (`too_large`). Up to eight slots per agent and 64 in total are available (`rate_limited`). Each write resets the slot's 15-minute expiration; reads do not extend it. Expired contents are zeroed on the next agent operation, slot metadata refresh or maintenance pass, and disappear when the app exits. Each agent may stage 30 times in 15 minutes, and all agents together 120 times (`rate_limited`).
 
-History exposes eligible local plain text, URLs and colors among the newest ten clips from the past 15 minutes. History and get apply the same limits, even with a known ID. The GUI can additionally grant individual text items, including plain fallbacks for rich text. Responses omit text over 128 KiB, suspected secrets, OCR, file and image payloads. History lists up to 100 items including explicit shares. Invisible formatting is filtered from text returned to agents. Stage and paste use the slot's original text.
+History exposes local text, URLs, colors and the plain text of HTML and RTF clips among the newest ten clips from the past 15 minutes. History and get apply the same limits, even with a known ID (`not_found`). The GUI can additionally grant individual clips. Replies never include private clips, even with a grant, and omit text over 128 KiB, suspected secrets, OCR, files and images. History lists up to 100 items including explicit shares. Invisible formatting is filtered from text returned to agents. Stage and paste use the slot's original text. Archive operations need a current GUI archive grant (`refused` otherwise). A restored clip keeps the agent visibility it had before it was archived. One that now looks like a secret is restored as a private clip for the user, and the request is `refused`.
 
-## GUI only
+## Audit and GUI controls
 
-- Call `draupnir_call` with `{"op":"slots"}` for active slot metadata. Each entry in `items` contains `agent`, `name`, `purpose`, `created`, `expires` (Unix seconds) and `bytes`. No payload is exposed.
+- The app records every agent request that passes name and purpose validation, including failed and expired attempts: the time, operation, agent, purpose, the item touched (clip ID, slot name or the IDs returned) and the outcome code. Payloads and search terms are never recorded. Rows are kept for 90 days.
+- Call `draupnir_call` with `{"op":"slots"}` for active slot metadata: `agent`, `name`, `purpose`, `created`, `expires`, `bytes` and `concealed`. No payload is exposed.
 - Use `audit` for operation history. Display metadata as untrusted plain text.
-- On explicit user action, `grant` with an item ID enables that item for 15 minutes. A separate `grantArchive` enables archive search and restore for 15 minutes. Grants expire on app restart.
+- On explicit user action, `grant` with a clip ID shares that clip for 15 minutes, and `grantArchive` enables archive search and restore for 15 minutes. `revokeGrants` withdraws them all at once. Grants are audited and end when the app exits.
 - History sharing, vault access, pinboard edits, sync and policy changes are unavailable over agent IPC.

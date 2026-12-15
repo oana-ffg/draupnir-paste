@@ -5,8 +5,10 @@ options:
 settings:
   base:
     SWIFT_VERSION: "6.0"
+    # Cargo.toml holds the version. CURRENT_PROJECT_VERSION is derived from it
+    # (major·10000 + minor·100 + patch); scripts/release.py versions checks both.
     MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: 1
+    CURRENT_PROJECT_VERSION: 100
     TARGETED_DEVICE_FAMILY: "1,2"
     CODE_SIGN_STYLE: Automatic
     CODE_SIGN_ENTITLEMENTS: Shared/Draupnir.entitlements
@@ -17,7 +19,11 @@ targets:
   Draupnir:
     type: application
     platform: iOS
-    sources: [App, Shared]
+    sources:
+      - App
+      - Shared
+      - path: ../THIRD_PARTY_NOTICES.txt
+        buildPhase: resources
     dependencies:
       - target: DraupnirShare
         embed: true

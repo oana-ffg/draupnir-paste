@@ -1,6 +1,8 @@
-"""Package a local test build or prepare an explicitly reviewed desktop draft."""
+"""Package a local test build, check versions, or prepare an explicitly reviewed desktop draft."""
 
 import argparse
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -11,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -18,6 +21,12 @@ from pathlib import Path
 BUILD = Path("mac/build")
 APP = BUILD / "Build/Products/Release/Draupnir.app"
 ACCOUNT = "draupnir-paste"
+UPDATE_KEY = Path("assets/update-public-key.txt")
+NOTICES = "THIRD_PARTY_NOTICES.txt"
+WINDOWS_FEED = "releases.win.json"
+SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
+# DER prefix of an Ed25519 SubjectPublicKeyInfo. The raw 32-byte key follows it.
+ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
 
 
 def run(*args):
@@ -31,6 +40,202 @@ def output(*args):
 def require(condition, message):
     if not condition:
         raise SystemExit(message)
+
+
+def build_number(version):
+    """Derive CFBundleVersion from the version so every release raises it: 1.2.3 -> 10203."""
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
+    require(match, f"Expected a three-part release version, not {version!r}")
+    major, minor, patch = (int(part) for part in match.groups())
+    require(minor < 100 and patch < 100, "Keep minor and patch versions below 100")
+    return major * 10000 + minor * 100 + patch
+
+
+def project_setting(path, name):
+    values = re.findall(rf'^\s*{name}:\s*"?([^"\s]+)"?\s*$', path.read_text(), re.MULTILINE)
+    require(len(values) == 1, f"Expected exactly one {name} in {path}")
+    return values[0]
+
+
+def check_versions(root=Path(".")):
+    """Return the workspace version after checking that every copy of it agrees."""
+    cargo = tomllib.loads((root / "Cargo.toml").read_text())
+    version = cargo["workspace"]["package"]["version"]
+    build = str(build_number(version))
+    for crate in ("core", "cli"):
+        package = tomllib.loads((root / crate / "Cargo.toml").read_text())["package"]
+        require(
+            package["version"] == {"workspace": True},
+            f"{crate}/Cargo.toml must use version.workspace = true",
+        )
+    for project in ("mac/project.yml", "ios/project.yml"):
+        require(
+            project_setting(root / project, "MARKETING_VERSION") == version,
+            f"{project}: set MARKETING_VERSION to {version}",
+        )
+        require(
+            project_setting(root / project, "CURRENT_PROJECT_VERSION") == build,
+            f"{project}: set CURRENT_PROJECT_VERSION to {build}",
+        )
+    return version
+
+
+def decode(value, size, what):
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except binascii.Error:
+        raw = b""
+    require(len(raw) == size, f"Expected {what} as standard Base64 of {size} bytes")
+    return raw
+
+
+def update_key(root=Path(".")):
+    """The committed Ed25519 public key that both desktop apps trust for updates."""
+    path = root / UPDATE_KEY
+    require(path.is_file(), f"Commit the update public key to {UPDATE_KEY} (docs/releases.md)")
+    key = path.read_text().strip()
+    decode(key, 32, "the update public key")
+    return key
+
+
+def openssl():
+    """OpenSSL 3 or newer. The LibreSSL that ships with macOS cannot verify Ed25519."""
+    path = shutil.which("openssl")
+    match = path and re.match(r"OpenSSL (\d+)\.", output(path, "version"))
+    require(match and int(match[1]) >= 3, "Put OpenSSL 3 or newer first on PATH")
+    return path
+
+
+def verify_signature(key, path, signature):
+    """Check a Base64 Ed25519 signature over the exact bytes of path, as the apps do."""
+    der = ED25519_SPKI + decode(key, 32, "the update public key")
+    pem = (
+        f"-----BEGIN PUBLIC KEY-----\n{base64.b64encode(der).decode()}\n-----END PUBLIC KEY-----\n"
+    )
+    with tempfile.TemporaryDirectory() as temp:
+        key_file = Path(temp) / "update.pem"
+        key_file.write_text(pem)
+        signature_file = Path(temp) / "signature"
+        signature_file.write_bytes(decode(signature, 64, f"the signature of {path.name}"))
+        command = ["pkeyutl", "-verify", "-pubin", "-inkey", key_file, "-rawin", "-in", path]
+        result = subprocess.run(
+            [openssl(), *command, "-sigfile", signature_file],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+    require(result.returncode == 0, f"{path.name} does not verify against the update key")
+
+
+def signature_path(path):
+    return path.with_name(path.name + ".sig")
+
+
+def sign_updates(files, signer):
+    """Write each file's Base64 Ed25519 signature to <file>.sig and return those paths."""
+    signatures = []
+    for path in files:
+        with signature_path(path).open("x") as out:
+            out.write(signer(path) + "\n")
+        signatures.append(signature_path(path))
+    return signatures
+
+
+def verify_updates(files, key):
+    for path in files:
+        require(signature_path(path).is_file(), f"Missing signature for {path.name}")
+        verify_signature(key, path, signature_path(path).read_text().strip())
+
+
+def windows_updates(directory, version):
+    """Return the feed and the packages it lists, after checking it describes them exactly."""
+    feed = directory / WINDOWS_FEED
+    require(feed.is_file(), f"Missing {WINDOWS_FEED}")
+    assets = json.loads(feed.read_bytes())["Assets"]
+    packages = []
+    for asset in assets:
+        package = directory / asset["FileName"]
+        require(
+            package.parent == directory and package.suffix == ".nupkg" and package.is_file(),
+            f"{WINDOWS_FEED} lists a missing package",
+        )
+        with package.open("rb") as file:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        require(
+            asset["SHA256"].lower() == digest and asset["Size"] == package.stat().st_size,
+            f"{WINDOWS_FEED} does not match {package.name}",
+        )
+        packages.append(package)
+    require(
+        any(asset["Version"] == version and asset["Type"] == "Full" for asset in assets),
+        f"{WINDOWS_FEED} lacks the full {version} package",
+    )
+    require(
+        {p.name for p in packages} == {p.name for p in directory.glob("*.nupkg")},
+        f"Every package must be listed in {WINDOWS_FEED}",
+    )
+    return [feed, *packages]
+
+
+def check_windows_package(package, key):
+    with zipfile.ZipFile(package) as bundle:
+        require(f"lib/app/{NOTICES}" in bundle.namelist(), "Windows app lacks third-party notices")
+        require(
+            key.encode() in bundle.read("lib/app/Draupnir.Paste.dll"),
+            "Windows app does not embed the committed update key",
+        )
+
+
+def check_mac_candidate(app, info, version, key):
+    require(
+        info["CFBundleShortVersionString"] == version
+        and info["CFBundleVersion"] == str(build_number(version)),
+        f"Expected macOS version {version} with build {build_number(version)}",
+    )
+    require(
+        info.get("SUPublicEDKey") == key
+        and info["SURequireSignedFeed"]
+        and info["SUVerifyUpdateBeforeExtraction"],
+        "Expected the committed update key and mandatory Sparkle signature checks",
+    )
+    require((app / "Contents/Resources" / NOTICES).is_file(), "macOS app lacks third-party notices")
+
+
+def appcast_build(feed):
+    """The highest sparkle:version an appcast offers."""
+    root = ET.fromstring(feed)
+    builds = [element.text for element in root.iter(SPARKLE + "version")]
+    builds += [
+        e.get(SPARKLE + "version") for e in root.iter("enclosure") if e.get(SPARKLE + "version")
+    ]
+    require(builds and all(b and b.isdigit() for b in builds), "Unexpected appcast build numbers")
+    return max(int(build) for build in builds)
+
+
+def github_releases(repo):
+    """All releases including drafts, which carry no git tag until they are published."""
+    pages = json.loads(output("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases"))
+    return [release for page in pages for release in page]
+
+
+def published_build(repo, releases):
+    """The build installed Macs compare against, or 0 before the first stable release."""
+    if all(release["draft"] or release["prerelease"] for release in releases):
+        return 0
+    latest = json.loads(output("gh", "api", f"repos/{repo}/releases/latest"))
+    feeds = [asset for asset in latest["assets"] if asset["name"] == "appcast.xml"]
+    require(len(feeds) == 1, f"Latest release {latest['tag_name']} lacks appcast.xml")
+    endpoint = f"repos/{repo}/releases/assets/{feeds[0]['id']}"
+    return appcast_build(output("gh", "api", "-H", "Accept: application/octet-stream", endpoint))
+
+
+def require_new_release(repo, tag, releases):
+    require(
+        all(release["tag_name"] != tag for release in releases),
+        f"A release or draft for {tag} exists. Delete a stale draft with: gh release delete {tag}",
+    )
+    refs = json.loads(output("gh", "api", f"repos/{repo}/git/matching-refs/tags/{tag}"))
+    require(all(ref["ref"] != "refs/tags/" + tag for ref in refs), "Tag already exists")
 
 
 def archive(app, path):
@@ -159,40 +364,36 @@ def provision(app, info, work):
     return entitlements
 
 
-def sign_and_notarize(app, info, work, tools):
+def notarize(submission):
+    """Submit and wait. Report the submission ID even when Apple rejects the build."""
+    command = ["xcrun", "notarytool", "submit", submission, "--wait"]
+    command += ["--keychain-profile", os.environ["NOTARY_PROFILE"], "--output-format", "json"]
+    result = subprocess.run(command, check=False, capture_output=True, text=True)
+    try:
+        reply = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        raise SystemExit(
+            f"notarytool exited {result.returncode}: {result.stderr.strip()}"
+        ) from None
+    print(f"Notarization submission {reply.get('id')}: {reply.get('status')}")
+    require(
+        result.returncode == 0 and reply.get("status") == "Accepted",
+        f"Notarization failed. Inspect: xcrun notarytool log {reply.get('id')} "
+        '--keychain-profile "$NOTARY_PROFILE"',
+    )
+
+
+def sign_and_notarize(app, info, work):
     identity = os.environ["MAC_SIGNING_IDENTITY"]
     require(
         identity.startswith("Developer ID Application: "),
         "Select a Developer ID Application identity",
     )
     entitlements = provision(app, info, work)
-    info["SUPublicEDKey"] = output(tools / "generate_keys", "--account", ACCOUNT, "-p")
-    require(
-        info["SUPublicEDKey"]
-        and info["SURequireSignedFeed"]
-        and info["SUVerifyUpdateBeforeExtraction"],
-        "Expected a public key and mandatory Sparkle signature checks",
-    )
-    (app / "Contents/Info.plist").write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_BINARY))
     sign(app, identity, entitlements)
     submission = work / "submit.zip"
     archive(app, submission)
-    result = json.loads(
-        output(
-            "xcrun",
-            "notarytool",
-            "submit",
-            submission,
-            "--wait",
-            "--keychain-profile",
-            os.environ["NOTARY_PROFILE"],
-            "--output-format",
-            "json",
-        )
-    )
-    require(
-        result["status"] == "Accepted", f"Notarization failed. Inspect submission {result['id']}"
-    )
+    notarize(submission)
     run("xcrun", "stapler", "staple", app)
     run("xcrun", "stapler", "validate", app)
     run("spctl", "--assess", "--type", "execute", app)
@@ -210,11 +411,7 @@ def appcast(app, tools, assets, prefix, version):
         enclosure is not None and enclosure.get("url") == prefix + update.name,
         "Unexpected Sparkle download URL",
     )
-    run(
-        *verify,
-        update,
-        enclosure.attrib["{http://www.andymatuschak.org/xml-namespaces/sparkle}edSignature"],
-    )
+    run(*verify, update, enclosure.attrib[SPARKLE + "edSignature"])
     return [feed, update]
 
 
@@ -222,12 +419,23 @@ def draft(number):
     require(not os.environ.get("CI"), "Signing is local only")
     require(not output("git", "status", "--porcelain"), "Use a clean checkout")
     commit = output("git", "rev-parse", "HEAD")
+    version = check_versions()
+    key = update_key()
+    openssl()
     repo = output("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
     base = f"https://github.com/{repo}/releases/"
     feed = base + "latest/download/appcast.xml"
     require(
         plistlib.loads(Path("mac/Info.plist").read_bytes())["SUFeedURL"] == feed,
         "Unexpected repository",
+    )
+    tag = f"v{version}"
+    releases = github_releases(repo)
+    require_new_release(repo, tag, releases)
+    previous = published_build(repo, releases)
+    require(
+        build_number(version) > previous,
+        f"Build {build_number(version)} must exceed the published build {previous}",
     )
     artifacts = approved_run(repo, number, commit)
     Path("target").mkdir(exist_ok=True)
@@ -239,32 +447,34 @@ def draft(number):
     app = mac / "Draupnir.app"
     run("codesign", "--verify", "--strict", "--deep", app)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
-    version = info["CFBundleShortVersionString"]
-    require(
-        info["SUFeedURL"] == feed and re.fullmatch(r"\d+\.\d+\.\d+", version),
-        "Check candidate version and feed URL",
-    )
+    require(info["SUFeedURL"] == feed, "Unexpected feed URL in the candidate")
+    check_mac_candidate(app, info, version, key)
+    updates = windows_updates(windows, version)
+    for package in updates[1:]:
+        check_windows_package(package, key)
     files = sorted(windows.glob("*"))
+    require(any(p.match("*Setup.exe") for p in files), "Incomplete Windows package")
+    sparkle = work / "sparkle"
+    run("mac/sparkle.sh", sparkle)
+    tools = sparkle / "bin"
     require(
-        any(p.name.endswith(f"-{version}-full.nupkg") for p in files)
-        and any(p.match("releases.*.json") for p in files)
-        and any(p.match("*Setup.exe") for p in files),
-        "Incomplete or mismatched Windows package",
+        output(tools / "generate_keys", "--account", ACCOUNT, "-p") == key,
+        f"The Keychain signing key does not match {UPDATE_KEY}. Installed apps would reject it.",
     )
-    tag = f"v{version}"
-    refs = json.loads(output("gh", "api", f"repos/{repo}/git/matching-refs/tags/{tag}"))
-    require(all(ref["ref"] != "refs/tags/" + tag for ref in refs), "Tag already exists")
     require(
         input(f"Type {tag} to sign {commit}, notarize and upload a GitHub draft: ") == tag,
         "Cancelled",
     )
-    sparkle = work / "sparkle"
-    run("mac/sparkle.sh", sparkle)
-    tools = sparkle / "bin"
-    sign_and_notarize(app, info, work, tools)
+    sign_and_notarize(app, info, work)
     assets = work / "assets"
     assets.mkdir()
     files.extend(appcast(app, tools, assets, base + f"download/{tag}/", version))
+    files.extend(
+        sign_updates(
+            updates, lambda path: output(tools / "sign_update", "--account", ACCOUNT, "-p", path)
+        )
+    )
+    verify_updates(updates, key)
     run(
         "gh",
         "release",
@@ -287,6 +497,7 @@ if __name__ == "__main__":
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("candidate")
     commands.add_parser("benchmark")
+    commands.add_parser("versions", help="check version copies and print the version")
     commands.add_parser("draft").add_argument("run_id", type=int)
     args = parser.parse_args()
     os.chdir(Path(__file__).resolve().parents[1])
@@ -294,5 +505,7 @@ if __name__ == "__main__":
         candidate()
     elif args.command == "benchmark":
         benchmark()
+    elif args.command == "versions":
+        print(check_versions())
     else:
         draft(args.run_id)
