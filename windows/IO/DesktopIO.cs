@@ -80,7 +80,8 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     internal readonly record struct PasteIntent(uint Sequence, long Generation, CancellationToken Session);
     internal PasteIntent Intent() => new(clipboard.Sequence, ForegroundGeneration, Session);
 
-    internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, uint? consent, PasteIntent intent, Action dismiss) => Task.Run(async () =>
+    internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, (uint Sequence, string Reason)? consent,
+        PasteIntent intent, Action dismiss) => Task.Run(async () =>
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, intent.Session);
         var payload = await PayloadAsync(content, request.Token);

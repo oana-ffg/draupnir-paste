@@ -403,8 +403,20 @@ internal static class TransactionTests
         {
             using var f = new Fixture();
             f.Board.Excluded = true;
+            var protectedSnapshot = await f.Snapshot();
             Task<PasteOutcome?> Confirmed(CancellationToken token = default) =>
-                f.Flow.PasteAsync(f.Target, Payload(), sensitive, f.Board.Sequence, f.Board.Sequence, () => Task.CompletedTask, token);
+                f.Flow.PasteAsync(f.Target, Payload(), sensitive, (f.Board.Sequence, protectedSnapshot.Unrestorable!), f.Board.Sequence, () => Task.CompletedTask, token);
+
+            f.Board.Excluded = false;
+            f.Board.Data.Clear();
+            f.Board.Data[13u] = [];
+            Check((await f.Snapshot()).Unrestorable != protectedSnapshot.Unrestorable, "reason changed without a new clipboard sequence");
+            bool dismissed = false;
+            await Reject<PasteRefusedException>(() => f.Flow.PasteAsync(f.Target, Payload(), sensitive,
+                (protectedSnapshot.Sequence, protectedSnapshot.Unrestorable!), f.Board.Sequence, () => { dismissed = true; return Task.CompletedTask; }, default));
+            Check(!dismissed && !f.Target.Sent, "a different reason requires fresh consent before dismissal");
+            f.Board.Foreign(1);
+            f.Board.Excluded = true;
 
             var blocked = new PasteRefusedException(PasteRefusal.InputBlocked, "Blocked input.");
             f.Target.BeforeSend = () => throw blocked;
@@ -478,7 +490,7 @@ internal static class TransactionTests
     private static async Task Fallback()
     {
         using var f = new Fixture();
-        Task<PasteOutcome?> Paste(IPasteTarget? target, uint? consent = null, Action? dismiss = null) =>
+        Task<PasteOutcome?> Paste(IPasteTarget? target, (uint, string)? consent = null, Action? dismiss = null) =>
             f.Flow.PasteAsync(target, Payload(), true, consent, f.Board.Sequence, () => { dismiss?.Invoke(); return Task.CompletedTask; }, default);
         await Reject<PasteRefusedException>(() => Paste(null));
         Check(f.Board.Text == 1, "no target never copies");
@@ -491,11 +503,12 @@ internal static class TransactionTests
         Check(f.Board.Text == 3, "the elevated fallback cannot overwrite a newer copy");
         f.Board.Data[f.Board.Register(ClipboardFormats.ExcludeName)] = [];
         uint old = f.Board.Sequence;
+        string reason = (await f.Snapshot()).Unrestorable!;
         f.Board.Foreign(5);
         f.Board.Data[f.Board.Register(ClipboardFormats.ExcludeName)] = [];
-        await Reject<PasteRefusedException>(() => Paste(f.Target, old));
+        await Reject<PasteRefusedException>(() => Paste(f.Target, (old, reason)));
         Check(f.Board.Text == 5, "destructive consent cannot travel to a newer clipboard");
-        await Reject<PasteRefusedException>(() => Paste(f.Target, f.Board.Sequence));
+        await Reject<PasteRefusedException>(() => Paste(f.Target, (f.Board.Sequence, reason)));
         Check(f.Board.Text == 5 && !f.Target.Sent, "consent to a single paste cannot authorize a timed copy over protected content");
         f.Board.Foreign(6);
         await Reject<PasteRefusedException>(() => Paste(f.Target, dismiss: () => f.Board.Excluded = true));

@@ -9,7 +9,7 @@ namespace Draupnir;
 // Only the unrestorable-snapshot refusal can produce this choice. It authorizes
 // one exact representation against the same snapshot and foreground identity.
 internal sealed record UnrestorableChoice(string Id, string Mode, string Target, uint Pid, long Started,
-    long Generation, uint Sequence, bool Concealed)
+    long Generation, uint Sequence, bool Concealed, int Revision)
 {
     internal uint? Consent(UnrestorableChoice? displayed) => this == displayed && Sequence != 0 ? Sequence : null;
 }

@@ -48,7 +48,7 @@ internal partial class Drawer : Window
     private int refresh;
     private bool copying, refreshAfterLoad;
     private string? board;
-    private (UnrestorableChoice Choice, string Warning)? confirmUnrestorable;
+    private (UnrestorableChoice Choice, string Reason, string Warning)? confirmUnrestorable;
     private string query = "", archiveState = "";
     private Pane pane;
     private VaultKey? vaultKey;
@@ -1216,20 +1216,25 @@ internal partial class Drawer : Window
         try
         {
             int version = revision;
+            var displayed = confirmUnrestorable;
+            bool StillShown() => displayed is { } shown && displayed == confirmUnrestorable &&
+                Status.IsVisible && Status.Text == shown.Warning;
             var intent = Desktop.Intent();
             using var request = CancellationTokenSource.CreateLinkedTokenSource(intent.Session, Session);
             intent = intent with { Session = request.Token };
             var (content, concealed) = await FetchContentAsync(item, mode, request.Token);
             if (version != revision || request.IsCancellationRequested) return;
             var choice = new UnrestorableChoice(item.Id, mode, target?.Id ?? "", target?.Pid ?? 0,
-                target?.Started ?? 0, intent.Generation, intent.Sequence, concealed);
-            uint? consent = confirmUnrestorable is { } shown && Status.Text == shown.Warning ? choice.Consent(shown.Choice) : null;
-            confirmUnrestorable = null;
+                target?.Started ?? 0, intent.Generation, intent.Sequence, concealed, version);
+            (uint Sequence, string Reason)? consent = displayed is { } shown && StillShown() &&
+                choice.Consent(shown.Choice) is uint sequence ? (sequence, shown.Reason) : null;
+            if (consent == null) confirmUnrestorable = null;
             try
             {
                 await Desktop.PasteAsync(target, content, concealed, consent, intent, () =>
                 {
-                    if (!Current(item, version) || shelf.SelectedId != item.Id || !Modal.Foreground(this))
+                    if (!Current(item, version) || shelf.SelectedId != item.Id || !Modal.Foreground(this) ||
+                        (consent != null && !StillShown()))
                         throw new PasteRefusedException(PasteRefusal.TargetChanged, "The shelf changed during paste preparation.");
                     Dismiss();
                 });
@@ -1238,12 +1243,16 @@ internal partial class Drawer : Window
             {
                 if (!Current(item, version) || request.IsCancellationRequested || shelf.SelectedId != item.Id) return;
                 string repeat = mode switch { "plain" => "Repeat Paste literal plain text", "strip" => "Repeat Strip markup and paste", _ => "Press Enter again" };
-                Status.Text = $"{ex.Message} {repeat} for this card in {target?.Name}. The previous clipboard will be lost." +
-                    (concealed ? " Protected content will be cleared." : " The pasted clip will stay on the clipboard.");
-                confirmUnrestorable = (choice with { Sequence = ex.Sequence }, Status.Text);
+                string warning = $"This will erase the previous clipboard. {repeat} for this card in {target?.Name}. " +
+                    (concealed ? "Protected content will be cleared. " : "The pasted clip will stay on the clipboard. ") + ex.Message;
+                Status.Text = warning;
+                confirmUnrestorable = (choice with { Sequence = ex.Sequence }, ex.Message, warning);
+                // Do not accept a queued repeat before WPF can render the warning.
+                await Dispatcher.Yield(DispatcherPriority.Background);
             }
             catch (PasteRefusedException ex)
             {
+                confirmUnrestorable = null;
                 App.Notice(ex.Message + (ex.CleanupFailed ? " Check the clipboard before pasting again." : " Use Copy on the shelf to copy explicitly."));
             }
         }

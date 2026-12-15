@@ -38,10 +38,10 @@ internal static class ShelfCommandTests
 
     internal static async Task RunAsync()
     {
-        var choice = new UnrestorableChoice("one", "plain", "app#5", 31, 100, 8, 77, false);
+        var choice = new UnrestorableChoice("one", "plain", "app#5", 31, 100, 8, 77, false, 1);
         foreach (var other in new[] { choice with { Id = "two" }, choice with { Mode = "original" },
             choice with { Target = "next" }, choice with { Pid = 32 }, choice with { Started = 101 },
-            choice with { Generation = 9 }, choice with { Sequence = 78 }, choice with { Concealed = true } })
+            choice with { Generation = 9 }, choice with { Sequence = 78 }, choice with { Concealed = true }, choice with { Revision = 2 } })
             Require(other.Consent(choice) == null, "A different paste needs a fresh warning");
         Require(choice.Consent(choice) == 77 && choice.Consent(null) == null, "Only exact repeat gives consent");
         var view = new ShelfView();
