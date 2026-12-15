@@ -223,8 +223,16 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
     }
 }
 fn bridge(input: *const c_char, agent: bool) -> *mut c_char {
+    json_request(input, agent, |q| dispatch(q, agent))
+}
+
+fn json_request(
+    input: *const c_char,
+    agent: bool,
+    handle: impl FnOnce(&Value) -> Result<Value> + std::panic::UnwindSafe,
+) -> *mut c_char {
     reply(|| {
-        ensure!(!input.is_null(), "null request");
+        check(!input.is_null(), "invalid", "null request")?;
         // SAFETY: the caller keeps the NUL-terminated UTF-8 buffer alive for the call.
         let bytes = unsafe { CStr::from_ptr(input) }.to_bytes();
         check(
@@ -234,7 +242,7 @@ fn bridge(input: *const c_char, agent: bool) -> *mut c_char {
         )?;
         let mut q: Value =
             serde_json::from_slice(bytes).map_err(|_| coded("invalid", "invalid JSON"))?;
-        let result = dispatch(&q, agent);
+        let result = handle(&q);
         // Requests carry slot text, keys and captured content.
         wipe(&mut q);
         result
@@ -294,6 +302,97 @@ fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_c
     CString::from_vec_with_nul(encoded)
         .expect("JSON escapes NUL")
         .into_raw()
+}
+
+/// Owned binary result. Do not copy or edit the fields. Release via
+/// `draupnir_bytes_free` independently of the JSON result.
+#[repr(C)]
+#[derive(Default)]
+pub struct DraupnirBytes {
+    data: *const u8,
+    length: usize,
+}
+
+/// Capture an attachment without representing its bytes in JSON.
+///
+/// # Safety
+/// A non-null request must be NUL-terminated. Non-null data must refer to
+/// `length` bytes in one allocation. Both are borrowed only for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn draupnir_capture_bytes(
+    request: *const c_char,
+    data: *const u8,
+    length: usize,
+) -> *mut c_char {
+    json_request(request, false, |q| {
+        check(
+            req(q, "op")? == "capture" && q.get("data").is_none(),
+            "invalid",
+            "expected a capture request without data",
+        )?;
+        check(
+            !data.is_null() && length > 0,
+            "invalid",
+            "missing attachment",
+        )?;
+        check(
+            length <= store::MAX_DATA,
+            "too_large",
+            "attachments are limited to 25 MiB",
+        )?;
+        // SAFETY: the length is bounded above and the caller lends these bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(data, length) };
+        with_store(|store| store.capture_bytes(q, Origin::Native, bytes))
+    })
+}
+
+/// Snapshot a clip's attachment and its current privacy under one lock.
+///
+/// # Safety
+/// A non-null ID must be NUL-terminated. A non-null out pointer must be
+/// aligned, exclusively writable, and not hold an unreleased buffer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn draupnir_get_bytes(
+    id: *const c_char,
+    out: *mut DraupnirBytes,
+) -> *mut c_char {
+    reply(|| {
+        check(!out.is_null(), "invalid", "missing output buffer")?;
+        // SAFETY: output storage may be uninitialized. Never read its old value.
+        unsafe { out.write(DraupnirBytes::default()) };
+        check(!id.is_null(), "invalid", "missing clip ID")?;
+        // SAFETY: the ID lives through this call.
+        let id = unsafe { CStr::from_ptr(id) }
+            .to_str()
+            .map_err(|_| coded("invalid", "invalid clip ID"))?;
+        check(!id.is_empty(), "invalid", "missing clip ID")?;
+        let (metadata, bytes) = with_store(|store| store.attachment_snapshot(id))?;
+        let length = bytes.len();
+        let data = Box::into_raw(bytes.into_boxed_slice()).cast::<u8>();
+        // SAFETY: transfer ownership only after all fallible work succeeded.
+        unsafe { out.write(DraupnirBytes { data, length }) };
+        Ok(metadata)
+    })
+}
+
+/// Wipe and release one binary result. Null or already cleared is harmless.
+///
+/// # Safety
+/// Pass null, a zeroed result or the original, unmodified result of
+/// `draupnir_get_bytes`. It must be exclusively writable with no live borrows.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn draupnir_bytes_free(out: *mut DraupnirBytes) {
+    // SAFETY: the caller passes an initialized, exclusively owned result.
+    let Some(out) = (unsafe { out.as_mut() }) else {
+        return;
+    };
+    let DraupnirBytes { data, length } = std::mem::take(out);
+    if !data.is_null() {
+        let slice = std::ptr::slice_from_raw_parts_mut(data.cast_mut(), length);
+        // SAFETY: this is the unique allocation and length from Box::into_raw.
+        let mut bytes = unsafe { Box::from_raw(slice) };
+        bytes.zeroize();
+    }
 }
 
 /// Native vault entry point. Keep raw key material out of strings and JSON.
@@ -365,6 +464,98 @@ mod tests {
         let value = serde_json::from_slice(unsafe { CStr::from_ptr(raw) }.to_bytes()).unwrap();
         unsafe { draupnir_free(raw) };
         value
+    }
+
+    #[test]
+    fn raw_attachment_ffi_borrows_inputs_and_returns_an_independent_snapshot() -> Result<()> {
+        use std::ptr;
+        let (dir, db) = test_store();
+        *STORE.lock().unwrap() = Some(db);
+        let mut bytes = [0, 255, 41, 0, 9];
+        let request = c"{\"op\":\"capture\",\"kind\":\"png\",\"source\":\"test\"}";
+        let capture = |q: &CStr, data: *const u8, len| {
+            decoded(unsafe { draupnir_capture_bytes(q.as_ptr(), data, len) })
+        };
+        assert_eq!(capture(request, ptr::null(), 1)["code"], "invalid");
+        assert_eq!(capture(request, bytes.as_ptr(), 0)["code"], "invalid");
+        assert_eq!(
+            capture(
+                request,
+                vec![0; store::MAX_DATA + 1].as_ptr(),
+                store::MAX_DATA + 1
+            )["code"],
+            "too_large"
+        );
+        assert_eq!(
+            capture(c"{\"op\":\"capture\",\"data\":\"\"}", bytes.as_ptr(), 1)["code"],
+            "invalid"
+        );
+        let captured = capture(request, bytes.as_ptr(), bytes.len());
+        let id = CString::new(req(&captured, "id")?)?;
+        let mut out = DraupnirBytes::default();
+        let get = |id: &CStr, out: *mut DraupnirBytes| {
+            decoded(unsafe { draupnir_get_bytes(id.as_ptr(), out) })
+        };
+        assert_eq!(get(&id, ptr::null_mut())["code"], "invalid");
+        assert_eq!(get(c"absent", &mut out)["code"], "not_found");
+        assert!(out.data.is_null() && out.length == 0);
+        let invalid = c"\xff";
+        assert_eq!(get(invalid, &mut out)["code"], "invalid");
+        assert_eq!(
+            decoded(unsafe { draupnir_get_bytes(ptr::null(), &mut out) })["code"],
+            "invalid"
+        );
+        assert_eq!(
+            decoded(unsafe { draupnir_capture_bytes(ptr::null(), bytes.as_ptr(), 1) })["code"],
+            "invalid"
+        );
+        assert_eq!(capture(invalid, bytes.as_ptr(), 1)["code"], "invalid");
+        let text = with_store(|db| {
+            db.native(
+                "capture",
+                &json!({"kind":"text","source":"app","text":"note"}),
+            )
+        })?;
+        assert_eq!(
+            get(&CString::new(req(&text, "id")?)?, &mut out)["code"],
+            "invalid"
+        );
+        let path = with_store(|db| Ok(db.blobs.join(req(&captured, "id")?)))?;
+        let away = dir.path().join("away");
+        std::fs::rename(&path, &away)?;
+        assert_eq!(get(&id, &mut out)["code"], "storage_unavailable");
+        assert!(out.data.is_null() && out.length == 0);
+        std::fs::rename(&away, &path)?;
+        let snapshot = get(&id, &mut out);
+        assert_eq!(
+            snapshot,
+            json!({"ok":true,"id":captured["id"],"kind":"png","private":false})
+        );
+        let private = capture(
+            c"{\"op\":\"capture\",\"kind\":\"png\",\"source\":\"test\",\"private\":true}",
+            bytes.as_ptr(),
+            bytes.len(),
+        );
+        assert_eq!(private["id"], captured["id"]);
+        bytes.fill(0);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out.data, out.length) },
+            [0, 255, 41, 0, 9]
+        );
+        unsafe { draupnir_bytes_free(&mut out) };
+        assert!(out.data.is_null() && out.length == 0);
+        assert_eq!(get(&id, &mut out)["private"], true);
+        drop(STORE.lock().unwrap().take());
+        drop(dir);
+        assert_eq!(
+            unsafe { std::slice::from_raw_parts(out.data, out.length) },
+            [0, 255, 41, 0, 9]
+        );
+        unsafe {
+            draupnir_bytes_free(&mut out);
+            draupnir_bytes_free(&mut out)
+        };
+        Ok(())
     }
 
     #[test]
