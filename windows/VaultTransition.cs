@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Draupnir;
@@ -9,6 +10,8 @@ internal enum VaultState
     // The history has no vault binding and this device has no vault key: setting one up deletes nothing.
     NotSetUp,
     Ready,
+    Unverified,
+    RestartRequired,
     // The history is bound to a vault whose private key this device does not have (a missing or
     // different key copy, or a removed Windows Hello key). Its entries cannot be read; new
     // possible secrets stay masked in history. Only an explicit, counted reset replaces it.
@@ -18,6 +21,47 @@ internal enum VaultState
 // The private key of the vault is gone for good (for example its Windows Hello key was removed),
 // as opposed to a cancelled prompt or a provider that is temporarily unavailable.
 internal sealed class VaultKeyLostException(string message, Exception? inner = null) : Exception(message, inner);
+
+internal static class VaultAccess
+{
+    internal static nint PromptOwner(nint handle, Func<nint, bool> visible) =>
+        handle != 0 && visible(handle) ? handle : 0;
+
+    // Silent Passport checks are advisory. Only an interactive open can establish
+    // that the provider key is actually gone.
+    internal static async Task<(VaultState State, string? Reason)> CheckHelloAsync(Func<bool> exists,
+        Func<Task<VaultKey>>? retry)
+    {
+        string reason = "Windows Hello could not confirm the saved key silently.";
+        try { if (exists()) return (VaultState.Ready, null); }
+        catch (Exception ex) { reason = "The Windows Hello check failed. " + ex.Message; }
+        if (retry == null) return (VaultState.Unverified, reason);
+        try
+        {
+            using var key = await retry();
+            return (VaultState.Ready, null);
+        }
+        catch (VaultKeyLostException ex) { return (VaultState.Lost, ex.Message); }
+        catch (OperationCanceledException) { return (VaultState.Unverified, "The Windows Hello check was cancelled."); }
+        catch (Exception ex) { return (VaultState.Unverified, "The Windows Hello check failed. " + ex.Message); }
+    }
+
+    internal static async Task<VaultKey> UnlockAsync(Func<Task<VaultKey>> prompt,
+        Func<string, Task> lost, CancellationToken token)
+    {
+        VaultKey key;
+        try { key = await prompt(); }
+        catch (VaultKeyLostException ex)
+        {
+            // The session owns the prompt result, never the device-wide key state.
+            await lost(ex.Message);
+            throw;
+        }
+        if (!token.IsCancellationRequested) return key;
+        key.Dispose();
+        throw new OperationCanceledException(token);
+    }
+}
 
 // The vault changed between the user's consent and the commit: entries were added or expired.
 internal sealed class VaultChangedException(long entries)
@@ -65,12 +109,16 @@ internal interface IVaultSetup
 internal sealed class VaultTransition(KeyStore store)
 {
     private bool running;
+    internal Exception? BackupFailure { get; private set; }
 
     // The new keys, or null when the user declined.
     internal async Task<Keys?> RunAsync(Keys current, VaultState state, IVaultSetup setup)
     {
         if (running) throw new InvalidOperationException("A Sensitive Vault change is already running. Finish that one first.");
+        if (state is VaultState.RestartRequired or VaultState.Unverified)
+            throw new InvalidOperationException("Verify the current key before changing the Sensitive Vault.");
         running = true;
+        BackupFailure = null;
         try
         {
             long entries = await setup.CountAsync();
@@ -92,13 +140,21 @@ internal sealed class VaultTransition(KeyStore store)
                 catch (Exception ex) when (ex is CoreException or VaultChangedException or OperationCanceledException)
                 {
                     // The core changed nothing: the staged key file and its new Windows Hello key never applied.
-                    KeyStore.Discard(staged);
-                    if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused);
+                    try { KeyStore.Discard(staged); }
+                    catch (Exception cleanup)
+                    {
+                        throw new AggregateException("Vault change refused. Its unused staged file could not be removed.", ex, cleanup);
+                    }
+                    finally { if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused); }
                     throw;
                 }
                 catch (Exception ex) { throw new VaultCommitUncertainException(ex); }
                 try { store.Promote(staged, next); }
                 catch (Exception ex) { throw new VaultCommitUncertainException(ex); }
+                // The core and the verified primary now agree. A redundant
+                // copy failing must not leave the app using the previous keys.
+                try { store.Backup(next); }
+                catch (Exception ex) { BackupFailure = ex; }
                 if (current.Vault?.HelloId is Guid old) setup.DeleteProviderKey(old);
                 return next;
             }

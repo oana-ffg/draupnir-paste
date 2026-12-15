@@ -49,7 +49,7 @@ internal sealed class Deletions(Func<Removal, Task<List<(string Code, string Mes
             {
                 try
                 {
-                    problems.Cleanup(await apply(item).ConfigureAwait(false));
+                    problems.Cleanup(item.Operation, await apply(item).ConfigureAwait(false));
                     return true;
                 }
                 catch (Exception ex)

@@ -29,6 +29,7 @@ internal partial class SettingsWindow : Window
     private bool busy, recording, showingShortcut;
     private int? retention;
     private long deviceRequest;
+    private readonly System.Threading.CancellationTokenSource lifetime = new();
     private static Preferences Current => App.Preferences;
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
@@ -37,7 +38,11 @@ internal partial class SettingsWindow : Window
         this.drawer = drawer;
         InitializeComponent();
         // Kept out of screenshots, as on macOS.
-        try { Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle()); }
+        try
+        {
+            Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle());
+            App.Problems.Clear("settings-exclusion");
+        }
         catch (InvalidOperationException ex)
         {
             App.Problems.Report("settings-exclusion", CoreCode.Error, "Settings can appear in screenshots. " + ex.Message,
@@ -77,6 +82,8 @@ internal partial class SettingsWindow : Window
             timer.Stop();
             App.Problems.Changed -= ProblemsChanged;
             open = null;
+            lifetime.Cancel();
+            lifetime.Dispose();
         };
         Loaded += async (_, _) =>
         {
@@ -99,7 +106,7 @@ internal partial class SettingsWindow : Window
     }
 
     // Show the settings window, or bring the open one to the front.
-    internal static void Open(Drawer drawer, bool shortcut = false)
+    internal static void Open(Drawer drawer, bool shortcut = false, bool sync = false)
     {
         if (open == null)
         {
@@ -107,6 +114,7 @@ internal partial class SettingsWindow : Window
             open.Show();
         }
         if (!Modal.Activate(open)) Dialogs.Attention("Use Alt+Tab to switch to Draupnir Settings.");
+        if (sync) open.Sections.SelectedItem = open.SyncTab;
         if (shortcut)
         {
             open.Sections.SelectedIndex = 0;
@@ -183,9 +191,9 @@ internal partial class SettingsWindow : Window
         catch (FormatException) { saved = Current.Shortcut; }
         showingShortcut = true;
         ShortcutChoice.Items.Clear();
-        foreach (var preset in Shortcut.Presets) ShortcutChoice.Items.Add(preset);
-        if (!Shortcut.Presets.Contains(saved)) ShortcutChoice.Items.Add(saved);
-        ShortcutChoice.SelectedItem = saved;
+        foreach (var preset in Shortcut.Presets) ShortcutChoice.Items.Add(Shortcut.Display(preset));
+        if (!Shortcut.Presets.Contains(saved)) ShortcutChoice.Items.Add(Shortcut.Display(saved));
+        ShortcutChoice.SelectedItem = Shortcut.Display(saved);
         showingShortcut = false;
     }
 
@@ -197,16 +205,30 @@ internal partial class SettingsWindow : Window
 
     private void ShortcutChosen(object sender, SelectionChangedEventArgs e)
     {
-        if (!showingShortcut && ShortcutChoice.SelectedItem is string chosen && Shortcut.Presets.Contains(chosen)) UseShortcut(chosen);
+        if (!showingShortcut && ShortcutChoice.SelectedItem is string chosen &&
+            Shortcut.Presets.FirstOrDefault(preset => Shortcut.Display(preset) == chosen) is string chord) UseShortcut(chord);
+    }
+
+    private void RetryShortcut(object sender, RoutedEventArgs e)
+    {
+        ShowShortcutNote("");
+        drawer.RegisterShortcut();
     }
 
     // A shortcut Windows refuses leaves the saved one working and says why.
     private void UseShortcut(string name, bool suspended = false)
     {
+        if (App.Keys == null)
+        {
+            if (suspended) drawer.RegisterShortcut();
+            ShowShortcutNote("Resolve the startup problem before saving a different shortcut.");
+            ShowShortcut();
+            return;
+        }
         try { drawer.ChangeShortcut(name); }
         catch (Win32Exception ex)
         {
-            ShowShortcutNote($"{name} is unavailable. {Shortcut.Reason(ex)} Choose another shortcut.");
+            ShowShortcutNote($"{Shortcut.Display(name)} is unavailable. {Shortcut.Reason(ex)} Choose another shortcut.");
             if (suspended) drawer.RegisterShortcut();
             ShowShortcut();
             return;
@@ -223,7 +245,7 @@ internal partial class SettingsWindow : Window
         if (recording) return;
         recording = true;
         recordTimeout.Start();
-        ShortcutChoice.IsEnabled = false;
+        ShortcutChoice.IsEnabled = RetryShortcutButton.IsEnabled = false;
         drawer.SuspendShortcut();
         RecordButton.Content = "Type the shortcut…";
         ShowShortcutNote("Press the keys together, with Ctrl, Alt or Win. Esc cancels.");
@@ -265,7 +287,7 @@ internal partial class SettingsWindow : Window
     {
         recording = false;
         recordTimeout.Stop();
-        ShortcutChoice.IsEnabled = true;
+        ShortcutChoice.IsEnabled = RetryShortcutButton.IsEnabled = true;
         RecordButton.Content = "Record shortcut…";
     }
 
@@ -501,7 +523,7 @@ internal partial class SettingsWindow : Window
         try
         {
             var problems = await StoragePaths.ApplyAsync(after.Blobs, after.Archive, command);
-            App.Problems.Cleanup(problems);
+            App.Problems.Cleanup("paths", problems);
             cleanup = string.Join(" ", problems.Select(problem => problem.Message));
         }
         catch (Exception ex)
@@ -527,6 +549,7 @@ internal partial class SettingsWindow : Window
 
     private void RefreshSync()
     {
+        Updates.IsEnabled = App.Keys != null && !App.Account.Review && App.UpdatesUnavailable == null;
         bool paired = Current.SyncConfig != null;
         SyncTab.IsEnabled = StorageTab.IsEnabled = App.Keys != null && !busy;
         if (!App.SyncActive && Devices.Children.Count != 0)
@@ -545,8 +568,14 @@ internal partial class SettingsWindow : Window
         SyncStatus.Text = App.SyncRevoked ? "This device was revoked. Forget the pairing on this device to pair it again." : App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nThis device  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
-        VaultButton.Content = App.Vault == VaultState.NotSetUp ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
-        VaultButton.IsEnabled = App.Keys != null;
+        VaultButton.Content = App.Vault switch
+        {
+            VaultState.RestartRequired => "Restart to check Sensitive Vault",
+            VaultState.NotSetUp => "Set up Sensitive Vault…",
+            VaultState.Unverified => "Check Windows Hello again…",
+            _ => "Reset Sensitive Vault…"
+        };
+        VaultButton.IsEnabled = App.Vault != VaultState.RestartRequired && App.Keys != null;
     }
 
     // A configuration that cannot be read is dropped when settings load (Preferences.Validated).
@@ -556,17 +585,8 @@ internal partial class SettingsWindow : Window
     private async Task AuthenticateAsync()
     {
         command.ThrowIfCancellationRequested();
-        try
-        {
-            await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this);
-            command.ThrowIfCancellationRequested();
-        }
-        catch (VaultKeyLostException ex)
-        {
-            command.ThrowIfCancellationRequested();
-            await App.VaultLostAsync(ex.Message);
-            throw;
-        }
+        await VaultLock.VerifyUserAsync(App.Vault is VaultState.Ready or VaultState.Unverified ? App.Keys?.Vault : null, this, command);
+        command.ThrowIfCancellationRequested();
     }
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>
@@ -581,11 +601,11 @@ internal partial class SettingsWindow : Window
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
-    private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
+    private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        await AuthenticateAsync();
         if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
             Dialogs.Enrollment(this, Desktop, id, digest, command);
-        return Task.CompletedTask;
     });
 
     // The pairing code (or a full configuration from a recovery copy) is only the input: the core
@@ -629,7 +649,9 @@ internal partial class SettingsWindow : Window
     private async void RefreshDevices(object sender, RoutedEventArgs e) => await LoadDevicesAsync();
 
     // The account's devices from the relay, each with Revoke. Loading never blocks other actions.
-    private async Task LoadDevicesAsync()
+    private Task LoadDevicesAsync() => ShelfView.LoadIfVisibleAsync(open == this && IsVisible, LoadVisibleDevicesAsync);
+
+    private async Task LoadVisibleDevicesAsync()
     {
         Devices.Children.Clear();
         long request = ++deviceRequest;
@@ -639,7 +661,7 @@ internal partial class SettingsWindow : Window
         Devices.Children.Add(new TextBlock { Text = "Loading…", Foreground = Muted });
         try
         {
-            var items = (await App.Account.RequestAsync("devices", generation)).GetProperty("items").EnumerateArray().ToList();
+            var items = (await App.Account.RequestAsync("devices", generation, session: lifetime.Token)).GetProperty("items").EnumerateArray().ToList();
             if (Stale()) return;
             Devices.Children.Clear();
             foreach (var device in items.OrderByDescending(item => item.Flag("current") || IsThisDevice(item.Text("id"))))

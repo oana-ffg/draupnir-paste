@@ -76,6 +76,10 @@ internal sealed class SyncSchedule(TimeProvider clock)
             case CoreCode.Unauthorized:
                 Revoked = true;
                 return null;
+            case "rate_limited":
+                // Another request set the account floor while this one queued.
+                // Arm applies that floor to the returned delay.
+                return TimeSpan.Zero;
             case CoreCode.Busy:
                 return NoEarlierThanAllowed(BusyRetry);
             default:

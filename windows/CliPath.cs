@@ -12,6 +12,16 @@ namespace Draupnir;
 // Edits to a PATH value that leave every other entry exactly as it was, unexpanded variables included.
 internal static class PathList
 {
+    internal static (bool Found, string? MachineError) Lookup(Func<bool> user, Func<bool> machine)
+    {
+        if (user()) return (true, null);
+        try { return (machine(), null); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return (false, ex.Message);
+        }
+    }
+
     private static List<string> Entries(string? value)
     {
         if (value == null) return [];
@@ -91,11 +101,14 @@ internal static class CliPath
         return new(text, key.GetValueKind(Name));
     }
 
-    internal static bool Listed(string folder)
+    internal static (bool Found, string? MachineError) Listed(string folder)
     {
         using var user = Registry.CurrentUser.OpenSubKey(Key);
-        using var machine = Registry.LocalMachine.OpenSubKey(MachineKey);
-        return Read(user).Has(folder) || Read(machine).Has(folder);
+        return PathList.Lookup(() => Read(user).Has(folder), () =>
+        {
+            using var machine = Registry.LocalMachine.OpenSubKey(MachineKey);
+            return Read(machine).Has(folder);
+        });
     }
 
     internal static bool SetUp
@@ -121,7 +134,7 @@ internal static class CliPath
     internal static void Add(string folder, bool install = false)
     {
         using var state = Registry.CurrentUser.CreateSubKey(StateKey, writable: true);
-        if ((!install || !SetUp) && !Listed(folder))
+        if ((!install || !SetUp) && !Listed(folder).Found)
         {
             using var key = Registry.CurrentUser.CreateSubKey(Key, writable: true);
             var prior = Read(key);

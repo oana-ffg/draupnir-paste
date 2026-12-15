@@ -53,6 +53,7 @@ internal partial class Drawer : Window
     private Pane pane;
     private VaultKey? vaultKey;
     private WindowTarget? target;
+    private readonly string? targetingError;
     private bool pasting, openAfterPaste, loadingMore, exhausted, excluded;
     private Brush Gold => (Brush)Resources["Gold"];
     private Brush Muted => (Brush)Resources["Muted"];
@@ -70,8 +71,7 @@ internal partial class Drawer : Window
         try { foreground = new ForegroundTracker(handle); }
         catch (Win32Exception ex)
         {
-            App.Problems.Report("foreground", CoreCode.Error,
-                "A shelf opened from the tray icon cannot tell which window to paste into. " + ex.Message, App.Problems.Dismiss("foreground"));
+            targetingError = ex.Message;
         }
         // Clip contents stay out of screenshots, as on macOS. The vault and a shown private clip
         // refuse to open without this (EnsureExcluded).
@@ -117,12 +117,18 @@ internal partial class Drawer : Window
 
     internal void RegisterShortcut()
     {
+        App.Problems.Targeting(targetingError);
         observers.Start();
-        try { ChangeShortcut(App.Preferences.Shortcut); }
+        try
+        {
+            shortcut.Restore(App.Preferences.Shortcut, OldShortcutStuck);
+            App.Problems.Clear(HotkeyProblem);
+        }
         catch (Exception ex) when (ex is Win32Exception or FormatException)
         {
             string why = ex is Win32Exception error ? Shortcut.Reason(error) : ex.Message;
-            string message = $"{App.Preferences.Shortcut} is unavailable. {why} Choose another shortcut in Settings › General.";
+            string message = $"{Shortcut.Display(App.Preferences.Shortcut)} is unavailable. {why} Choose another shortcut in Settings › General.";
+            if (shortcut.Registered is { } live) message += $" {Shortcut.Display(live)} remains active until restart.";
             App.Problems.Report(HotkeyProblem, ProblemCode.HotkeyUnavailable, message,
                 new("Change shortcut…", () =>
                 {
@@ -193,55 +199,76 @@ internal partial class Drawer : Window
         base.OnClosing(e);
     }
 
+    private static void Attention(string message)
+    {
+        App.ShelfFeedback(message);
+        Dialogs.Attention(message);
+    }
+
+    private static void ClearFeedback()
+    {
+        Dialogs.ClearAttention();
+        App.ShelfFeedback(null);
+    }
+
+    private PixelRect placed;
     internal void Toggle()
     {
-        switch (ShelfActivation.Route(Modal.PromptOpen, Modal.Top, pasting, IsVisible, Modal.Foreground(this)))
+        switch (ShelfActivation.Route(Modal.PromptOpen, Modal.Top, pasting, IsVisible, Modal.Foreground(this) && DrawerPlacement.Exposed(handle, placed)))
         {
             case ShelfAction.Security:
-                Dialogs.Attention("Finish the Windows Security prompt to continue.");
+                Attention("Finish the Windows Security prompt to continue.");
                 break;
             case ShelfAction.DialogDenied:
-                Dialogs.Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
+                Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
                 break;
-            case ShelfAction.DialogRaised: break;
+            case ShelfAction.DialogRaised: ClearFeedback(); break;
             case ShelfAction.AfterPaste:
                 openAfterPaste = true;
-                Dialogs.Attention("The shelf will open when the current paste finishes.");
+                Attention("The shelf will open when the current paste finishes.");
                 break;
-            case ShelfAction.Hide: Dismiss(); break;
-            case ShelfAction.RetryFocus: FocusShelf(); break;
+            case ShelfAction.Hide: ClearFeedback(); Dismiss(); break;
+            case ShelfAction.RetryFocus:
             case ShelfAction.Open: Run(OpenAsync); break;
         }
     }
 
-    private void FocusShelf()
-    {
-        if (Modal.Activate(this)) ShowSearch();
-        else Dialogs.Attention("Windows kept focus in another app. Click the Draupnir shelf or press the shortcut again.");
-    }
-
     internal async Task OpenAsync()
     {
-        target = PasteTarget();
-        if (vaultKey != null && !session.UseVault(renew: false)) LockVault();
-        // A vault unlocked in this session reopens on the Vault, so a generated password can be
-        // pasted into the website and then into the password manager with one authentication.
-        pane = vaultKey != null ? Pane.Vault : Pane.All;
-        board = null;
-        query = "";
-        Search.Clear();
-        Capture.Content = App.Preferences.Paused ? "Resume" : "Pause";
+        bool retry = IsVisible;
+        if (!ShelfActivation.TryOpen(() => ShowShelf(retry), App.Problems, Attention,
+            () => { if (IsVisible) Dismiss(); }) || retry) return;
+        App.RequestSync(SyncTrigger.Now);
+        await LoadAsync();
+    }
+
+    private void ShowShelf(bool retry)
+    {
+        if (!retry)
+        {
+            if (vaultKey != null && !session.UseVault(renew: false)) LockVault();
+            // A vault unlocked in this session reopens on the Vault, so a generated password can be
+            // pasted into the website and then into the password manager with one authentication.
+            pane = vaultKey != null ? Pane.Vault : Pane.All;
+            board = null;
+            query = "";
+            Search.Clear();
+            Capture.Content = App.Preferences.Paused ? "Resume" : "Pause";
+        }
         var (work, scale) = DrawerPlacement.PointerMonitor();
         var bounds = DrawerPlacement.Bounds(work, scale);
         Width = DrawerPlacement.Width(work, scale);
         Height = DrawerPlacement.Height;
-        Place(bounds);
-        Show();
-        // The first show and a move to a monitor with another scale can resize the window.
-        Place(bounds);
-        FocusShelf();
-        App.RequestSync(SyncTrigger.Now);
-        await LoadAsync();
+        bool focused = ShelfActivation.Raise(() =>
+        {
+            confirmUnrestorable = null;
+            target = PasteTarget();
+        }, () => Place(bounds), retry ? null : Show, () => Modal.Activate(this));
+        placed = bounds;
+        if (focused) ShowSearch();
+        if (!focused) Attention("Windows kept focus in another app. Click the shelf or press the shortcut again.");
+        else if (!DrawerPlacement.Exposed(handle, bounds)) Attention("Another window covers the shelf. Leave full screen and press the shortcut again.");
+        else ClearFeedback();
     }
 
     // With no verified target the user can still choose Copy.
@@ -529,7 +556,8 @@ internal partial class Drawer : Window
     {
         if (!App.VaultReady || App.Keys?.Vault is not { } wrapped)
         {
-            Status.Text = "The Sensitive Vault is not set up. Set it up from the tray menu or Settings.";
+            Status.Text = App.Vault == VaultState.Unverified ? "Check Windows Hello again from Settings." :
+                "The Sensitive Vault is unavailable. Check Problems in Settings.";
             return false;
         }
         EnsureExcluded();
@@ -540,14 +568,7 @@ internal partial class Drawer : Window
         IsEnabled = false;
         try
         {
-            VaultKey key;
-            try { key = await VaultLock.UnlockAsync(wrapped, this); }
-            catch (VaultKeyLostException ex)
-            {
-                token.ThrowIfCancellationRequested();
-                await App.VaultLostAsync(ex.Message);
-                throw;
-            }
+            VaultKey key = await VaultLock.UnlockAsync(wrapped, this, token);
             try
             {
                 IsEnabled = true;
@@ -563,9 +584,11 @@ internal partial class Drawer : Window
         finally { IsEnabled = true; }
     }
 
-    private async Task LoadAsync() => await LoadAsync(keepSelection: false);
+    private Task LoadAsync() => LoadAsync(keepSelection: false);
 
-    private async Task LoadAsync(bool keepSelection)
+    private Task LoadAsync(bool keepSelection) => ShelfView.LoadIfVisibleAsync(IsVisible, () => LoadVisibleAsync(keepSelection));
+
+    private async Task LoadVisibleAsync(bool keepSelection)
     {
         int version = InvalidateCards(keepSelection);
         query = Search.Text;
@@ -918,7 +941,8 @@ internal partial class Drawer : Window
     {
         var item = (await Core.CallAsync(new { op = "get", id }, token)).GetProperty("item");
         if (item.GetProperty("private").GetBoolean()) return null;
-        var preview = await ImageWorker.PreviewAsync(Draupnir.Content.FromItem(item), DesktopIO.WorkerFailed, token);
+        var preview = await ShelfView.PreviewAsync(Draupnir.Content.FromItem(item),
+            image => ImageWorker.PreviewAsync(image, DesktopIO.WorkerFailed, token));
         if (preview != null) await Core.CallAsync(new { op = "setThumbnail", id, data = preview }, token);
         return preview;
     }
@@ -1127,7 +1151,8 @@ internal partial class Drawer : Window
         UIElement body;
         if (CardText.IsImage(full.Text("kind")))
         {
-            var data = await ImageWorker.PreviewAsync(Draupnir.Content.FromItem(full), DesktopIO.WorkerFailed, request.Token);
+            var data = await ShelfView.PreviewAsync(Draupnir.Content.FromItem(full),
+                image => ImageWorker.PreviewAsync(image, DesktopIO.WorkerFailed, request.Token));
             if (data == null) throw new InvalidDataException("A protected preview could not be prepared.");
             try { body = new Image { Source = Decode(data), Stretch = Stretch.Uniform }; }
             finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(data); }
@@ -1156,9 +1181,9 @@ internal partial class Drawer : Window
 
     private async Task MoveToVaultAsync(string id)
     {
-        if (!App.VaultReady) throw new InvalidOperationException("Set up the Sensitive Vault first, from the tray menu or Settings.");
+        if (!App.VaultReady) throw new InvalidOperationException("The Sensitive Vault is unavailable. Check Problems in Settings.");
         var moved = await Core.CallAsync(new { op = "vaultMove", id }, Session);
-        App.Problems.Cleanup(moved.Problems());
+        App.Problems.Cleanup("vaultMove", moved.Problems());
         await ChangedAsync();
         Status.Text = "Moved to the Sensitive Vault.";
     }
@@ -1264,7 +1289,8 @@ internal partial class Drawer : Window
             {
                 openAfterPaste = false;
                 if (!IsVisible || Modal.Active) Toggle();
-                else FocusShelf();
+                else if (!Modal.Foreground(this)) Run(OpenAsync);
+                else ClearFeedback();
             }
         }
     }

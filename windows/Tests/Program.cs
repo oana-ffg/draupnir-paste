@@ -23,7 +23,7 @@ switch (args)
         await IncidentTests.RunAsync();
         await ShelfCommandTests.RunAsync();
         await DeletionTests.RunAsync();
-        RecoveryTests.Run();
+        await RecoveryTests.RunAsync();
         ShortcutTests.Run();
         await AccountTests.RunAsync();
         return await RunSuitesAsync();

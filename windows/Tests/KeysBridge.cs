@@ -13,6 +13,22 @@ internal static class KeysBridge
 {
     private static WrappedKey Hello() => new([], [], RandomNumberGenerator.GetBytes(256), [], Guid.NewGuid());
 
+    private sealed class Setup(Action commit) : IVaultSetup
+    {
+        internal readonly WrappedKey Created = Hello();
+        internal Guid? Deleted;
+        public Task<long> CountAsync() => Task.FromResult(0L);
+        public bool Confirm(VaultPlan plan) => true;
+        public Task<(VaultKey Private, byte[] Public)> KeypairAsync() => Core.KeypairAsync();
+        public Task<WrappedKey> WrapAsync(VaultKey key) => Task.FromResult(Created);
+        public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key)
+        {
+            commit();
+            return Task.CompletedTask;
+        }
+        public void DeleteProviderKey(Guid id) => Deleted = id;
+    }
+
     internal static async Task RunAsync(string folder)
     {
         string db = Path.Combine(folder, "keys.sqlite");
@@ -51,12 +67,14 @@ internal static class KeysBridge
         Require(KeyStore.Parse(KeyStore.Serialize(bad)).VaultDamaged, "Damaged wrap loses no history key");
         byte[] malformed = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { history.Key, PublicKey = "%", Vault = 1 });
         Require(KeyStore.Parse(malformed).VaultDamaged, "An invalid Vault field cannot destroy a history key");
-        var store = new KeyStore(file.Current, protector, [], _ => throw new InvalidDataException("No legacy copies."));
+        var store = new KeyStore(file.Current, protector, []);
         var selection = await store.SelectAsync(HistoryCheck.For(db));
         Require(selection.Fit == KeyFit.Fits && KeyStore.Same(selection.Keys!, vault), "The binding chooses the key copy");
         Require(selection.Superseded.Single().Vault!.HelloId == other.Vault!.HelloId, "The unapplied reset is superseded");
         var unbound = await store.SelectAsync(keys => Task.FromResult(keys.Vault == null ? KeyFit.Fits : KeyFit.Unbound));
         Require(unbound.Source == file.Backup, "Uncommitted setup never binds on its own after cancellation");
+        Require(unbound.Superseded.SingleOrDefault()?.Vault?.HelloId == other.Vault!.HelloId,
+            "An interrupted first enrollment retires only its proven unused staged provider");
         file.WriteNew(KeyStore.Serialize(other with { Vault = Hello(), Generation = 4 }), "newer-backup");
         var restored = await store.SelectAsync(HistoryCheck.For(db));
         Require(restored.Superseded.Count == 1, "A restored older database must not retire an ordinary newer backup provider");
@@ -71,6 +89,54 @@ internal static class KeysBridge
             new { history.Key, PublicKey = "%", Vault = false, Settings = new Preferences() }));
         Require(legacy.MigrateLegacy() && (await legacy.Keys.SelectAsync(null)).Keys!.Key.SequenceEqual(history.Key),
             "Malformed optional legacy wrapper preserves independently readable history");
+        Require(legacy.Keys.Scan().Intact.Single(c => c.Path.EndsWith(".migrated", StringComparison.Ordinal)).VaultDamaged,
+            "Malformed optional legacy wrapper stays marked as damaged in the candidate scan");
+        var refused = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "discard")).FullName, protector);
+        var original = refused.Keys.Create(vault);
+        var setup = new Setup(() =>
+        {
+            string pending = Directory.GetFiles(refused.Root, "keys.dat.staged-*").Single();
+            File.Move(pending, pending + ".saved");
+            Directory.CreateDirectory(pending);
+            throw new CoreException(CoreCode.Refused, "Synthetic refusal.");
+        });
+        try { await new VaultTransition(refused.Keys).RunAsync(original, VaultState.Ready, setup); throw new Exception("Reset accepted"); }
+        catch (AggregateException ex)
+        {
+            Require(ex.InnerExceptions[0] is CoreException && setup.Deleted == setup.Created.HelloId,
+                "Failed discard preserves the original error and retires the unused provider");
+        }
+        var flaky = new PlainProtector();
+        var partial = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "partial")).FullName, flaky);
+        var prior = partial.Keys.Create(vault);
+        var success = new Setup(() => flaky.FailBackup = true);
+        var transition = new VaultTransition(partial.Keys);
+        var applied = await transition.RunAsync(prior, VaultState.Ready, success);
+        Require(transition.BackupFailure is IOException && applied?.Vault?.HelloId == success.Created.HelloId && success.Deleted == prior.Vault!.HelloId &&
+            KeyStore.Same(applied!, partial.Keys.Scan().Intact.Single(c => c.Path == partial.Keys.Path).Keys),
+            "An acknowledged reset with verified current keys survives failure to write its backup");
+        var upgrade = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "upgrade")).FullName, protector);
+        File.WriteAllBytes(Path.Combine(upgrade.Root, "profile.dat"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new { vault.Key, vault.PublicKey, vault.Vault, Settings = new Preferences() }));
+        File.WriteAllBytes(upgrade.Keys.Path + ".tmp-" + Guid.NewGuid().ToString("N"), []);
+        Require(upgrade.MigrateLegacy() && !upgrade.MigrateLegacy(), "A truncated write must not block an intact legacy profile");
+        var recovered = await upgrade.Keys.SelectAsync(HistoryCheck.For(db));
+        Require(recovered.Fit == KeyFit.Fits && recovered.Keys?.Vault?.HelloId == vault.Vault!.HelloId &&
+            File.Exists(upgrade.Keys.Path + ".bak") && File.Exists(Path.Combine(upgrade.Root, "profile.dat.migrated")) &&
+            Directory.GetFiles(upgrade.Root, "keys.dat.kept-damaged-*").Length == 1, "Recover two verified copies and quarantine the truncation");
+        Require(recovered.Damaged.Count == 0, "A quarantined migration remnant must not restart the same incident every launch");
+        var restore = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "restore")).FullName, protector);
+        File.WriteAllBytes(restore.Keys.Path, KeyStore.Serialize(bad));
+        var impaired = await restore.Keys.SelectAsync(HistoryCheck.For(db));
+        Require(impaired.VaultDamaged && impaired.Fit == KeyFit.VaultMissing, "Initially the wrapper is unreadable");
+        restore.Keys.Commit(impaired);
+        File.WriteAllBytes(restore.Keys.Path + ".kept-unused-synthetic", KeyStore.Serialize(vault));
+        var repaired = await restore.Keys.SelectAsync(HistoryCheck.For(db));
+        Require(!repaired.VaultDamaged && repaired.Fit == KeyFit.Fits && KeyStore.Same(repaired.Keys!, vault),
+            "A repaired wrapper still wins against a prior damaged assessment");
+        restore.Keys.Commit(repaired);
+        Require((await restore.Keys.SelectAsync(HistoryCheck.For(db))).Source == restore.Keys.Path,
+            "The restored bound generation becomes current after a restart");
         await Core.CallAsync(new { op = "generate" });
         await Core.CallAsync(new { op = "vaultDisable" });
         Require(await FailureCode(() => Core.CallAsync(new { op = "generate" })) == CoreCode.VaultUnavailable &&
@@ -81,7 +147,8 @@ internal static class KeysBridge
     // DPAPI is Windows-only; the bridge checks the core, not the encryption.
     private sealed class PlainProtector : IDataProtector
     {
-        public byte[] Protect(byte[] data) => [.. data];
+        internal bool FailBackup;
+        public byte[] Protect(byte[] data) => FailBackup ? throw new IOException("Synthetic backup fault") : [.. data];
         public byte[] Unprotect(byte[] data) => [.. data];
     }
 }

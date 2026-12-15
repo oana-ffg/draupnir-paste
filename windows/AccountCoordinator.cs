@@ -15,6 +15,8 @@ internal sealed record AccountLedger
     public HashSet<string> Forgotten { get; init; } = [];
     public HashSet<string> Revoked { get; init; } = [];
     public Dictionary<string, DateTimeOffset> Retry { get; init; } = [];
+    public string? Accepted { get; init; }
+    public string? StopCode { get; init; }
     public string? Disabled { get; init; }
     public string? Pending { get; init; }
 }
@@ -36,10 +38,21 @@ internal sealed class AccountCoordinator
     internal long Generation { get; private set; }
     internal bool Review => Value.ReviewRequired;
     internal bool Revoked => credential != null && ledger.Revoked.Contains(credential);
+    internal string? StopCode => credential != null && ledger.Disabled == credential ? ledger.StopCode : null;
+    internal bool Enrolling => Value.EnrollmentDigest != null && credential != ledger.Accepted && !Revoked;
     internal bool Interrupted => ledger.Pending != null;
-    internal bool MaintenanceAllowed => !Review && !Interrupted && !closing;
+    internal bool DesktopStopped { get; private set; }
+
+    internal void SetDesktopStopped(bool stopped)
+    {
+        if (DesktopStopped == stopped) return;
+        DesktopStopped = stopped;
+        Generation++;
+    }
+
+    internal bool MaintenanceAllowed => !DesktopStopped && !Review && !Interrupted && !closing;
     internal bool Active => MaintenanceAllowed && !Revoked && Value.SyncEnabled && credential != null;
-    internal bool PreservePending => Value.SyncEnabled || Revoked;
+    internal bool PreservePending => Value.SyncEnabled || Revoked || StopCode != null;
     internal DateTimeOffset NotBefore => account == null ? default : ledger.Retry.GetValueOrDefault(account);
     internal string RecoveryNote { get; }
     internal event Action? Changed;
@@ -62,6 +75,9 @@ internal sealed class AccountCoordinator
             else
             {
                 ledger = new() { Pending = "damaged account records" };
+                // Keep only the digest for local Forget. A later settings rollback
+                // must not resurrect the credential we are fencing here.
+                if (SyncAccount.Valid(value)) ledger.Forgotten.Add(SyncAccount.Digest(value.SyncConfig!));
                 notes.Add("Account records are unreadable. Forget the local pairing before pairing again.");
                 value = value.WithoutAccount();
             }
@@ -140,8 +156,8 @@ internal sealed class AccountCoordinator
     internal void Save(Preferences value)
     {
         if (value.SyncConfig != Value.SyncConfig || value.SyncEnabled != Value.SyncEnabled ||
-            value.ReviewRequired != Review || (Review && !value.Paused))
-            throw new InvalidOperationException("Review recovered settings before resuming capture or changing the pairing.");
+            value.ReviewRequired != Review || (Review && (!value.Paused || value.Updates)))
+            throw new InvalidOperationException("Review recovered settings before resuming capture, enabling updates or changing the pairing.");
         Value = store.SaveSettings(value);
     }
 
@@ -162,6 +178,15 @@ internal sealed class AccountCoordinator
         finally { queue.Release(); }
     }
 
+    private void StopSync(string token, string code)
+    {
+        Generation++;
+        Value = Value with { SyncEnabled = false };
+        Record(ledger with { Disabled = token, StopCode = code });
+        try { Value = store.SaveSettings(Value with { HasAccountLedger = true }); }
+        finally { Changed?.Invoke(); }
+    }
+
     internal Task<JsonElement> RequestAsync(string op, long generation, string? deviceId = null, CancellationToken session = default) =>
         SerializedAsync(async () =>
         {
@@ -171,19 +196,38 @@ internal sealed class AccountCoordinator
             string token = credential!, root = account!;
             JsonElement reply;
             try { reply = await call(new { op, config = Value.SyncConfig, deviceId }); }
+            catch (CoreException ex) when (op == "sync" &&
+                ex.Code is "account_key_mismatch" or "account_mismatch" or "update_required" or CoreCode.Invalid)
+            {
+                StopSync(token, ex.Code);
+                throw;
+            }
             catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
             {
+                if (Enrolling)
+                {
+                    StopSync(token, "not_enrolled");
+                    throw new CoreException("not_enrolled", "Enroll the device ID and fingerprint on the Worker, then enable sync again.");
+                }
                 ledger.Revoked.Add(token);
                 Generation++;
                 Record(ledger);
                 Changed?.Invoke();
                 throw;
             }
+            // A throttled pull may not have reached authentication. A server
+            // timestamp proves the pull succeeded before a subsequent throttle.
+            if (Enrolling && (op != "sync" || reply.Number("serverTime") > 0 || SyncReport.RetryAfter(reply) == null))
+                Record(ledger with { Accepted = token });
             // Even a superseded request can carry a server restriction for this account.
             if (SyncReport.RetryAfter(reply) is { } wait)
             {
-                ledger.Retry[root] = clock.GetUtcNow() + wait;
-                Record(ledger);
+                var deadline = clock.GetUtcNow() + wait;
+                if (deadline > ledger.Retry.GetValueOrDefault(root))
+                {
+                    ledger.Retry[root] = deadline;
+                    Record(ledger);
+                }
             }
             if (generation != Generation || !Active) throw Refused();
             return reply;
@@ -198,9 +242,9 @@ internal sealed class AccountCoordinator
         {
             // Persist an opt-out immediately, even while the last admitted request drains.
             Value = Value with { SyncEnabled = false };
-            if (ledger.Disabled != credential) Record(ledger with { Disabled = credential });
+            if (ledger.Disabled != credential) Record(ledger with { Disabled = credential, StopCode = null });
             var saved = store.SaveSettings(Value with { SyncEnabled = enabled, HasAccountLedger = true });
-            if (enabled) Record(ledger with { Disabled = null });
+            if (enabled) Record(ledger with { Disabled = null, StopCode = null });
             Value = saved;
         }
         finally

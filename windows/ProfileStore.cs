@@ -14,6 +14,9 @@ internal sealed record Preferences
     // carry no exclusion marker. New profiles start with these; migration adds them once.
     internal static readonly string[] PasswordManagers = ["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"];
 
+    // Explicit, one-use permission to ask for this key at the next launch if the
+    // Passport provider still cannot check it silently. Never evidence of availability.
+    public Guid? RetryHello { get; init; }
     public bool AccountRepairRequired { get; init; }
     public bool HasAccountLedger { get; init; }
     public bool ReviewRequired { get; init; }
@@ -113,7 +116,7 @@ internal sealed class ProfileStore
         this.protector = protector;
         settings = new(Path.Combine(root, "settings.dat"), protector);
         // A migrated profile.dat stays a candidate, so its key generation can still be recovered.
-        Keys = new(Path.Combine(root, "keys.dat"), protector, [Legacy + ".migrated"], LegacyKeys);
+        Keys = new(Path.Combine(root, "keys.dat"), protector, [Legacy + ".migrated"]);
     }
 
     internal DurableFile Incidents => new(Path.Combine(root, "incidents.dat"), protector);
@@ -134,9 +137,10 @@ internal sealed class ProfileStore
     private static bool History(string name) =>
         Copy(name, "history.sqlite") || name.StartsWith("history.sqlite-", StringComparison.OrdinalIgnoreCase);
     private static bool Owned(string name) => Path.GetFileName(name) == name && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
-        (History(name) || name == "images" || Copy(name, "profile.dat") || Copy(name, "keys.dat") ||
+        (History(name) || OwnedFolder(name) || Copy(name, "profile.dat") || Copy(name, "keys.dat") ||
          Copy(name, "settings.dat") || Copy(name, "accounts.dat") || Copy(name, "incidents.dat"));
-    private static bool OwnedFolder(string name) => name is "images" or "history.sqlite.spool";
+    private static bool OwnedFolder(string name) => name.Equals("images", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("history.sqlite.spool", StringComparison.OrdinalIgnoreCase);
     internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFileSystemEntries(root).Any(path => History(Path.GetFileName(path)));
     // A surviving key, account or local attachment can belong to a database
     // that was lost. Even a failed first launch needs an explicit fresh start.
@@ -242,8 +246,6 @@ internal sealed class ProfileStore
     private static Preferences ParseSettings(byte[] data) =>
         JsonSerializer.Deserialize<Preferences>(data) ?? throw new InvalidDataException("Empty settings.");
 
-    private static Keys LegacyKeys(byte[] data) => KeyStore.Parse(data).Keys;
-
     // Split the legacy profile.dat, which held the history key and every preference in one file
     // rewritten on each change, into keys.dat and settings.dat. The legacy file is renamed only
     // after both new files read back, so the history key never exists in no file; the renamed
@@ -255,10 +257,13 @@ internal sealed class ProfileStore
         try
         {
             var legacy = JsonSerializer.Deserialize<LegacyProfile>(plain) ?? throw new InvalidDataException("The legacy profile is empty.");
-            var migrated = LegacyKeys(plain);
-            var existing = Keys.Scan().Intact;
+            var migrated = KeyStore.Parse(plain).Keys;
+            var (existing, damaged) = Keys.Scan();
             if (legacy.Settings == null || legacy.Settings.Denylist == null) throw new InvalidDataException("Missing legacy preferences.");
-            if (existing.Count == 0) Keys.Create(migrated);
+            // The intact legacy file remains authoritative until both replacements
+            // read back. Commit preserves unreadable remnants of an interrupted write.
+            if (existing.Count == 0)
+                Keys.Commit(new(migrated with { Generation = 1 }, KeyFit.Fits, Legacy, false, damaged, []));
             else if (existing.Any(copy => !copy.Keys.Key.AsSpan().SequenceEqual(migrated.Key)))
                 throw new InvalidDataException("keys.dat and profile.dat hold different history keys.");
             if (!Keys.Scan().Intact.Any(copy => copy.Keys.Key.AsSpan().SequenceEqual(migrated.Key)))

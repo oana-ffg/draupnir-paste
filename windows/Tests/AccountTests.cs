@@ -84,6 +84,9 @@ internal static class AccountTests
     private static async Task TransitionsAsync(ProfileStore profile, Preferences paired)
     {
         var clock = new Clock();
+        var schedule = new SyncSchedule(clock);
+        Require(schedule.Start() && schedule.Failed("rate_limited") == TimeSpan.Zero && schedule.Failures == 0,
+            "Queued throttle uses the account floor alone, without failure backoff");
         var wake = new SyncWake(clock);
         Require(wake.Request(TimeSpan.FromSeconds(2), default) == TimeSpan.FromSeconds(2), "Schedule a local change");
         clock.Now += TimeSpan.FromMilliseconds(1500);
@@ -97,6 +100,13 @@ internal static class AccountTests
         int dispatched = 0;
         Task<JsonElement> Send(object request) { dispatched++; return hold.Task; }
         var state = new AccountCoordinator(profile, Send, clock);
+        var beforeUpdate = state.Generation;
+        state.SetDesktopStopped(true);
+        Require(!state.MaintenanceAllowed && !state.Active &&
+            await FailureCode(() => state.RequestAsync("sync", state.Generation)) == CoreCode.Refused && dispatched == 0,
+            "No new work while verifying a staged update");
+        state.SetDesktopStopped(false);
+        Require(state.MaintenanceAllowed && state.Active && state.Generation != beforeUpdate, "Failed update resumes with fresh admission");
         var stale = state.Generation;
         var started = state.RequestAsync("sync", stale);
         var devices = state.RequestAsync("devices", stale);
@@ -112,6 +122,16 @@ internal static class AccountTests
         Require(await FailureCode(() => restarted.RequestAsync("sync", restarted.Generation)) == "rate_limited" && dispatched == 1,
             "Retry-After survives stale completion, off and restart");
         clock.Now += TimeSpan.FromMinutes(5);
+        var rollback = new AccountCoordinator(profile, _ =>
+        {
+            clock.Now -= TimeSpan.FromMinutes(3);
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { retryAfter = 10 }));
+        }, clock);
+        var previous = rollback.NotBefore;
+        await rollback.RequestAsync("sync", rollback.Generation);
+        Require(new AccountCoordinator(profile, Send, clock).NotBefore == previous,
+            "Clock rollback during a request cannot shorten a recorded floor");
+        clock.Now += TimeSpan.FromMinutes(3);
         await restarted.RequestAsync("sync", restarted.Generation);
         Require(dispatched == 2, "Floor released");
         var failing = new AccountCoordinator(profile, _ => throw new IOException("Synthetic interruption"), clock);
@@ -142,11 +162,79 @@ internal static class AccountTests
         Require(blocked.Interrupted && !blocked.Active, "Failed self-revoke save cannot re-enable traffic after restart");
     }
 
+    private static async Task EnrollmentAsync(string folder)
+    {
+        var profile = new ProfileStore(folder, new Protector());
+        var first = Paired();
+        string digest = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        bool accepted = false;
+        AccountCoordinator Open() => new(profile, request =>
+        {
+            if (JsonSerializer.SerializeToElement(request).Text("op") == "bootstrap")
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { config = first.SyncConfig, deviceId = first.DeviceId, digest }));
+            if (!accepted) throw new CoreException(CoreCode.Unauthorized, "Rejected.");
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { items = Array.Empty<string>() }));
+        }, TimeProvider.System);
+        var account = Open();
+        await account.EnrollAsync("https://example.test", false, account.Generation);
+        await account.SetEnabledAsync(true, account.Generation);
+        string code = await FailureCode(() => account.RequestAsync("sync", account.Generation));
+        account = Open();
+        Require(!account.Revoked && !account.Active && !account.Value.SyncEnabled && account.Value.EnrollmentDigest == digest &&
+            code == "not_enrolled", "A premature enable must leave the fingerprint and re-enable action available");
+        await account.SetEnabledAsync(true, account.Generation);
+        accepted = true;
+        await account.RequestAsync("devices", account.Generation);
+        accepted = false;
+        account = Open();
+        Require(await FailureCode(() => account.RequestAsync("sync", account.Generation)) == CoreCode.Unauthorized &&
+            Open().Revoked, "Only a previously accepted first-device credential is revoked");
+    }
+
+    private static async Task StopsAsync(DirectoryInfo root)
+    {
+        foreach (var code in new[] { "account_key_mismatch", "account_mismatch", "update_required", CoreCode.Invalid, "worker_outdated" })
+        {
+            var profile = new ProfileStore(root.CreateSubdirectory(code).FullName, new Protector());
+            profile.SaveSettings(Paired());
+            int calls = 0;
+            AccountCoordinator Open() => new(profile, _ => { calls++; throw new CoreException(code, "Synthetic rejection"); }, TimeProvider.System);
+            var active = Open();
+            Require(await FailureCode(() => active.RequestAsync("sync", active.Generation)) == code, "Sync failure stays specific");
+            var restart = Open();
+            if (code == "worker_outdated")
+            {
+                Require(active.Active && restart.Active, "An older Worker is transient during cutover");
+                continue;
+            }
+            Require(!active.Active && !restart.Active && restart.PreservePending && restart.StopCode == code &&
+                await FailureCode(() => restart.RequestAsync("devices", restart.Generation)) == CoreCode.Refused && calls == 1,
+                "Terminal sync failure must stop subsequent traffic across restart and preserve pending history");
+            await restart.SetEnabledAsync(true, restart.Generation);
+            Require(Open().Active, "An explicit enable lifts the stop");
+        }
+    }
+
     internal static async Task RunAsync()
     {
         var root = Directory.CreateTempSubdirectory("Account-");
         try
         {
+            var damaged = new ProfileStore(root.CreateSubdirectory("ledger").FullName, new Protector());
+            damaged.SaveSettings(Paired() with { HasAccountLedger = true });
+            File.WriteAllText(damaged.Accounts.Current, "[");
+            AccountCoordinator ReadDamaged() => new(damaged, request =>
+            {
+                Require(JsonSerializer.SerializeToElement(request).Text("op") == "forgetAccount", "No relay during repair");
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }, TimeProvider.System);
+            var repair = ReadDamaged();
+            Require(repair.Interrupted && repair.Value.SyncConfig == null, "Damaged ledger fences the credential");
+            await repair.ForgetAsync(repair.Generation);
+            File.WriteAllText(Path.Combine(damaged.Root, "settings.dat"), "[");
+            Require(ReadDamaged().Value.SyncConfig == null, "A backup cannot restore a pairing forgotten after ledger damage");
+            await StopsAsync(root);
+            await EnrollmentAsync(root.CreateSubdirectory("enrollment").FullName);
             await FailedWritesAsync(root.CreateSubdirectory("write-faults").FullName);
             var profile = new ProfileStore(root.FullName, new Protector());
             var paired = profile.SaveSettings(Paired());
@@ -163,6 +251,10 @@ internal static class AccountTests
             var account = Open();
             Require(account.Review && account.Value.Paused && !account.Active && !account.MaintenanceAllowed,
                 "Backup cannot restore capture, sync or maintenance");
+            bool refused = false;
+            try { account.Save(account.Value with { Updates = true }); }
+            catch (InvalidOperationException) { refused = true; }
+            Require(refused && !account.Value.Updates && !Open().Value.Updates, "Automatic updates require review");
             account.Save(account.Value with { Device = "Changed" });
             account = Open();
             Require(account.Review && !account.Active, "Saving an unrelated preference cannot bypass review");

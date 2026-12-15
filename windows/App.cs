@@ -27,6 +27,7 @@ internal sealed class App : Application
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
     private static TrayIcon? tray;
+    internal static void ShelfFeedback(string? message) => tray?.Feedback(message);
     internal static bool CloseMenuForShelf() => tray?.CloseMenuForShelf() == true;
     private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
     private static readonly SyncSchedule sync = new(TimeProvider.System);
@@ -256,7 +257,7 @@ internal sealed class App : Application
         try
         {
             CliPath.RetryBroadcast();
-            if (CliPath.SetUp || CliPath.Listed(InstallFolder))
+            if (CliPathListed || CliPath.SetUp)
             {
                 Problems.Clear(CliPathProblem);
                 return;
@@ -287,7 +288,19 @@ internal sealed class App : Application
     }
 
     // Whether the folder is on the PATH now. Only for an installed copy.
-    internal static bool CliPathListed => CliPath.Listed(InstallFolder);
+    internal static bool CliPathListed
+    {
+        get
+        {
+            var (found, error) = CliPath.Listed(InstallFolder);
+            const string machine = "machine-path";
+            if (error != null)
+                Problems.Report(machine, CoreCode.Error, "Could not check the machine PATH. User PATH edits are still available. " + error,
+                    Problems.Dismiss(machine));
+            else Problems.Clear(machine);
+            return found;
+        }
+    }
 
     private static void LoadPreferences()
     {
@@ -316,6 +329,26 @@ internal sealed class App : Application
             Problems.Report("settings", CoreCode.StorageUnavailable,
                 Account.RecoveryNote + " Capture, sync and maintenance are paused.", new("Review recovered settings…", ReviewAsync));
         else Problems.Clear("settings");
+        if (Account.StopCode is { } stop)
+        {
+            SyncStatus = stop switch
+            {
+                "not_enrolled" => "Enroll the device ID and fingerprint on the Worker, then enable sync again.",
+                "update_required" => "Update Draupnir before enabling sync again.",
+                "account_key_mismatch" => "The relay has a different account key. Verify the account, forget this pairing and pair again.",
+                "account_mismatch" => "This history belongs to a different account. Forget this pairing and pair with the original account.",
+                _ => "The sync request was invalid. Check the pairing and app version before enabling sync again."
+            };
+            ProblemAction review = new("Review sync…", () =>
+            {
+                SettingsWindow.Open(drawer, sync: true);
+                return Task.CompletedTask;
+            });
+            Problems.Report("sync-stopped", stop, "Sync stopped. " + SyncStatus, stop == "update_required" && UpdatesUnavailable == null
+                ? new("Check for updates", () => CheckUpdates(manual: true)) : review);
+            return;
+        }
+        Problems.Clear("sync-stopped");
         if (Account.Revoked)
         {
             SyncStatus = "This device was revoked.";
@@ -324,6 +357,8 @@ internal sealed class App : Application
                 new("Forget pairing…", () => ForgetPairingAsync(null)));
         }
         else if (SyncActive) RequestSync(SyncTrigger.Now);
+        else if (Account.Enrolling)
+            SyncStatus = "Enroll the device ID and fingerprint on the Worker before enabling sync.";
     }
 
     internal static async Task ReviewAsync()
@@ -391,7 +426,7 @@ internal sealed class App : Application
                 "Draupnir could not check the key file of your clipboard history. " + ex.Message, Retry);
             return;
         }
-        var (vault, lost) = VaultOnOpen(keys, selection);
+        var (vault, lost) = await VaultOnOpenAsync(keys, selection);
         JsonElement reply;
         try
         {
@@ -446,6 +481,7 @@ internal sealed class App : Application
             {
                 await MaintainAsync();
                 await Identity.RegisterAsync();
+                Problems.Clear("services");
             }
         }
         catch (Exception ex)
@@ -474,27 +510,24 @@ internal sealed class App : Application
     // How the vault opens: Ready only when this device holds the key the history is bound to and,
     // for Windows Hello, that key still exists (checked without a prompt). Otherwise the history
     // opens without a vault key, so new possible secrets stay masked in history (AR-W11).
-    private static (VaultState State, string? Lost) VaultOnOpen(Keys keys, KeySelection? selection)
+    private static async Task<(VaultState State, string? Reason)> VaultOnOpenAsync(Keys keys, KeySelection? selection)
     {
         if (selection?.Fit == KeyFit.VaultMissing)
             return (VaultState.Lost, selection.VaultDamaged ? "Its key in the key file is damaged." : "The key file no longer holds its key.");
         if (selection?.Fit == KeyFit.VaultMismatch) return (VaultState.Lost, "The key file holds a different vault key than this history.");
         if (keys.Vault == null) return (VaultState.NotSetUp, null);
-        if (keys.Vault.HelloId is Guid id)
+        if (keys.Vault.HelloId is not Guid id) return (VaultState.Ready, null);
+        bool retry = !Account.Review && Preferences.RetryHello == id;
+        if (Preferences.RetryHello != null)
         {
-            try
+            try { Account.Save(Preferences with { RetryHello = null }); }
+            catch (Exception ex) when (ProfileError(ex))
             {
-                if (!HelloVault.Exists(id)) return (VaultState.Lost, "Its Windows Hello key was removed from this computer.");
-            }
-            catch (System.Security.Cryptography.CryptographicException ex)
-            {
-                // The provider cannot answer now; that is not a lost key.
-                Problems.Report(HelloCheckProblem, CoreCode.Error, "Draupnir could not check the Windows Hello key of the Sensitive Vault. " + ex.Message,
-                    Problems.Dismiss(HelloCheckProblem));
-                return (VaultState.Lost, "Windows Hello could not verify its key. Restart and try again before considering a reset.");
+                return (VaultState.Unverified, "Could not clear the Windows Hello retry request. " + ex.Message);
             }
         }
-        return (VaultState.Ready, null);
+        return await VaultAccess.CheckHelloAsync(() => HelloVault.Exists(id),
+            retry ? () => VaultLock.UnlockAsync(keys.Vault, null, drawer.Session) : null);
     }
 
     private static void Block(string code, string message, ProblemAction action)
@@ -505,11 +538,17 @@ internal sealed class App : Application
 
     private static void ShowVaultState(JsonElement reply, VaultState expected, string? lost)
     {
+        Problems.Clear(HelloCheckProblem);
         Vault = expected == VaultState.Ready && reply.Text("vault") != "ready" ? VaultState.Lost : expected;
         switch (Vault)
         {
             case VaultState.Ready:
                 Problems.Clear(VaultProblem);
+                break;
+            case VaultState.Unverified:
+                Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                    lost + " Vault entries are unchanged. New possible secrets stay masked on this computer.",
+                    new("Check Windows Hello again…", () => SetUpVaultAsync(null)));
                 break;
             case VaultState.NotSetUp:
                 Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
@@ -530,7 +569,13 @@ internal sealed class App : Application
 
     internal static async Task VaultLostAsync(string reason)
     {
-        Vault = VaultState.Lost;
+        if (Vault == VaultState.RestartRequired) return;
+        await DisableVaultAsync(VaultState.Lost, reason);
+    }
+
+    private static async Task DisableVaultAsync(VaultState state, string reason)
+    {
+        Vault = state;
         drawer.LockVault();
         try { await Core.CallAsync(new { op = "vaultDisable" }); }
         catch (Exception ex)
@@ -541,7 +586,8 @@ internal sealed class App : Application
                 "Could not disable the unusable vault. Clipboard services stopped. Restart Draupnir. " + ex.Message);
             return;
         }
-        ReportVaultLost(reason);
+        if (state == VaultState.Lost) ReportVaultLost(reason);
+        else Problems.Report(VaultProblem, CoreCode.VaultUnavailable, reason);
     }
 
     // Create a new vault key pair behind Windows Hello or the Windows password and bind it to the
@@ -549,18 +595,38 @@ internal sealed class App : Application
     internal static async Task SetUpVaultAsync(Window? owner)
     {
         var keys = Keys ?? throw new InvalidOperationException("Open the clipboard history first.");
+        if (Vault == VaultState.Unverified)
+        {
+            var token = drawer.Session;
+            if (!Dialogs.Confirm(owner, "Check the saved key with Windows Hello? No entries will be deleted. " +
+                "Restart Draupnir after this check. If Windows cannot verify the key silently, it will ask once more at that launch.",
+                "Check again", "Cancel")) return;
+            token.ThrowIfCancellationRequested();
+            using (await VaultLock.UnlockAsync(keys.Vault!, owner, token)) { }
+            token.ThrowIfCancellationRequested();
+            if (Vault != VaultState.Unverified || Keys != keys) return;
+            Save(Preferences with { RetryHello = keys.Vault!.HelloId });
+            Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                "Windows Hello verified the key. Restart Draupnir to enable the Sensitive Vault. Until then possible secrets stay masked locally.");
+            Dialogs.Attention("Windows Hello verified the key. Restart Draupnir to enable the Sensitive Vault.");
+            return;
+        }
         drawer.LockVault();
         Keys? next;
         try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner, drawer.Session)); }
         catch (VaultCommitUncertainException ex)
         {
-            await VaultLostAsync(ex.Message);
+            await DisableVaultAsync(VaultState.RestartRequired, ex.Message);
             throw;
         }
         if (next == null) return;
         drawer.LockVault();
         Keys = next;
         Vault = VaultState.Ready;
+        if (vaultTransition.BackupFailure is { } failure)
+            Problems.Report(KeyRepairProblem, CoreCode.StorageUnavailable,
+                "The new Sensitive Vault key is active, but its backup failed. Check storage and restart to repair it. " + failure.Message,
+                Problems.Dismiss(KeyRepairProblem));
         Problems.Clear(VaultProblem);
     }
 
@@ -610,27 +676,17 @@ internal sealed class App : Application
         public void DeleteProviderKey(Guid id) => DeleteHelloKey(id);
     }
 
-    internal static bool StorageKnown { get; private set; }
+    private static readonly StorageReader storage = new();
+    internal static bool StorageKnown => storage.Known;
 
     internal static async Task<bool> ReadStorageAsync()
     {
-        StorageKnown = false;
-        try
-        {
-            var paths = await StoragePaths.ReadAsync();
-            StorageKnown = true;
-            Account.SetStorage(paths);
-            Problems.Clear("storage-read");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Problems.Report("storage-read", CoreCode.StorageUnavailable,
-                (StorageKnown ? "Active folders were read, but saving preferences failed. " : "The committed folders could not be confirmed. ") +
-                ex.Message, new("Check folders again", async () => { await ReadStorageAsync(); }));
-            return false;
-        }
-        finally { SettingsWindow.RefreshStorage(); }
+        var failure = await storage.RefreshAsync(StoragePaths.ReadAsync, Account.SetStorage);
+        if (failure == null) Problems.Clear("storage-read");
+        else Problems.Report("storage-read", CoreCode.StorageUnavailable, failure,
+            new("Check folders again", async () => { await ReadStorageAsync(); }));
+        SettingsWindow.RefreshStorage();
+        return failure == null;
     }
 
     private static void StartServices()
@@ -648,6 +704,9 @@ internal sealed class App : Application
     // Clear temporary copies and unregister the icon while the shelf still owns its HWND.
     private static void StopDesktop()
     {
+        account?.SetDesktopStopped(true);
+        syncTimer.Stop();
+        maintenanceTimer.Stop();
         drawer?.Stop();
         Deletions.DrainAsync().GetAwaiter().GetResult();
         tray?.Dispose();
@@ -722,7 +781,7 @@ internal sealed class App : Application
         finally
         {
             maintenanceTimer.Interval = next;
-            maintenanceTimer.Start();
+            if (!Account.DesktopStopped) maintenanceTimer.Start();
         }
     }
 
@@ -735,7 +794,7 @@ internal sealed class App : Application
 
     private static void Arm(TimeSpan? delay)
     {
-        if (delay is not { } wait) return;
+        if (!SyncActive || delay is not { } wait) return;
         syncTimer.Stop();
         syncTimer.Interval = wake.Request(wait, Account.NotBefore);
         syncTimer.Start();
@@ -767,7 +826,8 @@ internal sealed class App : Application
             if (Superseded(generation)) return;
             string code = ex is CoreException core ? core.Code : CoreCode.Error;
             var next = sync.Failed(code);
-            if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
+            if (code == "rate_limited") SyncStatus = $"Waiting until {Account.NotBefore.LocalDateTime:g} at the relay’s request.";
+            else if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
             else
             {
                 SyncStatus = $"Sync failed. Retrying in {next?.TotalSeconds:0} s.";
@@ -854,19 +914,36 @@ internal sealed class App : Application
                 ReportUpdate(UpdatePackageProblem, ex);
                 return;
             }
-            StopDesktop();
             try
             {
+                StopDesktop();
                 await Task.Run(() => source.VerifyStaged(update.TargetFullRelease, package));
                 manager.ApplyUpdatesAndRestart(update);
             }
             catch (Exception ex)
             {
-                tray = new TrayIcon(drawer);
+                ReportUpdate(UpdatePackageProblem, ex);
+                account?.SetDesktopStopped(false);
+                if (servicesStarted)
+                {
+                    maintenanceTimer.Start();
+                    RequestSync(SyncTrigger.Now);
+                }
+                try { tray ??= new TrayIcon(drawer); }
+                catch (Exception trayError)
+                {
+                    Problems.Report("tray", CoreCode.Error, "Restart Draupnir to restore the tray icon. " + trayError.Message);
+                    Dialogs.Attention("The update stopped. Restart Draupnir to restore the tray icon.");
+                }
                 drawer.RegisterShortcut();
                 if (servicesStarted) drawer.Start();
-                ReportUpdate(UpdatePackageProblem, ex);
             }
+        }
+        catch (Exception ex)
+        {
+            Problems.Report("update-recovery", CoreCode.Error,
+                "Update interrupted. Restart Draupnir to restore desktop services. " + ex.Message,
+                Problems.Dismiss("update-recovery"));
         }
         finally { updating = false; }
     }

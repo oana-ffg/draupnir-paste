@@ -10,6 +10,12 @@ internal static class ShelfCommandTests
 {
     private static async Task PreviewAsync()
     {
+        var raw = new Content("png", "", [1, 2, 3]);
+        try { await ShelfView.PreviewAsync(raw, _ => throw new OperationCanceledException()); }
+        catch (OperationCanceledException) { Require(raw.Data!.All(b => b == 0), "Cancelled preview must wipe the original image"); }
+        raw.Data![0] = 4;
+        var preview = await ShelfView.PreviewAsync(raw, _ => Task.FromResult<byte[]?>([5]));
+        Require(raw.Data[0] == 0 && preview![0] == 5, "Only the preview survives rendering");
         var cache = new PreviewCache<string>(2);
         int reads = 0;
         bool hidden = false;
@@ -45,6 +51,11 @@ internal static class ShelfCommandTests
             Require(other.Consent(choice) == null, "A different paste needs a fresh warning");
         Require(choice.Consent(choice) == 77 && choice.Consent(null) == null, "Only exact repeat gives consent");
         var view = new ShelfView();
+        int loads = 0;
+        Task Load() { loads++; return Task.CompletedTask; }
+        await ShelfView.LoadIfVisibleAsync(false, Load);
+        await ShelfView.LoadIfVisibleAsync(true, Load);
+        Require(loads == 1, "A late completion cannot start loading a dismissed view");
         int old = view.Begin();
         Require(!view.Ready, "Loading has no actions");
         view.Complete(old);

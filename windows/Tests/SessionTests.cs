@@ -17,11 +17,39 @@ internal static class SessionTests
 
     internal static async Task RunAsync()
     {
+        foreach (var check in new Func<bool>[] { () => false, () => throw new System.Security.Cryptography.CryptographicException(unchecked((int)0x80090022)) })
+        {
+            Require((await VaultAccess.CheckHelloAsync(check, null)).State == VaultState.Unverified,
+                "A silent provider refusal cannot authorize a reset");
+            Require((await VaultAccess.CheckHelloAsync(check, () => Task.FromResult(new VaultKey()))).State == VaultState.Ready,
+                "An interactive retry works when silent probes always fail");
+            Require((await VaultAccess.CheckHelloAsync(check, () => throw new OperationCanceledException())).State == VaultState.Unverified,
+                "Declining a retry does not lose the Vault");
+            Require((await VaultAccess.CheckHelloAsync(check, () => throw new VaultKeyLostException("gone"))).State == VaultState.Lost,
+                "Interactive confirmation distinguishes a removed key");
+        }
+        Require(VaultAccess.PromptOwner(0, _ => throw new Exception()) == 0 &&
+            VaultAccess.PromptOwner(42, _ => false) == 0 && VaultAccess.PromptOwner(42, _ => true) == 42,
+            "A Windows Security prompt never belongs to a hidden HWND");
         var clock = new Clock();
         var session = new SessionBoundary(clock);
         var auth = session.Token;
         session.Invalidate();
         Require(auth.IsCancellationRequested && !session.Token.IsCancellationRequested, "Late Hello, QR and grant results are obsolete");
+        bool disabled = false;
+        using var request = new CancellationTokenSource();
+        Task<VaultKey> Lost()
+        {
+            request.Cancel();
+            throw new VaultKeyLostException("Synthetic lost key");
+        }
+        try { using var unused = await VaultAccess.UnlockAsync(Lost, _ => { disabled = true; return Task.CompletedTask; }, request.Token); }
+        catch (VaultKeyLostException) { Require(request.IsCancellationRequested, "Loss raced the lock"); }
+        using var late = new VaultKey();
+        late.Bytes[0] = 1;
+        try { await VaultAccess.UnlockAsync(() => Task.FromResult(late), _ => throw new Exception("False loss"), auth); }
+        catch (OperationCanceledException) { Require(late.Bytes[0] == 0, "Expired credentials are wiped"); }
+        Require(disabled, "A session lock must not suppress a confirmed key loss");
         session.Unlock();
         session.Generated = "first";
         clock.Seconds = 59;

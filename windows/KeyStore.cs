@@ -57,8 +57,7 @@ internal sealed record KeySelection(Keys? Keys, KeyFit Fit, string? Source, bool
 // preference change. Loading compares every readable copy with the database before repairing
 // anything (AR-W10), so a backup of an older generation can never replace the one the database
 // is bound to.
-internal sealed class KeyStore(string path, IDataProtector protector, IEnumerable<string> extraCopies,
-    Func<byte[], Keys> parseExtra)
+internal sealed class KeyStore(string path, IDataProtector protector, IEnumerable<string> extraCopies)
 {
     private readonly DurableFile file = new(path, protector);
 
@@ -72,7 +71,7 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         var damaged = scan.Damaged.ToList();
         foreach (var extra in extraCopies.Where(File.Exists))
         {
-            if (file.Read(extra, data => new KeyCopy(extra, parseExtra(data), false)) is { } copy) intact.Add(copy);
+            if (file.Read(extra, Parse) is { } copy) intact.Add(copy with { Path = extra });
             else damaged.Add(System.IO.Path.GetFileName(extra));
         }
         return (intact, damaged);
@@ -96,13 +95,16 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
             .ThenBy(candidate => Rank(candidate.Copy.Path))
             .ToList();
         if (usable.Count == 0) return new(null, KeyFit.WrongHistory, null, false, damaged, [], Unopenable: intact.Count > 0);
+        // A kept file still participates in recovery, including the no-usable-key
+        // check above. Its earlier quarantine is not a new repair each launch.
+        damaged.RemoveAll(IsKept);
         var (chosen, fit) = usable[0];
         // Only a staged replacement proves an unfinished transition. An ordinary
         // newer copy could be the key to a different backup of the same history.
         var superseded = fits.Where(candidate => fit == KeyFit.Fits &&
                 candidate.Copy.Path.StartsWith(file.Current + ".staged-", StringComparison.Ordinal) &&
                 candidate.Copy.Keys.Generation > chosen.Keys.Generation &&
-                candidate.Fit == KeyFit.VaultMismatch && candidate.Copy.Keys.Vault != null)
+                candidate.Fit is KeyFit.VaultMismatch or KeyFit.Unbound && candidate.Copy.Keys.Vault != null)
             .Select(candidate => candidate.Copy.Keys).ToList();
         var keys = fit == KeyFit.Unbound ? chosen.Keys with { Vault = null, PublicKey = null } : chosen.Keys;
         return new(keys, fit, chosen.Path, chosen.VaultDamaged, damaged, superseded);
@@ -176,12 +178,16 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         finally { CryptographicOperations.ZeroMemory(content); }
     }
 
-    // The transition committed: the staged copy becomes current and the backup a second copy of it.
+    // Verify the committed primary independently of making its redundant copy.
     internal void Promote(string staged, Keys keys)
     {
         Verify(staged, keys);
         file.Promote(staged);
         Verify(file.Current, keys);
+    }
+
+    internal void Backup(Keys keys)
+    {
         byte[] content = Serialize(keys);
         try { file.WriteBackup(content); Verify(file.Backup, keys); }
         finally { CryptographicOperations.ZeroMemory(content); }

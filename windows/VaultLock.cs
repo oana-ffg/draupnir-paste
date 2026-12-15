@@ -16,6 +16,13 @@ namespace Draupnir;
 // Even possession of this user's DPAPI context is insufficient to recover the vault key.
 internal static class VaultLock
 {
+    [DllImport("user32")]
+    private static extern bool IsWindowVisible(nint window);
+
+    // Check again on the prompt thread. The owner can close or hide while
+    // Windows checks Hello availability or while the prompt is queued.
+    private static nint Owner(nint handle) => VaultAccess.PromptOwner(handle, IsWindowVisible);
+
     private delegate void PasswordUse(ReadOnlySpan<char> password);
 
     // Wrap a new vault private key. Enrolment authenticates the user.
@@ -27,7 +34,7 @@ internal static class VaultLock
         switch (availability)
         {
             case UserConsentVerifierAvailability.Available:
-                return await Modal.PromptAsync(() => HelloVault.Enroll(secret, handle));
+                return await Modal.PromptAsync(() => HelloVault.Enroll(secret, Owner(handle)));
             case UserConsentVerifierAvailability.DisabledByPolicy or UserConsentVerifierAvailability.DeviceNotPresent or
                 UserConsentVerifierAvailability.NotConfiguredForUser:
                 if (!Dialogs.Confirm(owner, "Windows Hello isn't set up. Protect the Sensitive Vault with your Windows sign-in password instead?"))
@@ -39,20 +46,21 @@ internal static class VaultLock
         }
     }
 
-    internal static async Task<VaultKey> UnlockAsync(WrappedKey wrapped, Window? owner)
+    internal static Task<VaultKey> UnlockAsync(WrappedKey wrapped, Window? owner, System.Threading.CancellationToken token)
     {
         nint handle = Dialogs.Handle(owner);
-        return VaultKey.Take(await Modal.PromptAsync(() => Unlock(wrapped, handle)));
+        return VaultAccess.UnlockAsync(async () => VaultKey.Take(await Modal.PromptAsync(() => Unlock(wrapped, Owner(handle)))),
+            reason => ReferenceEquals(App.Keys?.Vault, wrapped) ? App.VaultLostAsync(reason) : Task.CompletedTask, token);
     }
 
     // Confirm the person at the keyboard is the signed-in user before a sync credential, a storage
     // folder or agents' archive access changes: with the vault's own authentication when it is set
     // up, else with the Windows password.
-    internal static async Task VerifyUserAsync(WrappedKey? vault, Window? owner)
+    internal static async Task VerifyUserAsync(WrappedKey? vault, Window? owner, System.Threading.CancellationToken token)
     {
         if (vault != null)
         {
-            using var key = await UnlockAsync(vault, owner);
+            using var key = await UnlockAsync(vault, owner, token);
             return;
         }
         nint handle = Dialogs.Handle(owner);
@@ -122,7 +130,7 @@ internal static class VaultLock
         using var current = WindowsIdentity.GetCurrent();
         var account = current.Name.Split('\\', 2);
         if (account.Length != 2) throw new InvalidOperationException("A Windows account with a password is required.");
-        var info = new CredUi { Size = Marshal.SizeOf<CredUi>(), Owner = owner, Message = message, Caption = "Draupnir Paste" };
+        var info = new CredUi { Size = Marshal.SizeOf<CredUi>(), Owner = Owner(owner), Message = message, Caption = "Draupnir Paste" };
         var user = new StringBuilder(current.Name, 514);
         Span<char> password = stackalloc char[257];
         password.Clear();

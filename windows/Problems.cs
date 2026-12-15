@@ -58,10 +58,21 @@ internal sealed class Problems(TimeProvider clock)
                     var existing = file.Read(file.Current, bytes => JsonSerializer.Deserialize<Incident[]>(bytes)!);
                     if (existing == null || existing.Any(item => item == null || string.IsNullOrEmpty(item.Key) ||
                         string.IsNullOrEmpty(item.Code) || item.Message == null))
-                        throw new InvalidDataException("The saved problems are damaged.");
+                    {
+                        file.Keep(file.Current, "damaged");
+                        const string lost = "incidents-lost";
+                        items.RemoveAll(item => item.Key == lost);
+                        items.Add(new(lost, CoreCode.Error,
+                            "Draupnir set aside an unreadable Problems file. Earlier incidents were lost from the list.",
+                            Dismiss(lost), clock.GetUtcNow()));
+                        existing = [];
+                    }
                     foreach (var item in existing)
                     {
-                        if (items.Any(p => p.Key == item.Key)) continue;
+                        // The drawer and tray were constructed before the journal
+                        // opened. Their live checks already ran for this process.
+                        if (item.Key is "tray" or "tray-badge" or "capture-exclusion" or "hotkey-old" or "update-recovery" ||
+                            items.Any(p => p.Key == item.Key)) continue;
                         items.Add(new(item.Key, item.Code, item.Message, Dismiss(item.Key), item.Since, item.Failure));
                         if (item.Count > 0) tallies[item.Key] = item.Count;
                         if (item.Announced) announced.Add(item.Key);
@@ -108,6 +119,14 @@ internal sealed class Problems(TimeProvider clock)
     internal IReadOnlyList<Problem> Current
     {
         get { lock (gate) return [.. items]; }
+    }
+
+    internal void Targeting(string? error)
+    {
+        if (error == null) Clear("foreground");
+        else Report("foreground", CoreCode.Error,
+            "Agent target and paste-once are unavailable. A tray-opened shelf may also have no paste target. " +
+            "Use Copy or restart Draupnir to restore targeting. " + error);
     }
 
     internal void Report(string key, string code, string message, ProblemAction? action = null) =>
@@ -160,8 +179,8 @@ internal sealed class Problems(TimeProvider clock)
 
     // Delete, vaultMove and paths can all leave file removals for maintenance.
     // These are partial reports. Only maintain can declare the backlog clear.
-    internal void Cleanup(IEnumerable<(string Code, string Message)> issues) =>
-        ReportGroup("maintain", issues, partial: true);
+    internal void Cleanup(string source, IEnumerable<(string Code, string Message)> issues) =>
+        ReportGroup("maintain:cleanup:" + source, issues, partial: true);
 
     // Make the problems of one core reply (open, maintain, sync) the current set for that operation:
     // each stays listed until a later reply of the same operation no longer contains it. A problem

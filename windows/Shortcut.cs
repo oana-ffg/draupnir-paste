@@ -58,6 +58,8 @@ internal sealed class Shortcut(Func<int, int, int, int?> register, Func<int, boo
         return (Check(modifiers, key), key);
     }
 
+    internal static string Display(string chord) => chord.Replace("Alt+", "Left Alt+", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsValid(string value)
     {
         try { Parse(value); return true; }
@@ -105,6 +107,18 @@ internal sealed class Shortcut(Func<int, int, int, int?> register, Func<int, boo
         return released;
     }
 
+    internal void Restore(string saved, Action releaseFailed)
+    {
+        try { if (!Register(saved)) releaseFailed(); }
+        catch (Exception ex) when (ex is Win32Exception or FormatException)
+        {
+            // A saved preference (including a fresh profile) supersedes a
+            // tentative binding, even when the saved chord is now taken.
+            if (!Release()) releaseFailed();
+            throw;
+        }
+    }
+
     internal bool Release()
     {
         if (current != 0 && !release(current)) return false;
@@ -120,6 +134,34 @@ internal enum ShelfAction { Open, Hide, RetryFocus, DialogRaised, DialogDenied, 
 // focused shelf. A second press there must retry activation, never hide it.
 internal static class ShelfActivation
 {
+    internal static bool TryOpen(Action show, Problems problems, Action<string> feedback, Action? rollback = null)
+    {
+        const string key = "shelf-open";
+        try { show(); }
+        catch (Exception ex)
+        {
+            rollback?.Invoke();
+            string message = "Could not open the shelf. Try the shortcut again or use Settings in the tray. " + ex.Message;
+            problems.Report(key, CoreCode.Error, message, problems.Dismiss(key));
+            feedback(message);
+            return false;
+        }
+        problems.Clear(key);
+        return true;
+    }
+
+    internal static bool Raise(Action refreshTarget, Action position, Action? show, Func<bool> activate)
+    {
+        refreshTarget();
+        position();
+        if (show != null)
+        {
+            show();
+            position(); // First show can resize the window on a new DPI.
+        }
+        return activate();
+    }
+
     internal static ShelfAction Route(bool security, Func<bool>? modal, bool pasting, bool visible, bool foreground)
     {
         if (security) return ShelfAction.Security;
@@ -127,5 +169,31 @@ internal static class ShelfActivation
         if (pasting) return ShelfAction.AfterPaste;
         if (!visible) return ShelfAction.Open;
         return foreground ? ShelfAction.Hide : ShelfAction.RetryFocus;
+    }
+}
+
+internal sealed class TrayMenu
+{
+    private bool open, requested;
+
+    internal bool Begin()
+    {
+        if (open) return false;
+        requested = false;
+        open = true;
+        return true;
+    }
+
+    internal bool CloseForShelf(Func<bool> end, Action failed)
+    {
+        if (!open) return false;
+        if (!requested && !(requested = end())) failed();
+        return true;
+    }
+
+    internal bool Finish(int command)
+    {
+        open = false;
+        return requested && command == 0;
     }
 }

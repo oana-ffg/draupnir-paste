@@ -39,6 +39,16 @@ internal static class ShortcutTests
         shortcut.Register("Ctrl+Alt+V");
         Require(ids.Count == 1 && shortcut.Registered == "Ctrl+Alt+V", "Rollback after a failed save");
 
+        error = 1409;
+        try { shortcut.Restore("Alt+Win+V", Deny); throw new Exception("Unavailable saved shortcut succeeded"); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == error)
+        {
+            Require(shortcut.Registered == null && ids.Count == 0, "Restoring a blocked saved preset must release the unsaved chord");
+        }
+        error = 0;
+        shortcut.Restore("Alt+Win+V", Deny);
+        Require(shortcut.Registered == "Alt+Win+V" && ids.Count == 1, "Retry saved preset after the other app exits");
+
         var noErrorCode = new Shortcut((_, _, _) => 0, ids.Remove);
         try { noErrorCode.Register("Alt+Win+V"); throw new Exception("Failed registration without an error code appeared to succeed"); }
         catch (Win32Exception ex) { Require(ex.NativeErrorCode == 0 && noErrorCode.Registered == null, "Unknown failure remains a failure"); }
@@ -55,6 +65,35 @@ internal static class ShortcutTests
         Require(rejected && Disclosure.Check(false, Deny) != null && Disclosure.Check(true, () => { }) == null,
             "Screen exclusion is required for secrets while ordinary recovery remains usable");
 
+        string steps = "";
+        Require(!ShelfActivation.Raise(() => steps += "target", () => steps += "place", null, () => { steps += "focus"; return false; }) &&
+            steps == "targetplacefocus", "Reposition and recapture the target even on denied-focus retry");
+        Require(DrawerPlacement.AttentionOrigin(new(-1920, -500, 0, 600), 1.5) == (-1893, -473),
+            "Overlay uses secondary work area and physical pixels");
+        Require(Shortcut.Display("Alt+Win+V") == "Left Alt+Win+V" && Shortcut.Parse("Alt+Win+V").Modifiers == 0x4009,
+            "AltGr guidance leaves the registered modifier mask alone");
+        var incidents = new Problems(TimeProvider.System);
+        int notices = 0;
+        Require(!ShelfActivation.TryOpen(() => throw new Win32Exception(5), incidents, _ => notices++) &&
+            notices == 1 && incidents.Current.Count == 1, "Pre-show failure is visible without notifications");
+        Require(ShelfActivation.TryOpen(() => { }, incidents, _ => notices++) && incidents.Current.Count == 0,
+            "Successful placement resolves the opening problem");
+        bool halfOpen = false;
+        int placements = 0;
+        void Place()
+        {
+            if (++placements == 2) throw new Win32Exception(5);
+        }
+        Require(!ShelfActivation.TryOpen(() => ShelfActivation.Raise(() => { }, Place, () => halfOpen = true, () => true),
+            incidents, _ => notices++, () => halfOpen = false) && !halfOpen && placements == 2,
+            "A placement failure after Show must allow a full fresh open");
+        var menu = new TrayMenu();
+        Require(menu.Begin() && !menu.Begin(), "Nested popup cannot steal menu state");
+        Require(menu.CloseForShelf(() => false, () => notices++) && notices == 3 && !menu.Finish(0),
+            "Failed EndMenu cannot queue a shelf toggle");
+        Require(menu.Begin() && menu.CloseForShelf(() => true, Deny) && !menu.Finish(3), "A real command wins");
+        Require(menu.Begin() && !menu.Finish(0) && menu.Begin() && menu.CloseForShelf(() => true, Deny) && menu.Finish(0),
+            "Only a successfully cancelled menu opens the shelf");
         int raises = 0;
         bool Denied() { raises++; return false; }
         Require(ShelfActivation.Route(false, null, false, false, false) == ShelfAction.Open, "Normal Settings is modeless");

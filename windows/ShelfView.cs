@@ -22,6 +22,17 @@ internal sealed class ShelfView
     internal int Revision { get; private set; }
     internal bool Ready { get; private set; }
 
+    internal static async Task<byte[]?> PreviewAsync(Content image, Func<Content, Task<byte[]?>> render)
+    {
+        try { return await render(image); }
+        finally
+        {
+            if (image.Data != null) System.Security.Cryptography.CryptographicOperations.ZeroMemory(image.Data);
+        }
+    }
+
+    internal static Task LoadIfVisibleAsync(bool visible, Func<Task> load) => visible ? load() : Task.CompletedTask;
+
     internal int Begin()
     {
         Ready = false;

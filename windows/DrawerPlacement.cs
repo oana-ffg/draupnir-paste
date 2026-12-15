@@ -29,6 +29,21 @@ internal static class DrawerPlacement
         return new(left, top, left + width, top + height);
     }
 
+    internal static (int X, int Y) AttentionOrigin(PixelRect work, double scale)
+    {
+        int inset = (int)Math.Round(18 * scale);
+        return (work.Left + inset, work.Top + inset);
+    }
+
+    internal static bool Exposed(nint handle, PixelRect bounds)
+    {
+        var centre = new NativePoint { X = bounds.Left + bounds.Width / 2, Y = bounds.Top + bounds.Height / 2 };
+        return GetAncestor(WindowFromPoint(centre), 2) == handle; // GA_ROOT
+    }
+
+    [DllImport("user32")] private static extern nint WindowFromPoint(NativePoint point);
+    [DllImport("user32")] private static extern nint GetAncestor(nint window, uint flags);
+
     // The work area and scale of the monitor under the mouse pointer.
     internal static (PixelRect Work, double Scale) PointerMonitor()
     {

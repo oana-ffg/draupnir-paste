@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using static Draupnir.Bridge.Checks;
 
 namespace Draupnir.Bridge;
@@ -62,8 +63,27 @@ internal static class RecoveryTests
         finally { preferences.Delete(true); }
     }
 
-    internal static void Run()
+    internal static async Task RunAsync()
     {
+        var reader = new StorageReader();
+        var first = new TaskCompletionSource<StoragePaths>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<StoragePaths>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var confirmed = reader.RefreshAsync(() => first.Task, _ => { });
+        var failed = reader.RefreshAsync(() => second.Task, _ => { });
+        first.SetResult(new("/first", null));
+        Require(await confirmed == null, "First read succeeded");
+        second.SetException(new IOException("Synthetic read fault"));
+        Require(await failed != null && !reader.Known, "Failed concurrent read cannot inherit earlier confirmation");
+        Require(await reader.RefreshAsync(() => first.Task, _ => throw new IOException("Synthetic save fault")) != null &&
+            reader.Known, "Preference failure keeps confirmed paths visible");
+        const string folder = @"C:\Tools";
+        static bool BrokenPath() => PathList.Contains("\"unclosed", folder, s => s);
+        var lookup = PathList.Lookup(() => false, BrokenPath);
+        Require(!lookup.Found && lookup.MachineError != null && PathList.Add("A", folder, s => s) == "A;" + folder,
+            "An unreadable machine PATH is advisory for a user PATH edit");
+        Require(PathList.Lookup(() => true, BrokenPath).Found, "Already listed in user PATH");
+        try { PathList.Lookup(BrokenPath, () => true); throw new Exception("Invalid user PATH accepted"); }
+        catch (IOException ex) { Require(ex.Message.Length != 0, "User PATH errors are surfaced"); }
         Storage();
         var moved = new StoragePaths("/work/elsewhere", null);
         string[] names = ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm", "keys.dat.bak",
@@ -84,9 +104,11 @@ internal static class RecoveryTests
                 catch (IOException) { Require(owner.CanWrite, "One owner across sessions"); }
                 var when = new DateTime(2026, 3, 4, 5, 6, 7);
                 var occupied = Directory.CreateDirectory(Path.Combine(store.Root, "unreadable-20260304-050607"));
-                Directory.CreateDirectory(store.Database + ".spool");
+                names[^2] = stop % 2 == 0 ? "history.sqlite.spool" : "history.sqlite.SPOOL";
+                names[^1] = stop % 2 == 0 ? "images" : "Images";
+                Directory.CreateDirectory(Path.Combine(store.Root, names[^2]));
                 foreach (string name in names[..^2]) File.WriteAllText(Path.Combine(store.Root, name), "synthetic");
-                Directory.CreateDirectory(store.Images);
+                Directory.CreateDirectory(Path.Combine(store.Root, names[^1]));
                 var extra = Path.Combine(store.Root, "history.sqlite2");
                 File.WriteAllText(extra, "unrelated");
                 int step = 0;
