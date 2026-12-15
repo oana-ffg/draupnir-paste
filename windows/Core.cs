@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -88,6 +90,11 @@ internal static class Core
 
     public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
 
+    // `maintain` and `paths` copy and verify files without the core's history lock, so they run
+    // outside the gate and never hold up captures, the shelf or agents. A second one meanwhile
+    // fails with `busy`.
+    public static Task<JsonElement> FileWorkAsync(object request) => Task.Run(() => Call(request));
+
     // List, reveal or rescue vault entries through the native entry point, which keeps
     // the private key out of JSON. Pass an empty id to list.
     public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() =>
@@ -129,4 +136,9 @@ internal static class Core
         item.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.True;
     public static long Number(this JsonElement item, string field) =>
         item.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long number) ? number : 0;
+    // A reply's `problems`: conditions that did not stop the operation, each a code and a message.
+    public static List<(string Code, string Message)> Problems(this JsonElement reply) =>
+        reply.TryGetProperty("problems", out var list) && list.ValueKind == JsonValueKind.Array
+            ? list.EnumerateArray().Select(problem => (problem.Text("code"), problem.Text("message"))).ToList()
+            : [];
 }

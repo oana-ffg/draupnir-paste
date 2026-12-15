@@ -68,11 +68,16 @@ Check(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
     "a non-numeric field reads as absent");
 await Draupnir.Tests.PasteTests.RunAsync();
 // The real-clipboard tests briefly replace this machine's clipboard before putting it back, so
-// they run only on CI runners (GitHub Actions sets CI=true), never on someone's desktop.
-bool realClipboard = Environment.GetEnvironmentVariable("CI") == "true";
+// they run only where DRAUPNIR_DISPOSABLE_RUNNER=1 marks a throwaway CI machine; CI=true alone
+// is not enough, as self-hosted runners and local tools can set it too.
+bool realClipboard = Environment.GetEnvironmentVariable("DRAUPNIR_DISPOSABLE_RUNNER") == "1";
 if (OperatingSystem.IsWindows() && realClipboard) await Draupnir.Tests.WindowsTests.RunAsync();
 Draupnir.Tests.ProblemsTests.Run();
 Draupnir.Tests.ProfileStoreTests.Run();
 Draupnir.Tests.ShelfTests.Run();
+Draupnir.Tests.SyncTests.Run();
+await Draupnir.Tests.UpdateTests.RunAsync();
+Draupnir.Tests.RegistrationTests.Run();
+Draupnir.Tests.CardTests.Run();
 Console.WriteLine((OperatingSystem.IsWindows() && realClipboard ? "The real clipboard and agent pipe, " : "") +
-    "Windows clipboard formats, bitmaps, the image queue, paste sessions, agent replies, framing, problems, profile files, shelf, placement and shortcuts passed.");
+    "Windows clipboard formats, bitmaps, the image queue, paste sessions, agent replies, framing, problems, profile files, shelf, placement, shortcuts, the sync schedule, signed updates, the CLI PATH entry, Start with Windows and card text passed.");

@@ -49,7 +49,7 @@ In PowerShell, `Select-String (Get-FileHash .\Draupnir.Paste-win-Setup.exe).Hash
 
 ### Put the CLI on PATH
 
-The installers do not do this yet. The CLI ships inside the app:
+The CLI ships inside the app:
 
 | Platform | Installed CLI |
 | --- | --- |
@@ -63,16 +63,7 @@ mkdir -p ~/.local/bin
 ln -sf /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
 ```
 
-On Windows, add the stable `current` directory to your user `PATH` in PowerShell, then open a new terminal:
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Draupnir.Paste\current"
-$path = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($path -split ';') -notcontains $dir) {
-  $parts = @($path -split ';' | Where-Object { $_ }) + $dir
-  [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
-}
-```
+On Windows, setup adds the stable `current` directory to your user `PATH` on first install, and uninstalling removes it; open a new terminal afterwards. Updates leave `PATH` alone, so a directory you removed stays removed; **Add CLI to PATH** in Settings › General adds it again. The portable build leaves `PATH` alone; add its `current` directory yourself.
 
 Check with `draupnir --help`. The commands need the desktop app running.
 

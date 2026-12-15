@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,6 +15,10 @@ internal interface IAgentDesktop
     // Paste into the foreground window, which must still be target. Throws PasteRefusedException,
     // or OperationCanceledException when the deadline passes first.
     Task<PasteOutcome> PasteAsync(string target, string text, bool concealed, DateTimeOffset deadline, CancellationToken token);
+    // Added to `config` as on macOS: the shelf shortcut ("" when none is registered) and whether
+    // capture is paused.
+    string Shortcut { get; }
+    bool CapturePaused { get; }
 }
 
 // Answers one agent request (docs/bridge.md, Desktop IPC). Every request except target goes to
@@ -50,7 +55,7 @@ internal static class AgentBroker
         if (!result.TryGetProperty("inject", out var inject))
         {
             if (result.Flag("ok") && Changing.Contains(op)) changed();
-            return reply;
+            return op == "config" && result.Flag("ok") ? WithShellState(reply, desktop) : reply;
         }
         if (!result.Flag("ok") || inject.ValueKind != JsonValueKind.True)
             return Aborted(CoreCode.Refused, "The paste was refused.");
@@ -66,6 +71,14 @@ internal static class AgentBroker
         {
             return Aborted(CoreCode.Expired, "The request deadline passed before the paste.");
         }
+    }
+
+    private static string WithShellState(string reply, IAgentDesktop desktop)
+    {
+        var config = JsonNode.Parse(reply)!.AsObject();
+        config["shortcut"] = desktop.Shortcut;
+        config["capturePaused"] = desktop.CapturePaused;
+        return config.ToJsonString();
     }
 
     internal static string Failure(string code, string error) => JsonSerializer.Serialize(new { ok = false, code, error });

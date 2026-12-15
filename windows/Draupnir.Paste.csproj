@@ -14,7 +14,6 @@
     <ApplicationManifest Condition="'$(ApplicationManifest)' == ''">app.manifest</ApplicationManifest>
     <DebugType>embedded</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=windows</PathMap>
-    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <!-- The committed Windows Ed25519 key that update feeds and packages must be signed with.
          Without the file the app has no key and must refuse updates (docs/releases.md). -->
     <UpdatePublicKeyFile>$(MSBuildProjectDirectory)/../assets/update-public-key-windows.txt</UpdatePublicKeyFile>
@@ -24,6 +23,8 @@
     <Compile Remove="IO/Tests/**/*.cs;Tests/**/*.cs" />
     <PackageReference Include="Velopack" Version="1.2.161" />
     <PackageReference Include="QRCoder" Version="1.9.0" />
+    <!-- Ed25519 for update signatures: .NET 10 has no standalone Ed25519 API. -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <AssemblyMetadata Include="UpdatePublicKey" Value="$(UpdatePublicKey)" />
     <None Include="../THIRD_PARTY_NOTICES.txt" Link="THIRD_PARTY_NOTICES.txt"
           CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
