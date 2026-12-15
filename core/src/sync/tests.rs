@@ -1018,7 +1018,7 @@ fn a_clip_made_private_after_it_synced_is_withdrawn_from_peers() -> Result<()> {
 }
 
 #[test]
-fn another_devices_deletion_still_removes_a_withdrawn_clip() -> Result<()> {
+fn another_devices_deletion_preserves_a_withdrawn_clip() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let b = Node::joined(&relay, &a, "Laptop");
@@ -1029,7 +1029,8 @@ fn another_devices_deletion_still_removes_a_withdrawn_clip() -> Result<()> {
     a.make_private(&id);
     b.sync()?;
     a.sync()?;
-    assert!(!a.has(&id));
+    assert!(a.has(&id));
+    assert_eq!(a.native("privacy", json!({"id":id}))?["private"], true);
     Ok(())
 }
 
@@ -2212,6 +2213,11 @@ fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
     let synced = a.capture(text("first account"));
     a.sync()?;
     b.sync()?;
+    let withdrawn = b.capture(text("withdrawn from the first account"));
+    b.sync()?;
+    b.make_private(&withdrawn);
+    b.sync()?;
+    assert!(first.row(&withdrawn).unwrap().deleted);
     let unsent = b.capture(text("queued for the first account"));
     b.call("forgetAccount", json!({}))?;
     let fresh = b.capture(text("captured while unpaired"));
@@ -2224,12 +2230,15 @@ fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
     // Edits and deletions of the old history stay local too.
     b.native("edit", json!({"id":synced,"pinned":true,"label":""}))?;
     b.native("delete", json!({"id":unsent}))?;
+    b.native("declassify", json!({"id":withdrawn}))?;
     b.native("retention", json!({"days":10}))?;
     b.sync()?;
     c.sync()?;
     assert!(c.has(&fresh));
     assert!(!c.has(&synced) && second.row(&synced).is_none());
     assert!(second.row(&unsent).is_none());
+    assert_eq!(c.query::<i64>("SELECT count(*) FROM clips"), 1);
+    assert!(b.has(&withdrawn));
     assert!(b.has(&synced));
     // Back on the first account, everything waiting goes there.
     b.call("forgetAccount", json!({}))?;
@@ -2240,6 +2249,11 @@ fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
     assert!(a.query::<bool>(&format!("SELECT pinned FROM clips WHERE id='{synced}'")));
     assert!(!a.has(&unsent));
     assert!(!a.has(&fresh));
+    assert!(!b.has(&withdrawn));
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM clips WHERE text='withdrawn from the first account'"),
+        1
+    );
     Ok(())
 }
 
@@ -2939,5 +2953,88 @@ fn probe_populated_v1_rescan_then_repeat_keeps_a_concurrent_pin() -> Result<()> 
     let upload = store.next_upload(&root, &[])?.unwrap();
     assert!(upload.edit && upload.retention.0);
     assert_eq!(store.full(&id)?["pinned"], true);
+    Ok(())
+}
+
+#[test]
+fn private_copies_survive_parallel_withdrawals_and_a_peer_vault_move() -> Result<()> {
+    for vault in [false, true] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let c = Node::joined(&relay, &a, "Other");
+        let image = photo("same picture");
+        let id = a.capture(image.clone());
+        a.sync()?;
+        b.sync()?;
+        c.sync()?;
+        for device in [&a, &b] {
+            let mut repeat = image.clone();
+            repeat["private"] = json!(true);
+            let captured = device.native("capture", repeat)?;
+            assert_eq!(captured["class"], "private");
+            assert_eq!(captured["id"], id);
+        }
+        if vault {
+            a.native("vaultMove", json!({"id":id}))?;
+        }
+        a.sync()?;
+        b.sync()?;
+        a.sync()?;
+        c.sync()?;
+        relay.prune();
+        b.store(|s| s.rescan())?;
+        b.sync()?;
+        assert!(!c.has(&id));
+        assert_eq!(a.has(&id), !vault);
+        assert_eq!(a.query::<bool>("SELECT count(*) FROM vault"), vault);
+        assert!(b.has(&id));
+        assert_eq!(b.store.borrow().full(&id)?["data"], image["data"]);
+        assert_eq!(b.native("privacy", json!({"id":id}))?["private"], true);
+        b.native("delete", json!({"id":id}))?;
+        assert!(!b.has(&id));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_reclassification_withdraws_even_a_peer_copy_and_spares_both_devices() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("legacy note"));
+    a.sync()?;
+    b.sync()?;
+    for device in [&a, &b] {
+        device.execute_sql("UPDATE clips SET checked=0,ocr='password: Huginn2026!'", []);
+        device.store(Store::reclassify)?;
+    }
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().deleted);
+    a.sync()?;
+    b.sync()?;
+    for device in [&a, &b] {
+        assert_eq!(device.native("privacy", json!({"id":id}))?["private"], true);
+        assert_eq!(device.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn private_declassification_before_the_withdrawal_syncs_still_uses_a_new_id() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("declared ordinary"));
+    a.sync()?;
+    b.sync()?;
+    b.make_private(&id);
+    b.native("declassify", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().deleted);
+    assert!(!a.has(&id) && !b.has(&id));
+    let new_id = b.query::<String>("SELECT id FROM clips");
+    assert!(a.has(&new_id));
     Ok(())
 }

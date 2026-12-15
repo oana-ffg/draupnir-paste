@@ -1113,7 +1113,7 @@ impl Store {
         // Agent visibility is never widened after capture. The user can still
         // share the clip with an explicit grant.
         if tx.execute(
-            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 WHERE id=?1 AND private",
+            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 AND NOT EXISTS(SELECT 1 FROM withdrawals WHERE id=?1) WHERE id=?1 AND private",
             params![id, syncable],
         )? == 1
             && syncable
@@ -1405,6 +1405,14 @@ pub(crate) const EDIT_ALL: i64 = 7;
 
 /// Queue an upload of `id`, adding `edits` to those already waiting.
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
+    // Edits of a declassified withdrawal travel with the fresh ID in
+    // rebirth. Never replace the outstanding deletion of the original.
+    if db
+        .prepare("SELECT 1 FROM withdrawals WHERE id=?")?
+        .exists([id])?
+    {
+        return Ok(());
+    }
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
          ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
@@ -2032,7 +2040,7 @@ mod tests {
         assert_eq!(db.count("SELECT count(*) FROM archives")?, 0);
         // A signed deletion removes it from the relay and every peer.
         let (op, withdrawn): (String, bool) = db.db.query_row(
-            "SELECT op,EXISTS(SELECT 1 FROM withdrawals w WHERE w.nonce=p.nonce) FROM pending p WHERE id=?",
+            "SELECT op,EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=p.id) FROM pending p WHERE id=?",
             [&id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;

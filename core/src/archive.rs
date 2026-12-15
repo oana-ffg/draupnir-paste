@@ -1464,6 +1464,15 @@ impl Store {
         let members = if purge { lineage(&tx, id)? } else { Vec::new() };
         let mut paths = Vec::new();
         for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            // Neither a peer's withdrawal nor a relay expiry may delete
+            // this device's private copy. Check every member, including
+            // withdrawn IDs waiting to be republished. A local owner can
+            // still delete the selected private clip.
+            if (!publish || member!=id) && tx.prepare(
+                "SELECT 1 FROM clips c WHERE id=? AND (NOT syncable OR EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=c.id))"
+            )?.exists([member])? {
+                continue;
+            }
             paths.extend(remove_clip(
                 &tx,
                 &self.blobs,
