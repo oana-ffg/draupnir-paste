@@ -24,6 +24,8 @@ targets:
       - Shared
       - path: ../THIRD_PARTY_NOTICES.txt
         buildPhase: resources
+      - path: ../LICENSE
+        buildPhase: resources
     dependencies:
       - target: DraupnirShare
         embed: true

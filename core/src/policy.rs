@@ -56,9 +56,11 @@ pub fn classify_markup(raw: &str) -> Class {
     shared_signature(&normalized(raw))
 }
 
-/// Whether short metadata (an agent or slot name, a purpose, a label) carries
-/// a recognisable credential. Metadata is shown in the UI and the audit log,
-/// so it is checked for credential signatures only, never for randomness.
+/// Whether short metadata carries a recognisable credential: an agent or slot
+/// name, or a label as every device accepts it from its peers. Names are
+/// shown in the UI and the audit log, so they are checked for credential
+/// signatures only, never for randomness. Purposes and labels chosen on this
+/// device are classified in full.
 pub fn signature(text: &str) -> bool {
     text_signature(&normalized(text)) == Class::Secret
 }

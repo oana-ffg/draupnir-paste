@@ -23,6 +23,9 @@ const MAX_THUMB: usize = 96 * 1024;
 const THUMB_SIDE: u32 = 512;
 /// Vault entries expire after this many days, whatever the history retention.
 pub(crate) const VAULT_DAYS: i64 = 30;
+/// The detector generation. Clips are classified again at open until they
+/// were checked by this one: raise it when the detector changes.
+pub(crate) const DETECTOR: i64 = 1;
 
 pub(crate) struct Store {
     pub db: Connection,
@@ -35,8 +38,11 @@ pub(crate) struct Store {
     pub device: String,
     pub slots: agent::Slots,
     pub grants: std::collections::HashMap<String, i64>,
-    pub replies: agent::Replies,
+    /// The receipt of the agent request being run, recorded by the
+    /// transaction that stores its clip.
+    pub(crate) receipt: Option<agent::Receipt>,
     pub stages: agent::Stages,
+    pub reset: Option<vault::Reset>,
     pub scan: archive::Scan,
     /// Held by maintenance and storage moves, whose file work runs without
     /// the history lock; identifies this opened history across their steps.
@@ -82,6 +88,29 @@ pub(crate) fn read_attachment(blobs: &Path, key: &[u8; 32], id: &str) -> Result<
         )
     })?;
     decrypt(key, &sealed, id)
+}
+/// Key a SQLCipher connection with the raw history key.
+pub(crate) fn apply_key(db: &Connection, k: &[u8; 32]) -> Result<()> {
+    // Sized once so no reallocation leaves a copy of the key behind.
+    let mut pragma = Zeroizing::new(String::with_capacity(96));
+    pragma.push_str("PRAGMA key = \"x'");
+    for byte in k {
+        write!(pragma, "{byte:02x}")?;
+    }
+    pragma.push_str("'\";");
+    db.execute_batch(&pragma)?;
+    Ok(())
+}
+/// The detector's verdict on a clip's text, OCR and, for markup, its source.
+pub(crate) fn verdict(kind: &str, text: &str, ocr: &str, data: &[u8]) -> Class {
+    let markup = if kind == "html" || kind == "rtf" {
+        policy::classify_markup(&String::from_utf8_lossy(data))
+    } else {
+        Class::Ordinary
+    };
+    policy::classify(text)
+        .max(policy::classify(ocr))
+        .max(markup)
 }
 /// Identity of a clip's content for duplicate suppression.
 pub(crate) fn digest(kind: &str, text: &str, data: &[u8]) -> [u8; 32] {
@@ -139,19 +168,15 @@ pub(crate) fn validate(
     )?;
     validate_label(label)
 }
-/// Built-in board names a label chosen on this device may not take.
-const BOARDS: &[&str] = &[
-    "all", "pinned", "staged", "private", "vault", "archive", "activity",
-];
-/// Labels from peers and labels already stored are never checked, so a rule
-/// added later cannot reject or quarantine them.
-fn check_board_name(label: &str) -> Result<()> {
+/// A label chosen on this device. Labels are shown in every UI and synced,
+/// so the full detector must find them ordinary. Labels from peers and labels
+/// already stored keep the shared rule, so a detector update cannot reject or
+/// quarantine them.
+fn check_chosen_label(label: &str) -> Result<()> {
     check(
-        !BOARDS
-            .iter()
-            .any(|board| label.trim().eq_ignore_ascii_case(board)),
-        "invalid",
-        "this label is the name of a built-in board; choose another",
+        policy::classify(label) == Class::Ordinary,
+        "refused",
+        "the label looks like a secret; choose another",
     )
 }
 pub(crate) fn validate_label(label: &str) -> Result<()> {
@@ -321,7 +346,7 @@ impl<'a> Clip<'a> {
             clip.created,
         )?;
         if origin == Origin::Native {
-            check_board_name(clip.label)?;
+            check_chosen_label(clip.label)?;
         }
         Ok(clip)
     }
@@ -333,20 +358,12 @@ impl<'a> Clip<'a> {
         match origin {
             Origin::Remote | Origin::Rescue => Class::Ordinary,
             Origin::Native | Origin::Local | Origin::Restore => {
-                let markup = if self.kind == "html" || self.kind == "rtf" {
-                    policy::classify_markup(&String::from_utf8_lossy(&self.data))
-                } else {
-                    Class::Ordinary
-                };
                 let floor = if self.unchecked {
                     Class::Private
                 } else {
                     Class::Ordinary
                 };
-                policy::classify(self.text)
-                    .max(policy::classify(self.ocr))
-                    .max(markup)
-                    .max(floor)
+                verdict(self.kind, self.text, self.ocr, &self.data).max(floor)
             }
         }
     }
@@ -437,14 +454,7 @@ impl Store {
             fs::create_dir_all(parent).map_err(|_| unavailable())?;
         }
         let db = Connection::open_with_flags(path, flags).map_err(|_| unavailable())?;
-        // Sized once so no reallocation leaves a copy of the key behind.
-        let mut pragma = Zeroizing::new(String::with_capacity(96));
-        pragma.push_str("PRAGMA key = \"x'");
-        for byte in k.iter() {
-            write!(pragma, "{byte:02x}")?;
-        }
-        pragma.push_str("'\";");
-        db.execute_batch(&pragma)?;
+        apply_key(&db, &k)?;
         let version: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
         ensure!(!version.is_empty(), "SQLCipher missing");
         // The first read decrypts the first page, so a wrong key stops here.
@@ -466,12 +476,15 @@ impl Store {
     /// history opens with the vault unavailable and the reason in the reply.
     pub fn open(q: &Value) -> Result<(Self, Value)> {
         let (mut db, k) = Self::connect(q, rusqlite::OpenFlags::default())?;
-        let mut problems = migrate::apply(&mut db, Path::new(req(q, "db")?))?;
+        let mut problems = migrate::apply(&mut db, Path::new(req(q, "db")?), &k)?;
         let binding = q["publicKey"]
             .as_str()
             .map(key)
             .transpose()
-            .and_then(|public| Ok((public, vault::bind(&db, public, q.get("vaultMLKEM768"))?)));
+            .and_then(|public| {
+                let kem = vault::kem_bytes(q.get("vaultMLKEM768"))?;
+                Ok((public, vault::bind(&db, public, kem.as_deref())?))
+            });
         let (public, kem, reason) = match binding {
             Ok((Some(public), kem)) => (Some(public), kem, None),
             Ok((None, _)) => (
@@ -492,12 +505,18 @@ impl Store {
             device: req(q, "device")?.into(),
             slots: Default::default(),
             grants: Default::default(),
-            replies: Default::default(),
+            receipt: None,
             stages: Default::default(),
+            reset: None,
             scan: Default::default(),
             file_work: Default::default(),
         };
+        // Slots live in memory only, so their receipts must not outlive them.
+        store
+            .db
+            .execute("DELETE FROM receipts WHERE op LIKE 'slot.%'", [])?;
         problems.extend(store.fill_digests()?);
+        store.reclassify()?;
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});
         if let Some(reason) = reason {
             opened["vaultReason"] = json!(reason);
@@ -510,16 +529,25 @@ impl Store {
 
     pub fn list(&self, q: &Value) -> Result<Value> {
         let query = s(q, "query");
+        let label = s(q, "label");
         let limit = q["limit"].as_i64().unwrap_or(50).clamp(1, 200);
+        let board = s(q, "board");
+        let condition = match board {
+            "" | "all" => "1",
+            "pinned" => "pinned",
+            "staged" => "agent!=''",
+            "private" => "private",
+            _ => return Err(coded("invalid", "unknown board")),
+        };
         // Private clips appear, masked by the shell, only in the unfiltered
-        // full history and on their own board.
-        let board = match (s(q, "board"), query.is_empty()) {
-            ("" | "all", true) => "1",
-            ("" | "all", false) => "NOT private",
-            ("pinned", _) => "pinned AND NOT private",
-            ("staged", _) => "agent!='' AND NOT private",
-            ("private", _) => "private",
-            _ => "label=?1 AND NOT private",
+        // full history and on their own board. A search never matches them:
+        // a masked result would confirm a guessed secret.
+        let private_listed =
+            query.is_empty() && (board == "private" || (label.is_empty() && condition == "1"));
+        let board = if private_listed {
+            format!("{condition} AND (?1='' OR label=?1)")
+        } else {
+            format!("{condition} AND (?1='' OR label=?1) AND NOT private")
         };
         let (filter, term) = match phrase(query) {
             Some(phrase) => (
@@ -533,14 +561,27 @@ impl Store {
         };
         let (created, anchor) = before(q)?;
         let sql = format!(
-            "SELECT {FIELDS} FROM clips WHERE {board} AND {filter}
-             AND (created,rowid) < (?4, coalesce((SELECT rowid FROM clips WHERE id=?5), 9223372036854775807))
-             ORDER BY created DESC,rowid DESC LIMIT ?3"
+            "SELECT {FIELDS},text,declassified FROM clips WHERE {board} AND {filter}
+             AND (created,ord) < (?4, coalesce((SELECT ord FROM clips WHERE id=?5), 9223372036854775807))
+             ORDER BY created DESC,ord DESC LIMIT ?3"
         );
         let items = self
             .db
             .prepare(&sql)?
-            .query_map(params![s(q, "board"), term, limit, created, anchor], item)?
+            .query_map(params![label, term, limit, created, anchor], |row| {
+                let mut value = item(row)?;
+                let text = row.get_ref(13)?.as_str()?;
+                value["grantable"] = json!(
+                    agent::read_rule(
+                        s(&value, "kind"),
+                        text,
+                        value["private"] == true,
+                        row.get(14)?
+                    )
+                    .is_ok()
+                );
+                Ok(value)
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"items":items}))
     }
@@ -601,15 +642,17 @@ impl Store {
             .as_bool()
             .ok_or_else(|| coded("invalid", "missing pinned"))?;
         let tx = self.db.transaction()?;
-        let current: String = found(
-            tx.query_row("SELECT label FROM clips WHERE id=?", [id], |r| r.get(0)),
+        let (was_pinned, current): (bool, String) = found(
+            tx.query_row("SELECT pinned,label FROM clips WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            }),
             "clip",
         )?;
         // Only a new label is checked; one already stored, perhaps from a
         // peer, never blocks a pin change.
         if label != current {
             validate_label(label)?;
-            check_board_name(label)?;
+            check_chosen_label(label)?;
         }
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN ?3 ELSE grace END WHERE id=?4",
@@ -619,7 +662,9 @@ impl Store {
             .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
             .exists([id])?
         {
-            queue(&tx, id, "put")?;
+            let edits = if pinned == was_pinned { 0 } else { EDIT_PIN }
+                | if label == current { 0 } else { EDIT_LABEL };
+            queue_put(&tx, id, edits)?;
         }
         tx.commit()?;
         Ok(json!({}))
@@ -650,6 +695,27 @@ impl Store {
         {
             return Ok(json!({"class":placement.class(),"duplicate":true}));
         }
+        let ordinary = placement == Placement::Ordinary;
+        // Whether this capture is a copy made on this device that agents may
+        // read while it is recent.
+        let visible = ordinary
+            && match origin {
+                Origin::Native | Origin::Local => {
+                    !clip.universal && clip.import.is_empty() && READABLE.contains(&clip.kind)
+                }
+                Origin::Restore => clip.visible_before,
+                Origin::Remote | Origin::Rescue => false,
+            };
+        let digest = digest(clip.kind, clip.text, &clip.data);
+        // Only the clipboard repeats itself. A labelled or pinned capture is a
+        // deliberate prefill, and a stage is attributed to its agent.
+        if origin == Origin::Native
+            && clip.label.is_empty()
+            && !clip.pinned
+            && let Some((id, class)) = self.repeat(&digest, placement, visible, &clip)?
+        {
+            return Ok(json!({"id":id,"class":class,"duplicate":true}));
+        }
         if placement == Placement::Vault {
             let id = uuid::Uuid::new_v4().to_string();
             let mut item = json!({"kind":clip.kind,"text":clip.text,"ocr":clip.ocr,
@@ -667,29 +733,10 @@ impl Store {
             return Ok(json!({"id":id,"class":"secret"}));
         }
         let private = placement == Placement::Private;
-        let digest = digest(clip.kind, clip.text, &clip.data);
-        // Only the clipboard repeats itself. A labelled or pinned capture is a
-        // deliberate prefill, and a stage is attributed to its agent.
-        if origin == Origin::Native
-            && clip.label.is_empty()
-            && !clip.pinned
-            && let Some(id) = self.repeat(&digest, private, &clip)?
-        {
-            return Ok(json!({"id":id,"class":placement.class(),"duplicate":true}));
-        }
         let (id, device) = match &clip.remote {
             Some((id, device)) => (id.clone(), *device),
             None => (uuid::Uuid::new_v4().to_string(), self.device.as_str()),
         };
-        let ordinary = placement == Placement::Ordinary;
-        let visible = ordinary
-            && match origin {
-                Origin::Native | Origin::Local => {
-                    !clip.universal && clip.import.is_empty() && READABLE.contains(&clip.kind)
-                }
-                Origin::Restore => clip.visible_before,
-                Origin::Remote | Origin::Rescue => false,
-            };
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
         if blob {
@@ -699,10 +746,17 @@ impl Store {
                 &[&encrypt(&self.key, &clip.data, &id)?],
             )?;
         }
+        // An import keeps its original date for display and ordering, but its
+        // retention counts from now, so an old import never expires at once.
+        let grace = match self.days()? {
+            days if days > 0 && !clip.import.is_empty() => now() + days * DAY,
+            _ => 0,
+        };
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,ord)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
             params![
                 id,
                 clip.kind,
@@ -721,7 +775,12 @@ impl Store {
                 syncable,
                 blob,
                 private,
-                digest
+                digest,
+                // A rescue is the user's "Not a secret" for a vault entry.
+                origin == Origin::Rescue,
+                grace,
+                if visible { now() } else { 0 },
+                DETECTOR
             ],
         )?;
         if blob {
@@ -734,7 +793,10 @@ impl Store {
             tx.execute("INSERT INTO thumbs VALUES(?,?)", params![id, thumb])?;
         }
         if origin != Origin::Remote && syncable {
-            queue(&tx, &id, "put")?;
+            queue_put(&tx, &id, EDIT_ALL)?;
+        }
+        if let Some(receipt) = self.receipt.take() {
+            receipt.record(&tx, Some(&json!({"id":id})), &id)?;
         }
         tx.commit()?;
         Ok(json!({"id":id,"class":placement.class()}))
@@ -760,20 +822,35 @@ impl Store {
         }
     }
 
-    /// Find the clip a capture repeats. Unless the user pinned or labelled it,
-    /// move it to the top (and so to the top of every peer).
-    fn repeat(&mut self, digest: &[u8; 32], private: bool, clip: &Clip) -> Result<Option<String>> {
-        let tx = self.db.transaction()?;
-        let Some((id, kept, syncable)) = tx
+    /// Find the clip a capture repeats and reply with its class. Unless the
+    /// user pinned or labelled it, move it to the top (and so to the top of
+    /// every peer). Identical content takes the stronger verdict: a repeat
+    /// found private or secret makes every ordinary copy private and
+    /// withdraws it, except copies the user declared not a secret, and it
+    /// never goes to the vault a second time. A copy agents may read counts as a fresh local
+    /// observation of the clip, whatever its origin, so its recency window
+    /// starts again here and nowhere else.
+    fn repeat(
+        &mut self,
+        digest: &[u8; 32],
+        placement: Placement,
+        visible: bool,
+        clip: &Clip,
+    ) -> Result<Option<(String, &'static str)>> {
+        let Some((id, kept, syncable, created, private, blob)) = self
+            .db
             .query_row(
-                "SELECT id,pinned OR label!='',syncable FROM clips WHERE digest=? AND private=?
-                 ORDER BY created DESC,rowid DESC LIMIT 1",
-                params![digest, private],
+                "SELECT id,pinned OR label!='',syncable,created,private,blob
+                 FROM clips WHERE digest=? ORDER BY created DESC,ord DESC LIMIT 1",
+                [digest],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, bool>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
                     ))
                 },
             )
@@ -781,15 +858,43 @@ impl Store {
         else {
             return Ok(None);
         };
-        // An import keeps its original date, so it never moves a newer copy down.
-        if !kept
-            && tx.execute(
-                "UPDATE clips SET created=?1 WHERE id=?2 AND created<?1",
+        if blob {
+            self.repair_attachment(&id, digest, &clip.data)?;
+        }
+        let tx = self.db.transaction()?;
+        // Every copy of the content the user has not declared harmless.
+        let demoted = if placement == Placement::Ordinary {
+            Vec::new()
+        } else {
+            tx.prepare("SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified")?
+                .query_map([digest], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for copy in &demoted {
+            tx.execute(
+                "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
+                [copy],
+            )?;
+            Store::withdraw(&tx, self.archive.as_deref(), copy)?;
+        }
+        let demote = demoted.contains(&id);
+        let private = private || demote;
+        // An import keeps its original date, so it never moves a newer copy
+        // down. A copy within the same second still moves to the top here.
+        if !kept && clip.created >= created {
+            tx.execute(
+                "UPDATE clips SET created=?1,ord=(SELECT max(ord)+1 FROM clips) WHERE id=?2",
                 params![clip.created, id],
-            )? == 1
-            && syncable
-        {
-            queue(&tx, &id, "put")?;
+            )?;
+            if syncable && !demote && clip.created > created {
+                queue_put(&tx, &id, EDIT_DATE)?;
+            }
+        }
+        if visible && !private {
+            tx.execute(
+                "UPDATE clips SET visible=1,seen=? WHERE id=?",
+                params![now(), id],
+            )?;
         }
         if !clip.import.is_empty() {
             tx.execute("INSERT INTO imports(origin) VALUES(?)", [clip.import])?;
@@ -801,16 +906,69 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(Some(id))
+        for copy in &demoted {
+            self.grants.remove(copy);
+        }
+        let class = if private { "private" } else { "ordinary" };
+        Ok(Some((id, class)))
+    }
+
+    /// Before incoming bytes are discarded as a duplicate, check that the
+    /// stored attachment they repeat still reads back as the same content,
+    /// and rewrite it from them when it is missing or damaged. While the
+    /// attachment folder is offline nothing can be checked or written; the
+    /// stored copy is assumed intact on the absent drive.
+    fn repair_attachment(&self, id: &str, expected: &[u8; 32], data: &[u8]) -> Result<()> {
+        if !self.blobs_ready() {
+            return Ok(());
+        }
+        if let Ok(stored) = read_attachment(&self.blobs, &self.key, id) {
+            let stored = Zeroizing::new(stored);
+            let (kind, text): (String, String) =
+                self.db
+                    .query_row("SELECT kind,text FROM clips WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+            if digest(&kind, &text, &stored) == *expected {
+                return Ok(());
+            }
+        }
+        archive::replace(
+            &self.db,
+            &self.blobs.join(id),
+            &[&encrypt(&self.key, data, id)?],
+        )
+    }
+
+    /// The storage folders in use: those of the last committed `paths`,
+    /// which take precedence over the folders `open` was given.
+    pub fn storage(&self) -> Result<Value> {
+        let mut folders = json!({"blobs": archive::path_str(&self.blobs)?});
+        if let Some(archive) = &self.archive {
+            folders["archive"] = json!(archive::path_str(archive)?);
+        }
+        Ok(folders)
     }
 
     pub fn thumbnail(&self, id: &str) -> Result<Value> {
-        let data: Vec<u8> = found(
-            self.db
-                .query_row("SELECT data FROM thumbs WHERE id=?", [id], |r| r.get(0)),
+        let (data, private): (Vec<u8>, bool) = found(
+            self.db.query_row(
+                "SELECT data,private FROM thumbs JOIN clips USING(id) WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            ),
             "thumbnail",
         )?;
-        Ok(json!({"data":b64(data)}))
+        Ok(json!({"data":b64(data),"private":private}))
+    }
+
+    pub fn privacy(&self, id: &str) -> Result<Value> {
+        let private: bool = found(
+            self.db
+                .query_row("SELECT private FROM clips WHERE id=?", [id], |r| r.get(0)),
+            "clip",
+        )?;
+        Ok(json!({"private":private}))
     }
 
     pub fn set_thumbnail(&mut self, id: &str, encoded: &str) -> Result<Value> {
@@ -835,12 +993,12 @@ impl Store {
         // Agent visibility is never widened after capture. The user can still
         // share the clip with an explicit grant.
         if tx.execute(
-            "UPDATE clips SET private=0,syncable=?2,hoardable=?2 WHERE id=?1 AND private",
+            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 WHERE id=?1 AND private",
             params![id, syncable],
         )? == 1
             && syncable
         {
-            queue(&tx, id, "put")?;
+            queue_put(&tx, id, EDIT_ALL)?;
         }
         tx.commit()?;
         Ok(json!({}))
@@ -851,28 +1009,76 @@ impl Store {
             .ok_or_else(|| coded("vault_unavailable", "The Sensitive Vault is unavailable."))
     }
 
-    /// The user's "Move to Vault" for a private clip. The vault's 30 days start now.
+    /// The user's "Move to Vault" for a private clip. The vault's 30 days
+    /// start now. The entry, the withdrawal of any copy that reached the relay
+    /// and the removal from history commit together; files that cannot be
+    /// removed yet are reported like `delete` does.
     pub fn vault_move(&mut self, id: &str) -> Result<Value> {
-        self.vault_ready()?;
-        let mut clip = self.full(id)?;
+        let public = self.vault_ready()?;
+        let mut item = self.vault_item(id)?;
+        let vault = uuid::Uuid::new_v4().to_string();
+        let moved = self.move_to_vault(public, id, &vault, &item);
+        wipe(&mut item);
+        let waiting = moved?;
+        let problems = if waiting > 0 {
+            vec![archive::storage_problem(waiting)]
+        } else {
+            Vec::new()
+        };
+        Ok(json!({"id":vault,"problems":problems}))
+    }
+
+    /// The vault item for a private clip: its content and source.
+    fn vault_item(&self, id: &str) -> Result<Value> {
+        let (mut clip, blob) = self.metadata(id)?;
+        let private = clip["private"] == true;
         let mut item = json!({});
-        for field in ["kind", "text", "ocr", "source", "data"] {
-            if let Some(value) = clip.get_mut(field) {
-                item[field] = value.take();
+        for field in ["kind", "text", "ocr", "source"] {
+            item[field] = clip[field].take();
+        }
+        wipe(&mut clip);
+        if !private {
+            wipe(&mut item);
+            return Err(coded("invalid", "only private clips move to the vault"));
+        }
+        if blob {
+            match read_attachment(&self.blobs, &self.key, id) {
+                Ok(data) => item["data"] = Value::String(b64(Zeroizing::new(data).as_slice())),
+                Err(error) => {
+                    wipe(&mut item);
+                    return Err(error);
+                }
             }
         }
-        let stored = if clip["private"] == true {
-            let vault = uuid::Uuid::new_v4().to_string();
-            self.deposit(&vault, now(), s(&item, "source"), s(&item, "kind"), &item)
-                .map(|()| vault)
-        } else {
-            Err(coded("invalid", "only private clips move to the vault"))
-        };
-        wipe(&mut item);
-        wipe(&mut clip);
-        let vault = stored?;
-        self.delete(id, false)?;
-        Ok(json!({"id":vault}))
+        Ok(item)
+    }
+
+    /// Deposit `item` as vault entry `vault` and remove clip `id` in one
+    /// transaction. Returns how many of its files wait for removal.
+    fn move_to_vault(
+        &mut self,
+        public: [u8; 32],
+        id: &str,
+        vault: &str,
+        item: &Value,
+    ) -> Result<i64> {
+        let tx = self.db.transaction()?;
+        seal_entry(
+            &tx,
+            public,
+            self.kem.as_ref(),
+            vault,
+            now(),
+            s(item, "source"),
+            s(item, "kind"),
+            item,
+        )?;
+        Store::withdraw(&tx, self.archive.as_deref(), id)?;
+        let paths =
+            archive::remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        tx.commit()?;
+        self.grants.remove(id);
+        archive::remove_now(&self.db, &paths)
     }
 
     /// Count vault entries without any key, so a shell can show the count.
@@ -887,20 +1093,6 @@ impl Store {
             summary["newest"] = json!(newest);
         }
         Ok(summary)
-    }
-
-    /// Discard every vault entry and bind new keys. The shell authenticates the user first.
-    pub fn vault_reset(&mut self, q: &Value) -> Result<Value> {
-        let public = key(req(q, "publicKey")?)?;
-        let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM vault", [])?;
-        tx.execute("DELETE FROM epochs", [])?;
-        tx.execute("DELETE FROM settings WHERE k='public'", [])?;
-        let kem = vault::bind(&tx, Some(public), q.get("vaultMLKEM768"))?;
-        tx.commit()?;
-        self.public = Some(public);
-        self.kem = kem;
-        Ok(json!({}))
     }
 
     pub fn generate(&mut self, q: &Value) -> Result<Value> {
@@ -953,29 +1145,16 @@ impl Store {
         import: &str,
     ) -> Result<()> {
         let public = self.vault_ready()?;
-        let epoch = created / DAY;
         let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO epochs VALUES(?,?)",
-            params![epoch, OsRng.r#gen::<[u8; 32]>().as_slice()],
-        )?;
-        let k: Zeroizing<[u8; 32]> = Zeroizing::new(tx.query_row(
-            "SELECT key FROM epochs WHERE epoch=?",
-            [epoch],
-            |r| r.get(0),
-        )?);
-        let boxed = encrypt(
-            &k,
-            &seal(public, &Zeroizing::new(serde_json::to_vec(item)?))?,
+        seal_entry(
+            &tx,
+            public,
+            self.kem.as_ref(),
             id,
-        )?;
-        let boxed = match &self.kem {
-            Some(pk) => vault::protect(pk, &boxed, id)?,
-            None => boxed,
-        };
-        tx.execute(
-            "INSERT INTO vault VALUES(?,?,?,?,?,?)",
-            params![id, created, source, kind, boxed, epoch],
+            created,
+            source,
+            kind,
+            item,
         )?;
         if !import.is_empty() {
             tx.execute("INSERT INTO imports(origin) VALUES(?)", [import])?;
@@ -995,10 +1174,13 @@ impl Store {
         entry: Option<&[u8; 32]>,
     ) -> Result<Value> {
         check(
-            matches!(op, "vault" | "reveal" | "rescue"),
+            matches!(op, "vault" | "reveal" | "rescue" | "vaultReset"),
             "invalid",
             "invalid vault operation",
         )?;
+        if op == "vaultReset" {
+            return self.vault_reset(id, private, entry);
+        }
         let public = self.vault_ready()?;
         let secret = crypto_box::SecretKey::from(*private);
         check(
@@ -1031,7 +1213,7 @@ impl Store {
         let mut value: Value =
             serde_json::from_slice(&unseal(&secret, &decrypt(&k, &boxed, id)?)?)?;
         if op == "reveal" {
-            return Ok(json!({"item":value}));
+            return Ok(wrap("item", value));
         }
         if kind == "password" {
             wipe(&mut value);
@@ -1051,10 +1233,63 @@ impl Store {
         Ok(json!({}))
     }
 }
-pub fn queue(db: &Connection, id: &str, op: &str) -> Result<()> {
+/// Write one vault entry inside the caller's transaction, under the epoch
+/// key of its creation day and, when bound, the enclave key.
+#[allow(clippy::too_many_arguments)]
+fn seal_entry(
+    tx: &Connection,
+    public: [u8; 32],
+    kem: Option<&aws_lc_rs::kem::EncapsulationKey>,
+    id: &str,
+    created: i64,
+    source: &str,
+    kind: &str,
+    item: &Value,
+) -> Result<()> {
+    let epoch = created / DAY;
+    tx.execute(
+        "INSERT OR IGNORE INTO epochs VALUES(?,?)",
+        params![epoch, OsRng.r#gen::<[u8; 32]>().as_slice()],
+    )?;
+    let k: Zeroizing<[u8; 32]> = Zeroizing::new(tx.query_row(
+        "SELECT key FROM epochs WHERE epoch=?",
+        [epoch],
+        |r| r.get(0),
+    )?);
+    let boxed = encrypt(&k, &seal(public, &encode_exact(item, 0))?, id)?;
+    let boxed = match kem {
+        Some(pk) => vault::protect(pk, &boxed, id)?,
+        None => boxed,
+    };
+    tx.execute(
+        "INSERT INTO vault VALUES(?,?,?,?,?,?)",
+        params![id, created, source, kind, boxed, epoch],
+    )?;
+    Ok(())
+}
+
+pub fn queue_delete(db: &Connection, id: &str) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO pending VALUES(?,?,?)",
-        params![id, op, uuid::Uuid::new_v4().to_string()],
+        "INSERT OR REPLACE INTO pending(id,op,nonce) VALUES(?,'delete',?)",
+        params![id, uuid::Uuid::new_v4().to_string()],
+    )?;
+    Ok(())
+}
+
+/// Which fields a queued upload changes. In a merge with a concurrent remote
+/// version, the fields it does not change take the remote value.
+pub(crate) const EDIT_DATE: i64 = 1;
+pub(crate) const EDIT_PIN: i64 = 2;
+pub(crate) const EDIT_LABEL: i64 = 4;
+pub(crate) const EDIT_ALL: i64 = 7;
+
+/// Queue an upload of `id`, adding `edits` to those already waiting.
+pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
+         ON CONFLICT(id) DO UPDATE SET nonce=?2,
+           edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
+        params![id, uuid::Uuid::new_v4().to_string(), edits],
     )?;
     Ok(())
 }
@@ -1172,6 +1407,32 @@ mod tests {
             3
         );
         assert!(!db.db.prepare("SELECT 1 FROM pending")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_imports_are_kept_for_a_full_retention_period() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let old = now() - 40 * DAY;
+        let import = |id: &str, text: &str| json!({"kind":"text","source":"Pesty","text":text,"importId":id,"created":old});
+        let private = db.native("capture", &import("p1", TEST_SECRET))?;
+        assert_eq!(private["class"], "private");
+        let ordinary = db.native("capture", &import("o1", "imported note"))?;
+        for sync in [false, true] {
+            db.maintain(&json!({"syncEnabled":sync}))?;
+        }
+        for clip in [&private, &ordinary] {
+            let item = db.native("get", &json!({"id":clip["id"]}))?;
+            assert_eq!(item["item"]["created"], old);
+        }
+        assert_eq!(
+            db.native("capture", &import("p1", TEST_SECRET))?,
+            json!({"class":"private","duplicate":true})
+        );
+        // Retention runs from the import.
+        db.db.execute("UPDATE clips SET grace=?", [now() - 1])?;
+        db.maintain(&json!({"syncEnabled":false}))?;
+        assert_eq!(db.count("SELECT count(*) FROM clips")?, 0);
         Ok(())
     }
 
@@ -1337,12 +1598,160 @@ mod tests {
         let prefill = json!({"kind":"text","text":"hello","source":"Pesty","label":"Greetings"});
         assert_ne!(db.capture(&prefill, Origin::Native)?["id"], first);
         assert_ne!(db.capture(&hello, Origin::Local)?["id"], first);
-        // Possible secrets never merge with ordinary clips.
-        assert_ne!(db.capture_as(&hello, Class::Private)?["id"], first);
         assert_eq!(
             db.count("SELECT count(*) FROM clips WHERE text='hello'")?,
-            4
+            3
         );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_reports_the_committed_folders() -> Result<()> {
+        let (t, mut db) = test_store();
+        let blobs = fs::canonicalize(t.path().join("blobs"))?;
+        assert_eq!(
+            db.native("storage", &json!({}))?,
+            json!({"blobs":blobs.to_str().unwrap()})
+        );
+        let archive = t.path().join("archive");
+        db.paths(&json!({"blobs":blobs,"archive":archive}))?;
+        let archive = fs::canonicalize(archive)?;
+        assert_eq!(
+            db.native("storage", &json!({}))?,
+            json!({"blobs":blobs.to_str().unwrap(),"archive":archive.to_str().unwrap()})
+        );
+        // A later open with other folders keeps the committed ones.
+        let reopened = json!({"db":t.path().join("db"),"blobs":t.path().join("elsewhere"),
+            "device":"test","key":b64([42;32])});
+        drop(db);
+        let (mut db, _) = Store::open(&reopened)?;
+        assert_eq!(
+            db.native("storage", &json!({}))?["archive"],
+            archive.to_str().unwrap()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_repairs_a_missing_or_damaged_attachment() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let bytes = b64(png(8, 8));
+        let image = |extra: Value| {
+            let mut q = json!({"kind":"png","source":"screen","data":bytes});
+            q.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            q
+        };
+        let id = db.native("capture", &image(json!({})))?["id"].clone();
+        let id = id.as_str().unwrap();
+        let blob = db.blobs.join(id);
+        let shown = |db: &mut Store| -> Result<Value> {
+            Ok(db.native("get", &json!({"id":id}))?["item"]["data"].clone())
+        };
+        // Lost: an import of the same image restores it and is marked done.
+        fs::remove_file(&blob)?;
+        assert_eq!(
+            failure(db.native("get", &json!({"id":id}))),
+            "storage_unavailable"
+        );
+        let again = db.native(
+            "capture",
+            &image(json!({"importId":"p1","created":now() - 50})),
+        )?;
+        assert_eq!(again, json!({"id":id,"class":"ordinary","duplicate":true}));
+        assert_eq!(shown(&mut db)?, bytes);
+        assert_eq!(
+            db.native("capture", &image(json!({"importId":"p1"})))?,
+            json!({"class":"ordinary","duplicate":true})
+        );
+        // Damaged: rewritten whole, with nothing left behind.
+        fs::write(&blob, b"damaged")?;
+        assert_eq!(db.native("capture", &image(json!({})))?["id"], id);
+        assert_eq!(shown(&mut db)?, bytes);
+        assert_eq!(fs::read_dir(&db.blobs)?.count(), 1);
+        assert_eq!(db.count("SELECT count(*) FROM garbage")?, 0);
+        // An intact attachment is left alone.
+        let sealed = fs::read(&blob)?;
+        assert_eq!(db.native("capture", &image(json!({})))?["id"], id);
+        assert_eq!(fs::read(&blob)?, sealed);
+        // With the attachment folder unplugged nothing can be checked, and the
+        // stored copy is trusted.
+        let unplugged = db.blobs.with_file_name("unplugged");
+        fs::rename(&db.blobs, &unplugged)?;
+        assert_eq!(db.native("capture", &image(json!({})))?["id"], id);
+        fs::rename(&unplugged, &db.blobs)?;
+        assert_eq!(fs::read(&blob)?, sealed);
+        Ok(())
+    }
+
+    #[test]
+    fn identical_content_takes_the_stronger_verdict() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let bytes = b64(png(8, 8));
+        let image = |ocr: &str| json!({"kind":"png","source":"screen","data":bytes,"ocr":ocr});
+        let id = db.native("capture", &image("harbour at dusk"))?["id"].clone();
+        let id = id.as_str().unwrap();
+        db.native("edit", &json!({"id":id,"label":"Trips","pinned":true}))?;
+        // OCR now finds a secret in the same image: the ordinary clip becomes
+        // private, its queued upload is dropped and its relay copy deleted. It
+        // never goes to the vault a second time.
+        let again = db.native("capture", &image("password: Huginn2026!"))?;
+        assert_eq!(again, json!({"id":id,"class":"private","duplicate":true}));
+        assert_eq!(
+            db.count("SELECT count(*) FROM clips WHERE private AND NOT visible AND NOT syncable AND NOT hoardable")?,
+            1
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM pending WHERE op!='delete'")?,
+            0
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM pending WHERE op='delete'")?,
+            1
+        );
+        assert_eq!(db.count("SELECT count(*) FROM vault")?, 0);
+        // An ordinary repeat never weakens it.
+        assert_eq!(
+            db.native("capture", &image("harbour at dusk"))?["class"],
+            "private"
+        );
+        // Content the user declared not a secret keeps that verdict.
+        let scan = |ocr: &str, unchecked: bool| {
+            json!({"kind":"png","source":"screen",
+            "data":b64(png(9, 9)),"ocr":ocr,"private":unchecked})
+        };
+        let scanned = db.native("capture", &scan("", true))?;
+        assert_eq!(scanned["class"], "private");
+        let scanned = scanned["id"].as_str().unwrap();
+        db.native("declassify", &json!({"id":scanned}))?;
+        assert_eq!(
+            db.native("capture", &scan("password: Huginn2026!", false))?,
+            json!({"id":scanned,"class":"ordinary","duplicate":true})
+        );
+        assert_eq!(
+            db.count("SELECT count(*) FROM clips WHERE NOT private AND syncable")?,
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeat_within_the_same_second_moves_to_the_top() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let created = now() - 200;
+        let note =
+            |text: &str| json!({"kind":"text","source":"editor","text":text,"created":created});
+        let a = db.native("capture", &note("A"))?["id"].clone();
+        let b = db.native("capture", &note("B"))?["id"].clone();
+        assert_eq!(db.native("capture", &note("A"))?["id"], a);
+        let order: Vec<_> = db.native("list", &json!({}))?["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect();
+        assert_eq!(order, [a, b]);
         Ok(())
     }
 
@@ -1387,7 +1796,7 @@ mod tests {
             json!({"query":"words"}),
             json!({"query":"hu"}),
             json!({"board":"pinned"}),
-            json!({"board":"Board"}),
+            json!({"label":"Board"}),
         ] {
             assert!(!ids(&db, hidden.clone())?.contains(&json!(id)), "{hidden}");
         }
@@ -1400,7 +1809,7 @@ mod tests {
                 .prepare("SELECT 1 FROM pending WHERE id=? AND op='put'")?
                 .exists([&id])?
         );
-        assert!(ids(&db, json!({"board":"Board"}))?.contains(&json!(id)));
+        assert!(ids(&db, json!({"label":"Board"}))?.contains(&json!(id)));
         assert_eq!(failure(db.declassify("missing")), "not_found");
         Ok(())
     }
@@ -1413,9 +1822,12 @@ mod tests {
             db.capture(&image(json!(true)), Origin::Native)?["class"],
             "private"
         );
+        let checked = json!({"kind":"png","source":"screen","data":b64(png(8, 9)),"private":false});
+        assert_eq!(db.capture(&checked, Origin::Native)?["class"], "ordinary");
+        // A later checked copy of the same image never weakens the verdict.
         assert_eq!(
             db.capture(&image(json!(false)), Origin::Native)?["class"],
-            "ordinary"
+            "private"
         );
         assert_eq!(
             failure(db.capture(&image(json!("yes")), Origin::Native)),
@@ -1472,7 +1884,74 @@ mod tests {
     }
 
     #[test]
-    fn a_vault_reset_discards_entries_and_binds_new_keys() -> Result<()> {
+    fn a_synced_clip_moved_to_the_vault_is_withdrawn_everywhere() -> Result<()> {
+        let (root, mut db) = test_store();
+        db.paths(&json!({"blobs":db.blobs,"archive":root.path().join("archive")}))?;
+        let keys = pair();
+        db.public = Some(key(req(&keys, "publicKey")?)?);
+        let note = json!({"kind":"text","text":"bank note","source":"editor"});
+        let id = req(&db.native("capture", &note)?, "id")?.to_owned();
+        // It reached the relay and this device's archive before it was
+        // found to be private.
+        db.archive_one(&id)?;
+        db.db.execute("DELETE FROM pending", [])?;
+        db.db
+            .execute("INSERT INTO versions(id,nonce) VALUES(?,'relay')", [&id])?;
+        db.db.execute(
+            "UPDATE clips SET private=1,visible=0,syncable=0,hoardable=0 WHERE id=?",
+            [&id],
+        )?;
+        let moved = db.native("vaultMove", &json!({"id":id}))?;
+        assert_eq!(moved["problems"], json!([]));
+        assert_eq!(failure(db.native("get", &json!({"id":id}))), "not_found");
+        assert_eq!(db.count("SELECT count(*) FROM archives")?, 0);
+        // A signed deletion removes it from the relay and every peer.
+        let (op, withdrawn): (String, bool) = db.db.query_row(
+            "SELECT op,EXISTS(SELECT 1 FROM withdrawals w WHERE w.nonce=p.nonce) FROM pending p WHERE id=?",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((op.as_str(), withdrawn), ("delete", true));
+        let access = json!({"privateKey":keys["privateKey"],"id":moved["id"]});
+        assert_eq!(db.native("reveal", &access)?["item"]["text"], "bank note");
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_vault_move_changes_nothing_and_cleanup_is_reported() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let keys = pair();
+        db.public = Some(key(req(&keys, "publicKey")?)?);
+        let private = db.capture_as(
+            &json!({"kind":"png","text":"card","source":"camera","data":b64(png(8, 8))}),
+            Class::Private,
+        )?;
+        let id = req(&private, "id")?.to_owned();
+        db.db.execute_batch(
+            "CREATE TEMP TRIGGER broken BEFORE DELETE ON clips BEGIN SELECT RAISE(FAIL,'test failure'); END;",
+        )?;
+        for _ in 0..2 {
+            assert!(db.native("vaultMove", &json!({"id":id})).is_err());
+        }
+        assert_eq!(db.count("SELECT count(*) FROM vault")?, 0);
+        assert_eq!(db.count("SELECT count(*) FROM clips WHERE private")?, 1);
+        db.db.execute_batch("DROP TRIGGER broken")?;
+        // An attachment that cannot be removed yet is reported.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&db.blobs, fs::Permissions::from_mode(0o500))?;
+            let moved = db.native("vaultMove", &json!({"id":id}));
+            fs::set_permissions(&db.blobs, fs::Permissions::from_mode(0o700))?;
+            assert_eq!(moved?["problems"][0]["code"], "storage_unavailable");
+            assert_eq!(db.count("SELECT count(*) FROM vault")?, 1);
+            assert_eq!(db.count("SELECT count(*) FROM clips")?, 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_vault_reset_needs_the_new_private_key_and_binds_it() -> Result<()> {
         let t = tempfile::tempdir()?;
         let old = pair();
         let mut options = json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test",
@@ -1484,20 +1963,145 @@ mod tests {
         options["publicKey"] = new["publicKey"].clone();
         let (mut db, opened) = Store::open(&options)?;
         assert_eq!(opened["vault"], "unavailable");
+        // The former request named a public key only; any key, even an
+        // unusable one, destroyed the entries.
+        let unusable = json!({"publicKey":b64([0u8; 32])});
+        assert_eq!(failure(db.native("vaultReset", &unusable)), "invalid");
+        // Without a current challenge nothing happens.
+        let reset = |db: &mut Store, id: &Value, private: &Value| {
+            db.native("vaultReset", &json!({"id":id,"privateKey":private}))
+        };
+        assert_eq!(
+            failure(reset(&mut db, &json!("none"), &new["privateKey"])),
+            "invalid"
+        );
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        assert!(challenge.get("encapsulation").is_none());
+        assert_eq!(
+            failure(reset(&mut db, &json!("other"), &new["privateKey"])),
+            "invalid"
+        );
+        // A challenge is used up by any attempt.
+        assert_eq!(
+            failure(reset(&mut db, &challenge["id"], &new["privateKey"])),
+            "invalid"
+        );
         assert_eq!(db.vault_summary()?["count"], 1);
-        assert_eq!(failure(db.vault_reset(&json!({}))), "invalid");
-        db.native("vaultReset", &json!({"publicKey":new["publicKey"]}))?;
+        let invalid_kem = json!({"vaultMLKEM768":b64([0u8; 32])});
+        assert_eq!(
+            failure(db.native("vaultResetChallenge", &invalid_kem)),
+            "invalid"
+        );
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        db.reset.as_mut().unwrap().expire();
+        assert_eq!(
+            failure(reset(&mut db, &challenge["id"], &new["privateKey"])),
+            "invalid"
+        );
+        assert_eq!(db.vault_summary()?["count"], 1);
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        reset(&mut db, &challenge["id"], &new["privateKey"])?;
         assert_eq!(db.vault_summary()?, json!({"count":0}));
         assert_eq!(db.count("SELECT count(*) FROM epochs")?, 0);
         let generated = db.native("generate", &json!({}))?;
         let access = json!({"privateKey":new["privateKey"],"id":generated["id"]});
-        db.vault("reveal", &access)?;
+        db.native("reveal", &access)?;
         drop(db);
         let (_, opened) = Store::open(&options)?;
         assert_eq!(opened, json!({"vault":"ready"}));
         options["publicKey"] = old["publicKey"].clone();
         let (_, opened) = Store::open(&options)?;
         assert_eq!(opened["vault"], "unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn contract_vault_disable_preserves_binding_and_stops_deposits_until_reset() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let entry = db.native("generate", &json!({}))?;
+        let challenge = db.native("vaultResetChallenge", &json!({}))?;
+        db.native("vaultDisable", &json!({}))?;
+        db.native("vaultDisable", &json!({}))?;
+        assert_eq!(
+            failure(db.native("vaultChallenge", &entry)),
+            "vault_unavailable"
+        );
+        assert_eq!(
+            failure(db.native("generate", &json!({}))),
+            "vault_unavailable"
+        );
+        let keys = pair();
+        assert_eq!(failure(db.native("vault", &keys)), "vault_unavailable");
+        let captured = db.native(
+            "capture",
+            &json!({"kind":"text","text":TEST_SECRET,"source":"app"}),
+        )?;
+        assert_eq!(captured["class"], "private");
+        assert_eq!(db.vault_summary()?["count"], 1);
+        assert_eq!(db.count("SELECT count(*) FROM pending")?, 0);
+        let reset = |id: &Value| json!({"id":id,"privateKey":keys["privateKey"]});
+        assert_eq!(
+            failure(db.native("vaultReset", &reset(&challenge["id"]))),
+            "invalid"
+        );
+        let new = db.native("vaultResetChallenge", &json!({}))?;
+        db.native("vaultReset", &reset(&new["id"]))?;
+        db.native("generate", &json!({}))?;
+        Ok(())
+    }
+
+    #[test]
+    fn contract_retention_precondition_rejects_stale_values_without_dirtying_policy() -> Result<()>
+    {
+        let (_dir, mut db) = test_store();
+        let stale = json!({"days":10,"expectedDays":30});
+        db.set_days(7, false)?;
+        let error = db.native("retention", &stale).unwrap_err();
+        assert_eq!(code_of(&error), "stale");
+        assert_eq!(db.days()?, 7);
+        assert_eq!(
+            db.count("SELECT count(*) FROM settings WHERE k='policyDirty'")?,
+            0
+        );
+        for bad in [
+            json!({"expectedDays":7}),
+            json!({"days":0,"expectedDays":"7"}),
+            json!({"days":null}),
+        ] {
+            assert_eq!(failure(db.native("retention", &bad)), "invalid");
+        }
+        assert_eq!(
+            db.native("retention", &json!({"days":0,"expectedDays":7}))?,
+            json!({"days":0})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn contract_thumbnail_and_privacy_follow_demotion_at_the_same_id() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let mut q =
+            json!({"kind":"png","source":"app","data":b64(b"image"),"thumb":b64(png(12,13))});
+        let id = db.native("capture", &q)?["id"].clone();
+        for private in [false, true] {
+            if private {
+                q["private"] = json!(true);
+                assert_eq!(db.native("capture", &q)?["id"], id);
+            }
+            assert_eq!(
+                db.native("thumbnail", &json!({"id":id}))?,
+                json!({"data":q["thumb"],"private":private})
+            );
+            assert_eq!(
+                db.native("privacy", &json!({"id":id}))?,
+                json!({"private":private})
+            );
+        }
+        db.native("delete", &json!({"id":id}))?;
+        assert_eq!(
+            failure(db.native("privacy", &json!({"id":id}))),
+            "not_found"
+        );
         Ok(())
     }
 
@@ -1544,7 +2148,7 @@ mod tests {
         }
         let expected = db
             .db
-            .prepare("SELECT id FROM clips ORDER BY created DESC,rowid DESC")?
+            .prepare("SELECT id FROM clips ORDER BY created DESC,ord DESC")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut seen = Vec::new();
@@ -1614,36 +2218,99 @@ mod tests {
     }
 
     #[test]
-    fn local_labels_cannot_take_board_names() -> Result<()> {
+    fn boards_and_labels_filter_separately_and_no_label_is_reserved() -> Result<()> {
         let (_t, mut db) = test_store();
-        for label in [
-            "all", "pinned", "Staged", "PRIVATE", " vault ", "archive", "activity",
-        ] {
-            let q = json!({"kind":"text","text":"note","source":"editor","label":label});
-            assert_eq!(
-                failure(db.capture(&q, Origin::Native)),
-                "invalid",
-                "{label}"
-            );
-        }
-        let id = db.capture(
-            &json!({"kind":"text","text":"note","source":"editor","label":"Pinboard"}),
-            Origin::Native,
-        )?["id"]
-            .clone();
-        let edit = json!({"id":id,"label":"Vault","pinned":false});
-        assert_eq!(failure(db.edit(&edit)), "invalid");
-        // A label from a peer or from the archive stays, and stays editable.
-        let remote = json!({"kind":"text","text":"from afar","source":"editor","label":"pinned",
-            "id":uuid::Uuid::new_v4().to_string(),"device":"pc"});
-        let remote = db.capture(&remote, Origin::Remote)?;
-        db.edit(&json!({"id":remote["id"],"label":"pinned","pinned":true}))?;
-        assert_eq!(db.full(req(&remote, "id")?)?["pinned"], true);
-        let restored = db.capture(
-            &json!({"kind":"text","text":"back","source":"editor","label":"staged"}),
-            Origin::Restore,
+        let capture = |db: &mut Store, extra: Value| -> Result<String> {
+            let mut q = json!({"kind":"text","text":"note","source":"Pesty","importId":uuid::Uuid::new_v4().to_string()});
+            q.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Ok(req(&db.native("capture", &q)?, "id")?.to_owned())
+        };
+        // An imported board may carry a built-in board's name.
+        let named_pinned = capture(&mut db, json!({"label":"Pinned","pinned":true}))?;
+        let plain_pinned = capture(&mut db, json!({"pinned":true}))?;
+        let lower = capture(&mut db, json!({"label":"pinned"}))?;
+        let ids = |db: &mut Store, q: Value| -> Result<Vec<String>> {
+            Ok(db.native("list", &q)?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| s(i, "id").to_owned())
+                .collect())
+        };
+        assert_eq!(
+            ids(&mut db, json!({"board":"pinned"}))?,
+            [plain_pinned.clone(), named_pinned.clone()]
+        );
+        assert_eq!(
+            ids(&mut db, json!({"label":"Pinned"}))?,
+            std::slice::from_ref(&named_pinned)
+        );
+        assert_eq!(
+            ids(&mut db, json!({"label":"pinned"}))?,
+            std::slice::from_ref(&lower)
+        );
+        assert_eq!(
+            ids(&mut db, json!({"board":"pinned","label":"Pinned"}))?,
+            std::slice::from_ref(&named_pinned)
+        );
+        assert_eq!(
+            ids(&mut db, json!({"board":"pinned","label":"pinned"}))?,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            failure(db.native("list", &json!({"board":"Pinned"}))),
+            "invalid"
+        );
+        db.native(
+            "edit",
+            &json!({"id":plain_pinned,"label":"Vault","pinned":true}),
         )?;
-        assert_eq!(db.full(req(&restored, "id")?)?["label"], "staged");
+        assert_eq!(ids(&mut db, json!({"label":"Vault"}))?, [plain_pinned]);
+        let mut labels = db.native("boards", &json!({}))?["labels"].clone();
+        labels
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|l| l.to_string());
+        assert_eq!(labels, json!(["Pinned", "Vault", "pinned"]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_never_matches_private_clips_on_any_board() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let private = db.capture_as(
+            &json!({"kind":"png","text":"zqvault phrase","ocr":"blue kqw lettering","source":"editor",
+                "data":b64(png(8, 8)),"label":"Keys"}),
+            Class::Private,
+        )?;
+        let id = json!(req(&private, "id")?);
+        let ids = |db: &mut Store, q: Value| -> Result<Vec<Value>> {
+            Ok(db.native("list", &q)?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].clone())
+                .collect())
+        };
+        for board in ["all", "private"] {
+            for query in ["z", "zqvault", "phrase", "kqw", "lettering"] {
+                let q = json!({"board":board,"query":query});
+                assert_eq!(ids(&mut db, q.clone())?, Vec::<Value>::new(), "{q}");
+            }
+        }
+        // Without a query the private board and the full history list it masked.
+        assert_eq!(
+            ids(&mut db, json!({"board":"private"}))?,
+            std::slice::from_ref(&id)
+        );
+        assert_eq!(ids(&mut db, json!({}))?, std::slice::from_ref(&id));
+        assert_eq!(
+            ids(&mut db, json!({"board":"private","label":"Keys"}))?,
+            [id]
+        );
+        assert_eq!(ids(&mut db, json!({"label":"Keys"}))?, Vec::<Value>::new());
         Ok(())
     }
 

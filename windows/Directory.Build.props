@@ -1,0 +1,9 @@
+<Project>
+  <!-- Restores resolve exactly the packages in each project's committed packages.lock.json. CI
+       (CI=true) refuses any difference, so a dependency changes only through a reviewed lock file.
+       After changing a package reference, run dotnet restore and commit the updated lock file. -->
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
+    <RestoreLockedMode Condition="'$(CI)' == 'true'">true</RestoreLockedMode>
+  </PropertyGroup>
+</Project>

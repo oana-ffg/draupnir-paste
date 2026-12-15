@@ -18,8 +18,8 @@ use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
-use store::{Store, queue};
-use zeroize::Zeroize;
+use store::Store;
+use zeroize::{Zeroize, Zeroizing};
 
 const DAY: i64 = 86400;
 /// Where a capture comes from. It decides which fields are trusted and
@@ -114,7 +114,50 @@ fn with_store<T>(f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         .as_mut()
         .ok_or_else(|| coded("invalid", "open history first"))?)
 }
+/// The value observed under the store lock when the comparison failed.
+#[derive(Debug)]
+struct CurrentDays(i64);
+impl std::fmt::Display for CurrentDays {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Retention changed to {} days. Review it and try again.",
+            self.0
+        )
+    }
+}
+
 impl Store {
+    fn retention(&mut self, q: &Value) -> Result<Value> {
+        let days = |value: &Value| {
+            value
+                .as_i64()
+                .filter(|n| (0..=36500).contains(n))
+                .ok_or_else(|| coded("invalid", "invalid days"))
+        };
+        let current = self.days()?;
+        let Some(value) = q.get("days") else {
+            check(
+                q.get("expectedDays").is_none(),
+                "invalid",
+                "expectedDays requires days",
+            )?;
+            return Ok(json!({"days":current}));
+        };
+        let requested = days(value)?;
+        if let Some(expected) = q.get("expectedDays")
+            && days(expected)? != current
+        {
+            return Err(coded(
+                "stale",
+                "Retention changed. Review the current value and try again.",
+            )
+            .context(CurrentDays(current)));
+        }
+        self.set_days(requested, true)?;
+        Ok(json!({"days":requested}))
+    }
+
     fn native(&mut self, op: &str, q: &Value) -> Result<Value> {
         match op {
             "capture" => self.capture(q, Origin::Native),
@@ -128,25 +171,28 @@ impl Store {
             "declassify" => self.declassify(req(q, "id")?),
             "audit" => self.audit_log(),
             "slots" => Ok(self.slots.metadata()),
+            "storage" => self.storage(),
             "grant" => self.grant(req(q, "id")?),
             "grantArchive" => self.grant_archive(),
             "archiveSearch" => self.archive_search(q, archive::Reader::Owner),
             "archiveDelete" => self.archive_delete(req(q, "id")?),
             "revokeGrants" => self.revoke_grants(),
-            "retention" => {
-                if let Some(days) = q["days"].as_i64() {
-                    check((0..=36500).contains(&days), "invalid", "invalid days")?;
-                    self.set_days(days, true)?;
-                }
-                Ok(json!({"days":self.days()?}))
+            "retention" => self.retention(q),
+            "vaultDisable" => {
+                self.public = None;
+                self.kem = None;
+                self.reset = None;
+                Ok(json!({}))
             }
+            "privacy" => self.privacy(req(q, "id")?),
+            "auditOutcome" => self.audit_outcome(q),
             "generate" => self.generate(q),
             "vaultChallenge" => self.vault_challenge(req(q, "id")?),
-            "vault" | "reveal" | "rescue" => self.vault(op, q),
+            "vault" | "reveal" | "rescue" | "vaultReset" => self.vault(op, q),
             "forget" => self.forget(req(q, "id")?),
             "vaultMove" => self.vault_move(req(q, "id")?),
             "vaultSummary" => self.vault_summary(),
-            "vaultReset" => self.vault_reset(q),
+            "vaultResetChallenge" => self.vault_reset_challenge(q),
             _ => Err(coded("invalid", "unknown operation")),
         }
     }
@@ -158,6 +204,7 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
     }
     match op {
         "keypair" => Ok(pair()),
+        "vaultBinding" => vault::binding(q),
         "checkVaultEnrollment" => vault::check_enrollment(q),
         "open" => {
             let mut guard = STORE
@@ -206,22 +253,44 @@ impl std::io::Write for Measure {
     }
 }
 
+/// Encode JSON into a buffer allocated once at its final size, plus `spare`
+/// bytes. A growing buffer would leave copies of secrets in freed memory.
+fn encode_exact(value: &Value, spare: usize) -> Zeroizing<Vec<u8>> {
+    let mut size = Measure(0);
+    serde_json::to_writer(&mut size, value).expect("JSON values always serialize");
+    let mut encoded = Zeroizing::new(Vec::with_capacity(size.0 + spare));
+    serde_json::to_writer(&mut *encoded, value).expect("JSON values always serialize");
+    encoded
+}
+
+/// `{name: value}`, moving `value` in. `json!` would copy it and leave the
+/// original, which may hold decrypted content, to be dropped unwiped.
+fn wrap(name: &str, value: Value) -> Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert(name.into(), value);
+    Value::Object(fields)
+}
+
 fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_char {
     let mut out = match std::panic::catch_unwind(f) {
         Ok(Ok(mut value)) => {
             value["ok"] = json!(true);
             value
         }
-        Ok(Err(e)) => json!({"ok":false,"error":e.to_string(),"code":code_of(&e)}),
+        Ok(Err(e)) => {
+            let mut failed = json!({"ok":false,"error":e.to_string(),"code":code_of(&e)});
+            if let Some(CurrentDays(days)) = e.downcast_ref() {
+                failed["days"] = json!(days);
+            }
+            failed
+        }
         Err(_) => json!({"ok":false,"error":"core failure, restart required","code":"error"}),
     };
-    // A growing buffer would leave copies of revealed content in freed memory.
-    let mut size = Measure(0);
-    serde_json::to_writer(&mut size, &out).expect("JSON values always serialize");
-    let mut encoded = Vec::with_capacity(size.0 + 1);
-    serde_json::to_writer(&mut encoded, &out).expect("JSON values always serialize");
+    let mut encoded = encode_exact(&out, 1);
     encoded.push(0);
     wipe(&mut out);
+    // The C string takes over the buffer; draupnir_free wipes it.
+    let encoded = std::mem::take(&mut *encoded);
     CString::from_vec_with_nul(encoded)
         .expect("JSON escapes NUL")
         .into_raw()
@@ -299,6 +368,17 @@ mod tests {
     }
 
     #[test]
+    fn contract_stale_reply_includes_current_days() {
+        let result = decoded(reply(|| {
+            let (_dir, mut db) = test_store();
+            db.native("retention", &json!({"days":2,"expectedDays":4}))
+        }));
+        assert_eq!(result["ok"], false);
+        assert_eq!(result["code"], "stale");
+        assert_eq!(result["days"], 30);
+    }
+
+    #[test]
     fn failures_carry_a_stable_code_through_added_context() {
         let plain = decoded(reply(|| Err(anyhow::anyhow!("unexpected"))));
         assert_eq!(plain["code"], "error");
@@ -310,6 +390,16 @@ mod tests {
         assert_eq!(wrapped["ok"], false);
         let checked = decoded(reply(|| check(false, "invalid", "bad").map(|()| json!({}))));
         assert_eq!(checked["code"], "invalid");
+    }
+
+    #[test]
+    fn wrapping_moves_a_value_without_copying_it() {
+        let item = json!({"text":"synthetic secret"});
+        let text = item["text"].as_str().unwrap().as_ptr();
+        let wrapped = wrap("item", item);
+        assert_eq!(wrapped["item"]["text"].as_str().unwrap().as_ptr(), text);
+        let encoded = encode_exact(&wrapped, 1);
+        assert_eq!(encoded.capacity(), encoded.len() + 1);
     }
 
     #[test]
