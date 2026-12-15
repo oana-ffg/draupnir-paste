@@ -71,21 +71,9 @@ internal static class WindowsTests
             $"formats=[{formats}] {state}");
     }
 
-    private static Process StartChild(string argument)
-    {
-        var start = new ProcessStartInfo(Environment.ProcessPath!)
-        {
-            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true
-        };
-        if (System.IO.Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-            start.ArgumentList.Add(typeof(WindowsTests).Assembly.Location);
-        start.ArgumentList.Add(argument);
-        return Process.Start(start) ?? throw new Exception("Test worker did not start.");
-    }
-
     private static async Task JobAsync()
     {
-        using var child = StartChild("--job-child");
+        using var child = TestRun.StartChild("--job-child");
         try
         {
             using (WorkerJob.Attach(child))
@@ -165,7 +153,7 @@ internal static class WindowsTests
 
     private static async Task HostedPasteAsync(ClipboardHost host, ClipboardSnapshot prior)
     {
-        using var child = StartChild("--reader-child");
+        using var child = TestRun.StartChild("--reader-child");
         try
         {
             Check(await child.StandardOutput.ReadLineAsync().Bounded("helper ready") == "ready",

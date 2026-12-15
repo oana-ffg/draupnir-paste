@@ -27,7 +27,7 @@ internal static class ImageWorker
     // before starting another worker on exactly those bytes for the optional work.
     internal static async Task<Content> NormalizeAsync(Content clip, Action<Exception> failed, CancellationToken stop)
     {
-        using var worker = new Worker(failed, stop);
+        using var worker = Launch(failed, stop);
         await worker.StartAsync(Normalize, clip, ImageTime);
         var kind = await worker.ReadAsync(1);
         var stored = await worker.ReadAsync(Content.MaxBlob);
@@ -38,28 +38,19 @@ internal static class ImageWorker
 
     internal static async Task<ImageDetails> InspectAsync(Content still, Action<Exception> failed, CancellationToken stop)
     {
-        using var worker = new Worker(failed, stop);
-        try
-        {
-            await worker.StartAsync(Inspect, still, ImageTime);
-            var thumb = await worker.ReadAsync(ThumbLimit);
-            worker.Extend(OcrTime);
-            var text = await worker.ReadAsync(Content.MaxText);
-            await worker.FinishAsync();
-            return new(thumb.Length > 0 ? thumb : null, Content.Utf8.GetString(text));
-        }
-        catch (OperationCanceledException ex) when (worker.StoppedByCaller(ex))
-        {
-            // The pipe uses a linked deadline token. Preserve the caller's identity so the
-            // staging code can distinguish a clean stop from an unrelated cancellation.
-            throw new OperationCanceledException("Image inspection was stopped.", ex, stop);
-        }
+        using var worker = Launch(failed, stop);
+        await worker.StartAsync(Inspect, still, ImageTime);
+        var thumb = await worker.ReadAsync(ThumbLimit);
+        worker.Extend(OcrTime);
+        var text = await worker.ReadAsync(Content.MaxText);
+        await worker.FinishAsync();
+        return new(thumb.Length > 0 ? thumb : null, Content.Utf8.GetString(text));
     }
 
     // A stored image as optional PNG plus CF_DIBV5, for pasting and copying.
     internal static async Task<ConvertedImage> ConvertAsync(Content clip, Action<Exception> failed, CancellationToken stop)
     {
-        using var worker = new Worker(failed, stop);
+        using var worker = Launch(failed, stop);
         await worker.StartAsync(Clipboard, clip, ImageTime);
         var converted = new ConvertedImage(await worker.ReadAsync(Content.MaxBlob), await worker.ReadAsync(ImagePolicy.MaxDib));
         await worker.FinishAsync();
@@ -69,113 +60,31 @@ internal static class ImageWorker
     // A preview for an image that has none, or null when none fits in 96 KiB.
     internal static async Task<byte[]?> PreviewAsync(Content clip, Action<Exception> failed, CancellationToken stop)
     {
-        using var worker = new Worker(failed, stop);
+        using var worker = Launch(failed, stop);
         await worker.StartAsync(Preview, clip, ImageTime);
         var thumb = await worker.ReadAsync(ThumbLimit);
         await worker.FinishAsync();
         return thumb.Length > 0 ? thumb : null;
     }
 
-    // One worker process. Windows process streams can block inside a synchronous pipe read even
-    // after cancellation, so a deadline kills the process, which releases the read. Running past the
-    // deadline fails with IOException; stop cancels with OperationCanceledException.
-    private sealed class Worker(Action<Exception> failed, CancellationToken stop) : IDisposable
+    private static ImageProcess Launch(Action<Exception> failed, CancellationToken stop)
     {
-        private Process? process;
-        private IDisposable? job;
-        private CancellationTokenSource? deadline;
-        private CancellationTokenRegistration kill;
-
-        private Process Running => process ?? throw new InvalidOperationException("The image worker is not running.");
-
-        private bool TimedOut => deadline!.IsCancellationRequested && !stop.IsCancellationRequested;
-
-        internal bool StoppedByCaller(OperationCanceledException ex) =>
-            stop.IsCancellationRequested && ex.CancellationToken == deadline?.Token;
-
-        internal async Task StartAsync(byte mode, Content clip, TimeSpan time)
+        stop.ThrowIfCancellationRequested();
+        var start = new ProcessStartInfo(Environment.ProcessPath!, "--ocr-worker")
         {
-            stop.ThrowIfCancellationRequested();
-            var start = new ProcessStartInfo(Environment.ProcessPath!, "--ocr-worker")
-            {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardInput = true, RedirectStandardOutput = true
-            };
-            start.Environment["OMP_THREAD_LIMIT"] = "1";
-            start.Environment.Remove("TESSDATA_PREFIX");
-            process = Process.Start(start) ?? throw new IOException("The image worker did not start.");
-            job = WorkerJob.Attach(process);
-            deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
-            deadline.CancelAfter(time);
-            kill = deadline.Token.Register(Kill);
-            var input = process.StandardInput.BaseStream;
-            var bytes = clip.Data ?? throw new InvalidDataException("The image has no data.");
-            try
-            {
-                await input.WriteAsync(new[] { mode, ImagePolicy.KindCode(clip.Kind) }, deadline.Token);
-                await input.WriteAsync(BitConverter.GetBytes(bytes.Length), deadline.Token);
-                await input.WriteAsync(bytes, deadline.Token);
-                process.StandardInput.Close();
-            }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException && TimedOut) { throw TooSlow(); }
-        }
-
-        // Allow more time for the next reply part.
-        internal void Extend(TimeSpan time) => deadline!.CancelAfter(time);
-
-        // The next reply part. When the worker stops early, its exit code says why.
-        internal async Task<byte[]> ReadAsync(int cap)
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardOutput = true
+        };
+        start.Environment["OMP_THREAD_LIMIT"] = "1";
+        start.Environment.Remove("TESSDATA_PREFIX");
+        var process = Process.Start(start) ?? throw new IOException("The image worker did not start.");
+        try { return new ImageProcess(process, failed, stop, WorkerJob.Attach(process)); }
+        catch
         {
-            try
-            {
-                try { return await ReadBytesAsync(Running.StandardOutput.BaseStream, cap, deadline!.Token); }
-                catch (EndOfStreamException)
-                {
-                    await Running.WaitForExitAsync(deadline!.Token);
-                    throw new IOException(Running.ExitCode switch
-                    {
-                        3 => "The image is too large.",
-                        4 => "The image data does not match its format.",
-                        _ => $"The image could not be read (exit code {Running.ExitCode})."
-                    });
-                }
-            }
-            catch (Exception ex) when (ex is IOException or OperationCanceledException && TimedOut) { throw TooSlow(); }
+            WorkerJob.Stop(process.Kill, () => process.HasExited, failed);
+            process.Dispose();
+            throw;
         }
-
-        internal async Task FinishAsync()
-        {
-            try { await Running.WaitForExitAsync(deadline!.Token); }
-            catch (OperationCanceledException) when (TimedOut) { throw TooSlow(); }
-            if (Running.ExitCode != 0) throw new IOException($"The image worker failed (exit code {Running.ExitCode}).");
-        }
-
-        private static IOException TooSlow() => new("Reading the image took too long.");
-
-        private void Kill()
-        {
-            if (process is { } child) WorkerJob.Stop(child.Kill, () => child.HasExited, failed);
-        }
-
-        public void Dispose()
-        {
-            kill.Dispose();
-            if (job != null) job.Dispose();
-            else if (process is { HasExited: false }) Kill();
-            process?.Dispose();
-            deadline?.Dispose();
-        }
-    }
-
-    private static async Task<byte[]> ReadBytesAsync(Stream stream, int cap, CancellationToken token)
-    {
-        byte[] prefix = new byte[4];
-        await stream.ReadExactlyAsync(prefix, token);
-        int size = BitConverter.ToInt32(prefix);
-        if (size < 0 || size > cap) throw new InvalidDataException("A worker message exceeds its limit.");
-        byte[] data = new byte[size];
-        await stream.ReadExactlyAsync(data, token);
-        return data;
     }
 
     // Child process only. No profile, clipboard, history key or temporary files.
@@ -186,7 +95,7 @@ internal static class ImageWorker
             using var input = Console.OpenStandardInput();
             int mode = input.ReadByte();
             string kind = ImagePolicy.InputKind(input.ReadByte());
-            byte[] data = await ReadBytesAsync(input, kind == "dib" ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit, CancellationToken.None);
+            byte[] data = await ImageProcess.ReadBytesAsync(input, kind == "dib" ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit, CancellationToken.None);
             if (kind == "dib") data = Content.WrapBitmap(data);
 
             using var stream = new MemoryStream(data).AsRandomAccessStream();

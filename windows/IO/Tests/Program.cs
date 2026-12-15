@@ -8,6 +8,18 @@ using Draupnir.Tests;
 
 using static Draupnir.Tests.Expect;
 
+if (args is ["--image-blocked" or "--image-failed"])
+{
+    Console.WriteLine("ready");
+    if (args[0] == "--image-failed")
+    {
+        await TestRun.Worker("read image request", () => Console.OpenStandardInput().CopyToAsync(Stream.Null));
+        Environment.ExitCode = 3;
+    }
+    else await TestRun.Worker("wait for image worker termination", () => Task.Delay(System.Threading.Timeout.Infinite));
+    return;
+}
+
 if (args is ["--job-child" or "--reader-child"])
 {
     if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("DRAUPNIR_DISPOSABLE_RUNNER") != "1")
@@ -25,6 +37,7 @@ if (args is ["--job-child" or "--reader-child"])
 await TestRun.Portable("Content, images and framing", ContentAsync);
 await TestRun.Portable(nameof(ForegroundTests), ForegroundTests.Run);
 await TestRun.Portable(nameof(QueueTests), QueueTests.RunAsync);
+await TestRun.Portable(nameof(ImageProcessTests), ImageProcessTests.RunAsync);
 await TestRun.Portable(nameof(CaptureTests), CaptureTests.RunAsync);
 await TestRun.Portable(nameof(PasteTests), PasteTests.RunAsync);
 await TestRun.Portable(nameof(ProblemsTests), ProblemsTests.RunAsync);

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,6 +17,18 @@ internal static class TestRun
 {
     internal static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan GroupLimit = TimeSpan.FromMinutes(1);
+
+    internal static Process StartChild(string argument)
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true
+        };
+        if (System.IO.Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(typeof(TestRun).Assembly.Location);
+        start.ArgumentList.Add(argument);
+        return Process.Start(start) ?? throw new Exception("Test worker did not start.");
+    }
 
     internal static Task Portable(string name, Action run) =>
         Portable(name, () => { run(); return Task.CompletedTask; });
