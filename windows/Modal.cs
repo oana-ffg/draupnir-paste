@@ -49,7 +49,11 @@ internal static class Modal
     {
         dialogs.Push(raise);
         try { return show(); }
-        finally { dialogs.Pop(); }
+        finally
+        {
+            dialogs.Pop();
+            if (!Active) App.Overlay.ClearShelf();
+        }
     }
 
     // Run a blocking Windows Security prompt off the UI thread.
@@ -57,11 +61,17 @@ internal static class Modal
     {
         prompts++;
         try { return await Task.Run(prompt); }
-        finally { prompts--; }
+        finally
+        {
+            prompts--;
+            if (!PromptOpen) App.Overlay.ClearShelf();
+        }
     }
 
+    internal static bool OwnsForeground(nint handle) => GetForegroundWindow() == handle;
+
     internal static bool Foreground(Window window) =>
-        window.IsActive && GetForegroundWindow() == new WindowInteropHelper(window).Handle;
+        window.IsActive && OwnsForeground(new WindowInteropHelper(window).Handle);
 
     internal static bool Activate(Window window)
     {

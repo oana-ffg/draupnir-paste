@@ -150,9 +150,11 @@ internal static class ShelfActivation
         return true;
     }
 
-    internal static bool Raise(Action refreshTarget, Action position, Action? show, Func<bool> activate)
+    internal static bool Raise(bool drawerForeground, Action refreshTarget, Action position, Action? show, Func<bool> activate)
     {
-        refreshTarget();
+        // The drawer can own the foreground while another surface covers it.
+        // Querying a paste target then would replace the original window with null.
+        if (show != null || !drawerForeground) refreshTarget();
         position();
         if (show != null)
         {
@@ -169,6 +171,54 @@ internal static class ShelfActivation
         if (pasting) return ShelfAction.AfterPaste;
         if (!visible) return ShelfAction.Open;
         return foreground ? ShelfAction.Hide : ShelfAction.RetryFocus;
+    }
+}
+
+// One non-activating notice at a time. Only shelf notices share their lifetime
+// with tray feedback. A delayed Closed from a previous window must not clear its successor.
+internal sealed class AttentionOverlay(Action trayChanged)
+{
+    private Action? close;
+    private string? feedback;
+
+    internal void Show(Action dismiss, string? shelfMessage)
+    {
+        close?.Invoke();
+        close = dismiss;
+        SetFeedback(shelfMessage);
+    }
+
+    internal void Closed(Action dismiss)
+    {
+        if (dismiss != close) return;
+        close = null;
+        SetFeedback(null);
+    }
+
+    private void SetFeedback(string? message)
+    {
+        if (feedback == message) return;
+        feedback = message;
+        trayChanged();
+    }
+
+    internal void ClearShelf()
+    {
+        if (feedback != null) close?.Invoke();
+    }
+
+    internal (bool Badge, string Tip) Tray(int count)
+    {
+        string tip = count switch
+        {
+            0 => "Draupnir Paste",
+            1 => "Draupnir Paste: 1 problem",
+            _ => $"Draupnir Paste: {count} problems"
+        };
+        if (feedback != null) tip += " — " + feedback;
+        // NOTIFYICONDATA.szTip holds 128 UTF-16 code units including the terminator.
+        if (tip.Length > 127) tip = tip[..(char.IsHighSurrogate(tip[125]) ? 125 : 126)] + "…";
+        return (count > 0 || feedback != null, tip);
     }
 }
 

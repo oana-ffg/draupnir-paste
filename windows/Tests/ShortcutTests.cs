@@ -7,8 +7,45 @@ namespace Draupnir.Bridge;
 
 internal static class ShortcutTests
 {
+    private static void TrayFeedback()
+    {
+        int updates = 0;
+        var overlay = new AttentionOverlay(() => updates++);
+        var normal = overlay.Tray(0);
+        var problems = overlay.Tray(3);
+        void Close() => overlay.Closed(Close);
+        bool replacementClosed = false;
+        void CloseReplacement()
+        {
+            replacementClosed = true;
+            overlay.Closed(CloseReplacement);
+        }
+        overlay.Show(Close, "waiting");
+        Require(overlay.Tray(0).Badge && overlay.Tray(0).Tip.Contains("waiting"), "A live notice reaches the tray");
+        Close();
+        Require(updates == 2 && overlay.Tray(0) == normal && !normal.Badge,
+            "Closing the overlay by click or timeout must refresh the tray and remove transient feedback");
+
+        overlay.Show(Close, "first");
+        overlay.Show(CloseReplacement, "second");
+        Close();
+        Require(overlay.Tray(0).Tip.Contains("second"), "A late close cannot clear the replacement");
+        Require(overlay.Tray(3).Tip.StartsWith(problems.Tip, StringComparison.Ordinal) && problems.Tip.Contains('3'),
+            "Transient feedback cannot hide the problem count");
+        overlay.ClearShelf();
+        Require(replacementClosed && overlay.Tray(0) == normal && overlay.Tray(3) == problems && problems.Badge,
+            "Activation and dismissal resolve only transient feedback");
+        overlay.Show(Close, new string('x', 200));
+        Require(overlay.Tray(1).Tip.Length <= 127 && overlay.Tray(1).Tip.Contains('1'), "The full count fits the native tooltip");
+        bool otherClosed = false;
+        overlay.Show(() => otherClosed = true, null);
+        overlay.ClearShelf();
+        Require(!otherClosed && overlay.Tray(0) == normal, "Resolving the shelf leaves unrelated notices alone");
+    }
+
     internal static void Run()
     {
+        TrayFeedback();
         int calls = 0, error = 1409;
         var ids = new HashSet<int>();
         int? Register(int id, int mods, int vk)
@@ -65,8 +102,19 @@ internal static class ShortcutTests
         Require(rejected && Disclosure.Check(false, Deny) != null && Disclosure.Check(true, () => { }) == null,
             "Screen exclusion is required for secrets while ordinary recovery remains usable");
 
+        string? target = "Notepad";
+        int retargets = 0, positions = 0;
+        bool Retry(bool drawerForeground, string? current) => ShelfActivation.Raise(drawerForeground,
+            () => { retargets++; target = current; }, () => positions++, null, () => true);
+        Require(Retry(true, null) && target == "Notepad" && retargets == 0 && positions == 1,
+            "Raising a covered foreground drawer must preserve the window that opened it");
+        Require(Retry(false, "Editor") && target == "Editor" && retargets == 1 && positions == 2,
+            "Retry from a different foreground window must capture the new target");
+        Require(Retry(false, null) && target == null && retargets == 2,
+            "An ineligible foreground window must invalidate the old target");
+
         string steps = "";
-        Require(!ShelfActivation.Raise(() => steps += "target", () => steps += "place", null, () => { steps += "focus"; return false; }) &&
+        Require(!ShelfActivation.Raise(false, () => steps += "target", () => steps += "place", null, () => { steps += "focus"; return false; }) &&
             steps == "targetplacefocus", "Reposition and recapture the target even on denied-focus retry");
         Require(DrawerPlacement.AttentionOrigin(new(-1920, -500, 0, 600), 1.5) == (-1893, -473),
             "Overlay uses secondary work area and physical pixels");
@@ -84,7 +132,7 @@ internal static class ShortcutTests
         {
             if (++placements == 2) throw new Win32Exception(5);
         }
-        Require(!ShelfActivation.TryOpen(() => ShelfActivation.Raise(() => { }, Place, () => halfOpen = true, () => true),
+        Require(!ShelfActivation.TryOpen(() => ShelfActivation.Raise(false, () => { }, Place, () => halfOpen = true, () => true),
             incidents, _ => notices++, () => halfOpen = false) && !halfOpen && placements == 2,
             "A placement failure after Show must allow a full fresh open");
         var menu = new TrayMenu();

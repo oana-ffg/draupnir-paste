@@ -100,7 +100,11 @@ internal sealed class AccountCoordinator
         }
         if (ledger.Pending != null) notes.Add("An account change did not finish (" + ledger.Pending + ").");
         if (load.State == SettingsState.Recovered || notes.Count != 0)
-            value = value with { ReviewRequired = true, Paused = true, SyncEnabled = false, Updates = false };
+        {
+            // A backup may predate the use of this one-launch permission. Drop it
+            // in memory so startup never promotes a recovered settings file.
+            value = value with { ReviewRequired = true, Paused = true, SyncEnabled = false, Updates = false, RetryHello = null };
+        }
         if (load.State == SettingsState.New && !value.ReviewRequired) value = store.SaveSettings(value);
         Value = value;
         Identify();
@@ -149,12 +153,22 @@ internal sealed class AccountCoordinator
         if (!storageDirty) return;
         // A failed preference write must never roll back the displayed database paths.
         Value = Value with { Blobs = paths.Blobs, Archive = paths.Archive };
+        if (Review) return; // ConfirmReview saves these paths with the reviewed preferences.
         Value = store.SaveSettings(Value);
         storageDirty = false;
     }
 
+    internal bool TakeHelloRetry(Guid id)
+    {
+        if (Review || Value.RetryHello is not Guid requested) return false;
+        Save(Value with { RetryHello = null });
+        return requested == id;
+    }
+
     internal void Save(Preferences value)
     {
+        if (Review && value.RetryHello != null)
+            throw new InvalidOperationException("Review recovered settings before checking Windows Hello again.");
         if (value.SyncConfig != Value.SyncConfig || value.SyncEnabled != Value.SyncEnabled ||
             value.ReviewRequired != Review || (Review && (!value.Paused || value.Updates)))
             throw new InvalidOperationException("Review recovered settings before resuming capture, enabling updates or changing the pairing.");
@@ -165,6 +179,7 @@ internal sealed class AccountCoordinator
     {
         if (Interrupted) throw new InvalidOperationException("Forget the interrupted pairing first.");
         Value = store.SaveSettings(Value with { ReviewRequired = false, Paused = true, SyncEnabled = false });
+        storageDirty = false;
         Generation++;
         Changed?.Invoke();
     }

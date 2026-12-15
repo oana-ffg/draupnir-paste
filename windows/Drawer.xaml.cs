@@ -83,6 +83,7 @@ internal partial class Drawer : Window
         }
         lockTimer.Tick += (_, _) => { if (!session.UseVault(renew: false)) LockVault(); };
         undoTimer.Tick += (_, _) => CommitDelete();
+        Activated += (_, _) => App.Overlay.ClearShelf();
         Deactivated += (_, _) =>
         {
             if (!Modal.Active) Dismiss();
@@ -199,17 +200,7 @@ internal partial class Drawer : Window
         base.OnClosing(e);
     }
 
-    private static void Attention(string message)
-    {
-        App.ShelfFeedback(message);
-        Dialogs.Attention(message);
-    }
-
-    private static void ClearFeedback()
-    {
-        Dialogs.ClearAttention();
-        App.ShelfFeedback(null);
-    }
+    private static void Attention(string message) => Dialogs.Attention(message, shelf: true);
 
     private PixelRect placed;
     internal void Toggle()
@@ -222,12 +213,12 @@ internal partial class Drawer : Window
             case ShelfAction.DialogDenied:
                 Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
                 break;
-            case ShelfAction.DialogRaised: ClearFeedback(); break;
+            case ShelfAction.DialogRaised: App.Overlay.ClearShelf(); break;
             case ShelfAction.AfterPaste:
                 openAfterPaste = true;
                 Attention("The shelf will open when the current paste finishes.");
                 break;
-            case ShelfAction.Hide: ClearFeedback(); Dismiss(); break;
+            case ShelfAction.Hide: Dismiss(); break;
             case ShelfAction.RetryFocus:
             case ShelfAction.Open: Run(OpenAsync); break;
         }
@@ -259,16 +250,14 @@ internal partial class Drawer : Window
         var bounds = DrawerPlacement.Bounds(work, scale);
         Width = DrawerPlacement.Width(work, scale);
         Height = DrawerPlacement.Height;
-        bool focused = ShelfActivation.Raise(() =>
-        {
-            confirmUnrestorable = null;
-            target = PasteTarget();
-        }, () => Place(bounds), retry ? null : Show, () => Modal.Activate(this));
+        confirmUnrestorable = null;
+        bool focused = ShelfActivation.Raise(Modal.OwnsForeground(handle), () => target = PasteTarget(),
+            () => Place(bounds), retry ? null : Show, () => Modal.Activate(this));
         placed = bounds;
         if (focused) ShowSearch();
         if (!focused) Attention("Windows kept focus in another app. Click the shelf or press the shortcut again.");
         else if (!DrawerPlacement.Exposed(handle, bounds)) Attention("Another window covers the shelf. Leave full screen and press the shortcut again.");
-        else ClearFeedback();
+        else App.Overlay.ClearShelf();
     }
 
     // With no verified target the user can still choose Copy.
@@ -333,6 +322,7 @@ internal partial class Drawer : Window
 
     internal void Dismiss()
     {
+        App.Overlay.ClearShelf();
         view.Begin();
         CommitDelete();
         Hide();
@@ -1290,7 +1280,7 @@ internal partial class Drawer : Window
                 openAfterPaste = false;
                 if (!IsVisible || Modal.Active) Toggle();
                 else if (!Modal.Foreground(this)) Run(OpenAsync);
-                else ClearFeedback();
+                else App.Overlay.ClearShelf();
             }
         }
     }
