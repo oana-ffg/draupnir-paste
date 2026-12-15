@@ -899,7 +899,7 @@ struct IOTests {
         var front = ClipboardWatcher.Origin(bundle: "com.example.editor", name: "Editor")
         var access = ClipboardAccess.allowed
         var ocrFails = false
-        let ocrGate = DispatchSemaphore(value: 0)
+        let ocrStarted = DispatchSemaphore(value: 0), ocrGate = DispatchSemaphore(value: 0)
         var holdOCR = false
         var secure = false, fullscreen = false
         let png = picture()
@@ -912,7 +912,7 @@ struct IOTests {
         guard let largest = formats.max(by: { $0.data.count < $1.data.count }) else { throw Check(line: #line) }
         let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { fullscreen },
                                        secureInput: { secure }, access: { _ in access }, ocr: { _ in
-            if lock.withLock({ holdOCR }) { ocrGate.wait() }
+            if lock.withLock({ holdOCR }) { ocrStarted.signal(); ocrGate.wait() }
             if ocrFails { throw OCR.Failed() }
             return "recognised"
         }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150), remoteTimeout: .milliseconds(400)) { event in
@@ -1091,6 +1091,7 @@ struct IOTests {
         // A full queue skips images, keeps rich text as plain text and never drops text.
         lock.withLock { holdOCR = true }
         try copy([[(largest.type, largest.data)]])
+        try check(ocrStarted.wait(timeout: .now() + 10) == .success)
         try copy([[(largest.type, largest.data)]])
         try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 200))]))
         try copy(text("plain"))
@@ -1108,6 +1109,7 @@ struct IOTests {
         // Text waiting to be saved counts against the budget too (it is never dropped).
         lock.withLock { holdOCR = true }
         try copy([[(largest.type, largest.data)]])
+        try check(ocrStarted.wait(timeout: .now() + 10) == .success)
         try copy(text(String(repeating: "t", count: 150)))
         try copy(text("rich", [("public.html", Data(repeating: 0x20, count: 50))]))
         lock.withLock { holdOCR = false }
@@ -1146,17 +1148,15 @@ struct IOTests {
         lock.withLock { holdOCR = true }
         try copy([[("public.png", png)]])
         try copy([[("public.png", picture(width: 16, height: 16, words: ""))]]) // Fits the small budget alongside.
-        var drained: Bool?
-        DispatchQueue.global().async {
-            let result = watcher.drain(within: .seconds(10))
-            lock.withLock { drained = result }
-        }
-        usleep(200_000)
+        try check(ocrStarted.wait(timeout: .now() + 10) == .success)
+        // The first OCR is running, the next is queued. Mark the queue as
+        // finishing before allowing the first one to return.
+        try check(!watcher.drain(within: .milliseconds(0)))
         lock.withLock { holdOCR = false }
         ocrGate.signal()
         let last = try requests(2)
         try check(last[0]["ocr"] as? String == "recognised" && last[1]["private"] as? Bool == true && last[1]["ocr"] == nil)
-        try check(lock.withLock { drained } == true)
+        try check(watcher.drain(within: .seconds(10)))
     }
 
     // MARK: IPC
@@ -1252,13 +1252,14 @@ struct IOTests {
         let board = board(), queue = DispatchQueue(label: "test.remote")
         var secure = false, tasks: [() -> Void] = [], timers: [() -> Void] = []
         let lock = NSLock()
-        var delivered = 0, timeouts = 0
+        var delivered = 0, timeouts = 0, unknown = 0
         let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: nil, name: nil) },
             fullscreen: { false }, secureInput: { secure }, access: { _ in .allowed }, ocr: { _ in "" },
             schedule: { _, task in timers.append(task) }, transferRead: { tasks.append($0) }) { event in
             lock.withLock {
                 if case .captured = event { delivered += 1 }
                 if case .skipped(.remoteTimeout) = event { timeouts += 1 }
+                if case .skipped(.unknownOrigin) = event { unknown += 1 }
             }
         }
         queue.sync { watcher.options.paused = false; watcher.poll() }
@@ -1283,6 +1284,22 @@ struct IOTests {
         queue.sync { timers.removeLast()() }
         try remote("also waiting")
         queue.sync { timers.removeLast()() }
+        try check(lock.withLock { timeouts == 2 })
+        try remote("superseded by copy")
+        queue.sync { watcher.own(board.clearContents()); timers.removeLast()() }
+        let afterCopy = lock.withLock { timeouts }
+        try remote("superseded by paste")
+        queue.sync {
+            watcher.pasting { change in change(.own(board.clearContents())) }
+            timers.removeLast()()
+        }
+        queue.sync {
+            watcher.options.denied = ["test.denied"]
+            board.clearContents()
+            watcher.poll()
+        }
+        try check(lock.withLock { unknown == 0 })
+        try check(afterCopy == 2)
         try check(lock.withLock { timeouts == 2 })
         tasks.removeFirst()()
         queue.sync {}
