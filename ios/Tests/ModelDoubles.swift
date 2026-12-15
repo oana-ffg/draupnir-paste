@@ -103,17 +103,19 @@ final class ModelRig {
     let clock = ManualClock()
     let phone = SimulatedPhone()
     let outbox: Outbox
+    let journal: SyncJournal
     let history: History
     init(_ root: URL) throws {
         let directory = try Tests.folder(root.appending(path: UUID().uuidString))
         outbox = Outbox(directory: directory, key: SymmetricKey(size: .bits256))
         try outbox.ensureGeneration()
+        journal = SyncJournal { directory.appending(path: "sync-state.json") }
         history = History(directory: directory, key: Data(count: 32))
     }
     func model(storage: HistoryStore? = nil) -> HistoryModel {
         let (outbox, history, phone) = (outbox, history, phone)
         return HistoryModel(services: Services(
-            bridge: calls.bridge, preferences: preferences, pairing: pairing, clock: clock,
+            bridge: calls.bridge, preferences: preferences, pairing: pairing, journal: journal, clock: clock,
             outbox: { outbox }, history: storage ?? HistoryStore(directory: { history.directory },
                 read: { history.key }, create: { fatalError("Unexpected key creation") }), recognize: { _ in "" },
             authenticator: { phone }, pasteboard: phone, system: phone))

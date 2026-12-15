@@ -10,6 +10,8 @@ struct CoreError: LocalizedError, Equatable {
         case tooLarge = "too_large", notFound = "not_found", rateLimited = "rate_limited"
         case accountMismatch = "account_mismatch", invalidPairing = "invalid_pairing"
         case storageUnavailable = "storage_unavailable", vaultUnavailable = "vault_unavailable"
+        case updateRequired = "update_required", workerOutdated = "worker_outdated"
+        case accountKeyMismatch = "account_key_mismatch", accountUnverified = "account_unverified"
         case newerSchema = "newer_schema"
     }
     let code: Code
@@ -33,6 +35,10 @@ struct CoreError: LocalizedError, Equatable {
         self.code = code
         self.message = message
     }
+}
+
+func readable(_ error: Error, otherwise fallback: String = "Something went wrong.") -> String {
+    (error as? CoreError)?.message ?? (error as? Problem)?.message ?? fallback
 }
 
 /// A degraded condition a reply reports. Shown until a later reply of the
@@ -199,16 +205,28 @@ struct Capture: Sendable {
     }
 }
 
-struct Device: Decodable, Identifiable, Sendable {
+struct Device: Decodable, Identifiable, Hashable, Sendable {
     let id: String
     let label: String?
     let lastSeen: Int64?
     let current: Bool
+
+    /// The end of the ID, so devices with the same name can be told apart.
+    var suffix: String { Self.suffix(of: id) }
+
+    static func suffix(of id: String) -> String { "…" + id.suffix(6).uppercased() }
 }
 
 struct SyncReply: Decodable, Sendable {
     let more: Bool
     let problems: [CoreProblem]
+    /// Changes set aside because they could not be applied; also reported in `problems`.
+    let quarantined: Int
+    /// The relay's clock, whenever it answered.
+    let serverTime: Int64?
+    /// The oldest item the archiving device has not confirmed, once it is overdue.
+    let overdueSince: Int64?
+    /// The relay asked for a pause of this many seconds.
     let retryAfter: Int?
 }
 
@@ -217,37 +235,32 @@ struct MaintainReply: Decodable, Sendable {
     let more: Bool
 }
 
-/// History on this device. Database calls are serialized here; image work,
-/// maintenance and network calls run outside this actor so they never hold
-/// up history.
+/// History on this device. Database calls are serialized here; image work
+/// and maintenance run outside this actor so they never hold up history.
+/// Sync and pairing are in `SyncCoordinator`.
 actor Core {
     static let pageSize = 50
     /// Imports interrupted this often wait for an explicit retry.
     static let attemptLimit = 2
-    private static let enabledKey = "CloudSyncEnabled"
     private static let attemptsKey = "ImportAttempts"
 
     let bridge: Bridge
     private let preferences: any Preferences
-    private let pairing: any PairingStore
     private let outbox: @Sendable () throws -> Outbox
     private let history: HistoryStore
     private let recognize: @Sendable (CGImage) throws -> String
     private var opened = false
 
-    init(bridge: Bridge, preferences: any Preferences, pairing: any PairingStore,
+    init(bridge: Bridge, preferences: any Preferences,
          outbox: @escaping @Sendable () throws -> Outbox,
          history: HistoryStore,
          recognize: @escaping @Sendable (CGImage) throws -> String) {
         self.bridge = bridge
         self.preferences = preferences
-        self.pairing = pairing
         self.outbox = outbox
         self.history = history
         self.recognize = recognize
     }
-
-    nonisolated var syncEnabled: Bool { preferences.bool(forKey: Self.enabledKey) }
 
     /// Open history once per process. Returns the problems the core reports,
     /// such as attachments it cannot read yet, or nil when history was
@@ -333,10 +346,10 @@ actor Core {
 
     /// One bounded batch of expiry and cleanup; call again soon while `more`.
     /// Its file work runs without the history lock, so it runs off this actor.
-    nonisolated func maintain() async throws -> MaintainReply {
-        let (bridge, enabled) = (bridge, syncEnabled)
+    nonisolated func maintain(syncEnabled: Bool) async throws -> MaintainReply {
+        let bridge = bridge
         return try await Task.detached(priority: .utility) {
-            try bridge.call("maintain", ["syncEnabled": enabled], as: MaintainReply.self)
+            try bridge.call("maintain", ["syncEnabled": syncEnabled], as: MaintainReply.self)
         }.value
     }
 
@@ -556,100 +569,6 @@ actor Core {
     /// A message for people. Only the core's and Draupnir's own messages are
     /// shown; system errors can name file paths.
     static func describe(_ error: Error) -> String {
-        (error as? CoreError)?.message ?? (error as? Problem)?.message ?? "Could not read or finish an encrypted share."
-    }
-
-    // MARK: Sync
-
-    private func connection() throws -> Connection? {
-        guard let bytes = try pairing.read() else { return nil }
-        return try JSONDecoder().decode(Connection.self, from: bytes)
-    }
-
-    func account() throws -> Account? {
-        guard let saved = try connection() else { return nil }
-        return Account(endpoint: try Pairing(saved.config).endpoint, deviceID: saved.deviceID,
-                       enabled: syncEnabled)
-    }
-
-    func setEnabled(_ enabled: Bool) { preferences.set(enabled, forKey: Self.enabledKey) }
-
-    /// Join with a pairing code and keep the configuration the core returns.
-    func join(_ pairing: Pairing) async throws {
-        struct Joined: Decodable { let config: String; let deviceId: String }
-        guard try connection() == nil else { throw Problem("Forget the current pairing on this device first.") }
-        try beginPairingChange()
-        let bridge = bridge
-        let joined = try await Self.network { try bridge.call("join", ["config": pairing.config], as: Joined.self) }
-        do {
-            try self.pairing.save(JSONEncoder().encode(Connection(config: joined.config, deviceID: joined.deviceId)))
-        } catch {
-            // Without its credential this device cannot use the account the
-            // core just bound, so unbind it again; pairing can be retried.
-            try bridge.call("forgetAccount")
-            throw error
-        }
-        setEnabled(true)
-    }
-
-    func devices() async throws -> [Device] {
-        struct Devices: Decodable { let items: [Device] }
-        let (bridge, config) = (bridge, try paired().config)
-        return try await Self.network { try bridge.call("devices", ["config": config], as: Devices.self).items }
-    }
-
-    /// Revoke a device on the relay. Revoking this one also forgets the
-    /// account locally, so its stored credentials go too. Sync pauses while
-    /// this device's revocation runs and resumes if it fails.
-    func revoke(_ device: String) async throws {
-        let saved = try paired()
-        let current = device.lowercased() == saved.deviceID.lowercased()
-        let enabled = syncEnabled
-        if current {
-            try beginPairingChange()
-            setEnabled(false)
-        }
-        let bridge = bridge
-        do {
-            try await Self.network { try bridge.call("revoke", ["config": saved.config, "deviceId": device]) }
-        } catch {
-            setEnabled(enabled)
-            throw error
-        }
-        if current { try pairing.forget() }
-    }
-
-    /// Forget the pairing on this device only. Its credential stays valid on
-    /// the relay until another device revokes it. Local history stays.
-    func forget() throws {
-        let enabled = syncEnabled
-        try beginPairingChange()
-        setEnabled(false)
-        do { try bridge.call("forgetAccount") }
-        catch {
-            setEnabled(enabled)
-            throw error
-        }
-        try pairing.forget()
-    }
-
-    func sync() async throws -> SyncReply {
-        try Task.checkCancellation()
-        guard syncEnabled else { throw Problem("Sync is turned off.") }
-        let (bridge, config) = (bridge, try paired().config)
-        return try await Task.detached(priority: .utility) {
-            try bridge.call("sync", ["config": config], as: SyncReply.self)
-        }.value
-    }
-
-    private func paired() throws -> Connection {
-        guard let saved = try connection() else { throw Problem("This device is not paired.") }
-        return saved
-    }
-
-    /// Blocking relay requests run outside the actor.
-    @discardableResult
-    private static func network<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await Task.detached(priority: .userInitiated) { try work() }.value
+        readable(error, otherwise: "Could not read or finish an encrypted share.")
     }
 }

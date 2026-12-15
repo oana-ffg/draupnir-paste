@@ -47,8 +47,9 @@ extension Tests {
         let missing = store { nil }
         expect(try missing.open().key == key)
         reject { try missing.moveAside() }
-        let files = ["history.db", "history.db-wal", "history.db-shm", "Images/blob"]
+        let files = ["history.db", "history.db-wal", "history.db-shm", "Images/blob", "history.db.spool/object"]
         _ = try folder(directory.appending(path: "Images"))
+        _ = try folder(directory.appending(path: "history.db.spool"))
         for path in files { try Data(path.utf8).write(to: directory.appending(path: path)) }
         let locked = store { throw Problem("Locked") }
         let restored = store { key }

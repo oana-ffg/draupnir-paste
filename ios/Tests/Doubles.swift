@@ -113,14 +113,29 @@ final class MemoryPairing: PairingStore, @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Data?
 
-    func read() throws -> Data? { lock.withLock { stored } }
+    enum Operation { case read, save, forget }
+    private var next: Operation?
+    func fail(_ op: Operation) { lock.withLock { next = op } }
+
+    func read() throws -> Data? {
+        try lock.withLock {
+            if next == .read { next = nil; throw Problem("Reading failed") }
+            return stored
+        }
+    }
 
     func save(_ data: Data) throws {
         try lock.withLock {
+            if next == .save { next = nil; throw Problem("Saving failed") }
             guard stored == nil else { throw Problem("A pairing is already saved.") }
             stored = data
         }
     }
 
-    func forget() throws { lock.withLock { stored = nil } }
+    func forget() throws {
+        try lock.withLock {
+            if next == .forget { next = nil; throw Problem("Removal failed") }
+            stored = nil
+        }
+    }
 }

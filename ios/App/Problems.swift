@@ -3,11 +3,11 @@
 /// report from a source replaces them, and an empty one clears them.
 struct Problems {
     enum Source: CaseIterable {
-        case history, pairing, imports, sync, maintenance, deletion, refresh
+        case history, pairing, imports, sync, syncFailure, maintenance, deletion, refresh
     }
 
     enum Action: Hashable {
-        case retryImports, syncNow, forgetPairing, setHistoryAside
+        case retryImports, syncNow, forgetPairing, setHistoryAside, acknowledge
     }
 
     struct Entry: Hashable {

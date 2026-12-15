@@ -33,6 +33,10 @@ struct Tests {
     static func main() async throws {
         let directory = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
         try await privacy(directory)
+        try await offAndStopped(directory)
+        try await timingAndHealth(directory)
+        try await inFlight(directory)
+        try await transitions(directory)
         try packaging()
         try await recovery(directory)
         try outbox(directory.appending(path: "outbox"))

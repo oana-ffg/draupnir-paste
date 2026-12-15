@@ -13,14 +13,10 @@ final class HistoryModel: ObservableObject {
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var ready = false
     @Published private(set) var hasMore = false
-    @Published private(set) var account: Account?
+    @Published private(set) var sync = SyncCoordinator.Status()
     @Published private(set) var syncing = false
     @Published private(set) var configuring = false
-    @Published private(set) var syncState = ""
-    /// Why sync stopped until the user acts, such as a revoked device.
-    @Published private(set) var stopped: CoreError.Code?
-    @Published private(set) var devices: [Device]?
-    @Published private(set) var devicesFailure: String?
+    @Published private(set) var loadingDevices = false
     @Published private(set) var problems = Problems()
     /// Shares still in the outbox that need a decision.
     @Published private(set) var waiting = ImportReport()
@@ -44,9 +40,9 @@ final class HistoryModel: ObservableObject {
     /// The shown pages and the query and board they belong to.
     private var pager = Pager()
     private var shown: (query: String, board: Board)?
-    private var nextSync = Date.distantFuture
+    private let coordinator: SyncCoordinator
+    private var maintaining = false
     private var nextMaintenance = Date.distantPast
-    private var schedule = SyncSchedule()
     private var active = false
     private var copying = false
     private let gate: PrivacyGate
@@ -54,9 +50,10 @@ final class HistoryModel: ObservableObject {
     init(services: Services) {
         self.services = services
         gate = PrivacyGate(authenticator: services.authenticator)
-        core = Core(bridge: services.bridge, preferences: services.preferences, pairing: services.pairing,
+        core = Core(bridge: services.bridge, preferences: services.preferences,
                     outbox: services.outbox,
                     history: services.history, recognize: services.recognize)
+        coordinator = SyncCoordinator(core: core, services: services)
         thumbnails = Thumbnails(bridge: services.bridge)
     }
 
@@ -69,12 +66,17 @@ final class HistoryModel: ObservableObject {
     func run() async {
         await activate()
         while active && !Task.isCancelled {
-            if ready && services.clock.now >= nextMaintenance { await maintain() }
-            if services.clock.now >= nextSync { await sync() }
+            await tick()
             do { try await Task.sleep(for: .seconds(1)) }
             catch is CancellationError { return }
             catch { failure = error.localizedDescription; return }
         }
+    }
+
+    func tick() async {
+        guard active && ready else { return }
+        if services.clock.now >= nextMaintenance { await maintain() }
+        if active, !syncing, !configuring, await coordinator.due() { _ = await synchronize(.automatic) }
     }
 
     func becameInactive() {
@@ -111,38 +113,36 @@ final class HistoryModel: ObservableObject {
     }
 
     func backgroundRefresh() async -> Bool {
+        var syncFailed = false
         do {
+            if !active && services.system.protectedDataAvailable {
+                if let opened = try await core.open() { problems.set(.history, opened) }
+                show(await coordinator.load())
+            }
             try await RefreshCycle.run(
                 available: { !active && services.system.protectedDataAvailable },
-                optedIn: { core.syncEnabled },
+                optedIn: { sync.enabled },
                 reschedule: { await scheduleRefresh() },
                 drain: {
-                    if let opened = try await core.open() { problems.set(.history, opened) }
-                    try Task.checkCancellation()
-                    guard services.system.protectedDataAvailable else { return }
-                    record(try await core.drain())
+                    await record(try await core.drain())
+                    if !Task.isCancelled, !active, services.system.protectedDataAvailable,
+                       services.clock.now >= nextMaintenance { await maintain() }
                 },
                 sync: {
-                    guard !syncing, !configuring, schedule.stopped == nil, services.clock.now >= nextSync || !schedule.backingOff
-                    else { return }
-                    syncing = true
-                    defer { syncing = false }
-                    do { applied(try await core.sync()) }
-                    catch is CancellationError { throw CancellationError() }
-                    catch { failed(error) }
+                    syncFailed = await synchronize(.background) == .failed
                 })
-            return waiting.failed.isEmpty
+            return !Task.isCancelled && !syncFailed && waiting.failed.isEmpty && waiting.cleanup == nil
         } catch is CancellationError { return false }
         catch {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                   message: "Background import failed. " + Self.describe(error),
+                                                   message: "Background import failed. " + readable(error),
                                                    actions: [.retryImports])])
             return false
         }
     }
 
     /// Open history, import shares, reload and sync. When the user asks
-    /// (pull to refresh, returning to Draupnir), sync now despite any backoff.
+    /// (pull to refresh, returning to Draupnir), reset transient backoff only.
     func refresh(userInitiated: Bool = false) async {
         do {
             // Nil: history was already open and nothing was checked again.
@@ -159,14 +159,14 @@ final class HistoryModel: ObservableObject {
             return
         } catch {
             problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                   message: "History could not be opened. " + Self.describe(error))])
+                                                   message: "History could not be opened. " + readable(error))])
             return
         }
-        await loadAccount()
+        show(await coordinator.load())
         await importShares()
         await load()
-        if userInitiated { schedule.reset(); stopped = nil }
-        scheduleSync(in: 0)
+        if userInitiated { await coordinator.resume() }
+        show(await coordinator.current())
     }
 
     func setHistoryAside() async {
@@ -175,37 +175,28 @@ final class HistoryModel: ObservableObject {
         do {
             try await core.setHistoryAside()
             await refresh(userInitiated: true)
-        } catch { failure = "Could not move history aside. " + Self.describe(error) }
-    }
-
-    private func loadAccount() async {
-        do {
-            account = try await core.account()
-            problems.set(.pairing, [Problems.Entry]())
-        } catch {
-            account = nil
-            problems.set(.pairing, [Problems.Entry(code: "pairing_unreadable",
-                                                message: "The sync pairing cannot be read. " + Self.describe(error),
-                                                actions: [.forgetPairing])])
-        }
+        } catch { failure = "Could not move history aside. " + readable(error) }
     }
 
     private func maintain() async {
+        guard !maintaining else { return }
+        maintaining = true
+        defer { maintaining = false }
         do {
-            let reply = try await core.maintain()
-            problems.set(.maintenance, reply.problems)
-            if reply.more {
-                nextMaintenance = services.clock.now
-            } else {
+            while !Task.isCancelled && services.system.protectedDataAvailable {
+                let reply = try await core.maintain(syncEnabled: sync.enabled)
+                problems.set(.maintenance, reply.problems)
+                if reply.more { continue }
                 nextMaintenance = services.clock.now.addingTimeInterval(3600)
-                await load()
+                if active { await load() }
+                return
             }
         } catch where SyncSchedule.code(of: error) == .busy {
             // Another maintenance call is still running; it ends soon.
             nextMaintenance = services.clock.now.addingTimeInterval(SyncSchedule.busy)
         } catch {
             problems.set(.maintenance, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                 message: "Expiry and cleanup failed. " + Self.describe(error))])
+                                                 message: "Expiry and cleanup failed. " + readable(error))])
             nextMaintenance = services.clock.now.addingTimeInterval(60)
         }
     }
@@ -245,7 +236,7 @@ final class HistoryModel: ObservableObject {
             }
             clips = pager.clips
             hasMore = pager.more
-        } catch { failure = "History could not be read. " + Self.describe(error) }
+        } catch { failure = "History could not be read. " + readable(error) }
     }
 
     func paste(_ providers: [NSItemProvider]) async {
@@ -265,16 +256,16 @@ final class HistoryModel: ObservableObject {
     /// Show what an import did. Shares that wait are listed in Settings,
     /// each with its own decision.
     private func imported(_ work: () async throws -> ImportReport) async {
-        do { record(try await work()) }
+        do { await record(try await work()) }
         catch is CancellationError { return }
         catch {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
-                                                   message: "Shares could not be imported. " + Self.describe(error),
+                                                   message: "Shares could not be imported. " + readable(error),
                                                    actions: [.retryImports])])
         }
     }
 
-    private func record(_ report: ImportReport) {
+    private func record(_ report: ImportReport) async {
         waiting = report
         var entries: [Problems.Entry] = []
         let count = report.failed.count + report.held.count + report.interrupted.count
@@ -293,7 +284,7 @@ final class HistoryModel: ObservableObject {
         if report.kept > 0 { parts.append("Kept \(report.kept) on this device only, as private clips") }
         if !parts.isEmpty {
             message = parts.joined(separator: ". ")
-            scheduleSync(in: 2)
+            await coordinator.changed()
         }
     }
 
@@ -319,24 +310,24 @@ final class HistoryModel: ObservableObject {
         do {
             try await core.discard(ids)
             message = ids.count == 1 ? "Discarded 1 share" : "Discarded \(ids.count) shares"
-        } catch { failure = Self.describe(error) }
+        } catch { failure = readable(error) }
         await importShares()
     }
 
     func edit(_ item: Clip, pinned: Bool, label: String) async {
         do {
             try await core.edit(item.id, pinned: pinned, label: label)
-            scheduleSync(in: 2)
+            await coordinator.changed()
             await load()
-        } catch { failure = Self.describe(error) }
+        } catch { failure = readable(error) }
     }
 
     func delete(_ item: Clip) async {
         do {
             problems.set(.deletion, try await core.delete(item.id))
-            scheduleSync(in: 2)
+            await coordinator.changed()
             await load()
-        } catch { failure = Self.describe(error) }
+        } catch { failure = readable(error) }
     }
 
     // MARK: Possible secrets
@@ -388,7 +379,7 @@ final class HistoryModel: ObservableObject {
             }
             guard valid(visit), detail == nil else { return }
             detail = Detail(item: item, image: image, markup: markup, visit: visit)
-        } catch { failure = Self.describe(error) }
+        } catch { failure = readable(error) }
     }
 
     func closeDetail() { detail = nil }
@@ -399,9 +390,9 @@ final class HistoryModel: ObservableObject {
         do {
             try await core.declassify(opened.item.id)
             message = "Moved to ordinary history. Eligible items can sync with their account."
-            scheduleSync(in: 2)
+            await coordinator.changed()
             await load()
-        } catch { failure = Self.describe(error) }
+        } catch { failure = readable(error) }
     }
 
     func copy(_ clip: Clip, mode: String = "original") async {
@@ -424,7 +415,7 @@ final class HistoryModel: ObservableObject {
             guard valid(visit) else { return }
             services.pasteboard.publish(representations, expires: isPrivate ? services.clock.now.addingTimeInterval(60) : nil)
             message = isPrivate ? "Copied on this device for one minute" : "Copied on this device"
-        } catch { failure = Self.describe(error) }
+        } catch { failure = readable(error) }
     }
 
     // MARK: Sync
@@ -433,131 +424,110 @@ final class HistoryModel: ObservableObject {
         case join(Pairing), enable, disable, revoke(Device), forget
     }
 
+    var account: Account? { sync.account }
+
+    /// What the history screen says about sync.
+    var syncState: String {
+        if sync.pending != nil { return "Pairing change not finished" }
+        guard sync.account != nil, sync.enabled else { return "Local history" }
+        let now = services.clock.now
+        func time(_ date: Date) -> String { date.formatted(date: .omitted, time: .shortened) }
+        if sync.stop != nil { return "Sync stopped" }
+        if syncing { return "Syncing…" }
+        if let wait = sync.notBefore, wait > now { return "The relay asked to wait until \(time(wait))" }
+        if sync.failure != nil, let retry = sync.retryAt { return "Sync failed. Retrying at \(time(retry))" }
+        if sync.more { return "Receiving more history…" }
+        if let last = sync.lastSynced { return "Synced at \(time(last))" }
+        return "Waiting to sync"
+    }
+
     func configure(_ change: Change) async {
-        guard !configuring else { return }
+        guard ready, !configuring else { return }
         configuring = true
         defer { configuring = false }
-        nextSync = .distantFuture
-        await finishSync()
-        var unpairable: Problems.Entry?
         do {
             switch change {
-            case .join(let pairing):
-                try await core.join(pairing)
+            case .join(let code):
+                try await coordinator.join(code)
                 message = "Paired. Sync is on."
-            case .enable: await core.setEnabled(true)
-            case .disable: await core.setEnabled(false)
+            case .enable: await coordinator.setEnabled(true)
+            case .disable: await coordinator.setEnabled(false)
             case .revoke(let device):
-                try await core.revoke(device.id)
+                try await coordinator.revoke(device)
                 message = device.current ? "This device was revoked and its pairing forgotten" : "Device revoked"
             case .forget:
-                try await core.forget()
+                try await coordinator.forget()
                 message = "Pairing forgotten on this device"
             }
-            schedule.reset()
-            stopped = nil
-            syncState = ""
-            problems.set(.sync, [Problems.Entry]())
-        } catch {
-            let text = SyncSchedule.message(for: error) ?? "Sync is still running. Try again in a moment."
-            failure = text
-            if case .join = change, SyncSchedule.code(of: error) == .accountMismatch {
-                // History is still bound to an account this device holds no
-                // pairing for; Forget is the only way to pair again.
-                unpairable = Problems.Entry(code: CoreError.Code.accountMismatch.rawValue, message: text,
-                                            actions: [.forgetPairing])
-            }
-        }
-        await loadAccount()
-        if let unpairable { problems.set(.pairing, [unpairable]) }
-        devices = nil
-        if account != nil { await loadDevices() }
-        scheduleSync(in: 0)
+        } catch { failure = SyncSchedule.message(for: error) }
+        show(await coordinator.current())
     }
 
-    func loadDevices() async {
-        guard account != nil else {
-            devices = nil
-            return
-        }
-        await finishSync()
-        do {
-            devices = try await core.devices()
-            devicesFailure = nil
-        } catch {
-            devicesFailure = SyncSchedule.message(for: error) ?? "Sync is still running. Try again in a moment."
-        }
+    /// List the paired devices: automatically while sync is on, or when the
+    /// person asks (`explicit`), also while sync is off.
+    func loadDevices(explicit: Bool = false) async {
+        guard ready, !loadingDevices, !configuring else { return }
+        loadingDevices = true
+        defer { loadingDevices = false }
+        show(await coordinator.refreshDevices(explicit: explicit))
     }
 
-    /// Calls that take the core's sync lock wait for a running sync, which
-    /// would otherwise make them fail as busy.
-    private func finishSync() async {
-        while syncing {
-            do { try await Task.sleep(for: .milliseconds(200)) }
-            catch { return }
-        }
-    }
-
-    /// Sync soon, unless sync is off, stopped or backing off after a failure.
-    private func scheduleSync(in seconds: TimeInterval) {
-        guard account?.enabled == true, schedule.stopped == nil, !schedule.backingOff else { return }
-        nextSync = min(nextSync, services.clock.now.addingTimeInterval(seconds))
-    }
-
-    /// "Sync now": try immediately, whatever the backoff.
+    /// Sync now: at once, also after a stop, but never before the relay allows.
     func syncNow() async {
-        schedule.reset()
-        stopped = nil
-        await sync()
+        guard active && !configuring else { return }
+        let outcome = await synchronize(.user)
+        if outcome == .skipped, let wait = sync.notBefore, wait > services.clock.now {
+            message = "The relay asked Draupnir to wait. Sync continues at "
+                + wait.formatted(date: .omitted, time: .shortened) + "."
+        }
     }
 
-    func sync() async {
-        guard account?.enabled == true, !syncing, !configuring, active, schedule.stopped == nil else { return }
+    /// The person saw the notice of an interrupted pairing change.
+    func acknowledge() async {
+        await coordinator.acknowledge()
+        show(await coordinator.current())
+    }
+
+    private func synchronize(_ trigger: SyncCoordinator.Trigger) async -> SyncCoordinator.Outcome {
+        guard !syncing else { return .skipped }
         syncing = true
         defer { syncing = false }
-        nextSync = .distantFuture
-        do {
-            let reply = try await core.sync()
-            guard account?.enabled == true, !configuring else { return }
-            applied(reply)
-            await load()
-        } catch {
-            guard account?.enabled == true, !configuring else { return }
-            failed(error)
+        let outcome = await coordinator.sync(trigger)
+        show(await coordinator.current())
+        if outcome == .succeeded && active { await load() }
+        return outcome
+    }
+
+    /// Publish a sync status, and list what needs attention. The report of
+    /// the last successful sync and the last failure are kept apart, so a
+    /// failed call does not hide what the relay reported.
+    private func show(_ status: SyncCoordinator.Status) {
+        sync = status
+        var pairing: [Problems.Entry] = []
+        if let unreadable = status.unreadable {
+            pairing.append(Problems.Entry(code: "pairing_unreadable", message: unreadable, actions: [.forgetPairing]))
         }
-    }
-
-    private func applied(_ reply: SyncReply) {
-        let wait = schedule.succeeded(more: reply.more, retryAfter: reply.retryAfter)
-        stopped = nil
-        problems.set(.sync, reply.problems)
-        syncState = reply.more ? "Receiving more history…"
-            : "Synced at \(services.clock.now.formatted(date: .omitted, time: .shortened))"
-        nextSync = services.clock.now.addingTimeInterval(wait)
-    }
-
-    private func failed(_ error: Error) {
-        let code = SyncSchedule.code(of: error)
-        let next = schedule.failed(code)
-        let text = SyncSchedule.message(for: error)
-        switch next {
-        case .stop:
-            stopped = code
-            syncState = "Sync stopped"
-            nextSync = .distantFuture
-        case .after(let wait):
-            nextSync = services.clock.now.addingTimeInterval(wait)
-            if text != nil { syncState = "Retrying in \(Int(wait)) seconds" }
+        if status.pending != nil {
+            pairing.append(Problems.Entry(code: "pairing_unfinished",
+                                          message: status.pendingFailure ?? "A pairing change has not finished.",
+                                          actions: [.forgetPairing]))
         }
-        // `busy` resolves itself and keeps the problems already listed.
-        guard let text else { return }
-        let actions: [Problems.Action] = next == .stop ? [.forgetPairing] : [.syncNow]
-        problems.set(.sync, [Problems.Entry(code: code.rawValue, message: text, actions: actions)])
-    }
-
-    /// A message for people. Only the core's and Draupnir's own messages are
-    /// shown; system errors can name file paths.
-    static func describe(_ error: Error) -> String {
-        (error as? CoreError)?.message ?? (error as? Problem)?.message ?? "Something went wrong."
+        if let notice = status.notice {
+            pairing.append(Problems.Entry(code: "pairing_interrupted", message: notice, actions: [.acknowledge]))
+        }
+        problems.set(.pairing, pairing)
+        problems.set(.sync, status.health)
+        var failures: [Problems.Entry] = []
+        let retry: [Problems.Action] = status.enabled ? [.syncNow] : []
+        if let stop = status.stop {
+            let canForget: [CoreError.Code] = [.unauthorized, .accountMismatch, .accountKeyMismatch]
+            let actions = canForget.contains(CoreError.Code(rawValue: stop.code) ?? .error)
+                ? retry + [.forgetPairing] : retry
+            failures.append(Problems.Entry(code: stop.code, message: stop.message, actions: actions))
+        }
+        if let failure = status.failure {
+            failures.append(Problems.Entry(code: failure.code, message: failure.message, actions: retry))
+        }
+        problems.set(.syncFailure, failures)
     }
 }

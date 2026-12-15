@@ -172,29 +172,27 @@ extension Tests {
         expect(try! failure(#"{"ok":false,"error":"x"}"#)?.code == .error)
 
         var schedule = SyncSchedule()
-        expect(schedule.succeeded(more: false, retryAfter: nil) == SyncSchedule.interval)
-        expect(schedule.succeeded(more: true, retryAfter: nil) == SyncSchedule.more)
-        expect(schedule.succeeded(more: true, retryAfter: 120) == 120)
-        // Ordinary failures back off from 30 s to 15 minutes.
+        let now = Date(timeIntervalSince1970: 12345)
+        schedule.succeeded(at: now, more: false, retryAfter: nil)
+        expect(schedule.next == now.addingTimeInterval(60))
+        schedule.succeeded(at: now, more: true, retryAfter: nil)
+        expect(schedule.next == now.addingTimeInterval(2))
+        schedule.succeeded(at: now, more: false, retryAfter: 15)
+        expect(schedule.next == now.addingTimeInterval(15))
+        schedule.succeeded(at: now, more: true, retryAfter: 120)
+        schedule.requested(at: now)
+        expect(schedule.next == now.addingTimeInterval(120))
         for wait in [30.0, 60, 120, 240, 480, 900, 900] {
-            expect(schedule.failed(.offline) == .after(wait))
+            expect(schedule.failed(.offline, at: now) == .retry(now.addingTimeInterval(wait)))
         }
-        expect(schedule.backingOff)
-        // Another sync running is no reason to back off further or to say anything.
-        expect(schedule.failed(.busy) == .after(SyncSchedule.busy))
-        expect(schedule.failed(.error) == .after(900))
-        expect(SyncSchedule.message(for: CoreError(code: .busy, message: "Sync is already running.")) == nil)
-        // The user asking resets the backoff.
-        schedule.reset()
-        expect(!schedule.backingOff && schedule.failed(.storageUnavailable) == .after(30))
-        // Revoked, another account or broken settings: stop until the user acts.
-        for code: CoreError.Code in [.unauthorized, .accountMismatch, .invalid] {
-            schedule.reset()
-            expect(schedule.failed(code) == .stop && schedule.stopped == code)
-            expect(SyncSchedule.message(for: CoreError(code: code, message: "core"))?.contains("Forget the pairing") == true)
+        expect(schedule.failed(.busy, at: now) == .retry(now.addingTimeInterval(5)))
+        expect(schedule.failed(.error, at: now) == .retry(now.addingTimeInterval(900)))
+        schedule.requested(at: now)
+        expect(schedule.failed(.invalid, at: now) == .retry(now.addingTimeInterval(30)))
+        for code: CoreError.Code in [.unauthorized, .accountMismatch, .accountKeyMismatch, .workerOutdated, .updateRequired] {
+            expect(schedule.failed(code, at: now) == .stop && schedule.next == nil)
         }
-        _ = schedule.succeeded(more: false, retryAfter: nil)
-        expect(schedule.stopped == nil)
+        expect(!SyncSchedule.stops(.accountUnverified))
         expect(SyncSchedule.message(for: CoreError(code: .offline, message: "Could not reach the sync relay."))
                      == "Could not reach the sync relay.")
         expect(SyncSchedule.code(of: Problem("Keychain")) == .error)

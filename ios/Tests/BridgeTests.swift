@@ -28,7 +28,7 @@ extension Tests {
         let recognition = Recognition()
         let faults = Faults()
         let preferences = MemoryPreferences()
-        let core = Core(bridge: faults.bridge, preferences: preferences, pairing: MemoryPairing(),
+        let core = Core(bridge: faults.bridge, preferences: preferences,
                         outbox: { outbox },
                         history: HistoryStore(directory: { directory }, read: { key },
                                               create: { fatalError("Unexpected key creation") }),
@@ -50,7 +50,7 @@ extension Tests {
         try await paging(core)
         try await previews(core, photos: photos)
         try await editing(core)
-        let maintained = try await core.maintain()
+        let maintained = try await core.maintain(syncEnabled: false)
         expect(maintained.problems.isEmpty && !maintained.more)
     }
 

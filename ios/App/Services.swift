@@ -3,10 +3,11 @@ import Foundation
 
 /// What the app needs from the system, so the model can run on the host with
 /// test doubles. The phone's implementations are in LiveServices.swift.
-struct Services {
+struct Services: Sendable {
     let bridge: Bridge
     let preferences: any Preferences
     let pairing: any PairingStore
+    let journal: SyncJournal
     let clock: any WallClock
     /// The shared outbox. The app initializes it; the extension never does.
     let outbox: @Sendable () throws -> Outbox
@@ -72,12 +73,12 @@ enum AuthenticationFailure: Error {
 
 /// The general pasteboard. Items are always local to this device.
 @MainActor
-protocol Pasteboard {
+protocol Pasteboard: Sendable {
     func publish(_ representations: [String: Any], expires: Date?)
 }
 
 @MainActor
-protocol System {
+protocol System: Sendable {
     /// False while the device is locked and files are protected.
     var protectedDataAvailable: Bool { get }
     /// Ask iOS for a background refresh. iOS declining by design is not an error.

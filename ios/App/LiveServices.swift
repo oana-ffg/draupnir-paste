@@ -8,6 +8,9 @@ extension Services {
         bridge: .native,
         preferences: UserDefaults.standard,
         pairing: KeychainPairing(),
+        journal: SyncJournal {
+            try Storage.folder(.applicationSupportDirectory, name: "DraupnirSync").appending(path: "state.json")
+        },
         clock: SystemTime(),
         outbox: { try Storage.outbox(initialize: true) },
         history: HistoryStore(directory: { try Storage.folder(.applicationSupportDirectory, name: "Draupnir") },

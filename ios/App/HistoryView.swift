@@ -109,7 +109,7 @@ private struct HistoryView: View {
             .background(Color.midnight)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if model.account?.enabled == true {
+                    if model.sync.enabled {
                         if model.syncing {
                             ProgressView().accessibilityLabel("Syncing")
                         } else {
@@ -305,7 +305,7 @@ private struct ClipThumbnail: View {
             catch {
                 guard !Task.isCancelled else { return }
                 image = nil
-                failure = HistoryModel.describe(error)
+                failure = readable(error)
             }
         }
         .onDisappear { image = nil }
