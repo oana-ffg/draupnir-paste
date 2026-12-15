@@ -18,7 +18,7 @@ namespace Draupnir.Tests;
 // windows and a uniquely named pipe, and put back whatever was on the clipboard before; they refuse
 // to start over a clipboard they could not put back.
 [SupportedOSPlatform("windows")]
-internal static class WindowsTests
+internal static partial class WindowsTests
 {
     private static readonly TimeSpan Budget = TimeSpan.FromSeconds(2);
 
@@ -67,7 +67,7 @@ internal static class WindowsTests
             ? $"armed={offer.Armed} early={offer.ReadEarly} invalidated={offer.Invalidated}" : "";
         Console.WriteLine($"[clipboard] {operation} {placement.GetType().Name} recorded={placement.Generation} " +
             $"observed={NativeClipboard.Sequence} owner={NativeClipboard.Owner:X} ours={window.Handle:X} " +
-            $"gone={placement.Gone} opener={opener:X} openerPid={process} " +
+            $"unverified={placement.Unverified} gone={placement.Gone} opener={opener:X} openerPid={process} " +
             $"formats=[{formats}] {state}");
     }
 
@@ -114,7 +114,7 @@ internal static class WindowsTests
         Content.DecodeText(data.Formats.First(entry => entry.Format == ClipboardFormats.Unicode).Data);
 
     // The foreground frame delegates the read to another process with its own HWND.
-    private sealed class ReadingTarget(Process helper) : IPasteTarget
+    private sealed class ReadingTarget(Process helper, uint format) : IPasteTarget
     {
         public bool Elevated() => false;
         public void PrepareInput() { }
@@ -123,7 +123,7 @@ internal static class WindowsTests
 
         public bool SendPaste()
         {
-            helper.StandardInput.WriteLine("read");
+            helper.StandardInput.WriteLine(format);
             helper.StandardInput.Flush();
             return true;
         }
@@ -135,37 +135,46 @@ internal static class WindowsTests
         using var reader = new ClipboardHost(new ClipboardWindow(failures.Enqueue), new Problems(TimeProvider.System),
             TimeProvider.System, failures.Enqueue, () => false);
         Console.WriteLine("ready");
-        Check(await Task.Run(Console.ReadLine).Bounded("wait for paste command") == "read", "the frame requested a paste");
-        var text = await reader.LockedAsync(() =>
+        var command = await Task.Run(Console.ReadLine).Bounded("wait for paste command");
+        Check(uint.TryParse(command, out uint requested), "the frame requested a paste");
+        await reader.LockedAsync(() =>
         {
+            uint offered = requested is Bitmap or ClipboardFormats.Dib ? ClipboardFormats.DibV5 : ClipboardFormats.Unicode;
             var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
-            Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Protection.Exclude, NativeClipboard.Protection.Injected,
+            Check(formats.IsSupersetOf([offered, requested, NativeClipboard.Protection.Exclude, NativeClipboard.Protection.Injected,
                 NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud]), "the delayed format and all markers were advertised");
             // SetLastError=true clears the incoming error, so inject after publication,
             // using the same verifier and actual Windows availability as NativeClipboard.Set.
-            NativeClipboard.VerifyDelayed(ClipboardFormats.Unicode, lastError: 5);
-            var read = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
-            Check(read.Status == ReadStatus.Data, "GetClipboardData completed the WM_RENDERFORMAT round trip");
-            return Content.DecodeText(read.Data!);
+            NativeClipboard.VerifyDelayed(offered, lastError: 5);
+            CheckHelperRead(requested);
+            return true;
         }, Budget, default).Bounded();
-        Check(text == "Draupnir test: pasted" && failures.IsEmpty, "the helper received the delayed text");
+        Check(failures.IsEmpty, "no helper clipboard errors");
     }
 
-    private static async Task HostedPasteAsync(ClipboardHost host, ClipboardSnapshot prior)
+    private static async Task HostedPasteAsync(ClipboardHost host, ClipboardSnapshot prior,
+        uint requested = ClipboardFormats.Unicode, bool allowMismatch = false)
     {
         using var child = TestRun.StartChild("--reader-child");
         try
         {
             Check(await child.StandardOutput.ReadLineAsync().Bounded("helper ready") == "ready",
                 "the helper is ready before the offer is published");
-            Console.WriteLine($"[clipboard] Expected helper PID {child.Id}");
+            Console.WriteLine($"[clipboard] Expected helper PID {child.Id} requested={requested}");
+            var payload = requested is Bitmap or ClipboardFormats.Dib
+                ? Picture() : Text("Draupnir test: pasted");
             var outcome = await new PasteSession(host, PasteTimings.Default, TimeProvider.System,
                 () => throw new Exception("unreleased key"))
-                .RunAsync(prior, Text("Draupnir test: pasted"), true, new ReadingTarget(child), true, DateTimeOffset.MaxValue, default).Bounded("hosted paste");
+                .RunAsync(prior, payload, true, new ReadingTarget(child, requested), true, DateTimeOffset.MaxValue, default).Bounded("hosted paste");
             Console.WriteLine($"[clipboard] Hosted outcome {outcome.Status} delivery={outcome.Delivery}");
             await child.WaitForExitAsync().Bounded("helper exit");
             Check(child.ExitCode == 0 && outcome is { Status: "restored", Delivery: "delivered" },
                 "the helper read the sensitive offer and the host recognized its rendered generation");
+        }
+        catch (PasteRefusedException ex) when (allowMismatch && ex is
+            { Reason: PasteRefusal.ClipboardChanged, Cleanup: SettleResult.Done })
+        {
+            Console.WriteLine($"[clipboard] Hosted refusal requested={requested} cleanup={ex.Cleanup}");
         }
         finally { if (!child.HasExited) child.Kill(); }
     }
@@ -238,6 +247,15 @@ internal static class WindowsTests
             });
             await Test("hosted paste and protected restore", HostedRestoreAsync);
             await Test("delayed bitmap", BitmapAsync);
+            await Test("eager PNG and CF_DIBV5 restore", (host, reader) =>
+                SynthesisAsync(host, reader, Picture(), foreign: false));
+            await Test("foreign paletted CF_DIB restore", (host, reader) =>
+                SynthesisAsync(host, reader, Paletted(), foreign: true));
+            await Test("foreign CF_ENHMETAFILE restore", (host, reader) =>
+                SynthesisAsync(host, reader, Metafile(), foreign: true));
+            foreach (var (name, format) in new[] { ("CF_TEXT", Ansi), ("CF_DIB", ClipboardFormats.Dib), ("CF_BITMAP", Bitmap) })
+                await Test($"helper reads synthesized {name}", (host, reader) =>
+                    SynthesisAsync(host, reader, Text("prior"), foreign: false, requested: format));
             await Test("early reader", EarlyAsync);
             await Test("late reader", LateAsync);
             await Test("held reader and pending cleanup", HeldAsync);

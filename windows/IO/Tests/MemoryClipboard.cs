@@ -75,11 +75,14 @@ internal sealed class MemoryClipboard : IClipboardSystem
             if (Data.TryAdd(1, text?.ToArray())) Sequence++;
             if (Data.TryAdd(7, text?.ToArray())) Sequence++;
         }
-        if (written && Data.TryGetValue(ClipboardFormats.DibV5, out var bitmap))
+        if (written && (Data.TryGetValue(ClipboardFormats.DibV5, out var bitmap) ||
+            Data.TryGetValue(ClipboardFormats.Dib, out bitmap)))
         {
             if (Data.TryAdd(2, null)) Sequence++;
             if (Data.TryAdd(ClipboardFormats.Dib, bitmap?.ToArray())) Sequence++;
+            if (Data.TryAdd(ClipboardFormats.DibV5, bitmap?.ToArray())) Sequence++;
         }
+        if (written && Data.ContainsKey(ClipboardFormats.EnhancedMetafile) && Data.TryAdd(3, null)) Sequence++;
         written = false;
         opened = false;
         Closed?.Invoke();

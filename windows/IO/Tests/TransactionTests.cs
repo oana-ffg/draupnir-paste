@@ -66,6 +66,7 @@ internal static class TransactionTests
     {
         await TestRun.Portable(nameof(FormatQueryRace), FormatQueryRace);
         await TestRun.Portable(nameof(SynthesisMismatch), SynthesisMismatch);
+        await TestRun.Portable(nameof(RestoredConversions), RestoredConversions);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
         await TestRun.Portable(nameof(Generations), Generations);
         await TestRun.Portable(nameof(Faults), Faults);
@@ -221,6 +222,22 @@ internal static class TransactionTests
             Check(blocked.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem), "an occupied clipboard defers cleanup");
             blocked.Board.Busy = false;
             Check((await blocked.Snapshot()).Data.Formats.Count == 0, "deferred revocation clears a mismatched copy");
+        }
+    }
+
+    private static async Task RestoredConversions()
+    {
+        foreach (var (source, alias) in new[] { (ClipboardFormats.Dib, 2u), (ClipboardFormats.EnhancedMetafile, 3u) })
+        {
+            using var f = new Fixture();
+            f.Board.Data.Clear();
+            f.Board.Data[source] = [42];
+            Check(await f.Run() is { Delivered: true, Status: "restored" }, "paste over a foreign graphic restores");
+            Check(f.Board.Data[source] is [42] && f.Board.Data.ContainsKey(alias) &&
+                f.Board.Writes.All(write => write.Format != alias) && f.Board.Text == null,
+                "restore writes graphic data and Windows supplies the corresponding GDI handle");
+            Check((await f.Snapshot()).Unrestorable == null && f.Problems.Current.Count == 0,
+                "a verified graphic restore remains usable for the next paste");
         }
     }
 
