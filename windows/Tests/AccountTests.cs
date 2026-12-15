@@ -176,6 +176,19 @@ internal static class AccountTests
         var root = Directory.CreateTempSubdirectory("Account-");
         try
         {
+            var damaged = new ProfileStore(root.CreateSubdirectory("ledger").FullName, new Protector());
+            damaged.SaveSettings(Paired() with { HasAccountLedger = true });
+            File.WriteAllText(damaged.Accounts.Current, "[");
+            AccountCoordinator ReadDamaged() => new(damaged, request =>
+            {
+                Require(JsonSerializer.SerializeToElement(request).Text("op") == "forgetAccount", "No relay during repair");
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { }));
+            }, TimeProvider.System);
+            var repair = ReadDamaged();
+            Require(repair.Interrupted && repair.Value.SyncConfig == null, "Damaged ledger fences the credential");
+            await repair.ForgetAsync(repair.Generation);
+            File.WriteAllText(Path.Combine(damaged.Root, "settings.dat"), "[");
+            Require(ReadDamaged().Value.SyncConfig == null, "A backup cannot restore a pairing forgotten after ledger damage");
             await EnrollmentAsync(root.CreateSubdirectory("enrollment").FullName);
             await FailedWritesAsync(root.CreateSubdirectory("write-faults").FullName);
             var profile = new ProfileStore(root.FullName, new Protector());

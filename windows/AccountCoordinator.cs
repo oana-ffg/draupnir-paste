@@ -64,6 +64,9 @@ internal sealed class AccountCoordinator
             else
             {
                 ledger = new() { Pending = "damaged account records" };
+                // Keep only the digest for local Forget. A later settings rollback
+                // must not resurrect the credential we are fencing here.
+                if (SyncAccount.Valid(value)) ledger.Forgotten.Add(SyncAccount.Digest(value.SyncConfig!));
                 notes.Add("Account records are unreadable. Forget the local pairing before pairing again.");
                 value = value.WithoutAccount();
             }
