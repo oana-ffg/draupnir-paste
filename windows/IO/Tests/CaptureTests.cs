@@ -169,6 +169,9 @@ internal static class CaptureTests
             var orphan = dir.GetFiles().Single().FullName;
             File.Move(orphan, orphan + ".new");
             var restart = new PendingImages(dir.FullName, new FakeProtector());
+            int transient = 0;
+            await restart.RecoverAsync(_ => throw new InvalidDataException("store refused"), _ => transient++);
+            Check(transient == 1 && dir.GetFiles().Length == 1, "a store failure never quarantines a good input");
             await restart.RecoverAsync(save =>
             {
                 Check(save.Details == null && save.Copy.Clip.Data!.AsSpan().SequenceEqual(bytes) && save.ImportId == interrupted,
@@ -176,6 +179,15 @@ internal static class CaptureTests
                 return Task.CompletedTask;
             }, _ => throw new Exception("recover failed"));
             Check(!dir.GetFiles().Any(), "recovery retires the durable record");
+            string damaged = Path.Combine(dir.FullName, $"history.sqlite.capture-{Guid.NewGuid():N}");
+            File.WriteAllBytes(damaged + ".new", [0]);
+            string invalid = Path.Combine(dir.FullName, $"history.sqlite.capture-{Guid.NewGuid():N}");
+            new DurableFile(invalid, new FakeProtector()).Write("{}"u8.ToArray());
+            int problems = 0;
+            for (int launch = 0; launch < 2; launch++)
+                await restart.RecoverAsync(_ => throw new Exception("corrupt records must never be imported"), _ => problems++);
+            Check(problems == 2 && dir.GetFiles().Count(file => file.Name.Contains(".kept-damaged-")) == 2,
+                "a corrupt write and an invalid record are set aside once, even across restarts");
             await pending.ProcessAsync(copy, Normalize, _ => throw new Exception("do not start optional work on quit"),
                 save => { stored.Enqueue(save); return Task.CompletedTask; }, _ => failures++, new CancellationToken(true));
             Check(stored.Count == 2 && stored.Last().Details == null, "normal quit persists accepted images privately");

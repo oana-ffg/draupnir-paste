@@ -109,7 +109,7 @@ internal sealed class Capture : IDisposable
 
     private static void RecoveryFailed(Exception ex) =>
         App.Problems.Tally("capture-recovery", CoreCode.Error, count =>
-            $"{count} pending image(s) could not be recovered ({ex.GetType().Name}). Encrypted files remain for the next launch.");
+            $"{count} pending image(s) could not be recovered ({ex.GetType().Name}). Damaged files are set aside. Other encrypted files will be retried.");
 
     private static void FormatFailed() =>
         App.Problems.Tally("capture-format", CoreCode.Error, count =>

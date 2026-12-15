@@ -73,10 +73,23 @@ internal sealed class PendingImages(string root, IDataProtector protector)
                 if (!Guid.TryParseExact(suffix, "N", out Guid id)) continue;
                 try
                 {
-                    var loaded = new DurableFile(path, protector).Load(bytes => JsonSerializer.Deserialize<Entry>(bytes)
-                        ?? throw new InvalidDataException("Empty pending image."));
-                    if (loaded.Value is not { Kind: "png" or "jpeg", Data.Length: > 0 and <= Content.MaxBlob } entry || entry.Id != id)
-                        throw new InvalidDataException("Could not recover a pending image.");
+                    var file = new DurableFile(path, protector);
+                    Entry entry;
+                    try
+                    {
+                        entry = file.Load(bytes => JsonSerializer.Deserialize<Entry>(bytes)
+                            ?? throw new InvalidDataException("Empty pending image.")).Value;
+                        if (entry is not { Kind: "png" or "jpeg", Data.Length: > 0 and <= Content.MaxBlob, Source: not null } || entry.Id != id)
+                            throw new InvalidDataException("Invalid pending image.");
+                    }
+                    catch (InvalidDataException ex)
+                    {
+                        // Load maps damaged ciphertext and invalid JSON to InvalidDataException.
+                        // Preserve the encrypted bytes, but exclude them from future imports.
+                        file.Keep(File.Exists(path) ? path : path + ".new", "damaged");
+                        problem(ex);
+                        continue;
+                    }
                     await store(entry.Save(null));
                     File.Delete(path);
                 }
