@@ -93,7 +93,7 @@ struct VaultKeys: Equatable {
 }
 
 /// The vault's private key is missing, or is not the pair of the public key
-/// history is bound to. Until a reset, nothing in the vault can be opened.
+/// history is bound to. The current session can no longer use the vault.
 struct VaultKeyDamage: LocalizedError, Equatable {
     enum Kind { case missing, mismatched, enclave }
     let kind: Kind

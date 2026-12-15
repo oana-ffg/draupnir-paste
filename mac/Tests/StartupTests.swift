@@ -28,7 +28,9 @@ func verifyVaultKeyChecks(_ pair: JSON) throws {
     let ready = Startup.VaultKey.ready(VaultKeys(slot: .a, publicKey: publicKey))
     // Keys from before tags existed are accepted; they are checked when used.
     try expect(try vault(keychain { _ in }) == ready)
-    try expect(try vault(keychain { $0.tags[.vaultPrivate] = VaultKeys.tag(publicKey) }) == ready)
+    let restored = keychain { $0.tags[.vaultPrivate] = VaultKeys.tag(publicKey) }
+    try expect(try vault(restored) == ready)
+    try expect(try vault(restored, damaged: [VaultKeys.tag(publicKey)]) == ready)
     let missing = try vault(keychain { $0.items[.vaultPrivate] = nil })
     try expect(unavailable(missing) == VaultKeyDamage(.missing, tag: "").localizedDescription)
     let mismatched = VaultKeyDamage(.mismatched, tag: "").localizedDescription
@@ -52,7 +54,7 @@ func verifyVaultKeyChecks(_ pair: JSON) throws {
     }
     try expect(try vault(complete) == .resuming(VaultKeys(slot: .b, publicKey: publicKey)) && complete.items[.vaultSlots] == "a>b")
 
-    try expect(unavailable(try vault(complete, damaged: [VaultKeys.tag(publicKey)])) != nil)
+    try expect(try vault(complete, damaged: [VaultKeys.tag(publicKey)]) == .resuming(VaultKeys(slot: .b, publicKey: publicKey)))
     try expect(complete.items[.vaultSlots] == "a>b" && complete.items[.vaultPrivateB] != nil)
 
     // A vault protected by the Secure Enclave is not reset without it.
@@ -100,6 +102,7 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     for name in ["incomplete", "unfinished", "committed"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
     }
+    try run("restoredKey", in: "seed")
     try run("incompleteReset", in: "incomplete")
     try run("unfinishedReset", in: "unfinished")
     try run("committedReset", in: "committed")
@@ -188,6 +191,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(keys.slot == .a && opened.vaultReason == nil)
         try usable(keys)
         try keychain.save(saved)
+    case "restoredKey":
+        let profile = testProfile(directory, keychain: keychain)
+        guard let tag = keychain.tags[.vaultPrivate] else { throw Failure("Missing tag") }
+        profile.preferences.set([tag], .vaultDamaged)
+        guard let keys = try Startup.open(profile).vault else { throw Failure("Restored key still marked damaged") }
+        try expect(profile.preferences.strings(.vaultDamaged).isEmpty)
+        try usable(keys)
     case "incompleteReset":
         // Stopped after writing the new private key: the old keys stay in use.
         let pair = try Core.call(["op": "keypair"])

@@ -430,13 +430,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         action: .init(title: "Reset Sensitive Vault…") { [weak self] in self?.resetVault() })
     }
 
-    /// A vault operation found the private key missing or wrong. The vault
-    /// stays unavailable from now on, also after a restart, until it is reset.
+    /// Disable the current session. Launch checks key presence, tags and the
+    /// hardware binding again, so a restored Keychain can recover the vault.
     private func vaultDamaged(_ damage: VaultKeyDamage) {
         guard vaultKeys?.tag == damage.tag else { return }
         vault.end()
         vaultKeys = nil
-        preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
+        if damage.kind == .mismatched {
+            preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
+        }
         vaultChanged(reason: damage.localizedDescription + " New possible secrets stay Private.")
     }
 

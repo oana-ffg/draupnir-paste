@@ -40,8 +40,8 @@ enum Startup {
 
     /// The history key, and the vault's keys or why there are none.
     /// Interrupted first-run setup is resumed before the first open; keys of
-    /// existing storage are never replaced. `damaged` holds the tags of
-    /// public keys whose private key was found missing or wrong while in use.
+    /// existing storage are never replaced. A past mismatch only blocks
+    /// a legacy private key whose tag still cannot be checked at launch.
     static func keys(databaseExists: Bool, store: KeyStore, damaged: Set<String> = []) throws -> (history: String, vault: VaultKey) {
         let stored = try store.read(.history)
         if databaseExists && stored == nil { throw MissingHistoryKey() }
@@ -68,7 +68,6 @@ enum Startup {
         if let next = slots.resetting {
             if let publicKey = try store.read(next.publicKey), try store.find(next.privateKey)?.tag == VaultKeys.tag(publicKey) {
                 let keys = VaultKeys(slot: next, publicKey: publicKey)
-                guard !damaged.contains(keys.tag) else { throw VaultKeyDamage(.mismatched, tag: keys.tag) }
                 return .resuming(keys)
             }
             // A key can also disappear *after* the switch. Try the old slot,
@@ -85,7 +84,9 @@ enum Startup {
     private static func existing(_ slot: VaultSlot, publicKey: String, store: KeyStore, damaged: Set<String>) throws -> VaultKeys {
         let keys = VaultKeys(slot: slot, publicKey: publicKey)
         guard let found = try store.find(slot.privateKey) else { throw VaultKeyDamage(.missing, tag: keys.tag) }
-        if (found.tag != nil && found.tag != keys.tag) || damaged.contains(keys.tag) {
+        if let tag = found.tag {
+            guard tag == keys.tag else { throw VaultKeyDamage(.mismatched, tag: keys.tag) }
+        } else if damaged.contains(keys.tag) {
             throw VaultKeyDamage(.mismatched, tag: keys.tag)
         }
         return keys
@@ -189,6 +190,9 @@ enum Startup {
         let ready = opened.string("vault") == "ready"
         var problems = Problems.parse(opened)
         reason = ready ? nil : reason ?? opened.string("vaultReason")
+        if ready, let chosen, damaged.contains(chosen.tag) {
+            preferences.set(Array(damaged.subtracting([chosen.tag])).sorted(), .vaultDamaged)
+        }
         if ready, let chosen, exists {
             // The core verified the binding. Retry even after a crash between
             // selecting the new slot and removing the keys it replaced.
