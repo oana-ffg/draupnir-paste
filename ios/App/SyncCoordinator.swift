@@ -39,6 +39,7 @@ actor SyncCoordinator {
     private var locked = false
     private var queue: [CheckedContinuation<Void, Never>] = []
     private var loaded = false
+    private var damagedJournal = false
     private var needsSave = false
     private var now: Date { services.clock.now }
 
@@ -83,6 +84,7 @@ actor SyncCoordinator {
                 if needsSave { try save() }
                 let previousID = state.device
                 loaded = false
+                damagedJournal = false
                 let saved = try services.journal.load()
                 loaded = true
                 state = saved ?? SyncJournal.State(enabled: services.preferences.bool(forKey: "CloudSyncEnabled"))
@@ -131,6 +133,9 @@ actor SyncCoordinator {
                 status.account = account
                 status.pendingFailure = nil
             } catch {
+                // Only malformed JSON permits a confirmed replacement.
+                // A failed read could be a locked or unavailable container.
+                damagedJournal = !loaded && error is DecodingError
                 connection = nil
                 status.account = nil
                 status.devices = nil
@@ -367,10 +372,18 @@ actor SyncCoordinator {
 
     func forget() async throws {
         try await exclusive {
-            guard loaded, !needsSave else { throw Problem("Read the sync state again before forgetting the pairing.") }
+            guard loaded || damagedJournal, !needsSave else {
+                throw Problem("Read the sync state again before forgetting the pairing.")
+            }
+            if damagedJournal {
+                // Commit the user's decision before changing keys or bindings.
+                state = SyncJournal.State()
+            }
             if state.pending?.change != .forgetting {
                 try await begin(.init(change: .forgetting, device: state.device))
             }
+            loaded = true
+            damagedJournal = false
             do { try await forgetLocally() }
             catch {
                 status.pendingFailure = "Forgetting the pairing did not finish. " + readable(error)

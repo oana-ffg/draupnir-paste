@@ -288,3 +288,40 @@ extension Tests {
         expect(!mismatched.calls.operations.contains("maintain"))
     }
 }
+
+extension Tests {
+    @MainActor
+    static func damagedJournal(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        _ = try await rig.paired()
+        let path = try rig.journal.location()
+        let bad = Data("{".utf8)
+        try bad.write(to: path)
+        let model = rig.model()
+        await model.activate()
+        await model.tick()
+        expect(model.sync.unreadable != nil && rig.relay.isEmpty)
+        expect(!rig.calls.operations.contains("maintain"))
+        expect(try Data(contentsOf: path) == bad && rig.pairing.read() != nil)
+        await model.configure(.forget)
+        expect(try model.failure == nil && rig.pairing.read() == nil)
+        expect(rig.calls.operations.filter { $0 == "forgetAccount" }.count == 1)
+        await model.tick()
+        expect(model.sync.unreadable == nil && rig.calls.operations.contains("maintain"))
+        let restarted = rig.model()
+        await restarted.activate()
+        expect(restarted.sync.account == nil && restarted.sync.unreadable == nil)
+
+        // A filesystem failure cannot authorize replacement of a journal.
+        let blocked = try ModelRig(root)
+        _ = try await blocked.paired()
+        let url = try blocked.journal.location()
+        try FileManager.default.moveItem(at: url, to: url.appendingPathExtension("saved"))
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+        let denied = blocked.model()
+        await denied.activate()
+        await denied.configure(.forget)
+        expect(try denied.failure != nil && blocked.pairing.read() != nil)
+        expect(!blocked.calls.operations.contains("forgetAccount"))
+    }
+}
