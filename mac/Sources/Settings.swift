@@ -3,7 +3,7 @@ import ServiceManagement
 
 final class SettingsWindow: NSWindow {
     private unowned let app: App
-    private let defaults = UserDefaults.standard
+    private var preferences: Preferences { app.profile.preferences }
     private let shortcut = NSPopUpButton()
     private let remote = NSButton(checkboxWithTitle: "Ignore Universal Clipboard", target: nil, action: nil)
     private let fullscreen = NSButton(checkboxWithTitle: "Pause in fullscreen apps", target: nil, action: nil)
@@ -75,15 +75,15 @@ final class SettingsWindow: NSWindow {
     }
 
     func present() {
-        shortcut.selectItem(at: defaults.integer(forKey: "shortcut"))
-        remote.state = defaults.bool(forKey: "ignoreRemote") ? .on : .off
-        fullscreen.state = defaults.bool(forKey: "fullscreen") ? .on : .off
+        shortcut.selectItem(at: preferences.integer(.shortcut) ?? 0)
+        remote.state = preferences.bool(.ignoreRemote) ? .on : .off
+        fullscreen.state = preferences.bool(.fullscreen) ? .on : .off
         login.state = SMAppService.mainApp.status == .enabled ? .on : .off
         updates.state = app.updater?.updater.automaticallyChecksForUpdates == true ? .on : .off
         denied.stringValue = app.denied.sorted().joined(separator: ", ")
-        device.stringValue = Core.device
-        storage.stringValue = Core.blobs()
-        archive.stringValue = Core.archive.isEmpty ? "Disabled" : Core.archive
+        device.stringValue = preferences.device
+        storage.stringValue = preferences.blobs(in: app.profile.directory)
+        archive.stringValue = preferences.archive.isEmpty ? "Disabled" : preferences.archive
         days.stringValue = ""
         Core.background({ try Core.call(["op": "retention"]) }) { [weak self] result in
             do {
@@ -103,14 +103,14 @@ final class SettingsWindow: NSWindow {
         }
         guard confirm("Apply capture and retention changes?", "Shorter retention can expire older history, including on connected devices.", action: "Apply") else { return }
         do {
-            if shortcut.indexOfSelectedItem != defaults.integer(forKey: "shortcut") {
+            if shortcut.indexOfSelectedItem != preferences.integer(.shortcut) ?? 0 {
                 try app.installShortcut(shortcut.indexOfSelectedItem)
-                defaults.set(shortcut.indexOfSelectedItem, forKey: "shortcut")
+                preferences.set(shortcut.indexOfSelectedItem, .shortcut)
             }
-            defaults.set(remote.state == .on, forKey: "ignoreRemote")
-            defaults.set(fullscreen.state == .on, forKey: "fullscreen")
-            defaults.set(denied.stringValue.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }, forKey: "denied")
-            defaults.set(device.stringValue, forKey: "device")
+            preferences.set(remote.state == .on, .ignoreRemote)
+            preferences.set(fullscreen.state == .on, .fullscreen)
+            preferences.set(denied.stringValue.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }, .denied)
+            preferences.set(device.stringValue, .device)
             app.configureIO()
             app.updater?.updater.automaticallyChecksForUpdates = updates.state == .on
             if value != initialDays {
@@ -139,14 +139,14 @@ final class SettingsWindow: NSWindow {
               confirm("Move encrypted storage?", url.path, action: "Move") else { return }
         authenticate("Change encrypted storage locations") { [weak self] _ in
             guard let self else { return }
-            let blobs = cold ? Core.blobs() : url.path
-            let archive = cold ? url.path : Core.archive
+            let blobs = cold ? self.preferences.blobs(in: self.app.profile.directory) : url.path
+            let archive = cold ? url.path : self.preferences.archive
             self.progress.stringValue = "Changing storage…"
             Core.background({ try Core.call(["op": "paths", "blobs": blobs, "archive": archive]) }) { result in
                 do {
                     _ = try result.get()
-                    self.defaults.set(blobs, forKey: "blobs")
-                    self.defaults.set(archive, forKey: "archive")
+                    self.preferences.set(blobs, .blobs)
+                    self.preferences.set(archive, .archive)
                     self.storage.stringValue = blobs
                     self.archive.stringValue = archive
                     self.progress.stringValue = "Storage updated"

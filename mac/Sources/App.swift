@@ -39,9 +39,9 @@ final class HotKey {
 }
 
 final class App: NSObject, NSApplicationDelegate {
-    private let probe = CommandLine.arguments.contains("--idle-probe")
+    let profile: Profile
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-    private let defaults = UserDefaults.standard
+    private var preferences: Preferences { profile.preferences }
     private var message = "Offline • Local history"
     private var maintenance: Timer?
     private var ready = false
@@ -49,12 +49,16 @@ final class App: NSObject, NSApplicationDelegate {
     private lazy var hotkey = HotKey()
     private(set) var drawer: Drawer?
     lazy var problems: Problems = {
-        let problems = Problems(saved: defaults.dictionary(forKey: "problems"),
-                                save: { [defaults] in defaults.set($0, forKey: "problems") },
+        let problems = Problems(saved: preferences.dictionary(.problems),
+                                save: { [preferences] in preferences.set($0, .problems) },
                                 notify: { [weak self] in self?.notify($0) })
         problems.changed = { [weak self] in self?.refreshMenu() }
         return problems
     }()
+
+    init(profile: Profile) {
+        self.profile = profile
+    }
 
     func toggleDrawer() {
         // While a dialog waits for an answer, the shortcut brings it to the front instead.
@@ -76,9 +80,9 @@ final class App: NSObject, NSApplicationDelegate {
     lazy var thumbnails = Thumbnails()
     lazy var cloud = Cloud(self)
     var updater: SPUStandardUpdaterController?
-    var paused: Bool { defaults.bool(forKey: "paused") }
-    var denied: Set<String> { Set(defaults.stringArray(forKey: "denied") ?? []) }
-    lazy var io = MacIO(agent: { [weak self] data in
+    var paused: Bool { preferences.bool(.paused) }
+    var denied: Set<String> { Set(preferences.strings(.denied)) }
+    lazy var io = MacIO(board: profile.pasteboard, agent: { [weak self] data in
         let result = Core.agent(data)
         do {
             let operation = (try JSONSerialization.jsonObject(with: data) as? JSON)?.string("op")
@@ -169,43 +173,40 @@ final class App: NSObject, NSApplicationDelegate {
         statusItem.button?.image = NSImage(systemSymbolName: "circle.hexagongrid.circle", accessibilityDescription: "Draupnir")
         installEditMenu()
         refreshMenu()
-        if probe { return startProbe() }
         do {
-            instance = try InstanceLock(directory: Core.directory)
+            instance = try InstanceLock(directory: profile.directory)
         } catch {
+            if profile.probe { probeFailed(error) }
             confirm("Could not start Draupnir", error.localizedDescription)
             return NSApp.terminate(nil)
         }
         openHistory()
     }
 
-    /// History in a temporary directory with throwaway keys, for the release footprint check.
-    private func startProbe() {
-        Core.background({
-            let root = URL.temporaryDirectory.appending(path: UUID().uuidString)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
-                                                    attributes: [.posixPermissions: 0o700])
-            let pair = try Core.call(["op": "keypair"])
-            let key = try Core.call(["op": "keypair"]).required("privateKey")
-            try Core.call(["op": "open", "key": key, "publicKey": try pair.required("publicKey"), "device": "Probe",
-                           "db": root.appending(path: "history.db").path, "blobs": root.appending(path: "Images").path])
-        }) { result in
-            guard case .success = result else {
-                FileHandle.standardError.write(Data("Probe failed\n".utf8))
-                exit(1)
-            }
-            FileHandle.standardOutput.write(Data("ready\n".utf8))
+    private func openHistory() {
+        Core.background({ [profile] in try Startup.open(profile) }) { [self] result in
+            do { started(try result.get()) } catch { recover(from: error) }
         }
     }
 
-    private func openHistory() {
-        Core.background({ try Startup.open(directory: Core.directory) }) { [self] result in
-            do { started(try result.get()) } catch { recover(from: error) }
+    /// The footprint probe has nobody to answer a dialog.
+    private func probeFailed(_ error: Error) -> Never {
+        FileHandle.standardError.write(Data("Probe failed: \(error.localizedDescription)\n".utf8))
+        exit(1)
+    }
+
+    /// The footprint probe has started like the app: open and close the drawer once, then report.
+    private func finishProbe() {
+        toggleDrawer()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.drawer?.hide()
+            FileHandle.standardOutput.write(Data("ready\n".utf8))
         }
     }
 
     /// History could not be opened. Explain, and offer the one way forward that exists.
     private func recover(from error: Error) {
+        if profile.probe { probeFailed(error) }
         if error is Startup.MissingHistoryKey || error.coreCode == .unauthorized {
             let fresh = confirm("Draupnir cannot open your clipboard history",
                                 "\(error.localizedDescription)\n\nIf this Mac’s Keychain was restored from a backup, quit and restore the "
@@ -216,7 +217,7 @@ final class App: NSObject, NSApplicationDelegate {
                 let stamp = DateFormatter()
                 stamp.locale = Locale(identifier: "en_US_POSIX")
                 stamp.dateFormat = "yyyyMMdd-HHmmss"
-                let moved = try Startup.moveAside(Startup.database(in: Core.directory), stamp: stamp.string(from: .now))
+                let moved = try Startup.moveAside(Startup.database(in: profile.directory), stamp: stamp.string(from: .now))
                 status("The old history was kept as \(moved.lastPathComponent) in the Draupnir folder.")
                 openHistory()
             } catch {
@@ -249,7 +250,8 @@ final class App: NSObject, NSApplicationDelegate {
         registerShortcut()
         if let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
            Data(base64Encoded: key)?.count == 32 {
-            updater = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+            // The probe loads the updater but never lets it reach the network.
+            updater = SPUStandardUpdaterController(startingUpdater: !profile.probe, updaterDelegate: nil, userDriverDelegate: nil)
         }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resume),
             name: NSWorkspace.didWakeNotification, object: nil)
@@ -260,6 +262,7 @@ final class App: NSObject, NSApplicationDelegate {
             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         maintenance = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.maintain() }
         resume()
+        if profile.probe { finishProbe() }
     }
 
     private func installEditMenu() {
@@ -330,16 +333,17 @@ final class App: NSObject, NSApplicationDelegate {
                           "This deletes \(entries) on this Mac; they cannot be recovered. If this Mac’s Keychain was "
                           + "restored from a backup, or the problem may be temporary, quit and reopen Draupnir instead.",
                           action: "Reset") else { return }
+            let keys = profile.keys, usesEnclave = profile.enclave != nil
             authenticate("Reset the Sensitive Vault") { [weak self] context in
                 Core.background({
                     var enclave: (() throws -> Startup.EnclaveKey)?
-                    if #available(macOS 26, *), SecureEnclave.isAvailable {
+                    if #available(macOS 26, *), usesEnclave {
                         enclave = {
                             let key = try VaultEnclave.create(context)
                             return .init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation)
                         }
                     }
-                    try Startup.resetVault(store: .system, enclave: enclave)
+                    try Startup.resetVault(store: keys, enclave: enclave)
                 }) { [weak self] result in
                     do {
                         try result.get()
@@ -353,7 +357,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     /// Register the saved drawer shortcut. A failure stays in the Problems list until a shortcut works.
     private func registerShortcut() {
-        do { try installShortcut(defaults.integer(forKey: "shortcut")) } catch {
+        do { try installShortcut(preferences.integer(.shortcut) ?? 0) } catch {
             problems.report(.shortcut, code: "error", error.localizedDescription,
                             action: .init(title: "Choose Another Shortcut…") { [weak self] in self?.showSettings() })
         }
@@ -365,8 +369,8 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func configureIO() {
-        io.configure(.init(paused: paused, ignoreRemote: defaults.bool(forKey: "ignoreRemote"), denied: denied,
-                           suspendFullscreen: defaults.bool(forKey: "fullscreen")))
+        io.configure(.init(paused: paused, ignoreRemote: preferences.bool(.ignoreRemote), denied: denied,
+                           suspendFullscreen: preferences.bool(.fullscreen)))
     }
 
     /// Password managers whose copies are never kept, added once to the excluded apps.
@@ -376,13 +380,13 @@ final class App: NSObject, NSApplicationDelegate {
     ]
 
     private func seedExcludedApps() {
-        guard !defaults.bool(forKey: "deniedSeeded") else { return }
-        defaults.set(Array(denied.union(Self.passwordManagers)).sorted(), forKey: "denied")
-        defaults.set(true, forKey: "deniedSeeded")
+        guard !preferences.bool(.deniedSeeded) else { return }
+        preferences.set(Array(denied.union(Self.passwordManagers)).sorted(), .denied)
+        preferences.set(true, .deniedSeeded)
     }
 
     func togglePause() {
-        defaults.set(!paused, forKey: "paused")
+        preferences.set(!paused, .paused)
         configureIO()
         drawer?.updatePause()
         refreshMenu()

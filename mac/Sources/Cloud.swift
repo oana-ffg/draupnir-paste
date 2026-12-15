@@ -10,12 +10,14 @@ final class Cloud {
     private(set) var enabled = false
     lazy var status = label("Cloud Sync is off", 12, .secondaryLabelColor)
 
+    private var keys: Startup.KeyStore { app.profile.keys }
+
     init(_ app: App) { self.app = app }
 
     /// Read whether sync is on. When the Keychain cannot say, sync stays off
     /// and the Problems list says why; the rest of the app runs.
     func restore() {
-        do { enabled = try Keychain.read(.cloudEnabled) == "enabled" }
+        do { enabled = try keys.read(.cloudEnabled) == "enabled" }
         catch {
             enabled = false
             app.problems.report(.sync, code: "error", "Sync is off because its setting could not be read. \(error.localizedDescription)")
@@ -52,18 +54,18 @@ final class Cloud {
         }
         busy = true
         status.stringValue = "Working…"
-        network.async { [self] in
+        network.async { [self, keys] in
             let result = Result {
                 var request = extra
                 request["op"] = op
                 if op != "bootstrap" && op != "join" {
-                    guard let config = try Keychain.read(.cloud) else { throw Failure("Pair this device first.") }
+                    guard let config = try keys.read(.cloud) else { throw Failure("Pair this device first.") }
                     request["config"] = config
                 }
                 let response = try Core.call(request)
                 if op == "bootstrap" || op == "join" {
                     let source = op == "bootstrap" ? response : request
-                    try Keychain.add(.cloud, source.required("config"))
+                    try keys.add(.cloud, source.required("config"))
                 }
                 return response
             }
@@ -107,7 +109,7 @@ final class Cloud {
     private func manage(_ op: String) throws {
         if op == "disable" {
             guard confirm("Turn off Cloud Sync?", "An in-flight request may finish. Local history and credentials are kept.", action: "Turn off") else { return }
-            if enabled { try Keychain.setCloudEnabled(false) }
+            if enabled { try keys.delete(.cloudEnabled) }
             enabled = false
             timer?.invalidate()
             timer = nil
@@ -115,7 +117,7 @@ final class Cloud {
             return
         }
         guard !busy else { throw Failure("A request is in progress. Try again shortly.") }
-        let config = try Keychain.read(.cloud)
+        let config = try keys.read(.cloud)
         if op == "bootstrap" || op == "join" {
             guard config == nil else { throw Failure("Already paired. Use Enable to resume this account.") }
             let joining = op == "join"
@@ -147,7 +149,7 @@ final class Cloud {
         switch op {
         case "enable":
             guard confirm("Enable Cloud Sync?", "Sync eligible history and retention policy with \(endpoint). Live clipboards stay local.", action: "Enable") else { return }
-            if !enabled { try Keychain.setCloudEnabled(true) }
+            if !enabled { try keys.add(.cloudEnabled, "enabled") }
             enabled = true
             schedule(0)
         case "pair":
@@ -163,7 +165,7 @@ final class Cloud {
         case "forget":
             guard !enabled else { throw Failure("Disable Cloud Sync before forgetting credentials.") }
             guard confirm("Forget credentials on this Mac?", "Ensure a recovery copy exists. History remains bound to this account. Server access is not revoked.", action: "Forget") else { return }
-            try Keychain.forgetCloud()
+            try keys.delete(.cloud)
         case "recovery": try showPrivate(config)
         default: throw Failure("Unknown cloud action")
         }

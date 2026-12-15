@@ -106,32 +106,19 @@ enum Keychain {
 
     /// Replace an item, or add it when there is none.
     static func replace(_ account: Account, _ value: String) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        if status != errSecItemNotFound { try check(status) }
+        try delete(account)
         try add(account, value)
     }
 
-    static func setCloudEnabled(_ enabled: Bool) throws {
-        if enabled {
-            try add(.cloudEnabled, "enabled")
-        } else {
-            try check(SecItemDelete(query(.cloudEnabled) as CFDictionary))
-        }
-    }
-
-    static func forgetCloud() throws {
-        try check(SecItemDelete(query(.cloud) as CFDictionary))
+    /// Remove an item; one that does not exist is already gone.
+    static func delete(_ account: Account) throws {
+        let status = SecItemDelete(query(account) as CFDictionary)
+        if status != errSecItemNotFound { try check(status) }
     }
 }
 
 enum Core {
     static let directory = URL.applicationSupportDirectory.appending(path: "Draupnir", directoryHint: .isDirectory)
-    /// Where image attachments are stored: chosen in Settings, or `Images` in the data directory.
-    static func blobs(in data: URL = directory) -> String {
-        UserDefaults.standard.string(forKey: "blobs") ?? data.appending(path: "Images").path
-    }
-    static var archive: String { UserDefaults.standard.string(forKey: "archive") ?? "" }
-    static var device: String { UserDefaults.standard.string(forKey: "device") ?? "Mac" }
     private static let queue = DispatchQueue(label: "Draupnir.core", qos: .userInitiated)
 
     static func background<T>(_ work: @escaping () throws -> T, then: @escaping (Result<T, Error>) -> Void) {

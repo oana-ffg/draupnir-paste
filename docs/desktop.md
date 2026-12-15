@@ -50,6 +50,7 @@ The export is only read. Pinboards are imported first, so a clip keeps its board
 - `newer_schema`: Draupnir explains that a newer version wrote the history and quits without touching it. Other failures offer Try Again or Quit.
 - A Keychain failure reading the sync setting leaves sync off with a problem; the app runs. A shortcut that cannot be registered is a problem with a way to choose another.
 - The drawer shortcut is never ignored: with Settings open it opens the drawer, and while a dialog waits for an answer it brings that dialog to the front.
+- `--idle-probe` runs this startup for the release footprint check with a throwaway profile: a directory under `TMPDIR`, keys and preferences in memory, no Secure Enclave and a pasteboard of its own. It opens and closes the drawer once, prints `ready` and never starts the updater. A failure prints to standard error and exits 1 instead of showing a dialog.
 
 ## Problems (Mac)
 
