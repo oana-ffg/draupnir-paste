@@ -11,12 +11,12 @@ internal static class ShortcutTests
     {
         int calls = 0, error = 1409;
         var ids = new HashSet<int>();
-        int Register(int id, int mods, int vk)
+        int? Register(int id, int mods, int vk)
         {
             calls++;
             Require((mods & 0x4000) != 0 && vk == 'V', "Win32 chord and no-repeat flag");
             if (error == 0) Require(ids.Add(id), "No duplicate IDs");
-            return error;
+            return error == 0 ? null : error;
         }
         var shortcut = new Shortcut(Register, ids.Remove);
         void Refused(string chord)
@@ -38,6 +38,10 @@ internal static class ShortcutTests
         shortcut.Register("Alt+Win+V");
         shortcut.Register("Ctrl+Alt+V");
         Require(ids.Count == 1 && shortcut.Registered == "Ctrl+Alt+V", "Rollback after a failed save");
+
+        var noErrorCode = new Shortcut((_, _, _) => 0, ids.Remove);
+        try { noErrorCode.Register("Alt+Win+V"); throw new Exception("Failed registration without an error code appeared to succeed"); }
+        catch (Win32Exception ex) { Require(ex.NativeErrorCode == 0 && noErrorCode.Registered == null, "Unknown failure remains a failure"); }
 
         var blocked = new Shortcut(Register, _ => false);
         ids.Clear();

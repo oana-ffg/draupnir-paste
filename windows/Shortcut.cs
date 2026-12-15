@@ -7,15 +7,18 @@ using System.Runtime.InteropServices;
 namespace Draupnir;
 
 // The global shelf hotkey, registered on the shelf window (WM_HOTKEY arrives there).
-internal sealed class Shortcut(Func<int, int, int, int> register, Func<int, bool> release)
+internal sealed class Shortcut(Func<int, int, int, int?> register, Func<int, bool> release)
 {
     internal Shortcut(nint window) : this(
-        (id, modifiers, key) => RegisterHotKey(window, id, modifiers, key) ? 0 : Marshal.GetLastWin32Error(),
+        (id, modifiers, key) => RegisterHotKey(window, id, modifiers, key) ? null : Marshal.GetLastWin32Error(),
         id => UnregisterHotKey(window, id)) { }
 
-    internal static string Reason(Win32Exception error) => error.NativeErrorCode == 1409
-        ? "Windows or another application already has this shortcut (1409)."
-        : $"{error.Message} (Windows error {error.NativeErrorCode}).";
+    internal static string Reason(Win32Exception error) => error.NativeErrorCode switch
+    {
+        1409 => "Windows or another application already has this shortcut (1409).",
+        0 => "Windows refused this shortcut without reporting a reason.",
+        _ => $"{error.Message} (Windows error {error.NativeErrorCode})."
+    };
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(nint window, int id, int modifiers, int key);
@@ -93,8 +96,8 @@ internal sealed class Shortcut(Func<int, int, int, int> register, Func<int, bool
         // Never reuse an ID that Windows may still own after a failed unregister.
         int next = 1;
         while (next == current || stuck.Contains(next)) next++;
-        int error = register(next, modifiers, key);
-        if (error != 0) throw new Win32Exception(error);
+        // Only a successful RegisterHotKey returns null. A false result can lack extended error details.
+        if (register(next, modifiers, key) is int error) throw new Win32Exception(error);
         bool released = Release();
         if (!released) stuck.Add(current);
         current = next;
