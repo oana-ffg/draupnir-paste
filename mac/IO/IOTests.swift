@@ -706,6 +706,7 @@ struct IOTests {
         var ocrFails = false
         let ocrGate = DispatchSemaphore(value: 0)
         var holdOCR = false
+        var secure = false, fullscreen = false
         let png = picture()
         let formats: [(type: String, data: Data, kind: String)] = [
             ("public.png", png, "png"), ("public.jpeg", try Images.convert(png, to: "public.jpeg"), "jpeg"),
@@ -714,8 +715,8 @@ struct IOTests {
         ]
         // Room for the largest image and 100 bytes more.
         guard let largest = formats.max(by: { $0.data.count < $1.data.count }) else { throw Check(line: #line) }
-        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { false },
-                                       access: { _ in access }, ocr: { _ in
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { front }, fullscreen: { fullscreen },
+                                       secureInput: { secure }, access: { _ in access }, ocr: { _ in
             if lock.withLock({ holdOCR }) { ocrGate.wait() }
             if ocrFails { throw OCR.Failed() }
             return "recognised"
@@ -760,22 +761,55 @@ struct IOTests {
         try check(ordered.map { $0["text"] as? String } == ["one", "two", "three"])
         try check(ordered.allSatisfy { ($0["created"] as? Int ?? 0) >= before && $0["source"] as? String == "Editor" })
 
-        // Marked, excluded and own copies are skipped quietly; an unknown app is not excluded.
+        // Marked, excluded and own copies are skipped quietly. Both the front
+        // app and the source marker are checked; an empty marker names nobody.
+        let editor = front, vault = ClipboardWatcher.Origin(bundle: "com.example.vault", name: "Vault")
         try copy(text("secret", [("org.nspasteboard.ConcealedType", Data())]))
         try copy(text("transient", [("de.petermaurer.TransientPasteboardType", Data())]))
         try copy(text("from a helper", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
-        front = .init(bundle: "com.example.vault", name: "Vault")
+        front = vault
         try copy(text("from the vault app"))
+        try copy(text("with an empty marker", [("org.nspasteboard.source", Data())]))
+        try copy(text("naming an allowed helper", [("org.nspasteboard.source", Data("com.example.editor".utf8))]))
         let own = board.prepareForNewContents(with: [])
         board.setString("Draupnir's own write", forType: .string)
         queue.sync {
             watcher.own(own)
             watcher.poll()
         }
+        _ = try take(0)
+        // A marked copy is rejected before any of its data is read, the source marker included.
+        front = editor
+        let marked = Provider("com.example.editor"), item = NSPasteboardItem()
+        try check(item.setDataProvider(marked, forTypes: [.string, .source]) && item.setData(Data(), forType: .concealed))
+        board.clearContents()
+        try check(board.writeObjects([item]))
+        try offMain { queue.sync { watcher.poll() } }
+        try check(marked.requests == 0)
+        // With exclusions set, a copy no app can be named for is not kept, and that is reported.
         front = .init(bundle: nil, name: nil)
         try copy(text("unknown app"))
-        try check(try requests(1)[0]["source"] as? String == "Clipboard")
-        front = .init(bundle: "com.example.editor", name: "Editor")
+        guard case .skipped(.unknownOrigin) = try take(1)[0] else { throw Check(line: #line) }
+        try copy(text("named by its marker", [("org.nspasteboard.source", Data("com.example.helper".utf8))]))
+        try check(try requests(1)[0]["text"] as? String == "named by its marker")
+        front = editor
+
+        // Nothing is kept while secure input is on (a password field, Secure Keyboard Entry).
+        secure = true
+        try copy(text("typed securely"))
+        _ = try take(0)
+        secure = false
+        // The full-screen pause also applies to Universal Clipboard copies, when
+        // they are noticed and again when they are read.
+        queue.sync { watcher.options.suspendFullscreen = true }
+        fullscreen = true
+        try copy(text("phone in full screen", [("com.apple.is-remote-clipboard", Data())]))
+        fullscreen = false
+        try copy(text("phone, then full screen", [("com.apple.is-remote-clipboard", Data())]))
+        fullscreen = true
+        _ = try take(0)
+        fullscreen = false
+        queue.sync { watcher.options.suspendFullscreen = false }
 
         // Universal Clipboard: two quick copies keep the latest.
         try copy(text("phone one", [("com.apple.is-remote-clipboard", Data())]))

@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 /// The Mac side of Draupnir's clipboard: capture, paste, copy and the agent
 /// socket. Every access to the pasteboard happens on one queue.
@@ -76,6 +77,11 @@ final class MacIO {
     }
 
     func target() -> String? { PasteTarget.current()?.name }
+
+    /// Whether secure event input is on system-wide (a password field, or
+    /// Secure Keyboard Entry in a terminal). Nothing is captured meanwhile.
+    /// Readable from any thread.
+    var secureInput: Bool { IsSecureEventInputEnabled() }
 
     /// Take a snapshot of the clipboard before a human paste, while the drawer
     /// is still up, so an unrestorable clipboard can be explained inline.

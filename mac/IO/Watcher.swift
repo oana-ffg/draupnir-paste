@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 /// Turns each new copy on a pasteboard into a capture request. All pasteboard
 /// access happens on the pasteboard queue; requests are prepared one at a
@@ -24,6 +25,8 @@ final class ClipboardWatcher {
         case tooLarge, unreadable, unsupported
         /// Images arrived faster than they could be saved and the queue was full.
         case backlog
+        /// No app could be named for the copy, so whether it came from an excluded app is unknown.
+        case unknownOrigin
     }
 
     enum Event {
@@ -42,6 +45,7 @@ final class ClipboardWatcher {
     private let processing = DispatchQueue(label: "Draupnir.capture", qos: .utility)
     private let origin: () -> Origin
     private let fullscreen: () -> Bool
+    private let secureInput: () -> Bool
     private let access: (NSPasteboard) -> ClipboardAccess
     private let ocr: (Data) throws -> String
     private let deliver: (Event) -> Void
@@ -54,13 +58,17 @@ final class ClipboardWatcher {
     private var lastAccess: ClipboardAccess?
     private var queued = 0
 
+    /// `secureInput`: whether secure event input is on (a password field, or
+    /// Secure Keyboard Entry in a terminal); nothing is captured meanwhile.
     init(board: NSPasteboard, queue: DispatchQueue, origin: @escaping () -> Origin, fullscreen: @escaping () -> Bool,
+         secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() },
          access: @escaping (NSPasteboard) -> ClipboardAccess = ClipboardAccess.of, ocr: @escaping (Data) throws -> String,
          budget: Int = budget, remoteDelay: DispatchTimeInterval = .milliseconds(450), deliver: @escaping (Event) -> Void) {
         self.board = board
         self.queue = queue
         self.origin = origin
         self.fullscreen = fullscreen
+        self.secureInput = secureInput
         self.access = access
         self.ocr = ocr
         self.budget = budget
@@ -88,7 +96,7 @@ final class ClipboardWatcher {
             deliver(.access(access))
         }
         // Undecided: this read shows the system's one-time question.
-        guard access == .allowed || access == .undecided else { return }
+        guard access == .allowed || access == .undecided, !paused() else { return }
         let created = Int(Date().timeIntervalSince1970)
         if board.types?.contains(.remote) == true {
             guard !options.ignoreRemote else { return }
@@ -99,16 +107,42 @@ final class ClipboardWatcher {
             }
             return
         }
-        if options.suspendFullscreen && fullscreen() { return }
         let app = origin()
         read(count, from: app.bundle, source: app.name ?? "Clipboard", created: created, remote: false)
     }
 
+    /// Not kept for now, by design and quietly: while secure input is on, or
+    /// in full screen when the user asked for that pause.
+    private func paused() -> Bool {
+        secureInput() || (options.suspendFullscreen && fullscreen())
+    }
+
+    private enum Admission { case allowed, excluded, unknown }
+
+    /// Whether the copy may be kept, from its markers' names and both
+    /// identities of its app, before any of its data is read: marked copies,
+    /// Draupnir's own and excluded apps' copies are skipped quietly.
+    private func admit(observed: String?, remote: Bool) -> Admission {
+        guard let items = board.pasteboardItems,
+              items.allSatisfy({ Clipboard.excluded.isDisjoint(with: $0.types) }) else { return .excluded }
+        // The first data read, after the marker check. An empty marker names nobody.
+        let marked = board.string(forType: .source)
+        let named = [observed, marked].compactMap { $0?.isEmpty == false ? $0 : nil }
+        if named.contains(where: { $0 == Bundle.main.bundleIdentifier || options.denied.contains($0) }) { return .excluded }
+        // Universal Clipboard copies come from another device, not an app here.
+        if named.isEmpty && !remote && !options.denied.isEmpty { return .unknown }
+        return .allowed
+    }
+
     private func read(_ count: Int, from bundle: String?, source: String, created: Int, remote: Bool) {
         guard board.changeCount == count, !options.paused, !(remote && options.ignoreRemote) else { return }
-        // Copies from Draupnir's own windows and from excluded apps are skipped quietly.
-        if let bundle = board.string(forType: .source) ?? bundle,
-           bundle == Bundle.main.bundleIdentifier || options.denied.contains(bundle) { return }
+        // A deferred read is judged again when it happens.
+        if remote && paused() { return }
+        switch admit(observed: bundle, remote: remote) {
+        case .excluded: return
+        case .unknown: return deliver(.skipped(.unknownOrigin))
+        case .allowed: break
+        }
         let clip: Clipboard.Clip?
         do { clip = try Clipboard.read(board) } catch {
             // A copy replaced while it was read is not lost: the newer one is read next.
