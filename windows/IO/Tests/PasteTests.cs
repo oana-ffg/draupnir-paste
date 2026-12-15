@@ -17,7 +17,7 @@ internal static class PasteTests
     internal static async Task RunAsync()
     {
         Formats();
-        await SessionAsync();
+        await TransactionTests.RunAsync();
         Timings();
         await AgentAsync();
         Bitmaps();
@@ -34,6 +34,12 @@ internal static class PasteTests
     {
         var copy = ClipboardFormats.Plan(listed);
         var expected = listed.Where(entry => !skipped.Contains(entry.Name ?? (object)entry.Format)).Select(entry => entry.Format).ToList();
+        if (expected.Contains(8u) && expected.Contains(17u))
+        {
+            Check(copy.IndexOf(17u) < copy.IndexOf(8u), "prefer DIBV5 when both encodings are present");
+            expected.Sort();
+            copy.Sort();
+        }
         Check(copy.SequenceEqual(expected), $"{description}: restored with exactly the expected formats skipped");
     }
 
@@ -41,133 +47,19 @@ internal static class PasteTests
     {
         Restores(Listed("HTML Format", "Chromium internal source URL", "Chromium internal source RFH token", 13u, 16u, 1u, 7u),
             "Chrome text copy");
-        Restores(Listed("PNG", 8u, 2u, 17u, "HTML Format", "Chromium Web Custom MIME Data Format"), "Chrome image copy", 2u, 17u);
+        Restores(Listed("PNG", 8u, 2u, 17u, "HTML Format", "Chromium Web Custom MIME Data Format"), "Chrome image copy", 2u);
         Restores(Listed("Object Descriptor", "Rich Text Format", "HTML Format", 13u, 1u, 7u, 16u, "Link Source", "Link Source Descriptor",
             "ObjectLink", "Hyperlink", 14u, 3u, "Embed Source", "Native", "OwnerLink", "DataObject", "Ole Private Data"),
             "Word copy", 3u, "DataObject", "Ole Private Data");
         Restores(Listed("DataObject", "Biff12", "Biff8", "XML Spreadsheet", "HTML Format", 13u, 1u, 7u, 16u, "Csv", "Rich Text Format",
-            4u, 5u, "Link", 14u, 3u, 2u, 8u, 17u, "Ole Private Data"), "Excel copy", "DataObject", 3u, 2u, 17u, "Ole Private Data");
+            4u, 5u, "Link", 14u, 3u, 2u, 8u, 17u, "Ole Private Data"), "Excel copy", "DataObject", 3u, 2u, "Ole Private Data");
         Restores(Listed("DataObject", "Shell IDList Array", "DataObjectAttributes", "Preferred DropEffect", "Shell Object Offsets", 15u,
             "FileName", "FileNameW", "Ole Private Data"), "Explorer file copy", "DataObject", "Ole Private Data");
-        Restores(Listed(2u, 8u, 17u), "Print Screen", 2u, 17u);
-        Restores(Listed(17u, 2u, 8u, "PNG"), "Snipping Tool screenshot", 2u, 8u);
+        Restores(Listed(2u, 8u, 17u), "Print Screen", 2u);
+        Restores(Listed(17u, 2u, 8u, "PNG"), "Snipping Tool screenshot", 2u);
         Restores(Listed("DataObject", 13u, 1u, 16u, 7u, "Ole Private Data"), "WPF text box", "DataObject", "Ole Private Data");
         Restores(Listed(0x80u, 0x82u, 0x83u, 0x8Eu, 0x81u, 0x200u, 0x2FFu, 0x300u, 9u, 0x7FFFu), "display, private and GDI formats",
             0x80u, 0x82u, 0x83u, 0x8Eu, 0x200u, 0x2FFu, 0x300u, 9u, 0x7FFFu);
-    }
-
-    private sealed class Offer : IPasteOffer
-    {
-        private readonly TaskCompletionSource delivered = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal bool Armed { get; private set; }
-        public Task Delivered => delivered.Task;
-        public void Arm() => Armed = true;
-        // A request before Arm is a clipboard monitor, not the paste.
-        internal void Request()
-        {
-            if (Armed) delivered.TrySetResult();
-        }
-    }
-
-    private sealed class Clipboard(SettleResult result) : IClipboardHost
-    {
-        internal Offer? Current { get; private set; }
-        internal List<Settlement> Settled { get; } = [];
-        internal bool Concealed { get; private set; }
-
-        public Task<IPasteOffer> OfferAsync(ClipboardData payload, bool concealed, uint targetProcess, CancellationToken token)
-        {
-            Concealed = concealed;
-            Current = new Offer();
-            Current.Request();
-            return Task.FromResult<IPasteOffer>(Current);
-        }
-
-        public Task<SettleResult> SettleAsync(IPasteOffer offer, ClipboardSnapshot prior, Settlement settlement, TimeSpan budget)
-        {
-            Check(offer == Current, "the offer that was made is settled");
-            Settled.Add(settlement);
-            return Task.FromResult(result);
-        }
-
-        public Task WaitClosedAsync(TimeSpan timeout) => Task.CompletedTask;
-    }
-
-    private sealed class Target(Clipboard clipboard) : IPasteTarget
-    {
-        internal Exception? Refuse { get; init; }
-        internal bool Requests { get; init; } = true;
-        internal bool Released { get; init; } = true;
-        internal bool Sent { get; private set; }
-        public bool Elevated() => false;
-        public void PrepareInput() { }
-        public uint ProcessId => 42;
-        public Task FocusAsync(bool activate, CancellationToken token) => Task.CompletedTask;
-        public void Verify()
-        {
-            if (Refuse is PasteRefusedException { Reason: PasteRefusal.TargetChanged }) throw Refuse;
-        }
-
-        public bool SendPaste()
-        {
-            if (Refuse is PasteRefusedException { Reason: PasteRefusal.InputBlocked }) throw Refuse;
-            Check(clipboard.Current!.Armed, "the offer is armed before the keystroke");
-            Sent = true;
-            if (Requests) clipboard.Current.Request();
-            return Released;
-        }
-    }
-
-    private static readonly PasteTimings Quick = new(TimeSpan.FromMilliseconds(100), TimeSpan.Zero, TimeSpan.Zero, TimeSpan.Zero);
-    private static readonly ClipboardData Payload = new([(13, new byte[] { 0x61, 0, 0, 0 })]);
-
-    private static async Task<(PasteOutcome? Outcome, Clipboard Clipboard, Target Target, List<PasteProblem> Problems)> PasteAsync(
-        SettleResult result = SettleResult.Done, string? unrestorable = null, bool concealed = false, Exception? refuse = null,
-        bool requests = true, bool released = true, CancellationToken token = default)
-    {
-        var clipboard = new Clipboard(result);
-        var target = new Target(clipboard) { Refuse = refuse, Requests = requests, Released = released };
-        var problems = new List<PasteProblem>();
-        var prior = new ClipboardSnapshot(new([(13, new byte[] { 0x62, 0, 0, 0 })]), unrestorable);
-        var outcome = await new PasteSession(clipboard, Quick, problems.Add).RunAsync(prior, Payload, concealed, target, activate: true, token);
-        return (outcome, clipboard, target, problems);
-    }
-
-    private static async Task SessionAsync()
-    {
-        var (outcome, clipboard, _, problems) = await PasteAsync();
-        Check(outcome is { Status: "restored", Delivery: "delivered" } && clipboard.Settled.SequenceEqual([Settlement.Restore]) && problems.Count == 0,
-            "a requested paste restores the previous clipboard");
-        (outcome, _, _, _) = await PasteAsync(requests: false);
-        Check(outcome is { Status: "restored", Delivery: "not_requested" }, "a request before the keystroke does not count as delivery");
-        (outcome, _, _, _) = await PasteAsync(SettleResult.Superseded);
-        Check(outcome!.Status == "superseded", "a newer copy is never overwritten");
-        (outcome, _, _, problems) = await PasteAsync(SettleResult.Failed);
-        Check(outcome!.Status == "restore_failed" && problems.SequenceEqual([PasteProblem.RestoreFailed]), "a failed restore is reported, not aborted");
-        (outcome, clipboard, _, _) = await PasteAsync(unrestorable: "file promise");
-        Check(clipboard.Settled.SequenceEqual([Settlement.Keep]), "an accepted unrestorable paste keeps the clip");
-        (outcome, clipboard, _, _) = await PasteAsync(unrestorable: "file promise", concealed: true);
-        Check(clipboard.Concealed && clipboard.Settled.SequenceEqual([Settlement.Clear]), "a concealed clip is never left behind");
-        (outcome, _, _, problems) = await PasteAsync(released: false);
-        Check(outcome!.Status == "restored" && problems.SequenceEqual([PasteProblem.KeysStuck]), "stuck keys are reported and the paste completes");
-
-        foreach (var refusal in new[] { PasteRefusal.TargetChanged, PasteRefusal.InputBlocked })
-        {
-            var refused = new PasteRefusedException(refusal, "refused");
-            var clipboardRefused = new Clipboard(SettleResult.Done);
-            var target = new Target(clipboardRefused) { Refuse = refused };
-            var prior = new ClipboardSnapshot(new([]), null);
-            await Reject<PasteRefusedException>(() => new PasteSession(clipboardRefused, Quick, _ => { })
-                .RunAsync(prior, Payload, false, target, true, default));
-            Check(!target.Sent && clipboardRefused.Settled.SequenceEqual([Settlement.Restore]), $"{refusal}: nothing typed, clipboard put back");
-        }
-        using var cancelled = new CancellationTokenSource();
-        cancelled.Cancel();
-        var cancelledClipboard = new Clipboard(SettleResult.Done);
-        var cancelledTarget = new Target(cancelledClipboard);
-        await Reject<OperationCanceledException>(() => new PasteSession(cancelledClipboard, Quick, _ => { })
-            .RunAsync(new(new([]), null), Payload, false, cancelledTarget, true, cancelled.Token));
-        Check(!cancelledTarget.Sent && cancelledClipboard.Settled.SequenceEqual([Settlement.Restore]), "a cancelled paste puts the clipboard back");
     }
 
     private static void Timings()
@@ -183,6 +75,7 @@ internal static class PasteTests
 
     private sealed class Desktop : IAgentDesktop
     {
+        public uint ClipboardSequence => 1;
         public long ForegroundGeneration { get; set; }
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
@@ -191,7 +84,7 @@ internal static class PasteTests
         public string Shortcut => "Alt+Win+V";
         public bool CapturePaused => true;
 
-        public Task<PasteOutcome> PasteAsync(string target, string text, long generation, DateTimeOffset deadline, CancellationToken token)
+        public Task<PasteOutcome> PasteAsync(string target, string text, long generation, uint sequence, DateTimeOffset deadline, CancellationToken token)
         {
             Pasted = (target, text);
             return Failure != null ? Task.FromException<PasteOutcome>(Failure) : Task.FromResult(new PasteOutcome("restored", true));

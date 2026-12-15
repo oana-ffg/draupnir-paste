@@ -93,11 +93,18 @@ internal sealed class Capture : IDisposable
         // Some apps copy without an owner window (OpenClipboard(NULL)); their copies are still saved.
         uint process = owner == 0 ? 0 : WindowTarget.ProcessOf(owner);
         if (process == Environment.ProcessId) return null;
-        string source = (process == 0 ? null : WindowTarget.ProcessName(process)) ?? "Unknown";
-        if (preferences.Denylist.Any(entry => entry.Equals(source, StringComparison.OrdinalIgnoreCase) ||
-            entry.Equals(Path.GetFileNameWithoutExtension(source), StringComparison.OrdinalIgnoreCase))) return null;
+        string source = SourceName(process);
+        if (Excluded(source, preferences)) return null;
         return (NativeClipboard.Capture(), source);
     }
+
+    private static string SourceName(uint process) => (process == 0 ? null : WindowTarget.ProcessName(process)) ?? "Unknown";
+
+    internal static bool OwnerExcluded() => Excluded(SourceName(WindowTarget.ProcessOf(NativeClipboard.Owner)), App.Preferences);
+
+    private static bool Excluded(string source, Preferences preferences) =>
+        preferences.Denylist.Any(entry => entry.Equals(source, StringComparison.OrdinalIgnoreCase) ||
+            entry.Equals(Path.GetFileNameWithoutExtension(source), StringComparison.OrdinalIgnoreCase));
 
     // Only a full-screen state Windows itself reports counts. If Windows cannot say, copies are saved.
     private bool Fullscreen()

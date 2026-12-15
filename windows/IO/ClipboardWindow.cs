@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
@@ -7,22 +8,11 @@ using System.Threading.Tasks;
 
 namespace Draupnir;
 
-// Receives the clipboard messages of whatever this app currently has on the clipboard.
-internal interface IClipboardOwner
-{
-    // WM_RENDERFORMAT: put this delayed format on the open clipboard, without opening it.
-    void Render(uint format);
-    // WM_RENDERALLFORMATS: the window is closing while it still owns delayed formats.
-    void RenderAll(nint window);
-    // WM_DESTROYCLIPBOARD: someone emptied the clipboard.
-    void Destroyed();
-}
-
 // A message-only window on its own thread. It owns everything this app puts on the clipboard and
 // listens for clipboard changes. Its thread only pumps messages and runs short clipboard work,
 // so it can always answer WM_RENDERFORMAT while a paste waits; nothing on it sleeps.
 [SupportedOSPlatform("windows")]
-internal sealed class ClipboardWindow : IDisposable
+internal sealed class ClipboardWindow : IClipboardSystem
 {
     private const uint WmDestroy = 0x0002, WmClose = 0x0010, WmRenderFormat = 0x0305, WmRenderAllFormats = 0x0306,
         WmDestroyClipboard = 0x0307, WmClipboardUpdate = 0x031D, WmWork = 0x8002;
@@ -34,9 +24,9 @@ internal sealed class ClipboardWindow : IDisposable
     private volatile bool closing;
 
     // Raised on the clipboard thread after the clipboard changed.
-    internal event Action? Changed;
+    public event Action? Changed;
     // The current content this app put on the clipboard; clipboard thread only.
-    internal IClipboardOwner? Owner { get; set; }
+    public IClipboardOwner? Owner { get; set; }
     internal nint Handle { get; }
 
     internal ClipboardWindow(Action<Exception> failed)
@@ -85,7 +75,20 @@ internal sealed class ClipboardWindow : IDisposable
         if (!closing || result < 0) failed(reason);
     }
 
-    internal Task<T> InvokeAsync<T>(Func<T> action, CancellationToken token) => work.InvokeAsync(action, token);
+    public Task<T> InvokeAsync<T>(Func<T> action, CancellationToken token) => work.InvokeAsync(action, token);
+
+    public uint Sequence => NativeClipboard.Sequence;
+    public nint OwnerWindow => NativeClipboard.Owner;
+    public bool Owned => NativeClipboard.Owner == Handle;
+    public bool InUse => NativeClipboard.InUse;
+    public uint Requester() => NativeClipboard.Requester();
+    public uint Register(string name) => NativeClipboard.Register(name);
+    public bool TryOpen() => NativeClipboard.TryOpen(Handle);
+    public bool Close() => NativeClipboard.Close();
+    public void Empty() => NativeClipboard.Empty();
+    public void Set(uint format, byte[]? data) => NativeClipboard.Set(format, data);
+    public List<(uint Format, string? Name)> Formats() => NativeClipboard.Formats();
+    public FormatRead Read(uint format, long limit) => NativeClipboard.Read(format, limit);
 
     private nint Receive(nint window, uint message, nint wParam, nint lParam)
     {
@@ -104,7 +107,7 @@ internal sealed class ClipboardWindow : IDisposable
                     Owner?.Render((uint)wParam);
                     return 0;
                 case WmRenderAllFormats:
-                    Owner?.RenderAll(window);
+                    Owner?.RenderAll();
                     return 0;
                 case WmDestroyClipboard:
                     Owner?.Destroyed();

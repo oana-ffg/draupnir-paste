@@ -14,10 +14,11 @@ internal interface IAgentDesktop
     // "<executable>#<decimal HWND>" of the foreground window, or null when it cannot take a paste.
     string? ForegroundTarget();
     long ForegroundGeneration { get; }
+    uint ClipboardSequence { get; }
     // Paste text into the foreground window, which must still be target. Every agent paste is
     // offered as sensitive content. Throws PasteRefusedException, or OperationCanceledException
     // when the deadline passes or the agent hangs up first.
-    Task<PasteOutcome> PasteAsync(string target, string text, long generation, DateTimeOffset deadline, CancellationToken token);
+    Task<PasteOutcome> PasteAsync(string target, string text, long generation, uint sequence, DateTimeOffset deadline, CancellationToken token);
     // Added to `config` as on macOS: the shelf shortcut ("" when none is registered) and whether
     // capture is paused.
     string Shortcut { get; }
@@ -61,6 +62,7 @@ internal static class AgentBroker
         }
 
         long generation = desktop.ForegroundGeneration;
+        uint sequence = op == "paste-once" ? desktop.ClipboardSequence : 0;
         // The core checks the deadline again when it gets the store lock. Never start a
         // desktop action from a late reply, even if the core completed successfully.
         var left = deadline - clock.GetUtcNow();
@@ -83,7 +85,7 @@ internal static class AgentBroker
             if (deadline <= clock.GetUtcNow()) return Aborted(CoreCode.Expired, "The request deadline passed before the paste.", false);
             if (generation != desktop.ForegroundGeneration)
                 throw new PasteRefusedException(PasteRefusal.TargetChanged, "The foreground changed during approval.");
-            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, deadline, token);
+            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, sequence, deadline, token);
             return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery = outcome.Delivery });
         }
         catch (PasteRefusedException ex) { return Aborted(ex.Code, ex.AgentMessage, ex.CleanupFailed); }

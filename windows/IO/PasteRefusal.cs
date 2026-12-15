@@ -47,7 +47,7 @@ internal sealed class PasteRefusedException(PasteRefusal reason, string message,
     internal PasteRefusedException After(SettleResult cleanup) => new(Reason, Message, cleanup) { Sequence = Sequence };
 
     // Whether the clipboard could not be put back after the refusal.
-    internal bool CleanupFailed => Cleanup == SettleResult.Failed;
+    internal bool CleanupFailed => Cleanup is SettleResult.Failed or SettleResult.Pending;
 
     internal string Code => Reason switch
     {

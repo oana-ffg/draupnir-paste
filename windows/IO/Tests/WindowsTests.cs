@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO.Pipes;
 using System.Linq;
@@ -53,7 +54,7 @@ internal static class WindowsTests
     // A target app in this process: Ctrl+V makes it read the whole clipboard on its own window.
     private sealed class ReadingTarget(ClipboardHost reader) : IPasteTarget
     {
-        internal Task<ClipboardSnapshot>? Reading { get; private set; }
+        internal Task<string>? Reading { get; private set; }
         public bool Elevated() => false;
         public void PrepareInput() { }
         public uint ProcessId => (uint)Environment.ProcessId;
@@ -62,16 +63,26 @@ internal static class WindowsTests
 
         public bool SendPaste()
         {
-            Reading = Task.Run(() => reader.SnapshotAsync(Budget, default));
+            Reading = Task.Run(() => reader.LockedAsync(() =>
+            {
+                var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
+                Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
+                    NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
+                var read = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
+                Check(read.Status == ReadStatus.Data, "GetClipboardData completed the WM_RENDERFORMAT round trip");
+                return Content.DecodeText(read.Data!);
+            }, Budget, default));
             return true;
         }
     }
 
     private static async Task ClipboardAsync()
     {
-        var failures = new List<Exception>();
-        using var host = new ClipboardHost(failures.Add);
-        using var reader = new ClipboardHost(failures.Add);
+        var failures = new ConcurrentQueue<Exception>();
+        var problems = new Problems(TimeProvider.System);
+        ClipboardHost Host() => new(new ClipboardWindow(failures.Enqueue), problems, TimeProvider.System, failures.Enqueue, () => false);
+        using var host = Host();
+        using var reader = Host();
         var original = await host.SnapshotAsync(Budget, default);
         if (original.Unrestorable is { } reason)
         {
@@ -80,33 +91,43 @@ internal static class WindowsTests
         }
         try
         {
-            await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, default);
+            await host.CopyAsync(Text("Draupnir test: previous clipboard"), concealed: false, null, default);
             var prior = await host.SnapshotAsync(Budget, default);
             Check(prior.Unrestorable == null && Unicode(prior.Data) == "Draupnir test: previous clipboard", "a plain copy is restorable");
 
             var target = new ReadingTarget(reader);
-            var problems = new List<PasteProblem>();
-            var outcome = await new PasteSession(host, PasteTimings.Default, problems.Add)
-                .RunAsync(prior, Text("Draupnir test: pasted"), concealed: false, target, activate: true, default);
-            var received = await target.Reading!;
-            Check(Unicode(received.Data) == "Draupnir test: pasted", "the target receives the clip through delayed rendering");
-            Check(received.Data.Formats.Any(entry => entry.Format == NativeClipboard.Exclude), "the offer is hidden from clipboard tools");
-            Check(outcome is { Status: "restored", Delivery: "delivered" } && problems.Count == 0, "the request counts as delivery");
+            var outcome = await new PasteSession(host, PasteTimings.Default, TimeProvider.System,
+                () => throw new Exception("unreleased key"))
+                .RunAsync(prior, Text("Draupnir test: pasted"), true, target, true, DateTimeOffset.MaxValue, default);
+            Check(await target.Reading! == "Draupnir test: pasted", "the target receives the delayed text");
+            Check(outcome is { Status: "restored", Delivery: "delivered" }, "the actual render advanced the expected generation");
 
-            var after = await reader.SnapshotAsync(Budget, default);
+            var after = await host.SnapshotAsync(Budget, default);
             Check(Unicode(after.Data) == "Draupnir test: previous clipboard", "the previous clipboard is back");
-            Check(after.Data.Formats.Any(entry => entry.Format == NativeClipboard.History && BitConverter.ToUInt32(entry.Data) == 0),
-                "a restore stays out of Windows clipboard history");
-
-            await host.CopyAsync(Text("Draupnir test: concealed"), concealed: true, default);
+            Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
+            await reader.LockedAsync(() =>
+            {
+                foreach (uint flag in new[] { NativeClipboard.History, NativeClipboard.Cloud, NativeClipboard.Exclude })
+                    Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
+                return true;
+            }, Budget, default);
+            await host.CopyAsync(Text("Draupnir test: concealed"), true, null, default);
             var read = await reader.LockedAsync(NativeClipboard.Capture, Budget, default);
             Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
-            var empty = await host.SnapshotAsync(Budget, default);
-            Check(empty.Data.Formats.Count == 0 && empty.Unrestorable == null, "a paste over a concealed copy leaves the clipboard empty afterwards");
+            var timed = await host.SnapshotAsync(Budget, default);
+            Check(timed.ConcealedUntil != null && Unicode(timed.Data) == "Draupnir test: concealed", "owned concealment survives a snapshot");
+            var stale = host.Prepare(timed, Text("stale"), true, target.ProcessId);
+            try
+            {
+                await reader.CopyAsync(Text("newer"), false, null, default);
+                await Reject<PasteRefusedException>(() => host.PublishAsync(stale, DateTimeOffset.MaxValue, default));
+                Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "newer", "a different clipboard owner wins");
+            }
+            finally { stale.Release(); }
         }
         finally
         {
-            await host.CopyAsync(original.Data, concealed: false, default);
+            await host.CopyAsync(original.Data, concealed: false, null, default);
             original.Data.Wipe();
         }
         Check(failures.Count == 0, "no clipboard failures: " + string.Join("; ", failures.Select(failure => failure.Message)));

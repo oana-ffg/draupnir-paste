@@ -1,0 +1,119 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using static Draupnir.Tests.Expect;
+
+namespace Draupnir.Tests;
+
+// No callbacks race the test thread. Each interleaving is driven at a particular API boundary.
+internal sealed class MemoryClipboard : IClipboardSystem
+{
+    private readonly Dictionary<string, uint> registered = [];
+    internal readonly Dictionary<uint, byte[]?> Data = [];
+    internal readonly List<uint> Reads = [];
+    internal readonly List<(int Opening, uint Format)> Writes = [];
+    internal bool Busy, Excluded;
+    internal int Empties;
+    internal Func<int, uint, bool>? Fail;
+    internal Action? AfterPublish;
+    private uint requester;
+    private int opening;
+    private bool opened;
+
+    public event Action? Changed;
+    public IClipboardOwner? Owner { get; set; }
+    public nint OwnerWindow => Owned ? 1 : 2;
+    public bool Owned { get; private set; }
+    public bool InUse => Busy || opened;
+    public uint Sequence { get; private set; } = 1;
+    public uint Requester() => requester;
+    public uint Register(string name)
+    {
+        if (!registered.ContainsKey(name)) registered.Add(name, (uint)(0xC000 + registered.Count));
+        return registered[name];
+    }
+
+    public Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var result = body();
+        if (Owner is ClipboardHost.Offer && AfterPublish is { } callback)
+        {
+            AfterPublish = null;
+            callback();
+        }
+        return Task.FromResult(result);
+    }
+
+    public bool TryOpen()
+    {
+        if (Busy || opened) return false;
+        opening++;
+        return opened = true;
+    }
+
+    public bool Close()
+    {
+        Check(opened, "balanced clipboard opens");
+        opened = false;
+        return true;
+    }
+
+    public void Empty()
+    {
+        Check(opened, "writes must hold the clipboard");
+        Empties++;
+        if (Fail?.Invoke(Empties, 0) == true) throw new Win32Exception(5);
+        Owner?.Destroyed();
+        Data.Clear();
+        Owned = true;
+        Sequence++;
+    }
+
+    public void Set(uint format, byte[]? data)
+    {
+        Check(opened || Data.ContainsKey(format), "only a render can write without opening");
+        if (Fail?.Invoke(Empties, format) == true) throw new Win32Exception(5);
+        Writes.Add((opening, format));
+        Data[format] = data?.ToArray();
+        if (data != null) Sequence++;
+    }
+
+    public List<(uint Format, string? Name)> Formats() =>
+        Data.Keys.Select(key => (key, (string?)registered.FirstOrDefault(e => e.Value == key).Key)).ToList();
+
+    public FormatRead Read(uint format, long limit)
+    {
+        Reads.Add(format);
+        if (Data[format] is not { } bytes) return new(ReadStatus.Unreadable);
+        if (bytes.Length > limit) return new(ReadStatus.TooLarge);
+        return bytes.Length == 0 ? new(ReadStatus.Empty) : new(ReadStatus.Data, bytes.ToArray());
+    }
+
+    internal void Foreign(byte value, bool sameOwner = false)
+    {
+        Check(!opened, "another app cannot replace an open clipboard");
+        if (!sameOwner)
+        {
+            Owner?.Destroyed();
+            Owned = false;
+        }
+        Data.Clear();
+        Data[13] = [value];
+        Sequence++;
+        Changed?.Invoke();
+    }
+
+    internal byte? Request(uint process)
+    {
+        requester = process;
+        if (Data.TryGetValue(13, out var value) && value == null) Owner?.Render(13);
+        return Text;
+    }
+
+    internal byte? Text => Data.GetValueOrDefault(13u)?[0];
+    public void Dispose() { }
+}
