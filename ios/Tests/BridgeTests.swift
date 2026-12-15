@@ -607,3 +607,34 @@ extension Tests {
         expect(try await core.page(query: "café", board: .all, after: nil).isEmpty)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func cleanupAfterKeep(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        try rig.outbox.enqueue(InputStream(data: Data("held".utf8)), kind: .text, source: .share)
+        try Outbox.rotateGeneration(in: rig.outbox.directory)
+        await model.activate()
+        expect(model.waiting.held.count == 1)
+        let id = model.waiting.held[0].id
+        try rig.calls.reply("capture", ["class": "private", "id": "kept"])
+        let manager = FileManager.default
+        // Simulate transient removal failure after validation and before
+        // the successful capture reply. Restore the exact encrypted file.
+        let share = try rig.outbox.entries()[0]
+        let hidden = share.appendingPathExtension("saved")
+        let capture = rig.calls.hold("capture")
+        let keep = Task { await model.keepAsPrivate([id]) }
+        await capture.entered()
+        try manager.moveItem(at: share, to: hidden)
+        capture.release()
+        await keep.value
+        try manager.moveItem(at: hidden, to: share)
+        expect(try model.waiting.cleanup != nil && rig.outbox.entries().count == 1)
+        try rig.calls.reply("capture", ["class": "private", "duplicate": true])
+        await model.retryImports()
+        expect(try model.waiting.held.isEmpty && rig.outbox.entries().isEmpty)
+        expect(model.waiting.kept == 0 && model.waiting.saved == 0 && model.waiting.cleanup == nil)
+    }
+}

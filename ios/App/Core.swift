@@ -555,13 +555,14 @@ actor Core {
         if let fence, try fence != outbox.generation() { return .held }
         struct Captured: Decodable { let id: String?; let `class`: String; let duplicate: Bool? }
         let captured = try bridge.call("capture", capture.fields, attachment: capture.data, as: Captured.self)
-        approved.remove(Outbox.id(of: url))
         // Replaying the same import ID only completes cleanup. A duplicate
         // with an ID reconciled the existing clip and reports its new class.
         let replay = captured.duplicate == true && captured.id == nil
         var cleanup: String?
-        do { try FileManager.default.removeItem(at: url) }
-        catch { cleanup = "A share reached history but its encrypted copy still needs cleanup. Retry the import." }
+        do {
+            try FileManager.default.removeItem(at: url)
+            approved.remove(Outbox.id(of: url))
+        } catch { cleanup = "A share reached history but its encrypted copy still needs cleanup. Retry the import." }
         return .captured(replay ? nil : captured.class, cleanup: cleanup)
     }
 
