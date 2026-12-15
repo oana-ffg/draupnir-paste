@@ -1320,7 +1320,7 @@ pub(crate) const EDIT_ALL: i64 = 7;
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
-         ON CONFLICT(id) DO UPDATE SET nonce=?2,
+         ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
            edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
         params![id, uuid::Uuid::new_v4().to_string(), edits],
     )?;

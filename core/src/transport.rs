@@ -256,6 +256,8 @@ pub(crate) enum Payload {
     Deleted(String),
     /// The relay lost the attachment (or it has the wrong size).
     Lost,
+    /// This object's transfer failed after the relay supplied its identity.
+    TransferFailed,
     /// The version changed between the page and the attachment download.
     /// The newer version follows later in the stream.
     Superseded,
@@ -562,11 +564,24 @@ impl Client {
     /// Download the attachment-sized envelope of one version.
     pub fn blob(&self, id: &str, nonce: &str, size: Option<usize>) -> Result<Payload> {
         let expected = size.unwrap_or(MAX_BLOB);
-        ensure!(
-            (INLINE + 1..=MAX_BLOB).contains(&expected),
-            invalid_response()
-        );
-        let reply = self.post("blob", &json!({"id":id,"nonce":nonce}), expected)?;
+        if !(INLINE + 1..=MAX_BLOB).contains(&expected) {
+            return Ok(Payload::TransferFailed);
+        }
+        // Only defer errors from this bounded object transfer. HTTP status
+        // failures, including revoked access, throttling and service outages,
+        // are classified below and still stop the pass.
+        let reply = match self.post("blob", &json!({"id":id,"nonce":nonce}), expected) {
+            Ok(reply) => reply,
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::Coded>().map(|c| c.code),
+                    Some("offline" | "error")
+                ) =>
+            {
+                return Ok(Payload::TransferFailed);
+            }
+            Err(error) => return Err(error),
+        };
         Ok(match reply.status {
             409 => Payload::Superseded,
             410 => Payload::Lost,

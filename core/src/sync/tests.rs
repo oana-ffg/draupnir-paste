@@ -101,6 +101,7 @@ struct State {
     keycheck: Option<String>,
     routes: Vec<String>,
     throttle: bool,
+    blob_status: Option<u16>,
 }
 
 fn status(code: u16) -> Reply {
@@ -558,6 +559,14 @@ impl Http for Link {
         }
         let mut state = self.0.state.borrow_mut();
         state.routes.push(route.clone());
+        if route == "/v2/blob"
+            && let Some(code) = state.blob_status.take()
+        {
+            if code == 0 {
+                return Err(coded("offline", "Test timeout."));
+            }
+            return Ok(status(code));
+        }
         Ok(state.handle(&route, &request))
     }
 }
@@ -695,6 +704,16 @@ fn code_of(error: anyhow::Error) -> &'static str {
 
 fn text(body: &str) -> Value {
     json!({"kind":"text","text":body,"source":"editor"})
+}
+
+impl Store {
+    fn next_upload(&self, root: &[u8; 32], skip: &[String]) -> Result<Option<Upload>> {
+        match self.prepare_next(root, skip)? {
+            Preparation::Ready(upload) => Ok(Some(upload)),
+            Preparation::Idle => Ok(None),
+            Preparation::Deferred => anyhow::bail!("unexpected deferred upload"),
+        }
+    }
 }
 
 /// An upload as the relay would deliver it, for engine-level tests.
@@ -2370,12 +2389,146 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
         2
     );
     db.execute(
-        "INSERT INTO unapplied VALUES('x','n',1,'invalid','0.1.0',0)",
+        "INSERT INTO unapplied(id,nonce,cursor,reason,version,at) VALUES('x','n',1,'invalid','0.1.0',0)",
         [],
     )?;
     db.execute("INSERT INTO tombstones VALUES('y',1,0)", [])?;
     let cursor: String =
         db.query_row("SELECT v FROM settings WHERE k='cursor'", [], |r| r.get(0))?;
     assert_eq!(cursor, "42");
+    Ok(())
+}
+
+fn photo(name: &str) -> Value {
+    json!({"kind":"png","text":name,"source":"app","data":b64(name.as_bytes())})
+}
+
+#[test]
+fn retry_missing_local_attachment_does_not_block_later_uploads() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(photo("first"));
+    let later = a.capture(photo("second"));
+    let source = a.store.borrow().blobs.join(&id);
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&source, &away)?;
+    let note = a.capture(text("independent"));
+    let report = a.sync()?;
+    assert!(relay.row(&note).is_some() && relay.row(&later).is_some());
+    assert!(relay.row(&id).is_none());
+    assert!(codes(&report).contains(&"attachment_unreadable".into()));
+    std::fs::rename(&away, &source)?;
+    assert!(codes(&a.sync()?).contains(&"attachment_unreadable".into()));
+    a.execute_sql("UPDATE pending SET retry_at=0", []);
+    assert!(codes(&a.sync()?).is_empty());
+    assert!(relay.row(&id).is_some());
+    Ok(())
+}
+
+#[test]
+fn retry_storage_failures_do_not_monopolize_the_window() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let ids = (0..=RETRIES)
+        .map(|i| a.capture(photo(&format!("frame {i}"))))
+        .collect::<Vec<_>>();
+    a.sync()?;
+    let blobs = b.store.borrow().blobs.clone();
+    let away = b.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    b.sync()?;
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM unapplied") as usize,
+        ids.len()
+    );
+    std::fs::rename(&away, &blobs)?;
+    for id in &ids[..RETRIES] {
+        std::fs::create_dir(blobs.join(id))?;
+    }
+    b.sync()?;
+    assert!(b.has(&ids[RETRIES]));
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM unapplied") as usize,
+        RETRIES
+    );
+    let attempts = relay.routes("/v2/record");
+    b.sync()?;
+    assert_eq!(relay.routes("/v2/record"), attempts);
+    Ok(())
+}
+
+#[test]
+fn retry_large_text_needs_no_local_attachment_storage() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text(&"The text is a long article. ".repeat(1700)));
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().object.is_some());
+    std::fs::rename(&b.store.borrow().blobs, b.dir.path().join("unplugged"))?;
+    b.sync()?;
+    assert!(b.has(&id));
+    Ok(())
+}
+
+#[test]
+fn retry_blob_failure_advances_the_page_but_auth_and_service_failures_stop_sync() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(photo(&"frame ".repeat(7500)));
+    a.sync()?;
+    let after = a.capture(text("next page"));
+    a.sync()?;
+    for (status, code) in [(401, "unauthorized"), (503, "offline")] {
+        relay.state.borrow_mut().blob_status = Some(status);
+        assert_eq!(code_of(b.sync_once().unwrap_err()), code);
+        assert_eq!(b.store.borrow().cursor()?, 0);
+    }
+    relay.state.borrow_mut().blob_status = Some(429);
+    assert_eq!(b.sync_once()?["retryAfter"], 30);
+    assert_eq!(b.store.borrow().cursor()?, 0);
+    relay.state.borrow_mut().blob_status = Some(0);
+    let reply = b.sync()?;
+    assert!(b.has(&after) && !b.has(&id));
+    assert!(codes(&reply).contains(&"transfer_failed".into()));
+    assert_eq!(b.store.borrow().cursor()?, relay.head());
+    b.execute_sql("UPDATE unapplied SET retry_at=0", []);
+    let key = relay.row(&id).unwrap().object.unwrap();
+    let size = relay.state.borrow().uploads[&key].1;
+    relay.state.borrow_mut().uploads.get_mut(&key).unwrap().1 = usize::MAX;
+    assert!(codes(&b.sync()?).contains(&"transfer_failed".into()));
+    relay.state.borrow_mut().uploads.get_mut(&key).unwrap().1 = size;
+    b.execute_sql("UPDATE unapplied SET retry_at=0", []);
+    assert!(codes(&b.sync()?).is_empty());
+    assert!(b.has(&id));
+    Ok(())
+}
+
+#[test]
+fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    a.capture(photo("left"));
+    a.capture(photo("right"));
+    a.sync()?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    let due = a.store.borrow().receipts_due()?;
+    let id = &due[0].0;
+    std::fs::rename(
+        archive.join(format!("{id}.clip")),
+        a.dir.path().join("lost"),
+    )?;
+    std::fs::rename(
+        a.store.borrow().blobs.join(id),
+        a.dir.path().join("missing"),
+    )?;
+    let result = a.sync()?;
+    assert!(!codes(&result).is_empty());
+    assert!(relay.row(&due[1].0).unwrap().preserved);
+    assert!(!relay.row(id).unwrap().preserved);
     Ok(())
 }

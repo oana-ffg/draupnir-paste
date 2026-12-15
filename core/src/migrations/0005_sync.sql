@@ -25,3 +25,10 @@ CREATE TABLE parked(
 -- nonce is that of the signed deletion this device sent: its own echo leaves
 -- the local copy alone, any other deletion of the ID still removes it.
 CREATE TABLE withdrawals(id TEXT PRIMARY KEY, nonce TEXT NOT NULL);
+
+-- Retry only the failed operation or version. Keep attempts across restarts.
+ALTER TABLE pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE pending ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE unapplied ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE unapplied ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE archives ADD COLUMN receipt_after INTEGER NOT NULL DEFAULT 0;
