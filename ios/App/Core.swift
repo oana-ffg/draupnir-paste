@@ -134,14 +134,12 @@ struct Clip: Decodable, Identifiable, Sendable {
     let pinned, remote: Bool
     /// A possible secret: kept on this device only, never synced, shown masked.
     var isPrivate: Bool
-    /// A stored preview exists.
-    let hasThumbnail: Bool
     /// An original attachment fetched separately by ID.
     var data: Data?
 
     private enum CodingKeys: String, CodingKey {
         case id, kind, text, device, source, label, agent, purpose, created, pinned, remote
-        case isPrivate = "private", hasThumbnail = "thumb"
+        case isPrivate = "private"
     }
 
     static let imageKinds: Set = ["png", "webp", "jpeg"]

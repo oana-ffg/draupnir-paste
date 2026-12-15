@@ -84,6 +84,18 @@ extension Tests {
         await stale.value
         await model.activate()
         expect(phone.publications.count == 2)
+        phone.suspendPrompt = true
+        let interrupted = Task { await model.copy(row) }
+        while phone.answer == nil { await Task.yield() }
+        model.protectedDataLost()
+        phone.answer?.resume(returning: true)
+        await interrupted.value
+        await model.activate()
+        let cancelled = Task { await model.inspect(row) }
+        while phone.answer == nil { await Task.yield() }
+        phone.answer?.resume(returning: false)
+        await cancelled.value
+        expect(model.detail == nil)
         phone.protectedDataAvailable = false
         await model.copy(row)
         expect(phone.publications.count == 2)

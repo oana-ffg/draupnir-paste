@@ -229,7 +229,9 @@ enum ImageCapture {
     /// before asking ImageIO to allocate it.
     static func display(_ data: Data) throws -> CGImage {
         guard data.count <= maxBytes else { throw tooLarge }
+        try StillImage.check(data)
         let source = try Source(data, maxPixels: maxPixels)
+        guard source.single else { throw Problem("This image has multiple frames and cannot be reviewed as a still.") }
         return try source.render(side: max(source.width, source.height))
     }
 

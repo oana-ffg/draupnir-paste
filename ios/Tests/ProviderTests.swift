@@ -53,6 +53,8 @@ extension Tests {
         let entries = try outbox.entries().map(outbox.read)
         expect(entries.count == 2 && entries.allSatisfy { $0.0.generation == original })
         expect(entries.contains { $0.1 == image } && entries.contains { $0.1 == Data("café".utf8) })
+        reject { _ = try ImageCapture.display(animated) }
+        expect(try ImageCapture.display(image).width == 8)
         reject { _ = try ImageCapture.prepare(animated) { _ in "" } }
         reject { _ = try ImageCapture.prepare(webp) { _ in "" } }
     }

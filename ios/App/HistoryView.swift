@@ -271,7 +271,7 @@ private struct HistoryView: View {
 }
 
 /// A card's preview. Previews are cached by `Thumbnails`, so a card that
-/// scrolls back into view shows its preview without fetching it again.
+/// scrolls back into view rechecks privacy before using cached pixels.
 private struct ClipThumbnail: View {
     let thumbnails: Thumbnails
     let clip: Clip

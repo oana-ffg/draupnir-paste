@@ -45,6 +45,7 @@ final class HistoryModel: ObservableObject {
     private var nextMaintenance = Date.distantPast
     private var active = false
     private var copying = false
+    private var inspecting = false
     private let gate: PrivacyGate
 
     init(services: Services) {
@@ -361,7 +362,9 @@ final class HistoryModel: ObservableObject {
 
     /// Do not offer release until the complete content can be inspected.
     func inspect(_ clip: Clip) async {
-        guard let visit = gate.current, detail == nil else { return }
+        guard let visit = gate.current, detail == nil, !inspecting else { return }
+        inspecting = true
+        defer { inspecting = false }
         do {
             guard let item = try await content(clip, mode: "original", visit: visit) else { return }
             let image: CGImage?

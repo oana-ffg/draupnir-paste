@@ -113,8 +113,9 @@ extension Tests {
         expect(report.failed.isEmpty && report.saved + report.kept == 2, "\(report)")
         expect(try outbox.entries().isEmpty)
         let photos = try await core.page(query: "", board: .all, after: nil, limit: 2)
-        expect(photos.count == 2 && photos.allSatisfy { $0.kind == "jpeg" && $0.isImage && $0.hasThumbnail })
+        expect(photos.count == 2 && photos.allSatisfy { $0.kind == "jpeg" && $0.isImage })
         for photo in photos {
+            try Bridge.native.call("thumbnail", ["id": photo.id])
             rig.faults.failNext("get", CoreError(code: .error, message: "Must not use JSON to read images"))
             guard let data = try await core.item(photo, mode: "original").data else { fatalError("Missing image") }
             expect(data.count <= ImageCapture.maxBytes)
@@ -488,12 +489,12 @@ extension Tests {
                                  as: Captured.self).id
         guard let clip = try await core.page(query: "", board: .all, after: nil).first(where: { $0.id == id })
         else { fatalError("Missing image clip") }
-        expect(!clip.hasThumbnail)
+        reject(.notFound) { try Bridge.native.call("thumbnail", ["id": id]) }
         let made = try await thumbnails.image(for: clip)
         expect(made.width == 256 && made.height == 512)
-        expect(try await core.page(query: "", board: .all, after: nil).first { $0.id == id }?.hasThumbnail == true)
+        try Bridge.native.call("thumbnail", ["id": id])
         expect(try await core.item(clip, mode: "original").data == png)
-        // A stale row says no thumbnail. A re-fetch must use the stored
+        // A row predates the thumbnail. A re-fetch must use the stored
         // preview even when getting the original is impossible.
         let faults = Faults()
         faults.failNext("attachment", CoreError(code: .storageUnavailable, message: "No original"))

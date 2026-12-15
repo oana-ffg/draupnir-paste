@@ -48,7 +48,7 @@ final class PrivacyGate {
         guard prompt == nil else { return false }
         let context = authenticator()
         prompt = context
-        defer { if prompt === context { prompt = nil } }
+        defer { if visit == token { prompt = nil } }
         try await context.authenticate(reason: "Show and use possible secrets kept on this device.")
         if token == visit && !active {
             await withCheckedContinuation { activation = $0 }
