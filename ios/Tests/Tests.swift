@@ -85,7 +85,7 @@ struct Tests {
         try Data([1]).write(to: fresh)
         try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-2 * 3600)],
                                               ofItemAtPath: stale.path)
-        expect(try outbox.removeStalePartials() == 1)
+        try outbox.removeStalePartials()
         expect(!FileManager.default.fileExists(atPath: stale.path))
         expect(try FileManager.default.fileExists(atPath: fresh.path) && outbox.entries().count == 3)
     }
@@ -220,23 +220,23 @@ struct Tests {
         let cost = PreviewCache.cost(of: image)
         var cache = PreviewCache(limit: cost * 3)
         for id in ["a", "b", "c"] { cache.insert(image, for: id) }
-        expect(cache.count == 3 && cache.cost == cost * 3)
+        expect(cache.cost == cost * 3)
         cache.insert(image, for: "d")
-        expect(cache.count == 3 && cache.image("a") == nil)
+        expect(cache.cost == cost * 3 && cache.image("a") == nil)
         expect(cache.image("b") != nil)
         cache.insert(image, for: "e")
         // "b" was used more recently than "c".
         expect(cache.image("c") == nil && cache.image("b") != nil && cache.cost <= cache.limit)
         cache.insert(image, for: "b")
-        expect(cache.count == 3 && cache.cost == cost * 3)
+        expect(cache.cost == cost * 3)
         cache.insert(render(solid(width: 400, height: 400)), for: "large")
-        expect(cache.image("large") == nil && cache.count == 3)
+        expect(cache.image("large") == nil && cache.cost == cost * 3)
         for index in 0..<100 {
             cache.insert(image, for: "many\(index)")
-            expect(cache.cost <= cache.limit && cache.count <= 3)
+            expect(cache.cost <= cache.limit)
         }
         cache.removeAll()
-        expect(cache.count == 0 && cache.cost == 0)
+        expect(cache.cost == 0 && cache.image("many99") == nil)
     }
 
     // MARK: Images

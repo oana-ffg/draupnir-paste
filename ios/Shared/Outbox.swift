@@ -40,21 +40,17 @@ struct Outbox: Sendable {
     }
 
     /// Remove partial files the extension left behind when iOS stopped it
-    /// mid-share. Returns how many were removed.
-    @discardableResult
-    func removeStalePartials(now: Date = .now) throws -> Int {
+    /// mid-share.
+    func removeStalePartials() throws {
         let key = URLResourceKey.contentModificationDateKey
-        var removed = 0
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])
         where url.pathExtension == "partial" {
             guard let modified = try url.resourceValues(forKeys: [key]).contentModificationDate
             else { throw Problem("Cannot read the age of an incomplete share.") }
-            if now.timeIntervalSince(modified) > Self.partialLifetime {
+            if Date.now.timeIntervalSince(modified) > Self.partialLifetime {
                 try FileManager.default.removeItem(at: url)
-                removed += 1
             }
         }
-        return removed
     }
 
     func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {

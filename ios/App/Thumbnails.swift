@@ -14,8 +14,6 @@ struct PreviewCache {
 
     static func cost(of image: CGImage) -> Int { image.bytesPerRow * image.height }
 
-    var count: Int { images.count }
-
     mutating func image(_ id: String) -> CGImage? {
         guard let image = images[id] else { return nil }
         order.removeAll { $0 == id }

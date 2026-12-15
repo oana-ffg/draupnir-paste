@@ -117,7 +117,6 @@ struct ImportReport: Sendable {
 struct Device: Decodable, Identifiable, Sendable {
     let id: String
     let label: String?
-    let created: Int64?
     let lastSeen: Int64?
     let current: Bool
 }
