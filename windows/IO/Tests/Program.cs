@@ -4,17 +4,7 @@ using System.Text;
 using System.Threading.Tasks;
 using Draupnir;
 
-static void Check(bool success, string reason)
-{
-    if (!success) throw new Exception(reason);
-}
-
-static async Task Reject<T>(Func<Task> operation) where T : Exception
-{
-    try { await operation(); }
-    catch (T) { return; }
-    throw new Exception($"Expected {typeof(T).Name}.");
-}
+using static Draupnir.Tests.Expect;
 
 var stamp = new ClipboardStamp(27, 432);
 Check(stamp.Matches(new(27, 432)), "untouched clipboard is restorable");
@@ -50,4 +40,7 @@ await Reject<InvalidDataException>(() => Parse(Content.Utf8.GetBytes(maximum + "
 await Reject<InvalidDataException>(() => Parse("{}\n{}\n"u8.ToArray()));
 await Reject<DecoderFallbackException>(() => Parse([0xff, 10]));
 await Reject<EndOfStreamException>(() => Parse("{}"u8.ToArray()));
-Console.WriteLine("Windows clipboard formats and agent framing passed.");
+Draupnir.Tests.ProblemsTests.Run();
+Draupnir.Tests.ProfileStoreTests.Run();
+Draupnir.Tests.ShelfTests.Run();
+Console.WriteLine("Windows clipboard formats, agent framing, problems, profile files, shelf, placement and shortcuts passed.");

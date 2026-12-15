@@ -8,6 +8,7 @@
     <TieredCompilation>false</TieredCompilation>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RootNamespace>Draupnir</RootNamespace>
     <ApplicationIcon>../assets/AppIcon.ico</ApplicationIcon>
     <ApplicationManifest Condition="'$(ApplicationManifest)' == ''">app.manifest</ApplicationManifest>

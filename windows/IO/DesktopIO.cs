@@ -114,24 +114,24 @@ internal sealed class DesktopIO : IDisposable
         if (stop.IsCancellationRequested || App.Preferences.Paused) return;
         var reply = await Core.CallAsync(new { op = "capture", kind = clip.Kind, text = clip.Text,
             data = clip.Data, source = owner, ocr });
-        if (reply.TryGetProperty("ignored", out var ignored) && ignored.ValueKind == JsonValueKind.True)
-            App.Report("Clipboard item was not saved.");
+        switch (reply.Text("class"))
+        {
+            case "private": App.Notice("Kept on this computer only, masked, as a possible secret."); break;
+            case "secret": App.Notice("Moved to the Sensitive Vault."); break;
+        }
         App.Refresh();
     }
 
-    internal static WindowTarget? Foreground()
+    internal async Task PasteAsync(WindowTarget? target, Content content, bool concealed, bool acceptUnrestorable, Action dismiss)
     {
-        try { return WindowTarget.Foreground(); }
-        catch (InvalidOperationException) { return null; } // Shelf remains usable without an eligible target.
+        if (target == null) throw new PasteRefusedException(PasteRefusal.NoTarget, "No window to paste into. Use Copy instead.");
+        dismiss();
+        await PasteAsync(target, content, true, stop.Token);
     }
 
-    internal Task PasteAsync(WindowTarget? target, JsonElement item) =>
-        PasteAsync(target ?? throw new InvalidOperationException("No eligible target. Use Copy for manual paste."),
-            Content.FromItem(item), true, stop.Token);
+    internal Task CopyAsync(Content content) => CopyAsync(content, false);
 
-    internal Task CopyAsync(JsonElement item) => CopyAsync(Content.FromItem(item), false);
-
-    internal Task CopySensitiveAsync(string text) => CopyAsync(new Content("text", text), true);
+    internal Task CopyConcealedAsync(Content content) => CopyAsync(content, true);
 
     private Task CopyAsync(Content clip, bool temporary) => Task.Run(async () =>
     {

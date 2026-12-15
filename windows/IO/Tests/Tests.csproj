@@ -3,9 +3,12 @@
     <TargetFramework>net10.0</TargetFramework>
     <OutputType>Exe</OutputType>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Content.cs;../ClipboardStamp.cs;../Framing.cs" />
+    <!-- Platform-neutral shell code; Win32 calls in these files are compiled but never made here. -->
+    <Compile Include="../Content.cs;../ClipboardStamp.cs;../Framing.cs;../ImageHeader.cs;../PasteRefusal.cs" />
+    <Compile Include="../../Core.cs;../../Problems.cs;../../ProfileStore.cs;../../ShelfList.cs;../../DrawerPlacement.cs;../../Shortcut.cs" />
   </ItemGroup>
 </Project>

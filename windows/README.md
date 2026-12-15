@@ -20,13 +20,34 @@ Measure the total working set and its private portion separately on a live insta
 
 ## First launch
 
-New profiles use Windows Hello where configured. Enter a PIN or use biometrics only in the Windows Security prompt. Windows protects a device-specific RSA key. The Passport provider can reject OAEP, so the profile uses RSA-PKCS#1 v1.5 solely to wrap a random local vault key. Keep this operation inaccessible to the network and agent APIs. Revisit OAEP when supported across target providers. Draupnir tests an authenticated decrypt before saving the local vault. It never receives your PIN. Cancel to leave setup without capturing data. Removing your Windows Hello keys can make existing vault entries inaccessible.
+The first launch creates the history key without a prompt, then offers to set up the Sensitive Vault. Without a vault, possible secrets stay on this device as masked private clips, and the problem list offers **Set up Sensitive Vault…** until it exists. Settings › Storage sets up or resets the vault later; resetting deletes its entries after confirmation and removes the old Windows Hello key.
 
-For machines without Hello, setup offers Windows account password protection. Existing password profiles retain that method. Windows verifies the current SID with an interactive logon, and Draupnir uses PBKDF2-HMAC-SHA256 with a random salt and AES-GCM. The password is never saved. A Windows password change can lock a password-protected vault. This build has no key rotation or recovery flow.
+The vault uses Windows Hello where configured. Enter a PIN or use biometrics only in the Windows Security prompt. Windows protects a device-specific RSA key. The Passport provider can reject OAEP, so the profile uses RSA-PKCS#1 v1.5 solely to wrap a random local vault key. Keep this operation inaccessible to the network and agent APIs. Revisit OAEP when supported across target providers. Draupnir tests an authenticated decrypt before saving the vault key. It never receives your PIN. Removing your Windows Hello keys makes existing vault entries inaccessible; reset the vault to continue.
 
-Both modes use current-user DPAPI for local profile storage and require an interactive vault unlock for pairing and enrollment. Vault entries and generated passwords remain on this device. A clip explicitly rescued into ordinary history becomes eligible for sync. The vault locks when the drawer closes or after one minute. Screen capture exclusion is best effort, and protected views refuse to open if Windows rejects it.
+Where Hello is not set up, the vault can use the Windows account password instead. Existing password vaults retain that method. Windows verifies the current SID with an interactive logon, and Draupnir uses PBKDF2-HMAC-SHA256 with a random salt and AES-GCM. The password is never saved. A Windows password change can lock a password-protected vault.
 
-Use **Alt+Win+V** to open the shelf or use the tray icon. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings. The initial enrollment fingerprint is available there again if enrollment is interrupted. Pairing codes contain credentials. Share them only with trusted devices.
+Sync pairing, enrollment and enabling sync ask for the vault's authentication, or for the Windows password when no vault exists. Vault entries and generated passwords remain on this device. A clip explicitly rescued into ordinary history becomes eligible for sync. The vault locks when the drawer closes or after one minute without a dialog open. Screen capture exclusion is best effort, protected views refuse to open if Windows rejects it, and it ends when the vault locks.
+
+## Profile files
+
+`%LOCALAPPDATA%\Draupnir\Data` is created readable only by the current user and SYSTEM, as are new image and archive folders chosen in Settings. Both profile files use current-user DPAPI.
+
+- `keys.dat` holds the history key and the wrapped vault key. It is written only at creation and when the vault is set up or reset.
+- `settings.dat` holds preferences and the sync credential.
+
+Each write goes to `<file>.new` with write-through, then the current file becomes `<file>.bak` before the new one replaces it. Loading uses the first readable copy of the file, its backup and the pending write, and repairs the file from it. A legacy `profile.dat` is split into both files once and kept as `profile.dat.migrated`.
+
+If no copy of the key file can be read, the history is never replaced silently: the problem list explains it and offers **Start with an empty history…**, which moves the old history, its key files and the default image folder into `unreadable-<date>` in the data folder. A history written by a newer version asks for an update instead.
+
+## Using the shelf
+
+Use **Alt+Win+V** to open the shelf on the monitor under the pointer, or use the tray icon; either way it pastes into the last window you used. The shortcut always responds: while a Draupnir dialog is open it brings that dialog forward, and it opens the shelf after a running paste. Settings is an ordinary window. If the shortcut cannot be registered, the problem list says so. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings. The initial enrollment fingerprint is available there again if enrollment is interrupted. Pairing codes contain credentials. Share them only with trusted devices.
+
+The shelf keeps the selected clip selected while the history changes, and shows **N new** instead of reordering the cards; select it or press F5 to show them. More cards load as you scroll. Private clips appear masked with **Show**, **Not a secret** and **Move to Vault**.
+
+## Problems
+
+Failures that need attention are listed in the tray menu, above the commands, and at the top of Settings, each with its action. The tray icon shows a badge while any exist. Each new problem raises one notification, sync failures only after six hours and storage problems after a day.
 
 ## OCR and verification
 

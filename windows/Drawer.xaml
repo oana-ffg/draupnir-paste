@@ -51,14 +51,13 @@
         <StackPanel x:Name="Tabs" Orientation="Horizontal" VerticalAlignment="Center"/>
       </ScrollViewer>
       <Grid Grid.Row="2">
-        <ScrollViewer Name="Viewport" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Auto" PreviewMouseWheel="Scroll">
+        <ScrollViewer Name="Viewport" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Auto" PreviewMouseWheel="Scroll" ScrollChanged="ViewportScrolled">
           <StackPanel Name="Shelf" Orientation="Horizontal" VerticalAlignment="Top"/>
         </ScrollViewer>
         <TextBlock Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="16"/>
       </Grid>
       <DockPanel Grid.Row="3" VerticalAlignment="Bottom">
-        <Button Name="Next" DockPanel.Dock="Right" Content="Next →" Click="NextPage" Padding="8,2"/>
-        <Button Name="Previous" DockPanel.Dock="Right" Content="← Back" Click="PreviousPage" Padding="8,2"/>
+        <Button Name="Newer" DockPanel.Dock="Right" Click="ShowNewer" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
         <TextBlock Name="Status" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Grid>

@@ -9,6 +9,48 @@ using System.Threading.Tasks;
 
 namespace Draupnir;
 
+// Stable failure codes of native bridge v2 (docs/bridge.md) that this shell branches on or produces.
+internal static class CoreCode
+{
+    internal const string Error = "error";
+    internal const string Invalid = "invalid";
+    internal const string NotFound = "not_found";
+    internal const string Refused = "refused";
+    internal const string Expired = "expired";
+    internal const string Busy = "busy";
+    internal const string Unauthorized = "unauthorized";
+    internal const string StorageUnavailable = "storage_unavailable";
+    internal const string VaultUnavailable = "vault_unavailable";
+    internal const string NewerSchema = "newer_schema";
+}
+
+// A failed core operation. Branch on Code; Message is written for people and never holds clip content.
+internal sealed class CoreException(string code, string message) : Exception(message)
+{
+    internal string Code { get; } = code;
+}
+
+// The 32-byte vault private key in a pinned array, so no compacting GC leaves a copy behind.
+internal sealed class VaultKey : IDisposable
+{
+    internal byte[] Bytes { get; } = GC.AllocateArray<byte>(32, pinned: true);
+
+    // Take ownership of a decrypted key and wipe the source array.
+    internal static VaultKey Take(byte[] source)
+    {
+        try
+        {
+            if (source.Length != 32) throw new CryptographicException("Invalid vault key.");
+            var key = new VaultKey();
+            source.CopyTo(key.Bytes, 0);
+            return key;
+        }
+        finally { CryptographicOperations.ZeroMemory(source); }
+    }
+
+    public void Dispose() => CryptographicOperations.ZeroMemory(Bytes);
+}
+
 internal static class Core
 {
     private static readonly SemaphoreSlim Gate = new(1, 1);
@@ -18,6 +60,9 @@ internal static class Core
     private static extern unsafe nint draupnir_call(byte* input);
     [DllImport("draupnir_paste_core", CallingConvention = CallingConvention.Cdecl)]
     private static extern nint draupnir_agent([MarshalAs(UnmanagedType.LPUTF8Str)] string input);
+    [DllImport("draupnir_paste_core", CallingConvention = CallingConvention.Cdecl)]
+    private static extern unsafe nint draupnir_vault([MarshalAs(UnmanagedType.LPUTF8Str)] string operation,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string id, byte* privateKey, byte* entryKey);
     [DllImport("draupnir_paste_core", CallingConvention = CallingConvention.Cdecl)]
     private static extern void draupnir_free(nint response);
 
@@ -42,29 +87,45 @@ internal static class Core
 
     public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
 
+    // List, reveal or rescue vault entries through the native entry point, which keeps
+    // the private key out of JSON. Pass an empty id to list.
+    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() =>
+    {
+        unsafe
+        {
+            fixed (byte* privateKey = key.Bytes) return Reply(draupnir_vault(operation, id, privateKey, null));
+        }
+    });
+
     private static unsafe JsonElement Call(object request)
     {
         using var buffer = new MemoryStream();
         JsonSerializer.Serialize(buffer, request, Options);
         buffer.WriteByte(0);
-        nint reply = 0;
         try
         {
-            fixed (byte* bytes = buffer.GetBuffer()) reply = draupnir_call(bytes);
-            if (reply == 0) throw new InvalidDataException("Missing reply.");
+            fixed (byte* bytes = buffer.GetBuffer()) return Reply(draupnir_call(bytes));
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer.GetBuffer()); }
+    }
+
+    private static unsafe JsonElement Reply(nint reply)
+    {
+        if (reply == 0) throw new CoreException(CoreCode.Error, "The core returned no reply.");
+        try
+        {
             var value = JsonSerializer.Deserialize<JsonElement>(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)reply));
-            if (!value.Flag("ok")) throw new InvalidOperationException(value.Text("error"));
+            if (!value.Flag("ok"))
+                throw new CoreException(value.Text("code") is { Length: > 0 } code ? code : CoreCode.Error, value.Text("error"));
             return value;
         }
-        finally
-        {
-            CryptographicOperations.ZeroMemory(buffer.GetBuffer());
-            if (reply != 0) draupnir_free(reply);
-        }
+        finally { draupnir_free(reply); }
     }
 
     public static string Text(this JsonElement item, string field) =>
         item.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";
     public static bool Flag(this JsonElement item, string field) =>
         item.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.True;
+    public static long Number(this JsonElement item, string field) =>
+        item.TryGetProperty(field, out var value) && value.TryGetInt64(out long number) ? number : 0;
 }

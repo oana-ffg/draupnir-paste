@@ -1,24 +1,26 @@
 using System;
 using System.IO;
-using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
-using System.Windows.Interop;
+using System.Windows.Controls;
+using System.Windows.Media;
 using System.Windows.Threading;
 
 namespace Draupnir;
 
+// A normal window, not a modal dialog: the hotkey keeps opening the shelf while it is open.
 internal partial class SettingsWindow : Window
 {
-    private readonly Shortcut shortcut;
-    private readonly DesktopIO io;
+    private static SettingsWindow? open;
+    private readonly Drawer drawer;
+    private readonly DesktopIO? io;
     private bool busy;
     private static Preferences Current => App.Preferences;
 
-    internal SettingsWindow(Shortcut shortcut, DesktopIO io)
+    private SettingsWindow(Drawer drawer, DesktopIO? io)
     {
-        this.shortcut = shortcut;
+        this.drawer = drawer;
         this.io = io;
         InitializeComponent();
         ShortcutText.Text = Current.Shortcut;
@@ -32,14 +34,52 @@ internal partial class SettingsWindow : Window
             "Local OCR uses bundled English and Danish models when Windows OCR is unavailable.";
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         timer.Tick += (_, _) => SyncStatus.Text = App.SyncStatus;
+        void ProblemsChanged() => Dispatcher.InvokeAsync(ShowProblems);
+        App.Problems.Changed += ProblemsChanged;
         Closing += (_, e) => e.Cancel = busy;
-        Closed += (_, _) => timer.Stop();
+        Closed += (_, _) =>
+        {
+            timer.Stop();
+            App.Problems.Changed -= ProblemsChanged;
+            open = null;
+        };
         Loaded += (_, _) =>
         {
             timer.Start();
-            Run(async () => Days.Text = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").ToString());
+            if (App.Keys != null) Run(async () => Days.Text = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").ToString());
         };
+        ShowProblems();
         RefreshSync();
+    }
+
+    // Show the settings window, or bring the open one to the front.
+    internal static void Open(Drawer drawer, DesktopIO? io)
+    {
+        if (open == null)
+        {
+            open = new SettingsWindow(drawer, io);
+            open.Show();
+        }
+        if (open.WindowState == WindowState.Minimized) open.WindowState = WindowState.Normal;
+        open.Activate();
+    }
+
+    private void ShowProblems()
+    {
+        ProblemList.Children.Clear();
+        foreach (var problem in App.Problems.Current)
+        {
+            var row = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+            if (problem.Action != null)
+            {
+                var action = new Button { Content = problem.Action.Label, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Top };
+                action.Click += async (_, _) => await App.Problems.RunAsync(problem);
+                DockPanel.SetDock(action, Dock.Right);
+                row.Children.Add(action);
+            }
+            row.Children.Add(new TextBlock { Text = problem.Text, Margin = new Thickness(0), Foreground = new SolidColorBrush(Color.FromRgb(0xFF, 0x9C, 0x8A)) });
+            ProblemList.Children.Add(row);
+        }
     }
 
     private async void Run(Func<Task> task)
@@ -62,14 +102,16 @@ internal partial class SettingsWindow : Window
         }
     }
 
+    private DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
+
     private void SaveGeneral(object sender, RoutedEventArgs e) => Run(() =>
     {
         string device = Device.Text.Trim(), hotkey = ShortcutText.Text.Trim();
         if (device.Length == 0) throw new FormatException("Enter a device label.");
-        if (!Dialogs.Confirm("Save capture preferences, shortcut and GitHub update settings?")) return Task.CompletedTask;
+        if (!Dialogs.Confirm(this, "Save capture preferences, shortcut and GitHub update settings?")) return Task.CompletedTask;
         string previous = Current.Shortcut;
         bool change = !previous.Equals(hotkey, StringComparison.OrdinalIgnoreCase);
-        if (change) shortcut.Register(hotkey);
+        if (change) drawer.ChangeShortcut(hotkey);
         try
         {
             App.Save(Current with
@@ -81,7 +123,7 @@ internal partial class SettingsWindow : Window
         }
         catch
         {
-            if (change) shortcut.Register(previous);
+            if (change) drawer.ChangeShortcut(previous);
             throw;
         }
         Status.Text = "Preferences saved.";
@@ -90,11 +132,17 @@ internal partial class SettingsWindow : Window
 
     private void Update(object sender, RoutedEventArgs e) => Run(() => App.CheckUpdates(true));
 
+    private void SetUpVault(object sender, RoutedEventArgs e) => Run(async () =>
+    {
+        await App.SetUpVaultAsync(this);
+        Status.Text = App.VaultReady ? "The Sensitive Vault is ready." : "";
+    });
+
     private void Retention(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!int.TryParse(Days.Text, out int days) || days < 0 || days > 36500)
             throw new FormatException("Choose 0 to 36,500 days.");
-        if (!Dialogs.Confirm("Change account-wide retention? Old unpinned and unlabeled items may expire.")) return;
+        if (!Dialogs.Confirm(this, "Change account-wide retention? Old unpinned and unlabeled items may expire.")) return;
         await Core.CallAsync(new { op = "retention", days });
         App.Refresh();
         Status.Text = "Retention saved.";
@@ -111,15 +159,18 @@ internal partial class SettingsWindow : Window
         }
         string blobs = Local(Blobs.Text.Trim());
         string? archive = string.IsNullOrWhiteSpace(Archive.Text) ? null : Local(Archive.Text.Trim());
-        if (!Dialogs.Confirm($"Move encrypted images to {blobs} and set the archive to {archive ?? "off"}?")) return;
-        await Core.CallAsync(new { op = "paths", blobs, archive });
+        if (!Dialogs.Confirm(this, $"Move encrypted images to {blobs} and set the archive to {archive ?? "off"}?")) return;
+        // New folders are created private to this Windows user; existing ones keep their permissions.
+        SecureFolder.Create(blobs);
+        if (archive != null) SecureFolder.Create(archive);
+        var reply = await Core.CallAsync(new { op = "paths", blobs, archive });
         App.Save(Current with { Blobs = blobs, Archive = archive });
-        Status.Text = "Storage folders updated.";
+        Status.Text = reply.Text("warning") is { Length: > 0 } warning ? "Storage folders updated. " + warning : "Storage folders updated.";
     });
 
     private void Grant(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        if (!Dialogs.Confirm("Allow local agents to search and restore archived history for 15 minutes?")) return;
+        if (!Dialogs.Confirm(this, "Allow local agents to search and restore archived history for 15 minutes?")) return;
         await Core.CallAsync(new { op = "grantArchive" });
         Status.Text = "Archive access granted for 15 minutes.";
     });
@@ -133,6 +184,8 @@ internal partial class SettingsWindow : Window
         SyncStatus.Text = App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nDevice ID  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
+        VaultButton.Content = App.Keys?.Vault == null ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
+        VaultButton.IsEnabled = App.Keys != null;
     }
 
     private static string Origin(string config) => Validate(JsonSerializer.Deserialize<JsonElement>(config).Text("url"));
@@ -146,36 +199,31 @@ internal partial class SettingsWindow : Window
         return url.GetLeftPart(UriPartial.Authority);
     }
 
-    private async Task AuthenticateAsync()
-    {
-        var handle = new WindowInteropHelper(this).Handle;
-        var key = await Task.Run(() => App.Profile.Vault.Unlock(handle));
-        CryptographicOperations.ZeroMemory(key);
-    }
+    private Task AuthenticateAsync() => VaultLock.VerifyUserAsync(App.Keys?.Vault, this);
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>
     {
         string url = Validate(Worker.Text.Trim());
-        if (!Dialogs.Confirm($"Create a new encrypted history account for {url}?")) return;
+        if (!Dialogs.Confirm(this, $"Create a new encrypted history account for {url}?")) return;
         await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "bootstrap", url });
         var id = result.Text("deviceId");
         App.Save(Current with { DeviceId = id, EnrollmentDigest = result.Text("digest"), SyncConfig = result.Text("config"), SyncEnabled = false });
-        Dialogs.Transfer(io, id, result.Text("digest"), false);
+        Dialogs.Transfer(this, Desktop, id, result.Text("digest"), false);
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
     private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
     {
         if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
-            Dialogs.Transfer(io, id, digest, false);
+            Dialogs.Transfer(this, Desktop, id, digest, false);
         return Task.CompletedTask;
     });
 
     private void Join(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        var config = Dialogs.Input("Paste a private pairing code", "", true)?.Trim();
-        if (config == null || !Dialogs.Confirm($"Validate this device with {Origin(config)}? History sync will stay off.")) return;
+        var config = Dialogs.Input(this, "Paste a private pairing code", "", true)?.Trim();
+        if (config == null || !Dialogs.Confirm(this, $"Validate this device with {Origin(config)}? History sync will stay off.")) return;
         await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "join", config });
         App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = config, SyncEnabled = false });
@@ -186,7 +234,7 @@ internal partial class SettingsWindow : Window
     {
         if (!Current.SyncEnabled)
         {
-            if (!Dialogs.Confirm($"Sync existing and future encrypted history with {Origin(Current.SyncConfig!)}?")) return;
+            if (!Dialogs.Confirm(this, $"Sync existing and future encrypted history with {Origin(Current.SyncConfig!)}?")) return;
             await AuthenticateAsync();
         }
         App.Save(Current with { SyncEnabled = !Current.SyncEnabled });
@@ -195,19 +243,19 @@ internal partial class SettingsWindow : Window
 
     private void Pair(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        if (!Dialogs.Confirm("Issue a new credential that grants access to your encrypted history?")) return;
+        if (!Dialogs.Confirm(this, "Issue a new credential that grants access to your encrypted history?")) return;
         await AuthenticateAsync();
         var result = await Core.SyncAsync(new { op = "pair", config = Current.SyncConfig });
         Status.Text = $"Issued device ID  {result.Text("deviceId")}";
-        Dialogs.Transfer(io, result.Text("deviceId"), result.Text("config"), true);
+        Dialogs.Transfer(this, Desktop, result.Text("deviceId"), result.Text("config"), true);
     });
 
     private void Revoke(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        var id = Dialogs.Input("Revoke device ID", "")?.Trim();
+        var id = Dialogs.Input(this, "Revoke device ID", "")?.Trim();
         if (id == null) return;
         if (!Guid.TryParseExact(id, "D", out _)) throw new FormatException("Enter a valid device ID.");
-        if (!Dialogs.Confirm($"Revoke device {id}? It may still have local history.")) return;
+        if (!Dialogs.Confirm(this, $"Revoke device {id}? It may still have local history.")) return;
         await AuthenticateAsync();
         await Core.SyncAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
         if (string.Equals(id, Current.DeviceId, StringComparison.OrdinalIgnoreCase)) ClearCredentials();
@@ -216,7 +264,7 @@ internal partial class SettingsWindow : Window
 
     private void Forget(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        if (Dialogs.Confirm("Forget credentials on this device? This does not revoke them on the Worker. Keep another paired device for recovery."))
+        if (Dialogs.Confirm(this, "Forget credentials on this device? This does not revoke them on the Worker. Keep another paired device for recovery."))
         {
             await AuthenticateAsync();
             ClearCredentials();
