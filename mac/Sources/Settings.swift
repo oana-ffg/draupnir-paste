@@ -174,7 +174,7 @@ final class SettingsWindow: NSWindow {
     // MARK: General
 
     override func resignKey() { cancelRecording(); super.resignKey() }
-    override func close() { cancelRecording(); super.close() }
+    override func close() { cancelRecording(); sync.close(); super.close() }
     override func becomeKey() { super.becomeKey(); showLogin() }
 
     func showShortcut() {

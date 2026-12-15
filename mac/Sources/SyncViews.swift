@@ -100,8 +100,10 @@ final class SyncSection {
     private let actions = row([])
     private let devicesTitle = label("Devices", 13, .labelColor, .semibold)
     private let devices = ScrollingColumn(width: 560, maxHeight: 180)
-    /// The device list was asked for while paired, so redraws keep it current.
-    private var listed = false
+    /// A request belongs to one presentation and sync state only.
+    private var presented = false
+    private var listedFor: Cloud.State?
+    private var request = 0
     let view: NSStackView
     /// Called after the section's height may have changed.
     var resized: () -> Void = {}
@@ -154,24 +156,43 @@ final class SyncSection {
         let paired = state == .on || state == .off
         devicesTitle.isHidden = !paired
         devices.isHidden = !paired
+        if load { presented = true }
+        if load || listedFor != state {
+            listedFor = nil
+            request += 1
+        }
         if !paired {
-            listed = false
             show([])
-        } else if load && (state == .on || listed) {
+        } else if presented && state == .on && listedFor == nil && !cloud.transitioning {
             loadDevices()
-        } else if !listed {
+        } else if listedFor == nil {
             show([ActionButton("Show Devices") { [weak self] in self?.loadDevices() }])
         }
         resized()
     }
 
     /// The device list changed (this Mac joined, or a device was revoked).
-    func devicesChanged() { refresh(devices: true) }
+    func devicesChanged() {
+        guard presented, cloud.state == .on || cloud.state == .off else { return }
+        loadDevices()
+    }
+
+    func close() {
+        presented = false
+        listedFor = nil
+        request += 1
+        show([])
+    }
 
     private func loadDevices() {
-        listed = true
+        listedFor = cloud.state
+        request += 1
+        let current = request
         show([label("Loading devices…", 12, .secondaryLabelColor)])
-        cloud.devices { [weak self] in self?.list($0) }
+        cloud.devices { [weak self] result in
+            guard let self, request == current else { return }
+            list(result)
+        }
     }
 
     /// Show a device list reply.
@@ -181,7 +202,7 @@ final class SyncSection {
             show(list.map(deviceRow) + [ActionButton("Refresh") { [weak self] in self?.loadDevices() }])
         case .failure(is Cloud.Superseded):
             // The pairing changed meanwhile; the redraw that followed decides what shows.
-            listed = false
+            listedFor = nil
             refresh(devices: false)
         case .failure(let error):
             let message = note("Could not list devices. \(error.localizedDescription)")
