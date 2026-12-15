@@ -884,7 +884,13 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute("INSERT OR REPLACE INTO settings VALUES('epoch',?)", [epoch])?;
         tx.execute("INSERT OR REPLACE INTO settings VALUES('restore','1')", [])?;
-        tx.execute("UPDATE pending SET conflicts=0", [])?;
+        // The restored relay no longer owns the conflicts that caused
+        // this delay. Leave independent attachment backoff in place.
+        tx.execute(
+            "UPDATE pending SET conflicts=0,retry_at=CASE WHEN conflicts>2 THEN 0 ELSE retry_at END
+             WHERE conflicts>0",
+            [],
+        )?;
         tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
         tx.execute("UPDATE versions SET stale=1,received=0", [])?;
         tx.commit()?;

@@ -1323,6 +1323,36 @@ fn repeated_conflicts_rescan_once_then_wait_per_upload() -> Result<()> {
 }
 
 #[test]
+fn restore_clears_conflict_backoff_but_keeps_attachment_retries() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let stuck = a.capture(text("waiting after conflicts"));
+    let unavailable = a.capture(photo("waiting for its attachment"));
+    let nonce = a.query::<String>("SELECT nonce FROM pending ORDER BY rowid LIMIT 1");
+    a.store(|s| {
+        for _ in 0..3 {
+            s.conflict(&stuck, &nonce)?;
+        }
+        s.defer_upload(&unavailable)?;
+        assert!(s.next_pending()?.is_none());
+        s.begin_restore("replacement-epoch")?;
+        assert_eq!(
+            s.next_pending()?
+                .context("conflict delay survived restore")?
+                .id,
+            stuck
+        );
+        Ok(())
+    })?;
+    assert_eq!(a.query::<i64>("SELECT sum(conflicts) FROM pending"), 0);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM pending WHERE failures=1 AND retry_at>0"),
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn uploads_that_keep_conflicting_never_starve_the_rest() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
