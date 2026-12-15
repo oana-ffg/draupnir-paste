@@ -266,13 +266,19 @@ fn claimed(db: &Connection, path: &Path) -> Result<bool> {
         .exists([path_str(path)?])?)
 }
 
+/// A missing name on an unplugged volume is no evidence that the file
+/// is gone. Keep its removal journalled until the directory is reachable.
+fn confirmed_absent(path: &Path, error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir)
+}
+
 /// Record one destination before exclusive creation. Never journal an
 /// existing file. If interrupted before confirmation, cleanup may remove
 /// only an empty reservation, since writing cannot have started.
 fn ensure_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => Err(coded(sync::STORAGE, "A destination file already exists.")),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) if confirmed_absent(path, &error) => Ok(()),
         Err(error) => Err(write_error(error.into())),
     }
 }
@@ -397,7 +403,7 @@ pub(super) fn replace(db: &Connection, path: &Path, sealed: &[u8]) -> Result<()>
 fn remove(path: &Path) -> bool {
     match fs::remove_file(path) {
         Ok(()) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir),
+        Err(error) => confirmed_absent(path, &error),
     }
 }
 
@@ -448,10 +454,7 @@ fn drain<S: Shared>(session: &Session<S>) -> Result<bool> {
                 match fs::symlink_metadata(&path) {
                     Ok(m) if !m.is_file() || m.len() != 0 => true,
                     Ok(_) => remove(Path::new(&path)),
-                    Err(error) => {
-                        error.kind() == ErrorKind::NotFound
-                            && Path::new(&path).parent().is_some_and(Path::is_dir)
-                    }
+                    Err(error) => confirmed_absent(Path::new(&path), &error),
                 }
             } else {
                 remove(Path::new(&path))
@@ -2193,6 +2196,24 @@ mod tests {
             store.paths(&json!({"blobs":moved}))?;
             assert_eq!(store.storage()?["blobs"], json!(moved.canonicalize()?));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn staging_on_an_unplugged_drive_preserves_a_pending_removal() -> Result<()> {
+        let (root, mut store) = test_store();
+        let target = store.blobs.join("retired");
+        fs::write(&target, b"previous attachment")?;
+        defer(&store.db, &target)?;
+        let away = root.path().join("unplugged");
+        fs::rename(&store.blobs, &away)?;
+        let error = stage(&store.db, &target, b"replacement").unwrap_err();
+        assert_eq!(count(&store, "garbage")?, 1);
+        assert_eq!(code_of(&error), sync::STORAGE);
+        fs::rename(&away, &store.blobs)?;
+        store.maintain(&unsynced())?;
+        assert!(!target.exists());
+        assert_eq!(count(&store, "garbage")?, 0);
         Ok(())
     }
 
