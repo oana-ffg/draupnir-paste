@@ -638,3 +638,28 @@ extension Tests {
         expect(model.waiting.kept == 0 && model.waiting.saved == 0 && model.waiting.cleanup == nil)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func swappedShareDirectory(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        try rig.outbox.enqueue(InputStream(data: Data("sample".utf8)), kind: .text, source: .share)
+        let share = try rig.outbox.entries()[0]
+        try rig.calls.reply("capture", ["class": "ordinary", "id": "sample"])
+        let capture = rig.calls.hold("capture")
+        let startup = Task { await model.activate() }
+        await capture.entered()
+        // The encrypted file passed preflight. Replace it before cleanup.
+        let manager = FileManager.default
+        try manager.moveItem(at: share, to: share.appendingPathExtension("saved"))
+        let child = try folder(share).appending(path: "child")
+        let contents = Data("preserve".utf8)
+        try contents.write(to: child)
+        capture.release()
+        await startup.value
+        expect(manager.fileExists(atPath: child.path), "Cleanup descended into a replacement directory")
+        expect(try Data(contentsOf: child) == contents && model.waiting.cleanup != nil)
+        expect(model.waiting.saved == 1)
+    }
+}

@@ -36,8 +36,15 @@ struct SettingsView: View {
                     .toolbar { Button("Cancel") { scanning = false } }
                 }.obscuredWhenInactive()
             }
+            .onChange(of: model.sync.access) {
+                if case .forget = pending { pending = nil }
+            }
             .alert("Confirm sync change", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), presenting: pending) { change in
-                Button("Confirm") { Task { await model.configure(change) } }
+                if case .forget = change {
+                    Button("Forget pairing", role: .destructive) { Task { await model.configure(change) } }
+                } else {
+                    Button("Confirm") { Task { await model.configure(change) } }
+                }
                 Button("Cancel", role: .cancel) {}
             } message: { change in
                 Text(confirmation(change))
@@ -271,7 +278,9 @@ struct SettingsView: View {
             let here = device.current ? " This also forgets the pairing here." : ""
             return "Revoke \(name) on the relay? All devices using that identity stop syncing and keep their local history." + here
         case .forget:
-            return "Forget the pairing here? Its credential stays valid on the relay until another device revokes it. History stays here. Unsent changes for that account wait until you rejoin it."
+            let warning = model.sync.access == .damagedCredential
+                ? "Restart your iPhone and check sync storage again first. This deletes the local credential. " : ""
+            return warning + "Forget the pairing here? Its credential stays valid on the relay until another device revokes it. History stays here. Unsent changes for that account wait until you rejoin it."
         }
     }
 

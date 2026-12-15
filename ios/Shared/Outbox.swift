@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 /// Only a completed, authenticated file is visible to the importer.
@@ -73,8 +74,7 @@ struct Outbox: Sendable {
 
     static func id(of url: URL) -> String { url.deletingPathExtension().lastPathComponent }
 
-    /// Check the entire selection before changing the queue. FileManager
-    /// would recursively remove a directory with a share-like name.
+    /// Check the entire selection before changing the queue.
     static func validateFiles(_ urls: [URL]) throws {
         for url in urls {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
@@ -84,11 +84,23 @@ struct Outbox: Sendable {
         }
     }
 
+    /// A directory can replace a file after preflight. unlink never
+    /// descends into it, even when the path still ends in .share.
+    static func removeFile(_ url: URL) throws {
+        try url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { throw POSIXError(.EINVAL) }
+            guard unlink(path) == 0 else {
+                let code = errno
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            }
+        }
+    }
+
     /// Remove exactly the shares with these IDs.
     func discard(_ ids: Set<String>) throws {
         let files = try entries().filter { ids.contains(Self.id(of: $0)) }
         try Self.validateFiles(files)
-        for url in files { try FileManager.default.removeItem(at: url) }
+        for url in files { try Self.removeFile(url) }
     }
 
     /// Remove partial files the extension left behind when iOS stopped it
@@ -103,7 +115,7 @@ struct Outbox: Sendable {
             return Date.now.timeIntervalSince(modified) > Self.partialLifetime
         }
         try validateFiles(stale)
-        for url in stale { try FileManager.default.removeItem(at: url) }
+        for url in stale { try removeFile(url) }
     }
 
     func enqueue(_ input: InputStream, kind: Kind, source: Source, generation: String?) throws {
@@ -147,7 +159,7 @@ struct Outbox: Sendable {
         } catch let failure {
             // Report the original failure. A partial file that cannot be
             // removed now is removed by the app later (removeStalePartials).
-            do { try FileManager.default.removeItem(at: temporary) }
+            do { try Self.removeFile(temporary) }
             catch { throw Problem(Self.describe(failure) + " Draupnir removes the incomplete copy later.") }
             throw failure
         }
@@ -222,7 +234,8 @@ struct Outbox: Sendable {
     /// A message for people. Only Draupnir's own messages are shown; system
     /// errors can name file paths.
     static func describe(_ error: Error) -> String {
-        (error as? Problem)?.message ?? "Could not write the encrypted share."
+        (error as? Problem)?.message ?? (error as? KeychainReadError)?.message
+            ?? "Could not write the encrypted share."
     }
 
     private func aad(_ id: String, _ index: Int) -> Data {

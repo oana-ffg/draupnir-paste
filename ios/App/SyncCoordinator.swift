@@ -13,7 +13,7 @@ actor SyncCoordinator {
     enum Trigger { case automatic, background, user }
     enum Outcome { case skipped, succeeded, failed }
 
-    enum StorageAccess { case unavailable, damagedJournal, loaded }
+    enum StorageAccess { case unavailable, damagedJournal, damagedCredential, loaded }
 
     struct Status: Sendable {
         var access = StorageAccess.unavailable
@@ -98,8 +98,9 @@ actor SyncCoordinator {
                 let saved: SyncJournal.State?
                 do { saved = try services.journal.load() }
                 catch let error as DecodingError {
-                    // Confirmed replacement is safe only for malformed data,
-                    // never for an I/O failure or an inaccessible Keychain.
+                    // Discard any old in-memory intent. Leave the journal on
+                    // disk untouched until the user confirms recovery.
+                    state = SyncJournal.State()
                     _ = try services.pairing.read()
                     access = .damagedJournal
                     throw error
@@ -114,8 +115,6 @@ actor SyncCoordinator {
                     try await forgetLocally()
                     return
                 }
-                // A failed read can hide a healthy pairing. A successful read
-                // of damaged bytes still permits explicit local recovery.
                 let credential = try services.pairing.read()
                 access = .loaded
                 let savedConnection = try credential.map { try JSONDecoder().decode(Connection.self, from: $0) }
@@ -158,10 +157,18 @@ actor SyncCoordinator {
                 connection = nil
                 status.account = nil
                 status.devices = nil
-                if let pending = state.pending {
-                    status.pendingFailure = [pending.failure, readable(error)].compactMap { $0 }.joined(separator: " ")
+                let message: String
+                if access == .unavailable, let failure = error as? KeychainReadError,
+                   failure.cannotDecode, await services.system.protectedDataAvailable {
+                    access = .damagedCredential
+                    message = "Keychain cannot decode the pairing. History expiry and attachment cleanup are paused. Restart your iPhone and check sync storage again before forgetting the pairing."
                 } else {
-                    status.unreadable = "Check sync storage and try again. " + readable(error)
+                    message = state.pending == nil ? "Check sync storage and try again. " + readable(error) : readable(error)
+                }
+                if let pending = state.pending {
+                    status.pendingFailure = [pending.failure, message].compactMap { $0 }.joined(separator: " ")
+                } else {
+                    status.unreadable = message
                 }
             }
         }
@@ -404,15 +411,23 @@ actor SyncCoordinator {
         schedule = SyncSchedule()
     }
 
-    func forget() async throws {
+    func forget(expected: StorageAccess) async throws {
         try await exclusive {
-            guard current().canForget else {
+            guard current().canForget, access == expected, await services.system.protectedDataAvailable else {
                 throw Problem("Read the sync state again before forgetting the pairing.")
             }
-            if access == .damagedJournal {
-                // Commit the user's decision before changing keys or bindings.
-                state = SyncJournal.State()
+            if access == .damagedCredential {
+                // A decode failure is evidence, not proof, of damage. Stop
+                // if the credential recovered or access became uncertain.
+                access = .unavailable
+                do {
+                    _ = try services.pairing.read()
+                    throw Problem("Keychain access changed. Check sync storage again.")
+                } catch let failure as KeychainReadError where failure.cannotDecode {
+                    guard await services.system.protectedDataAvailable else { throw failure }
+                }
             }
+            // Commit the user's decision before changing keys or bindings.
             if state.pending?.change != .forgetting {
                 try await begin(.init(change: .forgetting, device: state.device))
             }

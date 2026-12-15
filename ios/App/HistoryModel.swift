@@ -214,10 +214,14 @@ final class HistoryModel: ObservableObject {
         show(status)
         await importShares()
         guard current() else { return }
-        if opening { phase = .loading }
-        await load()
+        await loadPage(visit)
+        // The page request owns a new generation. The visit still has
+        // to be current before resetting backoff or publishing the result.
+        guard valid(visit) else { return }
         if userInitiated { await coordinator.resume() }
-        show(await coordinator.current())
+        let refreshed = await coordinator.current()
+        guard valid(visit) else { return }
+        show(refreshed)
     }
 
     func setHistoryAside() async {
@@ -264,14 +268,19 @@ final class HistoryModel: ObservableObject {
     /// survive syncs and edits. `more` appends the next keyset page.
     func load(more: Bool = false) async {
         guard ready, let visit = gate.current, valid(visit) else { return }
+        await loadPage(visit, more: more)
+    }
+
+    private func loadPage(_ visit: UUID, more: Bool = false) async {
         generation += 1
         let request = generation
         // Only the latest request owns the first page. A cancelled or
         // superseded read must leave either a replacement or a retry.
-        if !listVisible { phase = .loading }
         defer {
             if request == generation && phase == .loading { phase = .loadFailed }
         }
+        if !listVisible { phase = .loading }
+        guard valid(visit) else { return }
         let search = query
         let filter = board
         let continuing = shown?.query == search && shown?.board == filter
@@ -551,7 +560,7 @@ final class HistoryModel: ObservableObject {
                 try await coordinator.revoke(device)
                 message = device.current ? "This device was revoked and its pairing forgotten" : "Device revoked"
             case .forget:
-                try await coordinator.forget()
+                try await coordinator.forget(expected: sync.access)
                 message = "Pairing forgotten on this device"
             }
         } catch { failure = SyncSchedule.message(for: error) }

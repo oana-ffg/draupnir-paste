@@ -1,6 +1,7 @@
 import CoreGraphics
 import CryptoKit
 import Foundation
+import Security
 
 extension Outbox {
     var store: OutboxStore {
@@ -117,6 +118,8 @@ func sealShare(in outbox: Outbox, header: [String: Any], body: Data) throws -> U
 final class MemoryPairing: PairingStore, @unchecked Sendable {
     private let lock = NSLock()
     private var stored: Data?
+    private var readStatus: OSStatus?
+    func failReads(_ status: OSStatus?) { lock.withLock { readStatus = status } }
     private var readGate: Turnstile?
 
     func holdRead() -> Turnstile {
@@ -134,6 +137,7 @@ final class MemoryPairing: PairingStore, @unchecked Sendable {
         gate?.enter()
         return try lock.withLock {
             if next == .read { next = nil; throw Problem("Reading failed") }
+            if stored != nil, let readStatus { return try Secret.readResult(readStatus, item: nil) }
             return stored
         }
     }

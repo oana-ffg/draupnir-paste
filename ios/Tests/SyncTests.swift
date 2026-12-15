@@ -1,4 +1,6 @@
+import Combine
 import Foundation
+import Security
 
 @MainActor
 private extension ModelRig {
@@ -564,5 +566,109 @@ extension Tests {
         expect(recovery.problems.all.flatMap(\.actions) == [.forgetPairing])
         await recovery.configure(.forget)
         expect(try damaged.pairing.read() == nil && recovery.sync.unreadable == nil)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func pairingDecodeRecovery(_ root: URL) async throws {
+        for status in [errSecInteractionNotAllowed, errSecNotAvailable, errSecAuthFailed, OSStatus(-1)] {
+            let rig = try ModelRig(root)
+            let model = try await rig.paired()
+            rig.pairing.failReads(status)
+            await model.refresh()
+            expect(!model.sync.canForget && !model.problems.all.flatMap(\.actions).contains(.forgetPairing))
+            await model.configure(.forget)
+            expect(!rig.calls.operations.contains("forgetAccount"))
+            rig.pairing.failReads(nil)
+            await model.refresh()
+            expect(model.sync.enabled)
+        }
+
+        let locked = try ModelRig(root)
+        let hidden = try await locked.paired()
+        locked.pairing.failReads(errSecDecode)
+        let read = locked.pairing.holdRead()
+        let checking = Task { await hidden.refresh() }
+        await read.entered()
+        locked.phone.protectedDataAvailable = false
+        read.release()
+        await checking.value
+        await hidden.configure(.forget)
+        expect(!hidden.sync.canForget && !locked.calls.operations.contains("forgetAccount"))
+
+        for brokenJournal in [false, true] {
+            let rig = try ModelRig(root)
+            let model = try await rig.paired()
+            if brokenJournal { try Data("{".utf8).write(to: rig.journal.location()) }
+            rig.pairing.failReads(errSecDecode)
+            await model.refresh()
+            await model.tick()
+            expect(!rig.calls.operations.contains("maintain") && !rig.calls.operations.contains("forgetAccount"))
+            expect(model.sync.canForget && model.problems.all.flatMap(\.actions) == [.forgetPairing],
+                   "No recovery from a persistent Keychain decode failure")
+            rig.phone.protectedDataAvailable = false
+            await model.configure(.forget)
+            expect(!rig.calls.operations.contains("forgetAccount"))
+            rig.phone.protectedDataAvailable = true
+            await model.refresh()
+            let commit = rig.calls.hold("forgetAccount")
+            let confirmed = Task { await model.configure(.forget) }
+            await commit.entered()
+            expect(try rig.journal.load()?.pending?.change == .forgetting)
+            commit.release()
+            await confirmed.value
+            expect(try rig.pairing.read() == nil && rig.journal.load()?.pending == nil)
+            await model.tick()
+            expect(model.sync.loaded && model.sync.unreadable == nil && rig.calls.operations.contains("maintain"))
+            expect(rig.relay.isEmpty)
+        }
+
+        // Do not honor a stale recovery confirmation if the key recovered
+        // or the latest attempt had a different, transient error.
+        for status: OSStatus? in [nil, errSecInteractionNotAllowed] {
+            let rig = try ModelRig(root)
+            let model = try await rig.paired()
+            rig.pairing.failReads(errSecDecode)
+            await model.refresh()
+            rig.pairing.failReads(status)
+            await model.configure(.forget)
+            expect(try !rig.calls.operations.contains("forgetAccount") && rig.journal.load()?.pending == nil)
+            rig.pairing.failReads(nil)
+            await model.refresh()
+            expect(model.sync.enabled)
+        }
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func endedRefreshPreservesBackoff(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        rig.calls.fail("sync", .error)
+        await model.syncNow()
+        guard let retry = model.sync.retryAt, retry > rig.clock.now else {
+            fatalError("Expected automatic retry after a transient failure")
+        }
+        let list = rig.calls.hold("list")
+        let refreshing = Task { await model.refresh(userInitiated: true) }
+        await list.entered()
+        model.endVisit()
+        var updates = 0
+        let observation = model.$sync.dropFirst().sink { _ in updates += 1 }
+        list.release()
+        await refreshing.value
+        observation.cancel()
+        expect(model.phase == .closed && model.sync.retryAt == retry && updates == 0,
+               "An ended visit changed or republished sync status")
+        // A stale coordinator resume would make this background poll run,
+        // even if the foreground model never published the cleared deadline.
+        expect(await model.backgroundRefresh())
+        expect(rig.relay == ["sync"] && model.sync.retryAt == retry)
+        await model.activate()
+        expect(model.sync.retryAt == nil && model.listVisible)
+        await model.tick()
+        expect(rig.relay == ["sync", "sync"])
     }
 }

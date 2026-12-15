@@ -71,16 +71,21 @@ struct OutboxStore: Sendable {
     /// a recovered key or a changed outbox as permission to discard files.
     func reset(_ confirmed: OutboxKeyMissing) throws {
         let folder = try directory()
-        let manager = FileManager.default
         guard !confirmed.files.isEmpty, try encrypted(in: folder) == confirmed.files, try read() == nil else {
             throw Problem("Sharing setup changed. Check the queue again.")
         }
         let files = confirmed.files.map { folder.appending(path: $0) }
         try Outbox.validateFiles(files)
         try Outbox.rotateGeneration(in: folder)
-        for url in files { try manager.removeItem(at: url) }
+        for url in files { try Outbox.removeFile(url) }
         _ = try open(initialize: true)
     }
+}
+
+struct KeychainReadError: Error {
+    let status: OSStatus
+    var cannotDecode: Bool { status == errSecDecode }
+    var message: String { "Cannot read the Draupnir Keychain item (\(status))." }
 }
 
 enum Secret: String {
@@ -103,9 +108,13 @@ enum Secret: String {
         query[kSecReturnData as String] = true
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
+        return try Self.readResult(status, item: item)
+    }
+
+    static func readResult(_ status: OSStatus, item: CFTypeRef?) throws -> Data? {
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = item as? Data
-        else { throw Problem("Cannot read the Draupnir Keychain item (\(status)).") }
+        guard status == errSecSuccess else { throw KeychainReadError(status: status) }
+        guard let bytes = item as? Data else { throw Problem("Unexpected Draupnir Keychain item format.") }
         return bytes
     }
 

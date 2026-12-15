@@ -232,6 +232,12 @@ extension Tests {
         var refused = 0
         do { try Outbox.removeStalePartials(in: queue) } catch is Problem { refused += 1 }
         do { try outbox.discard(["item"]) } catch is Problem { refused += 1 }
+        do {
+            try Outbox.removeFile(queue.appending(path: "absent.share"))
+            fatalError("Missing share cleanup did not report a failure")
+        } catch let error as NSError {
+            expect(error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT))
+        }
         expect(refused == 2, "Unexpected directories refused by cleanup and discard: \(refused)")
         expect(try [old, share].allSatisfy { try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true })
     }

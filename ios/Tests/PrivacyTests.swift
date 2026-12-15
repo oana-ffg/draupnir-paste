@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 extension Tests {
@@ -236,5 +237,29 @@ extension Tests {
         rig.calls.fail("boards", .storageUnavailable)
         await model.load()
         expect(model.listVisible && model.failure != nil, "A later failure must keep the previous page")
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func cancelAtFirstPage(_ root: URL) async throws {
+        for lock in [false, true] {
+            let rig = try ModelRig(root)
+            let model = rig.model()
+            let startup = Task { await model.activate() }
+            // Cancellation and the system protection flag can change without
+            // another MainActor turn. Inject each at the first .loading.
+            let observation = model.$phase.first(where: { $0 == .loading }).sink { _ in
+                if lock { rig.phone.protectedDataAvailable = false }
+                else { startup.cancel() }
+            }
+            await startup.value
+            observation.cancel()
+            expect(model.phase == .loadFailed, "Startup left a loading phase with no owner")
+            expect(!model.listVisible && model.clips.isEmpty && !rig.calls.operations.contains("list"))
+            rig.phone.protectedDataAvailable = true
+            await model.activate()
+            expect(model.listVisible && rig.calls.operations.filter { $0 == "open" }.count == 1)
+        }
     }
 }
