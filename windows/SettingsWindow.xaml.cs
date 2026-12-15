@@ -304,7 +304,8 @@ internal partial class SettingsWindow : Window
     private void ShowStartup()
     {
         StartupState state;
-        try { state = StartWithWindows.Read(Exe); }
+        bool legacy;
+        try { state = StartWithWindows.Read(Exe).State; legacy = StartWithWindows.LegacyShortcut(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             StartAtSignIn.IsEnabled = false;
@@ -313,24 +314,34 @@ internal partial class SettingsWindow : Window
             return;
         }
         StartAtSignIn.IsChecked = state == StartupState.On;
-        StartAtSignIn.IsEnabled = state != StartupState.DisabledInTaskManager;
+        StartAtSignIn.IsEnabled = state is not (StartupState.Unknown or StartupState.DisabledInTaskManager);
         StartupNote.Text = state switch
         {
+            StartupState.Unknown => "Windows has an unrecognized startup entry. Review Startup apps before changing it.",
             StartupState.DisabledInTaskManager => "Turned off in Task Manager › Startup apps. Turn it on there.",
             StartupState.OtherCopy => "Another copy of Draupnir starts with Windows. Checking this box starts this copy instead.",
             _ => ""
         };
+        if (legacy) StartupNote.Text += " Check the existing Draupnir shortcut in the Startup folder. It can run independently.";
         StartupNote.Visibility = StartupNote.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // Applies at once, without a confirmation.
+    // Replacing a different copy is the only Run change requiring confirmation.
     private void ToggleStartup(object sender, RoutedEventArgs e)
     {
         bool on = StartAtSignIn.IsChecked == true;
         try
         {
-            StartWithWindows.Set(on, Exe);
-            Status.Text = on ? "Draupnir starts when you sign in to Windows." : "Draupnir no longer starts with Windows.";
+            var registration = StartWithWindows.Read(Exe);
+            if (on && registration.State == StartupState.OtherCopy &&
+                !Dialogs.Confirm(this, $"Replace this startup command with the current copy?\n{registration.Command}\n\nNew command\n{Exe}"))
+            {
+                ShowStartup();
+                return;
+            }
+            var result = StartWithWindows.Set(on, Exe, registration);
+            Status.Text = !on ? "The startup command was removed." : result.State == StartupState.On
+                ? "Draupnir starts when you sign in to Windows." : "The command was saved. Check its status in Startup apps.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {

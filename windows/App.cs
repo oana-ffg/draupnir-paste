@@ -59,7 +59,7 @@ internal sealed class App : Application
             // A package is applied only through CheckUpdates, after SignedUpdateSource verified it.
             .SetAutoApplyOnStartup(false)
             // Updates leave the PATH alone: the user may have removed the folder (CliPath).
-            .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder))
+            .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder, install: true))
             .OnBeforeUninstallFastCallback(_ => Uninstall())
             .Run();
         // One instance per user, decided before anything touches the history database.
@@ -255,16 +255,17 @@ internal sealed class App : Application
         if (!Installed) return;
         try
         {
+            CliPath.RetryBroadcast();
             if (CliPath.SetUp || CliPath.Listed(InstallFolder))
             {
                 Problems.Clear(CliPathProblem);
                 return;
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or System.ComponentModel.Win32Exception)
         {
-            Problems.Report(CliPathProblem, CoreCode.Error, "Could not check whether the draupnir command is on your PATH. " + ex.Message,
-                Problems.Dismiss(CliPathProblem));
+            Problems.Report(CliPathProblem, CoreCode.Error, "Could not verify or announce the CLI PATH setting. " + ex.Message,
+                new("Check PATH again", () => { CheckCliPath(); return Task.CompletedTask; }));
             return;
         }
         Problems.Report(CliPathProblem, CoreCode.Error, "The draupnir command is not on your PATH, so terminals and agents cannot find it.",
