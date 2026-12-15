@@ -55,6 +55,7 @@ struct Tests {
         try await unavailablePairing(directory)
         try await pairingDecodeRecovery(directory)
         try await endedRefreshPreservesBackoff(directory)
+        try await cancelAtFirstPage(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)
