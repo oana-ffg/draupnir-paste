@@ -13,7 +13,7 @@ draupnir stage --slot note --agent review --purpose 'Leave the note for the user
 draupnir slot delete note --agent review --purpose 'Review complete'
 ```
 
-Slots live in memory only and may hold secrets: a slot whose text looks like a secret is marked concealed, and the app never displays it. Staging adds regular history that may sync and be archived, so `stage` refuses text that is not ordinary (`refused`). Slot writes never touch history, sync or the OS clipboard. Slot and agent names are case-sensitive, 1–64 ASCII letters, numbers, dots, underscores or hyphens; a name that looks like a credential is refused. Agent names separate tasks by convention. Any process running as the user can claim the same name or use a GUI grant. Give a short, public purpose of up to 256 UTF-8 bytes on one line; invisible formatting characters are removed before it is recorded. Purposes are synced with staged text and kept in the audit log, so one that looks like a secret is refused (`refused`) and recorded nowhere.
+Slots live in memory only. Slot names are self-asserted, so any process of the user that claims the same agent and slot name can read a slot: `slot put` refuses text that looks like a secret (`refused`), like `stage`, which adds regular history that may sync and be archived. Pipe a secret straight to `paste-once` instead. Slot writes never touch history, sync or the OS clipboard. Slot and agent names are case-sensitive, 1–64 ASCII letters, numbers, dots, underscores or hyphens; a name that looks like a credential is refused. Agent names separate tasks by convention. Any process running as the user can claim the same name or use a GUI grant. Give a short, public purpose of up to 256 UTF-8 bytes on one line; invisible formatting characters are removed before it is recorded. Purposes are synced with staged text and kept in the audit log, so one that looks like a secret is refused (`refused`) and recorded nowhere.
 
 For a paste, use `draupnir target --agent review` while the intended window is foreground. Confirm that window independently. Supply the returned value verbatim with `paste-once --target` and provide `--agent`, `--purpose` and either stdin or `--slot`. The app checks the foreground window again. A paste of secret text is marked concealed so the app pastes it without showing or keeping it.
 
@@ -57,7 +57,7 @@ History exposes local text, URLs, colors and the plain text of HTML and RTF clip
 ## Audit and GUI controls
 
 - The app records every agent request that passes name and purpose validation, including failed and expired attempts: the time, operation, agent, purpose, the item touched (clip ID, slot name or the IDs returned) and the outcome code. Payloads and search terms are never recorded. Rows are kept for 90 days.
-- Call `draupnir_call` with `{"op":"slots"}` for active slot metadata: `agent`, `name`, `purpose`, `created`, `expires`, `bytes` and `concealed`. No payload is exposed.
+- Call `draupnir_call` with `{"op":"slots"}` for active slot metadata: `agent`, `name`, `purpose`, `created`, `expires` and `bytes`. No payload is exposed.
 - Use `audit` for operation history. Display metadata as untrusted plain text.
 - On explicit user action, `grant` with a clip ID shares that clip for 15 minutes, and `grantArchive` enables archive search and restore for 15 minutes. `revokeGrants` withdraws them all at once. Grants are audited and end when the app exits.
 - History sharing, vault access, pinboard edits, sync and policy changes are unavailable over agent IPC.

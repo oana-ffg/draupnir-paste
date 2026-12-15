@@ -35,8 +35,6 @@ struct Slot {
     text: Zeroizing<String>,
     purpose: String,
     created: i64,
-    /// The text may be a secret, so the app never displays it.
-    concealed: bool,
 }
 
 #[derive(Default)]
@@ -55,13 +53,20 @@ impl Slots {
             .iter()
             .map(|((agent, name), slot)| {
                 json!({"agent":agent,"name":name,"purpose":slot.purpose,"created":slot.created,
-                    "expires":slot.created+WINDOW,"bytes":slot.text.len(),"concealed":slot.concealed})
+                    "expires":slot.created+WINDOW,"bytes":slot.text.len()})
             })
             .collect();
         json!({"items":items})
     }
 
+    /// Slots hold ordinary text only. Their names are self-asserted, so any
+    /// process of the user can read a slot; a secret goes to `paste-once`.
     fn put(&mut self, key: (String, String), purpose: &str, text: &str) -> Result<Value> {
+        check(
+            policy::classify(text) == Class::Ordinary,
+            "refused",
+            "slots accept ordinary text only; pipe a secret straight to paste-once",
+        )?;
         if !self.0.contains_key(&key) {
             check(
                 self.0.len() < MAX_SLOTS
@@ -77,7 +82,6 @@ impl Slots {
                 text: Zeroizing::new(text.to_owned()),
                 purpose: purpose.into(),
                 created,
-                concealed: policy::classify(text) != Class::Ordinary,
             },
         );
         Ok(json!({"expires":created+WINDOW}))
@@ -627,7 +631,6 @@ mod tests {
         let metadata = store.slots.metadata();
         assert_eq!(metadata["items"][0]["bytes"], 5);
         assert_eq!(metadata["items"][0]["purpose"], "For review");
-        assert_eq!(metadata["items"][0]["concealed"], false);
         assert!(metadata["items"][0].get("text").is_none());
         let read = json!({"op":"slot.get","agent":"writer","name":"draft"});
         assert_eq!(call(&mut store, read.clone())?["text"], "prose");
@@ -713,17 +716,21 @@ mod tests {
     }
 
     #[test]
-    fn slots_and_paste_carry_secrets_concealed() -> Result<()> {
+    fn slots_refuse_secrets_and_paste_conceals_them() -> Result<()> {
         let (_dir, mut store) = test_store();
+        // A slot name is self-asserted, so a slot never holds a secret.
         let put = json!({"op":"slot.put","agent":"dev","purpose":"Deploy","name":"key","text":TEST_SECRET});
-        call(&mut store, put)?;
-        assert_eq!(store.slots.metadata()["items"][0]["concealed"], true);
-        let paste = json!({"op":"paste-once","agent":"dev","purpose":"Deploy","slot":"key","target":"Terminal#7"});
+        assert_eq!(failure(call(&mut store, put)), "refused");
+        assert_eq!(store.slots.metadata()["items"], json!([]));
+        let read = json!({"op":"slot.get","agent":"dev","name":"key"});
+        assert_eq!(failure(call(&mut store, read)), "not_found");
+        // Piped straight to paste-once, a secret is pasted concealed.
+        let paste = json!({"op":"paste-once","agent":"dev","purpose":"Deploy","text":TEST_SECRET,"target":"Terminal#7"});
         assert_eq!(
             call(&mut store, paste)?,
             json!({"inject":true,"text":TEST_SECRET,"target":"Terminal#7","concealed":true})
         );
-        let stage = json!({"op":"stage","agent":"dev","purpose":"Deploy","slot":"key"});
+        let stage = json!({"op":"stage","agent":"dev","purpose":"Deploy","text":TEST_SECRET});
         assert_eq!(failure(call(&mut store, stage)), "refused");
         assert!(!store.db.prepare("SELECT 1 FROM clips")?.exists([])?);
         Ok(())

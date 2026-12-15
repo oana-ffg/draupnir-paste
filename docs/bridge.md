@@ -64,7 +64,7 @@ Require OS authentication before reading the private key. Prefer `draupnir_vault
 
 ## Agents (GUI side)
 
-- `slots {}` → `{items:[{agent, name, purpose, created, expires, bytes, concealed}]}`. Never shows contents. Show concealed slots without previews.
+- `slots {}` → `{items:[{agent, name, purpose, created, expires, bytes}]}`. Never shows contents. Slots hold ordinary text only.
 - `audit {}` → `{items:[{created, op, agent, purpose, item, outcome}]}`, newest 100. `item` is a clip ID, slot name or comma-joined IDs; `outcome` is `ok` or a failure code, empty while a request runs. Rows with an empty `agent` are actions taken in the app (`grant`, `grantArchive`, `revokeGrants`). Display all fields as untrusted plain text. `maintain` removes rows older than 90 days.
 - `grant {id}` → `{}` shares one text clip with agents for 15 minutes. Private clips, images, files and text that looks like a secret are `refused`.
 - `grantArchive {}` → `{}` allows agent archive search and restore for 15 minutes. `revokeGrants {}` → `{}` withdraws every grant. Grants also end when the app exits.
