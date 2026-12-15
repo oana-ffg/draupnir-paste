@@ -13,9 +13,11 @@ pub fn decode(v: &str) -> Result<Vec<u8>> {
         .decode(v)
         .map_err(|_| crate::coded("invalid", "invalid Base64"))
 }
+/// Decode a 32-byte key. The decoded bytes are wiped; callers holding a
+/// private key keep the result in `Zeroizing`.
 pub fn key(v: &str) -> Result<[u8; 32]> {
-    decode(v)?
-        .try_into()
+    let bytes = Zeroizing::new(decode(v)?);
+    <[u8; 32]>::try_from(bytes.as_slice())
         .map_err(|_| crate::coded("invalid", "expected a 32-byte key"))
 }
 pub fn pair() -> Value {

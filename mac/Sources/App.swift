@@ -169,6 +169,8 @@ final class App: NSObject, NSApplicationDelegate {
             case .unreadable: skip("Could not be read.")
             case .unsupported: skip("In a format Draupnir does not keep.")
             case .backlog: skip("Arrived while earlier images were still being saved.")
+            case .unknownOrigin: skip("Copied while no app could be named, so excluded apps could not be checked.")
+            case .remoteTimeout: skip("A Universal Clipboard copy took too long to arrive.")
             }
         case .access(.allowed), .access(.undecided): problems.clear(.clipboard)
         case .access(let state):
