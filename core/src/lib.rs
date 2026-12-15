@@ -19,7 +19,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use store::{Store, queue};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 const DAY: i64 = 86400;
 /// Where a capture comes from. It decides which fields are trusted and
@@ -206,6 +206,24 @@ impl std::io::Write for Measure {
     }
 }
 
+/// Encode JSON into a buffer allocated once at its final size, plus `spare`
+/// bytes. A growing buffer would leave copies of secrets in freed memory.
+fn encode_exact(value: &Value, spare: usize) -> Zeroizing<Vec<u8>> {
+    let mut size = Measure(0);
+    serde_json::to_writer(&mut size, value).expect("JSON values always serialize");
+    let mut encoded = Zeroizing::new(Vec::with_capacity(size.0 + spare));
+    serde_json::to_writer(&mut *encoded, value).expect("JSON values always serialize");
+    encoded
+}
+
+/// `{name: value}`, moving `value` in. `json!` would copy it and leave the
+/// original, which may hold decrypted content, to be dropped unwiped.
+fn wrap(name: &str, value: Value) -> Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert(name.into(), value);
+    Value::Object(fields)
+}
+
 fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_char {
     let mut out = match std::panic::catch_unwind(f) {
         Ok(Ok(mut value)) => {
@@ -215,13 +233,11 @@ fn reply(f: impl FnOnce() -> Result<Value> + std::panic::UnwindSafe) -> *mut c_c
         Ok(Err(e)) => json!({"ok":false,"error":e.to_string(),"code":code_of(&e)}),
         Err(_) => json!({"ok":false,"error":"core failure, restart required","code":"error"}),
     };
-    // A growing buffer would leave copies of revealed content in freed memory.
-    let mut size = Measure(0);
-    serde_json::to_writer(&mut size, &out).expect("JSON values always serialize");
-    let mut encoded = Vec::with_capacity(size.0 + 1);
-    serde_json::to_writer(&mut encoded, &out).expect("JSON values always serialize");
+    let mut encoded = encode_exact(&out, 1);
     encoded.push(0);
     wipe(&mut out);
+    // The C string takes over the buffer; draupnir_free wipes it.
+    let encoded = std::mem::take(&mut *encoded);
     CString::from_vec_with_nul(encoded)
         .expect("JSON escapes NUL")
         .into_raw()
@@ -310,6 +326,16 @@ mod tests {
         assert_eq!(wrapped["ok"], false);
         let checked = decoded(reply(|| check(false, "invalid", "bad").map(|()| json!({}))));
         assert_eq!(checked["code"], "invalid");
+    }
+
+    #[test]
+    fn wrapping_moves_a_value_without_copying_it() {
+        let item = json!({"text":"synthetic secret"});
+        let text = item["text"].as_str().unwrap().as_ptr();
+        let wrapped = wrap("item", item);
+        assert_eq!(wrapped["item"]["text"].as_str().unwrap().as_ptr(), text);
+        let encoded = encode_exact(&wrapped, 1);
+        assert_eq!(encoded.capacity(), encoded.len() + 1);
     }
 
     #[test]

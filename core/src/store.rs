@@ -972,11 +972,7 @@ impl Store {
             [epoch],
             |r| r.get(0),
         )?);
-        let boxed = encrypt(
-            &k,
-            &seal(public, &Zeroizing::new(serde_json::to_vec(item)?))?,
-            id,
-        )?;
+        let boxed = encrypt(&k, &seal(public, &encode_exact(item, 0))?, id)?;
         let boxed = match &self.kem {
             Some(pk) => vault::protect(pk, &boxed, id)?,
             None => boxed,
@@ -1039,7 +1035,7 @@ impl Store {
         let mut value: Value =
             serde_json::from_slice(&unseal(&secret, &decrypt(&k, &boxed, id)?)?)?;
         if op == "reveal" {
-            return Ok(json!({"item":value}));
+            return Ok(wrap("item", value));
         }
         if kind == "password" {
             wipe(&mut value);
