@@ -330,14 +330,20 @@ internal sealed class App : Application
     {
         if (Keys == null) throw new InvalidOperationException("Open the clipboard history first.");
         if (Account.Interrupted) throw new InvalidOperationException("Resolve the interrupted pairing first.");
+        var token = drawer.Session;
+        if (!await ReadStorageAsync()) throw new IOException("Check the active storage folders before reviewing these settings.");
         var value = Preferences;
         var origin = value.SyncConfig == null ? "None" : SyncAccount.Origin(value.SyncConfig);
-        int days = (int)(await Core.CallAsync(new { op = "retention" })).Number("days");
+        async Task<long> Days() => (await Core.CallAsync(new { op = "retention" }, token)).Number("days");
+        long days = await Days();
+        token.ThrowIfCancellationRequested();
         if (!Dialogs.Confirm(null, $"Review recovered settings\n\n{Account.RecoveryNote}\n\n" +
             $"Excluded apps\n{string.Join(", ", value.Denylist)}\n\nPairing\n{origin}\nImages\n{value.Blobs}\nArchive\n{value.Archive ?? "Off"}\n" +
             $"Retention\n{(days == 0 ? "Unlimited" : days + " days")}\n\nResume maintenance, including expiry? Capture, sync and automatic updates stay off until you enable them.",
             "Accept and resume maintenance", "Keep paused")) return;
-        if (Preferences != value) throw new InvalidOperationException("Settings changed. Review them again.");
+        if (await Days() != days || Preferences != value || !StorageKnown)
+            throw new InvalidOperationException("Settings changed. Review them again.");
+        token.ThrowIfCancellationRequested();
         Account.ConfirmReview();
         await MaintainAsync();
     }

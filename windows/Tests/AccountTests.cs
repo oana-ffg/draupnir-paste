@@ -15,6 +15,53 @@ internal static class AccountTests
         public byte[] Unprotect(byte[] data) => [.. data];
     }
 
+    private sealed class WriteFault : IDataProtector
+    {
+        internal string? Refuse;
+        public byte[] Protect(byte[] data)
+        {
+            using var json = JsonDocument.Parse(data);
+            if (Refuse != null && json.RootElement.TryGetProperty(Refuse, out _)) throw new IOException("Synthetic write fault");
+            return [.. data];
+        }
+        public byte[] Unprotect(byte[] data) => [.. data];
+    }
+
+    private static async Task FailedWritesAsync(string root)
+    {
+        var fault = new WriteFault();
+        var profile = new ProfileStore(root, fault);
+        var paired = profile.SaveSettings(Paired() with { SyncEnabled = false });
+        AccountCoordinator Open() => new(profile, request =>
+            JsonSerializer.SerializeToElement(request).Text("op") == "forgetAccount"
+                ? Task.FromResult(JsonSerializer.SerializeToElement(new { }))
+                : throw new CoreException(CoreCode.Unauthorized, "Revoked."), TimeProvider.System);
+        var live = Open();
+        await live.SetEnabledAsync(true, live.Generation);
+        live = Open();
+        Require(live.Active, "Enabling a legacy pairing must establish the account journal");
+        fault.Refuse = nameof(Preferences.SyncEnabled);
+        try { await live.SetEnabledAsync(false, live.Generation); throw new Exception("Opt-out write did not fail"); }
+        catch (IOException) { Require(!live.Active, "Write error does not reopen admission"); }
+        fault.Refuse = null;
+        live = Open();
+        Require(!live.Active && !live.Value.SyncEnabled, "An old enabled preference cannot undo opt-out after a write error");
+        await live.SetEnabledAsync(true, live.Generation);
+        live = Open();
+        Require(live.Active, "Explicit re-enable supersedes a durable opt-out");
+        fault.Refuse = nameof(AccountLedger.Revoked);
+        try { await live.RequestAsync("pair", live.Generation); throw new Exception("Revocation write did not fail"); }
+        catch (IOException) { Require(live.Interrupted && !live.Active, "Revocation failure remains visible"); }
+        fault.Refuse = null;
+        live = Open();
+        Require(live.Interrupted && !live.Active && !live.MaintenanceAllowed, "Fall back to settings if account records cannot be written");
+        await live.ForgetAsync(live.Generation);
+        live = Open();
+        Require(!live.Interrupted && live.Value.SyncConfig == null, "Local Forget clears the interrupted state");
+        var extra = paired with { SyncConfig = paired.SyncConfig!.Replace("{", "{\"ticket\":\"invalid\",") };
+        Require(!SyncAccount.Valid(extra), "A pairing ticket mixed into stored config cannot enable the relay");
+    }
+
     private static Preferences Paired()
     {
         string deviceId = Guid.NewGuid().ToString();
@@ -100,6 +147,7 @@ internal static class AccountTests
         var root = Directory.CreateTempSubdirectory("Account-");
         try
         {
+            await FailedWritesAsync(root.CreateSubdirectory("write-faults").FullName);
             var profile = new ProfileStore(root.FullName, new Protector());
             var paired = profile.SaveSettings(Paired());
             var saved = profile.SaveSettings(paired with { Paused = true, SyncEnabled = false });

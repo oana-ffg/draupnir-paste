@@ -14,6 +14,7 @@ internal sealed record Preferences
     // carry no exclusion marker. New profiles start with these; migration adds them once.
     internal static readonly string[] PasswordManagers = ["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"];
 
+    public bool AccountRepairRequired { get; init; }
     public bool HasAccountLedger { get; init; }
     public bool ReviewRequired { get; init; }
     public bool Paused { get; init; }

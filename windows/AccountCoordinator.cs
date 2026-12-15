@@ -15,6 +15,7 @@ internal sealed record AccountLedger
     public HashSet<string> Forgotten { get; init; } = [];
     public HashSet<string> Revoked { get; init; } = [];
     public Dictionary<string, DateTimeOffset> Retry { get; init; } = [];
+    public string? Disabled { get; init; }
     public string? Pending { get; init; }
 }
 
@@ -65,6 +66,7 @@ internal sealed class AccountCoordinator
                 value = value.WithoutAccount();
             }
         }
+        if (value.AccountRepairRequired) ledger = ledger with { Pending = "account record write failed" };
         if (value.SyncConfig != null)
         {
             if (!SyncAccount.Valid(value))
@@ -78,6 +80,7 @@ internal sealed class AccountCoordinator
                 notes.Add("This pairing was already forgotten. The old credential was ignored.");
                 value = value.WithoutAccount();
             }
+            else if (ledger.Disabled == SyncAccount.Digest(value.SyncConfig)) value = value with { SyncEnabled = false };
         }
         if (ledger.Pending != null) notes.Add("An account change did not finish (" + ledger.Pending + ").");
         if (load.State == SettingsState.Recovered || notes.Count != 0)
@@ -102,10 +105,19 @@ internal sealed class AccountCoordinator
         ledger = next;
         byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(ledger);
         try { journal.Write(bytes, keepBackup: false); }
-        catch
+        catch (Exception journalError)
         {
+            // If only the journal is unwritable, prevent an older credential from
+            // becoming active on restart. The only exit is explicit local Forget.
             ledger = next with { Pending = "account record write failed" };
-            Changed?.Invoke();
+            Value = Value with { AccountRepairRequired = true, SyncEnabled = false };
+            try { Value = store.SaveSettings(Value); }
+            catch (Exception settingsError)
+            {
+                throw new AggregateException("Unable to persist the sync stop. Before restarting, fix storage and forget the pairing.",
+                    journalError, settingsError);
+            }
+            finally { Changed?.Invoke(); }
             throw;
         }
         finally { CryptographicOperations.ZeroMemory(bytes); }
@@ -183,12 +195,19 @@ internal sealed class AccountCoordinator
         try
         {
             // Persist an opt-out immediately, even while the last admitted request drains.
-            if (!enabled) Value = Value with { SyncEnabled = false };
-            Value = store.SaveSettings(Value with { SyncEnabled = enabled });
+            Value = Value with { SyncEnabled = false };
+            if (ledger.Disabled != credential) Record(ledger with { Disabled = credential });
+            var saved = store.SaveSettings(Value with { SyncEnabled = enabled, HasAccountLedger = true });
+            if (enabled) Record(ledger with { Disabled = null });
+            Value = saved;
+        }
+        finally
+        {
             await queue.WaitAsync();
             queue.Release();
+            closing = false;
+            Changed?.Invoke();
         }
-        finally { closing = false; Changed?.Invoke(); }
     }
 
     internal Task EnrollAsync(string input, bool join, long generation, CancellationToken session = default) => SerializedAsync(async () =>
@@ -244,7 +263,7 @@ internal sealed class AccountCoordinator
                         throw;
                     }
                 }
-                Value = store.SaveSettings(Value.WithoutAccount() with { HasAccountLedger = true });
+                Value = store.SaveSettings(Value.WithoutAccount() with { HasAccountLedger = true, AccountRepairRequired = false });
                 Identify();
                 Record(ledger with { Pending = null });
                 return true;

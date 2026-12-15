@@ -33,7 +33,8 @@ internal static class SyncAccount
         if (value.SyncConfig is not { Length: <= 8192 } config || Origin(config) == null) return false;
         using var doc = JsonDocument.Parse(config);
         var obj = doc.RootElement;
-        return Guid.TryParse(obj.Text("deviceId"), out var device) && Guid.TryParse(value.DeviceId, out var saved) &&
+        return obj.GetPropertyCount() == 4 && Guid.TryParseExact(obj.Text("deviceId"), "D", out var device) &&
+            Guid.TryParseExact(value.DeviceId, "D", out var saved) &&
             device == saved && Key(obj.Text("root")) && Key(obj.Text("token")) &&
             (value.EnrollmentDigest == null || Key(value.EnrollmentDigest));
     }
