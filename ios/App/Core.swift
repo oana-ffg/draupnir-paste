@@ -366,8 +366,12 @@ actor Core {
     func drain() async throws -> ImportReport {
         let id = UUID()
         return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { waiter in
+            try await withCheckedThrowingContinuation { waiter in
+                // Check at registration, on the same actor as abandon().
+                guard !Task.isCancelled else {
+                    waiter.resume(throwing: CancellationError())
+                    return
+                }
                 next[id] = waiter
                 if running == nil { startPass(skipping: []) }
             }

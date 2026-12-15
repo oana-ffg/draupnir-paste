@@ -309,8 +309,26 @@ extension Tests {
         rig.recognition.script(.success("Coffee 4.50"))
         rig.recognition.hold()
         try outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
+        let alreadyCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await core.drain()
+        }
+        do {
+            _ = try await alreadyCancelled.value
+            fatalError("A cancelled request started an import")
+        } catch is CancellationError { /* Expected. */ }
+        expect(try attempts(rig).isEmpty && outbox.entries().count == 1)
+
         let first = Task { try await core.drain() }
         try await rig.recognition.held()
+        let withdrawing = Task { try await core.drain() }
+        while await !core.hasFollowUp { await Task.yield() }
+        withdrawing.cancel()
+        do {
+            _ = try await withdrawing.value
+            fatalError("A cancelled follow-up returned a report")
+        } catch is CancellationError { /* The original waiter is unaffected. */ }
+        expect(await !core.hasFollowUp)
         try outbox.enqueue(InputStream(data: Data("Shared during an import".utf8)), kind: .text, source: .share)
         let second = Task { try await core.drain() }
         while await !core.hasFollowUp { await Task.yield() }
