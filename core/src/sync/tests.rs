@@ -3394,3 +3394,68 @@ fn relay_advance_and_sweep(relay: &Relay) {
     relay.sweep();
     relay.state.borrow_mut().time = now();
 }
+
+#[test]
+fn declassified_history_archives_locally_without_sync_or_when_detached() -> Result<()> {
+    // Case A: Local-only (sync off) with archive configured.
+    let (root, mut store) = test_store();
+    store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+    let clip = json!({"kind":"text","text":"important note","source":"editor"});
+    let id = req(&store.native("capture", &clip)?, "id")?.to_owned();
+    // No account has ever been bound, so a private repeat needs no relay deletion.
+    let mut priv_clip = clip.clone();
+    priv_clip["private"] = json!(true);
+    store.native("capture", &priv_clip)?;
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM withdrawals", [], |r| r
+                .get::<_, i64>(0))?,
+        0
+    );
+    store.native("declassify", &json!({"id":id}))?;
+    store.db.execute("UPDATE clips SET created=0", [])?;
+    store.maintain(&json!({"syncEnabled":false}))?;
+
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM clips", [], |r| r.get::<_, i64>(0))?,
+        0
+    );
+    assert_eq!(
+        store
+            .db
+            .query_row("SELECT count(*) FROM archives", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+
+    // Case B: Detached withdrawn clip declassified after forgetAccount & joining Account 2.
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":a.dir.path().join("archive")})))?;
+    let id = a.capture(text("from account 1"));
+    a.sync()?;
+    a.make_private(&id);
+    a.sync()?;
+    a.call("forgetAccount", json!({}))?;
+    let second = Relay::new();
+    let c = Node::first(&second, "Phone");
+    let mut a = Rc::try_unwrap(a).ok().unwrap();
+    a.relay = second.clone();
+    a.join(s(&c.call("pair", json!({}))?, "code"))?;
+    a.native("declassify", json!({"id":id}))?;
+    a.sync()?;
+
+    a.execute_sql("UPDATE clips SET created=0", []);
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+
+    assert!(!a.has(&id));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+    let archived = a.query::<String>("SELECT id FROM archives");
+    assert_ne!(archived, id);
+    a.sync()?;
+    assert!(second.row(&archived).is_none());
+    a.store(|s| s.archive_restore(&archived, archive::Reader::Owner))?;
+    Ok(())
+}

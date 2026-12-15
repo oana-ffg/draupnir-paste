@@ -1865,8 +1865,8 @@ mod tests {
         let id = id.as_str().unwrap();
         db.native("edit", &json!({"id":id,"label":"Trips","pinned":true}))?;
         // OCR now finds a secret in the same image: the ordinary clip becomes
-        // private, its queued upload is dropped and its relay copy deleted. It
-        // never goes to the vault a second time.
+        // private. No account was ever bound so cancelling the put suffices.
+        // It never goes to the vault a second time.
         let again = db.native("capture", &image("password: Huginn2026!"))?;
         assert_eq!(again, json!({"id":id,"class":"private","duplicate":true}));
         assert_eq!(
@@ -1879,7 +1879,7 @@ mod tests {
         );
         assert_eq!(
             db.count("SELECT count(*) FROM pending WHERE op='delete'")?,
-            1
+            0
         );
         assert_eq!(db.count("SELECT count(*) FROM vault")?, 0);
         // An ordinary repeat never weakens it.

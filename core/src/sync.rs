@@ -712,9 +712,11 @@ impl Store {
         let reached = !members.is_empty()
             || tx
                 .prepare(
-                    "SELECT 1 FROM clips WHERE id=?1 AND syncable
+                    "SELECT 1 FROM clips WHERE id=?1 AND syncable AND EXISTS(
+                 SELECT 1 FROM settings WHERE k='account')
              UNION ALL SELECT 1 FROM versions WHERE id=?1
-             UNION ALL SELECT 1 FROM pending WHERE id=?1",
+             UNION ALL SELECT 1 FROM detached WHERE id=?1
+             UNION ALL SELECT 1 FROM tombstones WHERE id=?1",
                 )?
                 .exists([id])?;
         let mut paths = Vec::new();
@@ -752,15 +754,25 @@ impl Store {
 
     /// Withdrawn clips that became syncable again. Their old ID is deleted on
     /// the relay, so they need a new one.
-    fn reborn(&self) -> Result<Vec<String>> {
+    pub(super) fn reborn(&self, local: bool) -> Result<Vec<String>> {
         Ok(self
             .db
             .prepare(
                 "SELECT id FROM withdrawals w JOIN clips c USING(id)
-                 WHERE c.syncable AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id)",
+                 WHERE c.syncable AND (? OR NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id))",
             )?
-            .query_map([], |r| r.get(0))?
+            .query_map([local], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Local archiving needs the new ID even when sync is disabled.
+    /// Keep a detached clip and its outstanding delete on the same account.
+    pub(super) fn try_rebirth(&mut self, id: &str) -> Result<bool> {
+        match self.rebirth(id) {
+            Ok(()) => Ok(true),
+            Err(error) if reason(&error) == Some(STORAGE) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Publish a withdrawn clip that became syncable again under a new ID.
@@ -786,6 +798,10 @@ impl Store {
         Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         // The signed delete for the old ID must still go out.
         tx.execute("UPDATE clips SET hoardable=1 WHERE id=?", [&new_id])?;
+        tx.execute(
+            "INSERT INTO detached SELECT ?,account FROM detached WHERE id=?",
+            params![new_id, id],
+        )?;
         tx.execute("DELETE FROM withdrawals WHERE id=?", [id])?;
         store::queue_put(&tx, &new_id, store::EDIT_ALL)?;
         tx.commit()?;
@@ -2042,13 +2058,9 @@ impl<'h, H: Host> Session<'h, H> {
                 .label(&seal_label(root, &self.config.device, &name)?)?;
             self.host.store(|db| db.put_setting("labelSent", &name))?;
         }
-        for id in self.host.store(|db| db.reborn())? {
-            match self.host.store(|db| db.rebirth(&id)) {
-                Ok(()) => {}
-                // Reported by `sync_problems` until blob storage returns.
-                Err(error) if reason(&error) == Some(STORAGE) => {}
-                Err(error) => return Err(error),
-            }
+        for id in self.host.store(|db| db.reborn(false))? {
+            // Failed rekeys are reported by sync_problems.
+            self.host.store(|db| db.try_rebirth(&id))?;
         }
         more |= self.upload(report)?;
         if !more && page.overdue_since.is_none() {

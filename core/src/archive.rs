@@ -960,6 +960,11 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     index_archive(&session, &files, &mut work)?;
     if days > 0 {
         if files.archive.is_some() {
+            for id in session.with(|store| store.reborn(true))? {
+                if !session.with(|store| store.try_rebirth(&id))? {
+                    work.waiting += 1;
+                }
+            }
             mirror(&session, &files, &mut work)?;
         }
         let due = Due::new(time - days * DAY, time, sync_enabled);
@@ -1185,11 +1190,14 @@ fn expire<S: Shared>(
         let limit = EXPIRE_BATCH as i64 + 1;
         let mut params = due.params();
         params.push((":limit", &limit));
+        params.push((":archiving",&archiving));
         let candidates = tx
             .prepare(&format!(
                 "SELECT id,hoardable,EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id),
                    archive_after>:now AS backing_off
-                 FROM clips WHERE {DUE} ORDER BY backing_off,created LIMIT :limit"
+                 FROM clips WHERE {DUE}
+                 AND NOT (:archiving AND syncable AND EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=clips.id))
+                 ORDER BY backing_off,created LIMIT :limit"
             ))?
             .query_map(&*params, |r| {
                 Ok((

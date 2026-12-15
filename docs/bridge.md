@@ -55,7 +55,7 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
 - `get {id, mode?}` → `{item:{...list fields except grantable, full text, ocr, visible, data?}}`. `visible` tells whether agents may read the clip while it is recent. `mode` is `original` (default), `plain` or `strip`. An unreadable or damaged attachment gives `storage_unavailable` in original mode. Both text modes use the saved text fallback without reading an attachment, even while its drive is offline. Fetch full images only when needed.
 - `edit {id, pinned, label}` → `{}`. A new label follows the capture rules; a label already on the clip, for example from a peer, is kept as is. `delete {id}` → `{problems}`; files that cannot be removed yet are reported as `storage_unavailable` (see [storage](storage.md)).
 - `thumbnail {id}` → `{data, private}` or `not_found`. The current privacy flag and data come from one snapshot. On a cache hit call `privacy {id}` → `{private}` or `not_found` before displaying anything. Mask private previews and discard cached data on failure. `setThumbnail {id, data}` → `{}`; generate one lazily for clips that arrived by sync.
-- `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. A private clip that was withdrawn after it synced syncs under a new ID (see [sync](sync.md)). It stays hidden from agent history; use `grant` to share it.
+- `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. A previously withdrawn clip gets a fresh ID during sync or local archiving, even while sync is off. Its original account association is preserved (see [sync](sync.md)). It stays hidden from agent history; use `grant` to share it.
 
 ## Native attachment buffers
 
