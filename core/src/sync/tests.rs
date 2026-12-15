@@ -19,6 +19,7 @@ struct Row {
     anchor: Option<i64>,
     grace: i64,
     cipher: Option<Vec<u8>>,
+    metadata: Option<String>,
     object: Option<String>,
     deleted: bool,
     expired: bool,
@@ -33,7 +34,7 @@ impl Row {
             "cursor":self.cursor,"id":id,"nonce":self.nonce,"expires":self.expires,
             "keep":self.keep,"anchor":self.anchor,"grace":self.grace,
             "deleted":self.deleted,"expired":self.expired,"proof":self.proof,
-            "blob":self.object.is_some(),"cipher":self.cipher.as_ref().map(b64),"size":size,
+            "metadata":self.metadata,"blob":self.object.is_some(),"cipher":self.cipher.as_ref().map(b64),"size":size,
         })
     }
     fn tombstone(cursor: i64, time: i64) -> Self {
@@ -45,6 +46,7 @@ impl Row {
             anchor: None,
             grace: 0,
             cipher: None,
+            metadata: None,
             object: None,
             deleted: true,
             expired: true,
@@ -352,6 +354,22 @@ impl State {
         let expected = body["expected"].as_str();
         let key = body["key"].as_str();
         let row = self.history.get(&id);
+        let metadata = body["metadata"].as_str().map(str::to_owned);
+        if metadata.is_some()
+            && (deleted || expected.is_none() || key.is_some() || !body["cipher"].is_null())
+        {
+            return status(400);
+        }
+        if metadata.is_some()
+            && row.is_some_and(|r| {
+                Some(r.nonce.as_str()) == expected
+                    && r.object
+                        .as_ref()
+                        .is_some_and(|key| !self.objects.contains_key(key))
+            })
+        {
+            return status(410);
+        }
         let admitted = !self.operations.contains_key(&nonce)
             && (deleted
                 || (!self.deletions.contains_key(&id)
@@ -363,8 +381,16 @@ impl State {
                     && self.uploads.get(key).is_some_and(|(n, _)| *n == nonce)
             });
         if admitted {
+            let (cipher, object) = if metadata.is_some() {
+                let base = row.unwrap();
+                (base.cipher.clone(), base.object.clone())
+            } else {
+                (
+                    body["cipher"].as_str().map(|c| decode(c).unwrap()),
+                    key.map(Into::into),
+                )
+            };
             let cursor = self.cursor();
-            let cipher = body["cipher"].as_str().map(|c| decode(c).unwrap());
             self.history.insert(
                 id.clone(),
                 Row {
@@ -375,7 +401,8 @@ impl State {
                     anchor: (!deleted).then(|| body["anchor"].as_i64().unwrap()),
                     grace: body["grace"].as_i64().unwrap(),
                     cipher,
-                    object: key.map(Into::into),
+                    object,
+                    metadata,
                     deleted,
                     expired: false,
                     proof: body["proof"].as_str().map(Into::into),
@@ -517,6 +544,7 @@ impl Relay {
                 anchor: None,
                 grace: 0,
                 cipher: Some(cipher),
+                metadata: None,
                 object: None,
                 deleted: false,
                 expired: false,
@@ -728,6 +756,7 @@ fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
     let (keep, anchor, grace) = u.retention;
     Ok(Change {
         cursor: 1,
+        metadata: None,
         id: u.id,
         nonce: u.nonce,
         retention: Retention::V2 {
@@ -742,6 +771,7 @@ fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
 fn tombstone(id: &str, payload: Payload) -> Change {
     Change {
         cursor: 2,
+        metadata: None,
         id: id.to_owned(),
         nonce: Uuid::new_v4().to_string(),
         retention: Retention::V1 { expires: 0 },
@@ -1121,6 +1151,7 @@ fn edited(change: &Change, root: &[u8; 32], edit: Edit) -> Result<Change> {
     edit(&mut data);
     Ok(Change {
         cursor: change.cursor,
+        metadata: None,
         id: change.id.clone(),
         nonce: change.nonce.clone(),
         retention: change.retention,
@@ -1670,8 +1701,15 @@ fn a_new_policy_never_overwrites_a_version_this_device_could_not_read() -> Resul
     b.sync()?;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
     a.sync()?;
-    let key = relay.row(&id).unwrap().object.unwrap();
-    relay.state.borrow_mut().objects.remove(&key);
+    // A cached authenticated base needs no second R2 fetch. Damage the
+    // encrypted metadata itself to make this version unreadable.
+    relay
+        .state
+        .borrow_mut()
+        .history
+        .get_mut(&id)
+        .unwrap()
+        .metadata = Some(b64([1; 64]));
     assert_eq!(b.sync()?["quarantined"], 1);
     b.native("retention", json!({"days":2}))?;
     b.sync()?;
@@ -1720,9 +1758,8 @@ fn a_lost_push_response_reapplies_the_version_that_replaced_it() -> Result<()> {
     let pushed = session.client.push(
         &id,
         &item.nonce,
-        item.cipher.as_deref(),
+        item.body(None),
         item.retention,
-        None,
         item.expected.as_deref(),
     )?;
     assert!(matches!(pushed, Push::Accepted));
@@ -1758,9 +1795,8 @@ fn a_forged_deletion_proof_changes_nothing_and_a_genuine_one_still_wins() -> Res
     let forged = session.client.push(
         &id,
         &Uuid::new_v4().to_string(),
-        None,
+        transport::Body::Delete(&b64([2; 32])),
         (false, 0, 0),
-        Some(&b64([2; 32])),
         None,
     )?;
     assert!(matches!(forged, Push::Accepted));
@@ -2723,5 +2759,69 @@ fn spool_limit_and_drain_failure_preserve_the_only_copy() -> Result<()> {
     a.native("delete", json!({"id":id}))?;
     assert_eq!(a.query::<i64>("SELECT count(*) FROM garbage"), 0);
     assert_eq!(std::fs::read(blobs.join(&id))?, b"other");
+    Ok(())
+}
+
+#[test]
+fn metadata_edits_reuse_the_blob_and_only_new_readers_download_it() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let image = photo(&"frame ".repeat(7500));
+    let id = a.capture(image.clone());
+    a.sync()?;
+    b.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    let puts = relay.routes("/v2/stream");
+    let reads = relay.routes("/v2/blob");
+    b.native("edit", json!({"id":id,"pinned":true,"label":"Art"}))?;
+    b.sync()?;
+    a.sync()?;
+    assert_eq!(relay.routes("/v2/stream"), puts);
+    assert_eq!(relay.routes("/v2/blob"), reads);
+    assert_eq!(relay.row(&id).unwrap().object, Some(key.clone()));
+    assert_eq!(a.query::<String>("SELECT label FROM clips"), "Art");
+    std::fs::rename(&a.store.borrow().blobs, a.dir.path().join("unplugged"))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":"Other"}))?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(relay.routes("/v2/stream"), puts);
+    assert_eq!(relay.routes("/v2/blob"), reads);
+    assert_eq!(b.query::<String>("SELECT label FROM clips"), "Other");
+    let c = Node::joined(&relay, &b, "New");
+    c.sync()?;
+    assert_eq!(relay.routes("/v2/blob"), reads + 1);
+    let item = c.store.borrow().full(&id)?;
+    assert_eq!(item["data"], image["data"]);
+    assert_eq!(item["label"], "Other");
+    assert_eq!(item["pinned"], false);
+    Ok(())
+}
+
+#[test]
+fn metadata_is_bound_to_the_base_ciphertext_and_the_new_retention() -> Result<()> {
+    for mutate_base in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let id = a.capture(text("original"));
+        a.sync()?;
+        let original = relay.row(&id).unwrap().cipher.unwrap();
+        a.native("edit", json!({"id":id,"pinned":true,"label":"Art"}))?;
+        a.sync()?;
+        {
+            let mut state = relay.state.borrow_mut();
+            let row = state.history.get_mut(&id).unwrap();
+            assert_eq!(row.cipher.as_ref(), Some(&original));
+            assert!(row.metadata.is_some());
+            if mutate_base {
+                row.cipher.as_mut().unwrap()[0] ^= 1;
+            } else {
+                row.keep = false;
+            }
+        }
+        assert_eq!(b.sync()?["quarantined"], 1);
+        assert!(!b.has(&id));
+    }
     Ok(())
 }

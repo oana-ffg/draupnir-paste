@@ -405,6 +405,7 @@ test("a missing R2 object is gone, a superseded version conflicts, records resol
   assert.deepEqual((await call("record", { id: row.id, nonce })).change, blob);
   await bucket.delete(key);
   await call("blob", row, 410);
+  await call("push", { ...row, key: undefined, nonce: id(), expected: nonce, metadata: key32() }, 410);
   const edit = { ...text(), id: row.id, expected: nonce };
   await call("push", edit);
   await call("blob", row, 409);
@@ -480,8 +481,8 @@ test("the v2 migration upgrades a populated database without losing rows or cred
 
   await migrate(name => name >= "0003");
   const after = (await db.prepare("SELECT * FROM history ORDER BY cursor").all()).results;
-  assert.deepEqual(after.map(({ received, keep, anchor, grace, ...row }) => row), before);
-  assert.ok(after.every(row => row.received === 0 && row.keep === null && row.anchor === null && row.grace === 0));
+  assert.deepEqual(after.map(({ received, keep, anchor, grace, metadata, ...row }) => row), before);
+  assert.ok(after.every(row => row.received === 0 && row.keep === null && row.anchor === null && row.grace === 0 && row.metadata === null));
   // The v1 policy record is retired, so its cursor stays issued.
   assert.ok(await db.prepare("SELECT 1 FROM retired WHERE id=?").bind(POLICY_RECORD).first());
   const { devices } = await call("devices");
@@ -568,4 +569,39 @@ test("failures are logged by route name, never by the request path", async t => 
   assert.ok(lines.some(line => line.includes("POST pull")));
   assert.equal(lines.filter(line => line.includes("POST unknown")).length, 2);
   assert.ok(lines.every(line => !line.includes(secret)));
+});
+
+test("metadata edits keep exactly the current object, reset preservation and never revive a delete", async t => {
+  const { call, db, bucket, sweep } = await fixture(t);
+  const bytes = randomBytes(INLINE_PLUS);
+  const nonce = id();
+  const { key } = await call("upload", { nonce, size: bytes.length });
+  await call("stream", { key, bytes }, 204);
+  const row = { id: id(), nonce, keep: false, anchor: today, grace: 0, deleted: false, key };
+  await call("push", row);
+  await db.prepare("UPDATE history SET preserved=1").run();
+  const edit = { id: row.id, nonce: id(), expected: nonce, keep: true, anchor: today, grace: 0,
+    deleted: false, metadata: randomBytes(160).toString("base64") };
+  await call("push", { ...edit, id: id() }, 409);
+  await call("push", { ...edit, expected: null }, 400);
+  await call("push", { ...edit, key }, 400);
+  await call("push", { ...edit, cipher: key32() }, 400);
+  await call("push", { ...edit, metadata: "bad!" }, 400);
+  await call("push", edit);
+  await call("push", edit);
+  await call("push", { ...edit, nonce: id() }, 409);
+  const { changes: [current] } = await call("pull", { cursor: 0 });
+  assert.equal(current.metadata, edit.metadata);
+  assert.equal(current.keep, true);
+  assert.equal(current.nonce, edit.nonce);
+  assert.equal((await db.prepare("SELECT preserved FROM history").first()).preserved, 0);
+  await db.prepare("UPDATE uploads SET deadline=1").run();
+  await sweep();
+  assert.ok(await bucket.head(key));
+  assert.deepEqual(await call("blob", edit), bytes);
+  await call("push", deletion(row.id));
+  await call("push", { ...edit, nonce: id(), expected: edit.nonce }, 409);
+  await sweep();
+  assert.equal(await bucket.head(key), null);
+  assert.equal((await call("pull", { cursor: 0 })).changes[0].metadata, null);
 });

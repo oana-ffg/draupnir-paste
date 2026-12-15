@@ -267,6 +267,63 @@ fn decode_clip(
     Ok(data)
 }
 
+/// Authenticated locator for the first full envelope. The digest pins its
+/// bytes even if a writer retried a nonce with a fresh encryption.
+#[derive(Serialize, Deserialize, PartialEq, Clone)]
+struct Content {
+    nonce: String,
+    retention: Retention,
+    hash: String,
+}
+impl Content {
+    fn new(nonce: &str, retention: Retention, cipher: &[u8]) -> Self {
+        Self {
+            nonce: nonce.into(),
+            retention,
+            hash: b64(blake3::hash(cipher).as_bytes()),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Metadata {
+    content: Content,
+    pinned: bool,
+    label: String,
+    created: i64,
+    grace: i64,
+}
+
+impl Metadata {
+    fn aad(id: &str, nonce: &str, retention: Retention) -> String {
+        format!("metadata/{}", aad(id, nonce, retention))
+    }
+    fn open(
+        root: &[u8; 32],
+        id: &str,
+        nonce: &str,
+        retention: Retention,
+        cipher: &[u8],
+    ) -> Result<Self> {
+        let raw = Zeroizing::new(
+            decrypt(root, cipher, &Self::aad(id, nonce, retention))
+                .map_err(|_| set_aside("undecryptable"))?,
+        );
+        let meta: Self = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
+        ensure!(
+            (0..=store::LAST_DATE).contains(&meta.created)
+                && (0..=store::LAST_DATE).contains(&meta.grace)
+                && retention_of(&meta.fields()) == retention,
+            set_aside("invalid")
+        );
+        store::validate_label(&meta.label)?;
+        Ok(meta)
+    }
+    fn fields(&self) -> Value {
+        json!({"pinned":self.pinned,"label":self.label,"created":self.created,"grace":self.grace})
+    }
+}
+
 enum Preparation {
     Idle,
     Deferred,
@@ -282,9 +339,21 @@ struct Upload {
     id: String,
     nonce: String,
     cipher: Option<Vec<u8>>,
+    content: Option<Content>,
+    edit: bool,
     expected: Option<String>,
     /// `(keep, anchor, grace)`, all zero for a deletion.
     retention: (bool, i64, i64),
+}
+
+impl Upload {
+    fn body<'a>(&'a self, proof: Option<&'a str>) -> transport::Body<'a> {
+        match &self.cipher {
+            Some(data) if self.edit => transport::Body::Metadata(data),
+            Some(data) => transport::Body::Full(data),
+            None => transport::Body::Delete(proof.expect("deletion requires proof")),
+        }
+    }
 }
 
 #[derive(PartialEq, Debug)]
@@ -348,7 +417,7 @@ impl Store {
             .db
             .prepare(
                 "SELECT 1 FROM versions v WHERE id=? AND nonce=?
-                 AND (NOT stale OR EXISTS(SELECT 1 FROM clips WHERE id=v.id)) AND NOT EXISTS
+                 AND content IS NOT NULL AND (NOT stale OR EXISTS(SELECT 1 FROM clips WHERE id=v.id)) AND NOT EXISTS
                  (SELECT 1 FROM unapplied u WHERE u.id=v.id AND u.nonce=v.nonce)",
             )?
             .exists(params![id, nonce])?)
@@ -716,6 +785,16 @@ impl Store {
             Some(known) if known == epoch => Ok(false),
             None => {
                 self.put_setting("epoch", epoch)?;
+                // Legacy versions have no authenticated content reference.
+                // Obtain it before accepting a metadata-only edit.
+                if self
+                    .db
+                    .prepare("SELECT 1 FROM versions WHERE content IS NULL")?
+                    .exists([])?
+                {
+                    self.rescan()?;
+                    return Ok(true);
+                }
                 Ok(false)
             }
             Some(_) => {
@@ -791,9 +870,13 @@ impl Store {
             tx.execute("DELETE FROM unapplied WHERE id=?", [&upload.id])?;
             if upload.cipher.is_some() {
                 tx.execute(
-                    "INSERT INTO versions(id,nonce) VALUES(?1,?2)
-                     ON CONFLICT(id) DO UPDATE SET nonce=?2,stale=0,received=0",
-                    params![upload.id, upload.nonce],
+                    "INSERT INTO versions(id,nonce,content) VALUES(?1,?2,?3)
+                     ON CONFLICT(id) DO UPDATE SET nonce=?2,stale=0,received=0,content=?3",
+                    params![
+                        upload.id,
+                        upload.nonce,
+                        serde_json::to_string(&upload.content)?
+                    ],
                 )?;
             } else {
                 tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
@@ -938,9 +1021,9 @@ impl Store {
         let row = self
             .db
             .query_row(
-                "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL THEN v.nonce END
+                "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL AND v.content IS NULL THEN v.nonce END
                  FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
-                 WHERE (p.op='delete' OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
+                 WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
                  AND (p.op='delete' OR ((c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
@@ -997,10 +1080,40 @@ impl Store {
         Ok(())
     }
 
+    fn content(&self, id: &str) -> Result<Option<Content>> {
+        let encoded: Option<String> = self
+            .db
+            .query_row("SELECT content FROM versions WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .flatten();
+        Ok(encoded
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?)
+    }
+
     fn prepare_upload(&self, root: &[u8; 32], id: &str, nonce: &str, op: &str) -> Result<Upload> {
-        let retention = (false, 0, 0);
-        let cipher = if op == "delete" {
-            None
+        if op == "delete" {
+            return Ok(Upload {
+                id: id.into(),
+                nonce: nonce.into(),
+                cipher: None,
+                expected: None,
+                retention: (false, 0, 0),
+                content: None,
+                edit: false,
+            });
+        }
+        let content = self.content(id)?;
+        let value = if content.is_some() {
+            // The common case needs neither the attachment drive nor a
+            // large text fetch. An expired edit has just the dates left.
+            self.db.query_row("SELECT coalesce(c.pinned,0),coalesce(c.label,''),coalesce(c.created,p.expired_created),coalesce(c.grace,p.expired_grace)
+                FROM pending p LEFT JOIN clips c USING(id) WHERE p.id=?",[id],|r|Ok(json!({
+                    "pinned":r.get::<_,bool>(0)?,"label":r.get::<_,String>(1)?,
+                    "created":r.get::<_,i64>(2)?,"grace":r.get::<_,i64>(3)?
+                })))?
         } else {
             let mut value = self.full(id)?;
             let object = value.as_object_mut().context("invalid clip")?;
@@ -1020,18 +1133,19 @@ impl Store {
             if let Some(previous) = replaces {
                 value["replaces"] = json!(previous);
             }
-            return self.seal_upload(root, id, nonce, &value);
+            value
         };
-        Ok(Upload {
-            id: id.into(),
-            nonce: nonce.into(),
-            cipher,
-            retention,
-            expected: None,
-        })
+        self.seal_upload(root, id, nonce, &value, content)
     }
 
-    fn seal_upload(&self, root: &[u8; 32], id: &str, nonce: &str, value: &Value) -> Result<Upload> {
+    fn seal_upload(
+        &self,
+        root: &[u8; 32],
+        id: &str,
+        nonce: &str,
+        value: &Value,
+        content: Option<Content>,
+    ) -> Result<Upload> {
         let bound = retention_of(value);
         let Retention::V2 {
             keep,
@@ -1041,25 +1155,78 @@ impl Store {
         else {
             unreachable!()
         };
-        let retention = (keep, anchor, grace);
-        let cipher = Some(encrypt(
-            root,
-            &serde_json::to_vec(&value)?,
-            &aad(id, nonce, bound),
-        )?);
         let expected = self
             .db
             .query_row("SELECT nonce FROM versions WHERE id=?", [id], |r| r.get(0))
             .optional()?;
+        let edit = content.is_some();
+        let (cipher, content) = if let Some(content) = content {
+            let metadata = Metadata {
+                content,
+                pinned: value["pinned"].as_bool().context("missing pin")?,
+                label: s(value, "label").into(),
+                created: value["created"].as_i64().context("missing date")?,
+                grace: value["grace"].as_i64().context("missing grace")?,
+            };
+            let cipher = encrypt(
+                root,
+                &serde_json::to_vec(&metadata)?,
+                &Metadata::aad(id, nonce, bound),
+            )?;
+            (cipher, metadata.content)
+        } else {
+            let cipher = encrypt(
+                root,
+                &Zeroizing::new(serde_json::to_vec(value)?),
+                &aad(id, nonce, bound),
+            )?;
+            let content = Content::new(nonce, bound, &cipher);
+            (cipher, content)
+        };
         Ok(Upload {
             expected,
             id: id.into(),
             nonce: nonce.into(),
-            cipher,
-            retention,
+            cipher: Some(cipher),
+            content: Some(content),
+            edit,
+            retention: (keep, anchor, grace),
         })
     }
 
+    fn decode_version(
+        &self,
+        root: &[u8; 32],
+        id: &str,
+        nonce: &str,
+        retention: Retention,
+        cipher: Option<&[u8]>,
+        metadata: Option<&[u8]>,
+    ) -> Result<(Value, Content)> {
+        let Some(metadata) = metadata else {
+            let cipher = cipher.ok_or_else(|| set_aside(TRANSFER))?;
+            return Ok((
+                decode_clip(root, id, nonce, retention, cipher)?,
+                Content::new(nonce, retention, cipher),
+            ));
+        };
+        let meta = Metadata::open(root, id, nonce, retention, metadata)?;
+        let mut data = meta.fields();
+        if !self.has_clip(id)? || self.content(id)?.as_ref() != Some(&meta.content) {
+            let cipher = cipher.ok_or_else(|| set_aside(TRANSFER))?;
+            let content = &meta.content;
+            ensure!(
+                content.hash == b64(blake3::hash(cipher).as_bytes()),
+                set_aside("invalid")
+            );
+            let mut base = decode_clip(root, id, &content.nonce, content.retention, cipher)?;
+            for (name, value) in data.as_object().context("invalid metadata")? {
+                base[name] = value.clone();
+            }
+            data = base;
+        }
+        Ok((data, meta.content))
+    }
     /// Whether to download an attachment-sized version now.
     fn wants_blob(&self, id: &str, nonce: &str) -> Result<bool> {
         // An object-sized envelope can contain plain text alone.
@@ -1075,6 +1242,7 @@ impl Store {
             nonce,
             retention,
             payload,
+            metadata,
         } = change;
         // The relay holds the policy now. The old record means nothing.
         if id == POLICY {
@@ -1099,8 +1267,15 @@ impl Store {
             Payload::Data(_) | Payload::Blob(_) if self.deleted_manually(&id)? => {
                 self.republish_deletion(&id)
             }
-            Payload::Data(cipher) => self.apply(root, &id, &nonce, retention, &cipher),
-            Payload::Blob(_) => Err(set_aside(STORAGE)),
+            Payload::Data(cipher) => self.apply(
+                root,
+                &id,
+                &nonce,
+                retention,
+                Some(&cipher),
+                metadata.as_deref(),
+            ),
+            Payload::Blob(_) => self.apply(root, &id, &nonce, retention, None, metadata.as_deref()),
             Payload::Lost => Err(set_aside("missing_blob")),
             Payload::TransferFailed => Err(set_aside(TRANSFER)),
             Payload::Malformed => Err(set_aside("malformed")),
@@ -1209,9 +1384,11 @@ impl Store {
         id: &str,
         nonce: &str,
         retention: Retention,
-        cipher: &[u8],
+        cipher: Option<&[u8]>,
+        metadata: Option<&[u8]>,
     ) -> Result<()> {
-        let mut data = decode_clip(root, id, nonce, retention, cipher)?;
+        let (mut data, content) =
+            self.decode_version(root, id, nonce, retention, cipher, metadata)?;
         self.merge_expired(id, &mut data)?;
         // A replacement names the capture it replaces, which only a device
         // of this account can do.
@@ -1241,7 +1418,7 @@ impl Store {
             .optional()?;
         // A local deletion is on its way and wins.
         if pending.as_ref().is_some_and(|(op, _)| op == "delete") {
-            return self.record_version(id, nonce);
+            return self.record_version(id, nonce, &content);
         }
         let exists = self.has_clip(id)?;
         if !exists && self.has_clip(&replacement_id(root, id))? {
@@ -1340,16 +1517,16 @@ impl Store {
         // The relay holds a live version again, so an earlier expiry is void.
         tx.execute("DELETE FROM tombstones WHERE id=? AND NOT manual", [id])?;
         tx.commit()?;
-        self.record_version(id, nonce)
+        self.record_version(id, nonce, &content)
     }
 
     /// Remember the relay's current version, the one the next upload replaces.
-    fn record_version(&self, id: &str, nonce: &str) -> Result<()> {
+    fn record_version(&self, id: &str, nonce: &str, content: &Content) -> Result<()> {
         self.db.execute(
-            "INSERT INTO versions(id,nonce) VALUES(?1,?2)
-             ON CONFLICT(id) DO UPDATE SET stale=0,
+            "INSERT INTO versions(id,nonce,content) VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET stale=0,content=?3,
                received=CASE WHEN nonce=?2 THEN received ELSE 0 END,nonce=?2",
-            params![id, nonce],
+            params![id, nonce, serde_json::to_string(content)?],
         )?;
         Ok(())
     }
@@ -1819,10 +1996,26 @@ impl<'h, H: Host> Session<'h, H> {
         let Payload::Blob(size) = change.payload else {
             return Ok(change);
         };
-        if !self
-            .host
-            .store(|db| db.wants_blob(&change.id, &change.nonce))?
-        {
+        if !self.host.store(|db| {
+            if let Some(metadata) = &change.metadata {
+                // Verification failures are classified by receive below.
+                let Ok(meta) = Metadata::open(
+                    &self.root,
+                    &change.id,
+                    &change.nonce,
+                    change.retention,
+                    metadata,
+                ) else {
+                    return Ok(false);
+                };
+                if db.has_clip(&change.id)?
+                    && db.content(&change.id)?.as_ref() == Some(&meta.content)
+                {
+                    return Ok(false);
+                }
+            }
+            db.wants_blob(&change.id, &change.nonce)
+        })? {
             return Ok(change);
         }
         let payload = self.client.blob(&change.id, &change.nonce, size)?;
@@ -1941,11 +2134,23 @@ impl<'h, H: Host> Session<'h, H> {
                             return Ok(None);
                         }
                         if let Payload::Data(cipher) = &change.payload
-                            && let Ok(mut data) =
-                                decode_clip(root, &id, &expected, change.retention, cipher)
+                            && let Ok((mut data, content)) = db.decode_version(
+                                root,
+                                &id,
+                                &expected,
+                                change.retention,
+                                Some(cipher),
+                                change.metadata.as_deref(),
+                            )
                         {
                             db.merge_expired(&id, &mut data)?;
-                            return Ok(Some(db.seal_upload(root, &id, &nonce, &data)?));
+                            return Ok(Some(db.seal_upload(
+                                root,
+                                &id,
+                                &nonce,
+                                &data,
+                                Some(content),
+                            )?));
                         }
                         // Let the same quarantine and retry path as a pull
                         // handle unreadable versions.
@@ -1965,11 +2170,20 @@ impl<'h, H: Host> Session<'h, H> {
             let accepted = match self.client.push(
                 &upload.id,
                 &upload.nonce,
-                upload.cipher.as_deref(),
+                upload.body(proof.as_deref()),
                 upload.retention,
-                proof.as_deref(),
                 upload.expected.as_deref(),
             )? {
+                Push::MissingContent => {
+                    self.host.store(|db|{
+                        db.db.execute("UPDATE versions SET content=NULL WHERE id=? AND nonce=?",params![upload.id,upload.expected])?;
+                        if !db.has_clip(&upload.id)? {
+                            db.db.execute("INSERT OR REPLACE INTO unapplied(id,nonce,cursor,reason,version,at) VALUES(?,?,0,'missing_blob',?,?)",params![upload.id,upload.expected,env!("CARGO_PKG_VERSION"),now()])?;
+                        }
+                        Ok(())
+                    })?;
+                    continue;
+                }
                 Push::Accepted => true,
                 Push::Rejected => false,
                 // A deletion that was replaced by a later one still deleted.

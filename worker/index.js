@@ -108,14 +108,26 @@ async function reserve(env, device, { nonce, size }) {
 
 async function push({ DB, BLOBS }, device, body) {
   const { id, nonce, deleted, keep, anchor, grace } = body;
-  const { cipher = null, key = null, proof = null, expected = null } = body;
+  const { cipher = null, key = null, proof = null, expected = null, metadata = null } = body;
   let size = 0;
   requireThat(uuid(id) && uuid(nonce) && typeof deleted === "boolean" && typeof keep === "boolean");
   // Retention inputs, each rounded to a day. The relay applies the policy.
   requireThat(day(anchor) && day(grace));
   requireThat(expected === null || uuid(expected));
   requireThat(deleted ? key32(proof) : proof === null);
-  if (deleted) {
+  if (metadata !== null) {
+    requireThat(!deleted && expected !== null && cipher === null && key === null);
+    requireThat(canonical(metadata) && metadata.length <= 2048);
+    // If R2 lost the base, ask the writer for a full repair. The write
+    // below still checks expected at commit, even after this object read.
+    const base = await DB.prepare(`SELECT h.object_key,u.size FROM history h
+      LEFT JOIN uploads u ON u.object_key=h.object_key WHERE h.id=? AND h.nonce=? AND h.deleted_at=0`)
+      .bind(id, expected).first();
+    if (base?.object_key) {
+      const object = await BLOBS.head(base.object_key);
+      requireThat(object && (base.size === null || object.size === base.size), 410);
+    }
+  } else if (deleted) {
     requireThat(cipher === null && key === null && !keep && anchor === 0 && grace === 0);
   } else if (key !== null) {
     requireThat(uuid(key) && cipher === null);
@@ -133,8 +145,11 @@ async function push({ DB, BLOBS }, device, body) {
   // followed by one they accept, and an expired item is still purged from
   // every archive.
   const [, , , result] = await DB.batch([
-    DB.prepare(`INSERT INTO history(id,nonce,expires,keep,anchor,grace,cipher,object_key,deleted_at,proof,received)
-      SELECT ?1,?2,0,?3,?4,?5,?6,?7,CASE WHEN ?8 THEN unixepoch() ELSE 0 END,?9,unixepoch()
+    DB.prepare(`INSERT INTO history(id,nonce,expires,keep,anchor,grace,cipher,object_key,deleted_at,proof,received,metadata)
+      SELECT ?1,?2,0,?3,?4,?5,
+        CASE WHEN ?13 IS NULL THEN ?6 ELSE (SELECT cipher FROM history WHERE id=?1) END,
+        CASE WHEN ?13 IS NULL THEN ?7 ELSE (SELECT object_key FROM history WHERE id=?1) END,
+        CASE WHEN ?8 THEN unixepoch() ELSE 0 END,?9,unixepoch(),?13
       WHERE NOT EXISTS (SELECT 1 FROM operations WHERE nonce=?2)
         AND (?8 OR (NOT EXISTS (SELECT 1 FROM deletions WHERE id=?1)
           AND NOT EXISTS (SELECT 1 FROM retired WHERE id=?1)
@@ -144,12 +159,12 @@ async function push({ DB, BLOBS }, device, body) {
           WHERE object_key=?7 AND nonce=?2 AND device=?11 AND size=?12 AND deadline>unixepoch()))
       ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce, expires=0,
         keep=excluded.keep, anchor=excluded.anchor, grace=excluded.grace,
-        cipher=excluded.cipher, object_key=excluded.object_key,
+        cipher=excluded.cipher, object_key=excluded.object_key, metadata=excluded.metadata,
         deleted_at=excluded.deleted_at, proof=excluded.proof, received=excluded.received,
         expired=0, preserved=0`)
       // A deletion has no retention inputs, like the deletions it replaces.
       .bind(id, nonce, deleted ? null : keep ? 1 : 0, deleted ? null : anchor, grace, cipher, key,
-        deleted ? 1 : 0, proof, expected, device, size),
+        deleted ? 1 : 0, proof, expected, device, size, metadata),
     DB.prepare("INSERT OR IGNORE INTO operations SELECT nonce,id FROM history WHERE nonce=?").bind(nonce),
     // The new deletion is the one snapshots deliver from now on.
     DB.prepare("DELETE FROM deletions WHERE id=?1 AND EXISTS(SELECT 1 FROM history WHERE id=?1 AND nonce=?2)")
@@ -175,11 +190,11 @@ async function push({ DB, BLOBS }, device, body) {
 // Live versions and tombstones in history, plus signed deletions whose
 // tombstones were pruned. Snapshots below the tombstone floor include them.
 const CHANGES = `SELECT * FROM (
-    SELECT h.cursor, h.id, h.nonce, h.expires, h.keep, h.anchor, h.grace, h.expired, h.proof, h.cipher,
+    SELECT h.cursor, h.id, h.nonce, h.expires, h.keep, h.anchor, h.grace, h.expired, h.proof, h.cipher, h.metadata,
       h.object_key IS NOT NULL AS blob, h.deleted_at>0 AS deleted, u.size
     FROM history h LEFT JOIN uploads u ON u.object_key=h.object_key
     UNION ALL
-    SELECT cursor, id, nonce, 0, 0, NULL, 0, 0, proof, NULL, 0, 1, NULL FROM deletions)`;
+    SELECT cursor, id, nonce, 0, 0, NULL, 0, 0, proof, NULL, NULL, 0, 1, NULL FROM deletions)`;
 
 function change(row) {
   return { ...row, keep: !!row.keep, expired: !!row.expired, blob: !!row.blob, deleted: !!row.deleted };
@@ -433,7 +448,7 @@ export default {
       SELECT id,?,? FROM history WHERE id=? AND nonce=?
       ON CONFLICT(id) DO UPDATE SET cursor=excluded.cursor, nonce=excluded.nonce,
         deleted_at=excluded.deleted_at, expired=1, expires=0, keep=NULL, anchor=NULL, grace=0,
-        preserved=0, cipher=NULL, object_key=NULL`)
+        preserved=0, cipher=NULL, metadata=NULL, object_key=NULL`)
       .bind(crypto.randomUUID(), time, id, nonce));
     const cutoff = time - TOMBSTONE_LIFETIME;
     writes.push(

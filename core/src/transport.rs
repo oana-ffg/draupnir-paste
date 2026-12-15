@@ -224,7 +224,7 @@ pub(crate) struct Policy {
 
 /// What the relay needs to expire a version under the account policy, bound
 /// to the ciphertext. Protocol v1 versions carried a fixed expiry instead.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Deserialize, serde::Serialize)]
 pub(crate) enum Retention {
     V1 {
         expires: i64,
@@ -244,6 +244,7 @@ pub(crate) struct Change {
     pub nonce: String,
     pub retention: Retention,
     pub payload: Payload,
+    pub metadata: Option<Vec<u8>>,
 }
 
 pub(crate) enum Payload {
@@ -265,7 +266,15 @@ pub(crate) enum Payload {
     Malformed,
 }
 
+pub(crate) enum Body<'a> {
+    Full(&'a [u8]),
+    Metadata(&'a [u8]),
+    Delete(&'a str),
+}
+
 pub(crate) enum Push {
+    /// Object was lost. Repair it from local storage with the same CAS.
+    MissingContent,
     Accepted,
     /// This operation was committed earlier, and the relay's current version
     /// (this nonce) has replaced it since.
@@ -312,6 +321,7 @@ struct WireChange {
     proof: Option<String>,
     blob: bool,
     cipher: Option<String>,
+    metadata: Option<String>,
     size: Option<usize>,
 }
 
@@ -331,7 +341,13 @@ fn change(row: WireChange) -> Result<Change> {
             expires: row.expires,
         },
     };
-    let consistent = row.expires >= 0
+    let metadata = row.metadata.as_ref().and_then(|encoded| {
+        (encoded.len() <= 2048 && !row.deleted && row.anchor.is_some())
+            .then(|| STANDARD.decode(encoded).ok())
+            .flatten()
+    });
+    let consistent = row.metadata.is_some() == metadata.is_some()
+        && row.expires >= 0
         && (!row.expired || row.deleted)
         && row.proof.is_some() == (row.deleted && !row.expired);
     let payload = match (consistent, row.deleted, row.blob, row.cipher) {
@@ -349,6 +365,7 @@ fn change(row: WireChange) -> Result<Change> {
     };
     Ok(Change {
         cursor: row.cursor,
+        metadata,
         id,
         nonce,
         retention,
@@ -410,29 +427,37 @@ impl Client {
         Ok(())
     }
 
-    /// Upload a version, or a signed deletion when `cipher` is absent.
+    /// Upload a full version, authenticated edit or signed deletion.
     /// `retention` is `(keep, anchor, grace)`; a deletion has none.
     pub fn push(
         &self,
         id: &str,
         nonce: &str,
-        cipher: Option<&[u8]>,
+        body: Body<'_>,
         retention: (bool, i64, i64),
-        proof: Option<&str>,
         expected: Option<&str>,
     ) -> Result<Push> {
-        ensure!(
-            proof.is_some() == cipher.is_none(),
-            "proof required only for manual deletion"
-        );
+        let proof = if let Body::Delete(proof) = body {
+            Some(proof)
+        } else {
+            None
+        };
         let (keep, anchor, grace) = retention;
         let nonce = check_uuid(nonce)?;
         let mut payload = json!({
             "id":check_uuid(id)?,"nonce":nonce,"keep":keep,"anchor":anchor,"grace":grace,
-            "deleted":cipher.is_none(),"proof":proof,
+            "deleted":proof.is_some(),"proof":proof,
             "expected":expected.map(check_uuid).transpose()?,
         });
-        if let Some(bytes) = cipher {
+        if let Body::Metadata(bytes) = body {
+            let metadata = STANDARD.encode(bytes);
+            ensure!(
+                metadata.len() <= 2048,
+                coded("too_large", "Encrypted metadata exceeds the relay limit.")
+            );
+            payload["metadata"] = json!(metadata);
+        }
+        if let Body::Full(bytes) = body {
             ensure!(
                 (1..=MAX_BLOB).contains(&bytes.len()),
                 coded("too_large", "The encrypted clip is too large to sync.")
@@ -484,6 +509,9 @@ impl Client {
             }
         }
         let reply = self.post("push", &payload, JSON_LIMIT)?;
+        if reply.status == 410 && matches!(body, Body::Metadata(_)) {
+            return Ok(Push::MissingContent);
+        }
         if reply.status == 409 {
             return Ok(Push::Conflict);
         }
