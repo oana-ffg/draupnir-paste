@@ -466,10 +466,12 @@ impl Store {
     }
 
     fn agent_history(&self, requested: Option<&str>, time: i64) -> Result<(Value, String)> {
-        // Bound by recency *before* filtering. Guessing an ID cannot widen this set.
+        // Bound by recency *before* filtering. Guessing an ID cannot widen this
+        // set. Recency is when this device last saw a local copy, never the
+        // synced date a copy on another device moves forward.
         let mut recent = self.db.prepare(
-            "SELECT id FROM (SELECT id,visible FROM clips WHERE created>?1 AND created<=?2
-             ORDER BY created DESC,rowid DESC LIMIT ?3) WHERE visible",
+            "SELECT id FROM (SELECT id,visible FROM clips WHERE seen>?1 AND seen<=?2
+             ORDER BY seen DESC,ord DESC LIMIT ?3) WHERE visible",
         )?;
         let mut ids = recent
             .query_map(params![time - WINDOW, time, RECENT], |r| {
@@ -990,21 +992,76 @@ mod tests {
         assert_eq!(audit(&store)["item"], id);
         store
             .db
-            .execute("UPDATE clips SET created=?", [now() - WINDOW])?;
+            .execute("UPDATE clips SET seen=?", [now() - WINDOW])?;
         assert_eq!(failure(call(&mut store, get.clone())), "not_found");
-        store.db.execute("UPDATE clips SET created=?", [now()])?;
+        store.db.execute("UPDATE clips SET seen=?", [now()])?;
+        store.db.execute("UPDATE clips SET seen=seen-1", [])?;
+        // Ten newer local copies push it out of the window.
         for index in 0..RECENT {
-            let other = json!({"kind":"text","source":"editor","text":format!("elsewhere {index}"),"remote":true});
+            let other = json!({"kind":"text","source":"editor","text":format!("newer {index}")});
             store.capture(&other, Origin::Native)?;
         }
-        assert_eq!(call(&mut store, history.clone())?["items"], json!([]));
+        let shown = |reply: Value| -> Vec<Value> {
+            reply["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].clone())
+                .collect()
+        };
+        let recent = shown(call(&mut store, history.clone())?);
+        assert_eq!(recent.len(), RECENT as usize);
+        assert!(!recent.contains(&id));
         assert_eq!(failure(call(&mut store, get.clone())), "not_found");
         let id = id.as_str().unwrap();
         store.native("grant", &json!({"id":id}))?;
         assert_eq!(call(&mut store, get.clone())?["item"]["text"], "ab");
-        assert_eq!(call(&mut store, history)?["items"][0]["id"], id);
+        assert!(shown(call(&mut store, history)?).contains(&json!(id)));
         store.native("revokeGrants", &json!({}))?;
         assert_eq!(failure(call(&mut store, get)), "not_found");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_local_copy_opens_the_agent_read_window() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let history = |store: &mut Store| -> Result<Vec<Value>> {
+            Ok(call(store, json!({"op":"history","agent":"dev"}))?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].clone())
+                .collect())
+        };
+        let note = json!({"kind":"text","source":"editor","text":"ordinary locally aged"});
+        let id = store.native("capture", &note)?["id"].clone();
+        store.db.execute(
+            "UPDATE clips SET created=created-7200,seen=seen-7200 WHERE id=?",
+            [id.as_str()],
+        )?;
+        assert_eq!(history(&mut store)?, Vec::<Value>::new());
+        // A repeated copy on another device moves the synced date forward
+        // here, exactly as sync applies it; that is no local copy.
+        store.db.execute(
+            "UPDATE clips SET created=max(created,?) WHERE id=?",
+            params![now(), id.as_str()],
+        )?;
+        assert_eq!(history(&mut store)?, Vec::<Value>::new());
+        // Nor is a copy that arrived through the system from another device.
+        let universal =
+            json!({"kind":"text","source":"editor","text":"ordinary locally aged","remote":true});
+        assert_eq!(store.native("capture", &universal)?["id"], id);
+        assert_eq!(history(&mut store)?, Vec::<Value>::new());
+        // A copy made here is, also of a clip that came from a peer.
+        assert_eq!(store.native("capture", &note)?["id"], id);
+        assert_eq!(history(&mut store)?, [id]);
+        let synced = json!({"kind":"text","source":"editor","text":"from a peer","created":now(),
+            "id":uuid::Uuid::new_v4().to_string(),"device":"pc"});
+        let synced = store.capture(&synced, Origin::Remote)?["id"].clone();
+        assert!(!history(&mut store)?.contains(&synced));
+        let copied = json!({"kind":"text","source":"editor","text":"from a peer"});
+        assert_eq!(store.native("capture", &copied)?["id"], synced);
+        assert_eq!(history(&mut store)?[0], synced);
         Ok(())
     }
 

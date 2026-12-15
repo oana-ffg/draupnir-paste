@@ -4,3 +4,18 @@
 -- or a rescue from the vault). The detector never flags it again, and agents
 -- may read it when the user grants it.
 ALTER TABLE clips ADD COLUMN declassified INTEGER NOT NULL DEFAULT 0;
+
+-- When this device last saw a local copy agents may read: the start of the
+-- agent read window. Unlike `created`, which a repeated copy on another device
+-- moves forward through sync, only a local copy changes it.
+ALTER TABLE clips ADD COLUMN seen INTEGER NOT NULL DEFAULT 0;
+UPDATE clips SET seen=created WHERE visible;
+CREATE INDEX by_seen ON clips(seen);
+
+-- Position among clips of the same second: a repeated copy moves to the top
+-- even within the second of the previous one. History lists by (created, ord).
+ALTER TABLE clips ADD COLUMN ord INTEGER NOT NULL DEFAULT 0;
+UPDATE clips SET ord=rowid;
+DROP INDEX by_created;
+CREATE INDEX by_order ON clips(created, ord);
+CREATE INDEX by_ord ON clips(ord);

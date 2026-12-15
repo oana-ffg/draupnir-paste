@@ -544,8 +544,8 @@ impl Store {
         let (created, anchor) = before(q)?;
         let sql = format!(
             "SELECT {FIELDS} FROM clips WHERE {board} AND {filter}
-             AND (created,rowid) < (?4, coalesce((SELECT rowid FROM clips WHERE id=?5), 9223372036854775807))
-             ORDER BY created DESC,rowid DESC LIMIT ?3"
+             AND (created,ord) < (?4, coalesce((SELECT ord FROM clips WHERE id=?5), 9223372036854775807))
+             ORDER BY created DESC,ord DESC LIMIT ?3"
         );
         let items = self
             .db
@@ -677,21 +677,9 @@ impl Store {
             return Ok(json!({"id":id,"class":"secret"}));
         }
         let private = placement == Placement::Private;
-        let digest = digest(clip.kind, clip.text, &clip.data);
-        // Only the clipboard repeats itself. A labelled or pinned capture is a
-        // deliberate prefill, and a stage is attributed to its agent.
-        if origin == Origin::Native
-            && clip.label.is_empty()
-            && !clip.pinned
-            && let Some(id) = self.repeat(&digest, private, &clip)?
-        {
-            return Ok(json!({"id":id,"class":placement.class(),"duplicate":true}));
-        }
-        let (id, device) = match &clip.remote {
-            Some((id, device)) => (id.clone(), *device),
-            None => (uuid::Uuid::new_v4().to_string(), self.device.as_str()),
-        };
         let ordinary = placement == Placement::Ordinary;
+        // Whether this capture is a copy made on this device that agents may
+        // read while it is recent.
         let visible = ordinary
             && match origin {
                 Origin::Native | Origin::Local => {
@@ -700,6 +688,20 @@ impl Store {
                 Origin::Restore => clip.visible_before,
                 Origin::Remote | Origin::Rescue => false,
             };
+        let digest = digest(clip.kind, clip.text, &clip.data);
+        // Only the clipboard repeats itself. A labelled or pinned capture is a
+        // deliberate prefill, and a stage is attributed to its agent.
+        if origin == Origin::Native
+            && clip.label.is_empty()
+            && !clip.pinned
+            && let Some(id) = self.repeat(&digest, private, visible, &clip)?
+        {
+            return Ok(json!({"id":id,"class":placement.class(),"duplicate":true}));
+        }
+        let (id, device) = match &clip.remote {
+            Some((id, device)) => (id.clone(), *device),
+            None => (uuid::Uuid::new_v4().to_string(), self.device.as_str()),
+        };
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
         if blob {
@@ -718,8 +720,8 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest,declassified,grace)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,ord)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
             params![
                 id,
                 clip.kind,
@@ -741,7 +743,8 @@ impl Store {
                 digest,
                 // A rescue is the user's "Not a secret" for a vault entry.
                 origin == Origin::Rescue,
-                grace
+                grace,
+                if visible { now() } else { 0 }
             ],
         )?;
         if blob {
@@ -781,35 +784,44 @@ impl Store {
     }
 
     /// Find the clip a capture repeats. Unless the user pinned or labelled it,
-    /// move it to the top (and so to the top of every peer).
-    fn repeat(&mut self, digest: &[u8; 32], private: bool, clip: &Clip) -> Result<Option<String>> {
+    /// move it to the top (and so to the top of every peer). A copy agents may
+    /// read counts as a fresh local observation of the clip, whatever its
+    /// origin, so its recency window starts again here and nowhere else.
+    fn repeat(
+        &mut self,
+        digest: &[u8; 32],
+        private: bool,
+        visible: bool,
+        clip: &Clip,
+    ) -> Result<Option<String>> {
         let tx = self.db.transaction()?;
-        let Some((id, kept, syncable)) = tx
+        let Some((id, kept, syncable, created)) = tx
             .query_row(
-                "SELECT id,pinned OR label!='',syncable FROM clips WHERE digest=? AND private=?
-                 ORDER BY created DESC,rowid DESC LIMIT 1",
+                "SELECT id,pinned OR label!='',syncable,created FROM clips WHERE digest=? AND private=?
+                 ORDER BY created DESC,ord DESC LIMIT 1",
                 params![digest, private],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, bool>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?, r.get::<_, i64>(3)?)),
             )
             .optional()?
         else {
             return Ok(None);
         };
-        // An import keeps its original date, so it never moves a newer copy down.
-        if !kept
-            && tx.execute(
-                "UPDATE clips SET created=?1 WHERE id=?2 AND created<?1",
+        // An import keeps its original date, so it never moves a newer copy
+        // down. A copy within the same second still moves to the top here.
+        if !kept && clip.created >= created {
+            tx.execute(
+                "UPDATE clips SET created=?1,ord=(SELECT max(ord)+1 FROM clips) WHERE id=?2",
                 params![clip.created, id],
-            )? == 1
-            && syncable
-        {
-            queue(&tx, &id, "put")?;
+            )?;
+            if syncable && clip.created > created {
+                queue(&tx, &id, "put")?;
+            }
+        }
+        if visible {
+            tx.execute(
+                "UPDATE clips SET visible=1,seen=? WHERE id=?",
+                params![now(), id],
+            )?;
         }
         if !clip.import.is_empty() {
             tx.execute("INSERT INTO imports(origin) VALUES(?)", [clip.import])?;
@@ -1452,6 +1464,25 @@ mod tests {
     }
 
     #[test]
+    fn a_repeat_within_the_same_second_moves_to_the_top() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let created = now() - 200;
+        let note =
+            |text: &str| json!({"kind":"text","source":"editor","text":text,"created":created});
+        let a = db.native("capture", &note("A"))?["id"].clone();
+        let b = db.native("capture", &note("B"))?["id"].clone();
+        assert_eq!(db.native("capture", &note("A"))?["id"], a);
+        let order: Vec<_> = db.native("list", &json!({}))?["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].clone())
+            .collect();
+        assert_eq!(order, [a, b]);
+        Ok(())
+    }
+
+    #[test]
     fn private_clips_stay_local_and_appear_only_where_masked() -> Result<()> {
         let (_t, mut db) = test_store();
         db.capture(
@@ -1751,7 +1782,7 @@ mod tests {
         }
         let expected = db
             .db
-            .prepare("SELECT id FROM clips ORDER BY created DESC,rowid DESC")?
+            .prepare("SELECT id FROM clips ORDER BY created DESC,ord DESC")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut seen = Vec::new();
