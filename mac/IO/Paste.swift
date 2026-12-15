@@ -203,7 +203,7 @@ enum Paste {
     /// A paste that was not sent. The code tells agents why (docs/bridge.md).
     struct Abort: LocalizedError, Equatable {
         enum Code: String {
-            case invalid, expired, error
+            case invalid, expired, refused, error
             case unrestorable, permissionRequired = "permission_required"
             case targetMismatch = "target_mismatch", clipboardChanged = "clipboard_changed"
             /// The agent hung up; there is nobody to answer.

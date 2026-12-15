@@ -142,6 +142,7 @@ func verifySyncCore(_ workspace: URL) throws {
     guard case .failure(let error) = listed, error.coreCode == .offline else { throw Failure("Listed devices without a relay") }
     try verifySyncKeychain(workspace, config: config)
     try verifyTerminalFailures(workspace, config: config)
+    try verifyDeviceRefresh(workspace, config: config)
     try verifySyncTransitions(app, keychain, config: config)
     try verifyReenable(app, keychain, config: config)
     try verifyJoinAndRevocation(app, keychain, config: config)
@@ -199,7 +200,6 @@ func verifySyncTransitions(_ app: App, _ keychain: FakeKeychain, config: String)
         guard case .failure(let error)? = result, error is Cloud.Superseded else { throw Failure("A superseded request answered") }
     }
 
-    try verifyDeviceRefresh(app, keychain, config: config)
     // While off, Settings lists devices only when asked; while on, at once.
     var relayed = 0
     keychain.onRead = { account in if account == .cloud && !Thread.isMainThread { lock.withLock { relayed += 1 } } }
@@ -393,7 +393,10 @@ private func verifyReenable(_ app: App, _ keychain: FakeKeychain, config: String
     keychain.items[.cloud] = nil
 }
 
-private func verifyDeviceRefresh(_ app: App, _ keychain: FakeKeychain, config: String) throws {
+private func verifyDeviceRefresh(_ workspace: URL, config: String) throws {
+    let keychain = FakeKeychain()
+    keychain.items[.cloud] = config
+    let app = App(profile: testProfile(workspace, keychain: keychain))
     let calls = NSLock()
     var total = 0
     let cloud = Cloud(app, now: { Date.now + 86400 }, call: { request in
@@ -433,6 +436,13 @@ private func verifyDeviceRefresh(_ app: App, _ keychain: FakeKeychain, config: S
     try expect(calls.withLock { total } == 2)
     cloud.enable()
     try waitFor { calls.withLock { total } == 3 && button("Refresh", in: section.view) != nil }
+    section.close()
+    cloud.synced(.failure(CoreError(.updateRequired, "Synthetic refusal")))
+    section.refresh(devices: true)
+    guard let manual = button("Show Devices", in: section.view) else { throw Failure("Automatic device lookup while halted") }
+    try expect(calls.withLock { total } == 3)
+    manual.performClick(nil)
+    try waitFor { calls.withLock { total } == 4 && button("Refresh", in: section.view) != nil }
     cloud.disable()
     try expect(button("Show Devices", in: section.view) != nil)
 }

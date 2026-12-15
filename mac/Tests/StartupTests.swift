@@ -57,11 +57,6 @@ func verifyVaultKeyChecks(_ pair: JSON) throws {
     try expect(try vault(complete, damaged: [VaultKeys.tag(publicKey)]) == .resuming(VaultKeys(slot: .b, publicKey: publicKey)))
     try expect(complete.items[.vaultSlots] == "a>b" && complete.items[.vaultPrivateB] != nil)
 
-    // A vault protected by the Secure Enclave is not reset without it.
-    let hybrid = keychain { $0.items[.vaultEnclave] = "enclave representation" }
-    try expect(failure { try Startup.resetVault(store: hybrid.store, context: LAContext(), enclave: nil) } is Failure)
-    try expect(hybrid.items[.vaultSlots] == nil && hybrid.items[.vaultPublicB] == nil && hybrid.items[.vaultPublic] == publicKey)
-
     // In use, the private key must be there and belong to the public key.
     let keys = VaultKeys(slot: .a, publicKey: publicKey)
     try expect(try keys.privateKey(keychain { _ in }.store, context: LAContext()) == Data(privateKey.utf8))
@@ -91,6 +86,8 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     if #available(macOS 26, *) { try run("runtimeEnclave", in: "hybrid") }
     if #available(macOS 26, *) {
         try run("seedHybrid", in: "hybridPending")
+        try files.copyItem(at: root.appending(path: "hybridPending"), to: root.appending(path: "migrated"))
+        try run("migratedHybrid", in: "migrated")
         try run("unfinishedHybrid", in: "hybridPending")
     }
     if #available(macOS 26, *) {
@@ -99,13 +96,18 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
     }
     try run("archiveLifecycle", in: "archiving")
     try run("seed", in: "seed")
-    for name in ["incomplete", "unfinished", "committed"] {
+    for name in ["incomplete", "unfinished", "committed", "aborted"] {
         try files.copyItem(at: root.appending(path: "seed"), to: root.appending(path: name))
     }
     try run("restoredKey", in: "seed")
     try run("incompleteReset", in: "incomplete")
     try run("unfinishedReset", in: "unfinished")
+    try run("abortedReset", in: "aborted")
     try run("committedReset", in: "committed")
+    try files.copyItem(at: root.appending(path: "committed"), to: root.appending(path: "stale"))
+    try run("staleReset", in: "stale")
+    try files.copyItem(at: root.appending(path: "committed"), to: root.appending(path: "mixed"))
+    try run("mixedReset", in: "mixed")
     try files.copyItem(at: root.appending(path: "committed"), to: root.appending(path: "damaged"))
     try run("damagedReset", in: "damaged")
     try run("resumeCommittedReset", in: "committed")
@@ -113,6 +115,7 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
 
 func runStartupScenario(_ scenario: String, _ directory: URL) throws {
     _ = NSApplication.shared
+    let db = Startup.database(in: directory)
     let saved = directory.appending(path: "keychain.json")
     let keychain = FileManager.default.fileExists(atPath: saved.path) ? try FakeKeychain.load(saved) : FakeKeychain()
     let lock = try InstanceLock(directory: directory)
@@ -125,7 +128,64 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
     func usable(_ keys: VaultKeys) throws {
         let id = try Core.call(["op": "generate", "length": 16]).required("id")
         let encoded = try keys.privateKey(keychain.store, context: LAContext())
-        try expect(try Core.unlock("reveal", id: id, encoded: encoded, entry: nil).item().string("text").count == 16)
+        var entry: SymmetricKey?
+        if let hardware = try keys.hardwareKey(keychain.store) {
+            guard #available(macOS 26, *), let bytes = Data(base64Encoded: hardware),
+                  let challenge = try Data(base64Encoded: Core.call(["op": "vaultChallenge", "id": id]).required("encapsulation"))
+            else { throw Failure("Invalid test recipient or challenge") }
+            entry = try MLKEM768.PrivateKey(integrityCheckedRepresentation: bytes).decapsulate(challenge)
+        }
+        try expect(try Core.unlock("reveal", id: id, encoded: encoded, entry: entry).item().string("text").count == 16)
+    }
+    // Fail during preparation and at the final pre-commit write. Only stale keys can change.
+    func recover(_ live: VaultSlot, enclave: (() throws -> Startup.EnclaveKey)? = nil) throws {
+        let before = keychain.items
+        for account in [live.publicKey, live.other.publicKey] {
+            keychain.unreadable = [account]
+            try expect(failure { try Startup.resetVault(db: db, store: keychain.store, context: LAContext(), enclave: enclave) } != nil)
+            try expect(before == keychain.items)
+        }
+        keychain.unreadable = []
+        // The selector alone can name the wrong slot. A partial write or
+        // removal must still let the next reset identify the safe one.
+        var observed = keychain.store
+        var keep = live
+        func checkpoint() throws {
+            let slots = try VaultSlots.read(keychain.store)
+            try expect(try Startup.slotToKeep(slots.current, db: db, store: keychain.store) == keep)
+        }
+        let (add, set, delete) = (observed.add, observed.set, observed.delete)
+        observed.add = { account, value, tag in
+            try add(account, value, tag)
+            try checkpoint()
+        }
+        observed.delete = { account in
+            try delete(account)
+            try checkpoint()
+        }
+        observed.set = { account, value in
+            try set(account, value)
+            if account == .vaultSlots && value == live.other.rawValue { keep = live.other }
+            try checkpoint()
+        }
+        var blocked = observed
+        var attempted = false
+        blocked.set = { account, value in
+            if account == .vaultSlots && value.contains(">") {
+                attempted = true
+                throw Failure("Simulated interruption before commit")
+            }
+            try observed.set(account, value)
+        }
+        try expect(failure { try Startup.resetVault(db: db, store: blocked, context: LAContext(), enclave: enclave) } != nil)
+        try expect(attempted)
+        for account in [live.publicKey, live.privateKey, live.enclave] {
+            try expect(keychain.items[account] == before[account])
+        }
+        let reset = try Startup.resetVault(db: db, store: observed, context: LAContext(), enclave: enclave)
+        try expect(reset.keys.slot == live.other && reset.unfinished == nil && keep == live.other)
+        try expect(try !live.exists(keychain.store))
+        try usable(reset.keys)
     }
     switch scenario {
     case "archiveLifecycle":
@@ -183,8 +243,8 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(try secretClass() == "private")
         try expect(failure { try Core.call(["op": "generate"]) }?.coreCode == .vaultUnavailable)
     case "runtimeEnclave":
-        guard #available(macOS 26, *), let first = try open().vault else { throw Failure("Vault unavailable") }
-        let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: testRecipient, active: first)
+        guard #available(macOS 26, *), try open().vault != nil else { throw Failure("Vault unavailable") }
+        let reset = try Startup.resetVault(db: db, store: keychain.store, context: LAContext(), enclave: testRecipient)
         let account = reset.keys.slot.enclave
         keychain.unreadable = [account]
         let failureReading = failure { try Core.vault("vault", keys: keychain.store, vault: reset.keys, context: LAContext()) }
@@ -235,6 +295,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         keychain.items[.vaultEnclaveB] = try testRecipient().representation.base64EncodedString()
         keychain.items[.vaultSlots] = "a>b"
         try keychain.save(saved)
+    case "migratedHybrid":
+        guard #available(macOS 26, *) else { throw Failure("No software ML-KEM") }
+        let migrated = testProfile(directory, keychain: keychain, enclave: { _, _, _ in
+            throw Failure("Old hardware unavailable")
+        })
+        try expect(try Startup.open(migrated).vault == nil)
+        try recover(.a, enclave: testRecipient)
     case "unfinishedHybrid":
         guard #available(macOS 26, *) else { throw Failure("No software ML-KEM") }
         let before = keychain.items[.vaultEnclave]
@@ -246,6 +313,15 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(opened.vault?.slot == .a && keychain.items[.vaultSlots] == "a")
         try expect(keychain.items[.vaultEnclave] == before && keychain.items[.vaultEnclaveB] == nil)
         try expect(try Core.call(["op": "vaultSummary"])["count"] as? Int == 1)
+    case "abortedReset":
+        keychain.items[.vaultPrivate] = nil
+        let pair = try Core.call(["op": "keypair"])
+        keychain.items[.vaultSlots] = "a>b"
+        keychain.items[.vaultPrivateB] = try pair.required("privateKey")
+        keychain.items[.vaultPublicB] = try pair.required("publicKey")
+        keychain.tags[.vaultPrivateB] = VaultKeys.tag(try pair.required("publicKey"))
+        try expect(try open().vault == nil)
+        try recover(.a)
     case "unfinishedReset":
         // Complete new keys the core never switched to: the old binding still proves the original keys.
         let pair = try Core.call(["op": "keypair"])
@@ -260,14 +336,14 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try usable(old)
         try expect(try secretClass() == "secret")
     case "commitHybrid":
-        guard #available(macOS 26, *), let first = try open().vault else { throw Failure("Vault unavailable") }
+        guard #available(macOS 26, *), try open().vault != nil else { throw Failure("Vault unavailable") }
         var store = keychain.store
         let set = store.set
         store.set = { account, value in
             if account == .vaultSlots && value == "b" { throw Failure("Simulated interruption") }
             try set(account, value)
         }
-        let reset = try Startup.resetVault(store: store, context: LAContext(), enclave: testRecipient, active: first)
+        let reset = try Startup.resetVault(db: db, store: store, context: LAContext(), enclave: testRecipient)
         try expect(reset.unfinished != nil && keychain.items[.vaultSlots] == "a>b")
         try expect(try secretClass() == "secret")
         try keychain.save(saved)
@@ -275,14 +351,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(try open().vault == nil)
         let before = keychain.items, tags = keychain.tags
         try expect(before[.vaultEnclaveB] != nil && before[.vaultEnclave] == nil)
-        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: nil) } != nil)
+        try expect(failure { try Startup.resetVault(db: db, store: keychain.store, context: LAContext(), enclave: nil) } != nil)
         try expect(keychain.items == before && keychain.tags == tags)
-        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(),
+        try expect(failure { try Startup.resetVault(db: db, store: keychain.store, context: LAContext(),
                                                     enclave: { throw Failure("Enclave busy") }) } != nil)
         try expect(keychain.items == before && keychain.tags == tags)
         if #available(macOS 26, *) {
-            try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: testRecipient) } is Failure)
-            try expect(keychain.items == before && keychain.tags == tags)
+            try recover(.b, enclave: testRecipient)
         }
     case "committedReset":
         // The core switched, then selecting the new slot failed: the record still says a reset is running.
@@ -293,26 +368,41 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
             if account == .vaultSlots && value == "b" { throw Failure("Keychain • simulated failure") }
             try set(account, value)
         }
-        let reset = try Startup.resetVault(store: store, context: LAContext(), enclave: nil)
+        let reset = try Startup.resetVault(db: db, store: store, context: LAContext(), enclave: nil)
         try expect(reset.unfinished != nil && keychain.items[.vaultSlots] == "a>b" && keychain.items[.vaultPublic] == old.publicKey)
         try usable(reset.keys)
         try keychain.save(saved)
         // A second attempt must not discard the only live slot if selection still fails.
-        try expect(failure { try Startup.resetVault(store: store, context: LAContext(), enclave: nil, active: reset.keys) } != nil)
+        try expect(failure { try Startup.resetVault(db: db, store: store, context: LAContext(), enclave: nil) } != nil)
         try usable(reset.keys)
         // The switch might have committed without the caller learning the outcome.
-        // Its cached "active" key would then be the old one until the next open.
+        // Until a new challenge succeeds even the stale slot stays intact.
         let before = keychain.items
-        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(),
-                                                    enclave: { throw Failure("Unavailable") }, active: old) } != nil)
+        try expect(failure { try Startup.resetVault(db: db, store: keychain.store, context: LAContext(),
+                                                    enclave: { throw Failure("Unavailable") }) } != nil)
         try expect(keychain.items == before)
         try usable(reset.keys)
+    case "staleReset":
+        keychain.items[.vaultSlots] = "b"
+        keychain.items[.vaultPrivateB] = nil
+        try expect(try open().vault == nil)
+        try recover(.b)
+    case "mixedReset":
+        // Only the public item was replaced. Its nonmatch cannot prove
+        // that the surviving private key is stale too.
+        keychain.items[.vaultPublicB] = try Core.call(["op": "keypair"]).required("publicKey")
+        try expect(try open().vault == nil)
+        try expect(try Startup.slotToKeep(.a, db: db, store: keychain.store) == .b)
+        keychain.tags[.vaultPrivateB] = nil
+        try expect(try Startup.slotToKeep(.a, db: db, store: keychain.store) == .b)
+        try recover(.b)
     case "damagedReset":
         keychain.items[.vaultPrivateB] = nil
         let pending = keychain.items[.vaultPublicB]
         let result = try open()
         try expect(result.vault == nil && keychain.items[.vaultPublicB] == pending && keychain.items[.vaultSlots] == "a>b")
         try expect(try secretClass() == "private")
+        try recover(.b)
     case "resumeCommittedReset":
         let publicKey = keychain.items[.vaultPublicB]
         let opened = try open()

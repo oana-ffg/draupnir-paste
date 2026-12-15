@@ -20,7 +20,10 @@ final class AgentSocket {
     private let listener: DispatchSourceRead
     private static let limit = 1024 * 1024 - 1 // Reserve the newline.
 
-    init(lock: InstanceLock, requestBudget: DispatchTimeInterval = .seconds(5), handle: @escaping (Data, DispatchTime, () -> Bool) throws -> Data,
+    typealias Handler = (Data, DispatchTime, _ connected: () -> Bool) throws -> Data
+
+    init(lock: InstanceLock, requestBudget: DispatchTimeInterval = .seconds(5),
+         accepted: @escaping () -> Void = {}, handler: @escaping () -> Handler,
          report: @escaping (String) -> Void) throws {
         let directory = lock.descriptor
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -61,6 +64,9 @@ final class AgentSocket {
             if unlinkat(lock.descriptor, "agent.sock", 0) != 0 { report("Could not clean up the agent socket.") }
         }
         listener.setEventHandler {
+            // Bind before the non-blocking accept. A lock or stop during
+            // accept, peer checks or the frame read must invalidate the request.
+            let handle = handler()
             let client = accept(fd, nil, nil)
             guard client >= 0 else {
                 if errno != EAGAIN && errno != EINTR { report("Could not accept an agent connection.") }
@@ -76,6 +82,7 @@ final class AgentSocket {
                 let deadline = DispatchTime.now() + requestBudget
                 let reply: Data
                 do {
+                    accepted()
                     let request = try Self.read(client, deadline)
                     let data = try handle(request, deadline) {
                         // One request per connection. After the newline a healthy peer

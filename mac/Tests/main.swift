@@ -178,19 +178,19 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
     var partial = keychain.store
     let add = partial.add
     partial.add = { account, value, tag in
-        if account == .vaultPublicB { throw Failure("Public key write failed") }
+        if account == .vaultPrivateB { throw Failure("Private key write failed") }
         try add(account, value, tag)
     }
-    try expect(failure { try Startup.resetVault(store: partial, context: LAContext(), enclave: recipient) } != nil)
+    try expect(failure { try Startup.resetVault(db: db, store: partial, context: LAContext(), enclave: recipient) } != nil)
     try expect(try !VaultSlot.b.exists(keychain.store))
     if let key = try recipient?() {
         let wrong = Startup.EnclaveKey(representation: key.representation, publicKey: key.publicKey,
                                        decapsulate: { _ in SymmetricKey(size: .bits256) })
-        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: { wrong }) }?.coreCode == .unauthorized)
+        try expect(failure { try Startup.resetVault(db: db, store: keychain.store, context: LAContext(), enclave: { wrong }) }?.coreCode == .unauthorized)
         try expect(keychain.items[.vaultPublic] == previous)
         try expect(keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPrivateB] == nil)
     }
-    let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: recipient)
+    let reset = try Startup.resetVault(db: db, store: keychain.store, context: LAContext(), enclave: recipient)
     try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
     try expect(keychain.items[.vaultPublicB] == reset.keys.publicKey && reset.keys.publicKey != previous)
     try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPrivate] == nil)
@@ -252,6 +252,23 @@ func verifyProblems() throws {
     problems.checkDeadlines()
     problems.checkDeadlines()
     try expect(notified.count == 6 && notified.last == "Never store this text")
+    // A stopped sync is reported immediately. A subsequent outage gets its
+    // own six hours and notification, including across restarts.
+    for code in ["update_required", "account_key_mismatch", "account_mismatch", "invalid", "unauthorized"] {
+        let start = notified.count
+        problems.report(.sync, code: code, "Stopped")
+        try expect(notified.count == start + 1 && notified.last == "Stopped")
+        clock += 3600
+        problems = make()
+        problems.report(.sync, code: "offline", "Offline")
+        clock += 6 * 3600 - 1
+        problems.checkDeadlines()
+        try expect(notified.count == start + 1)
+        clock += 1
+        problems.checkDeadlines()
+        problems.checkDeadlines()
+        try expect(notified.count == start + 2 && notified.last == "Offline")
+    }
     problems.report(.notifications, code: "error", "Synthetic failure")
     let fresh = problems.entries[.notifications]?.first?.action
     problems = make()

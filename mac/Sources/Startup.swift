@@ -309,33 +309,47 @@ enum Startup {
         let unfinished: String?
     }
 
+    /// Keep the pinned slot until commit, even if an interrupted reset left
+    /// the selector pointing elsewhere or the old enclave cannot be restored.
+    static func slotToKeep(_ current: VaultSlot, db: URL, store: KeyStore) throws -> VaultSlot {
+        guard let history = try store.read(.history) else { throw MissingHistoryKey() }
+        func matches(_ slot: VaultSlot) throws -> Bool? {
+            // A read error must abort the reset. A missing public key leaves
+            // any remaining private material unidentified.
+            var query: JSON = ["op": "vaultBinding", "db": db.path, "key": history]
+            if let key = try store.read(slot.publicKey), Data(base64Encoded: key)?.count == 32 {
+                query["publicKey"] = key
+            }
+            let binding = try Core.call(query)
+            if binding.string("binding") == "none" { return false }
+            guard let matched = binding["classicalMatches"] as? Bool else {
+                return try slot.exists(store) ? nil : false
+            }
+            // A nonmatching public item may itself have been replaced.
+            // Only a matching tag ties a surviving private key to that item.
+            if !matched, let item = try store.find(slot.privateKey),
+               item.tag != VaultKeys.tag(query.string("publicKey")) { return nil }
+            return matched
+        }
+        let first = try matches(current), second = try matches(current.other)
+        // Each reset generates a fresh Curve25519 pair. One match identifies
+        // the live slot. Otherwise reuse only an empty or proven stale slot.
+        if second == false || (first == true && second == nil) { return current }
+        if first == false || (second == true && first == nil) { return current.other }
+        throw Failure("Cannot distinguish the two vault keys. Restore the original Keychain before resetting.")
+    }
+
     /// Replace the vault's keys and discard its entries. Authenticate first.
     /// The new keys go into the slot not in use, complete, before the core
     /// switches to them; the old slot stays until it has (`VaultSlots`).
     /// A vault protected by the Secure Enclave is never reset without it.
-    static func resetVault(store: KeyStore, context: LAContext, enclave: (() throws -> EnclaveKey)?,
-                           active: VaultKeys? = nil) throws -> Reset {
+    static func resetVault(db: URL, store: KeyStore, context: LAContext, enclave: (() throws -> EnclaveKey)?) throws -> Reset {
         let slots = try VaultSlots.read(store)
         if enclave == nil, try store.find(slots.current.enclave) != nil || store.find(slots.current.other.enclave) != nil {
             throw Failure("This Sensitive Vault has Secure Enclave keys. Try again when the Secure Enclave is available.")
         }
-        let current = active?.slot ?? slots.current
+        let current = try slotToKeep(slots.current, db: db, store: store)
         let next = current.other
-        if let active {
-            // After an ambiguous reset the caller can still hold the old key.
-            // Only a confirmed switch to the pending slot can supersede it
-            // without reopening and checking the database binding.
-            guard (slots.resetting ?? slots.current) == current,
-                  try store.read(current.publicKey) == active.publicKey else {
-                throw Failure("Vault keys changed. Reopen Draupnir before resetting.")
-            }
-            if slots.resetting != nil { try VaultSlots(current: current).write(store) }
-            try next.discard(store)
-        } else if try next.exists(store) {
-            // A pending marker (or a restored, stale selector) can name the
-            // only live keys. Without a verified slot, use empty space only.
-            throw Failure("Cannot tell which vault key is in use. Restore Keychain access and reopen Draupnir before resetting.")
-        }
         var request: JSON = ["op": "vaultResetChallenge"]
         let recipient = try enclave?()
         if let key = recipient {
@@ -352,24 +366,28 @@ enum Startup {
             entry = try recipient.decapsulate(ciphertext)
         }
         let id = try challenge.required("id")
+        // Normalize the selector before reclaiming stale keys. Keep the
+        // public identity readable across every partial write and cleanup.
+        if slots != VaultSlots(current: current) { try VaultSlots(current: current).write(store) }
+        try next.discard(store)
         var added: [Keychain.Account] = []
         var encoded = Data()
         defer { encoded.resetBytes(in: encoded.indices) }
         do {
+            try store.add(next.publicKey, keys.publicKey, nil)
+            added.append(next.publicKey)
             if let recipient {
                 try store.add(next.enclave, recipient.representation.base64EncodedString(), nil)
                 added.append(next.enclave)
             }
             try store.add(next.privateKey, pair.required("privateKey"), keys.tag)
             added.append(next.privateKey)
-            try store.add(next.publicKey, keys.publicKey, nil)
-            added.append(next.publicKey)
             _ = try keys.hardwareKey(store)
             encoded = try keys.privateKey(store, context: context)
             try VaultSlots(current: current, resetting: next).write(store)
         } catch let failure {
             // No reset has been submitted. Remove only items this attempt added.
-            do { for account in added { try store.delete(account) } }
+            do { for account in added.reversed() { try store.delete(account) } }
             catch { throw Failure("\(failure.localizedDescription) Could not remove new keys. \(error.localizedDescription)") }
             throw failure
         }

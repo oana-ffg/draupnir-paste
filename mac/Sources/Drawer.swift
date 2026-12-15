@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import LocalAuthentication
 
 final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
@@ -835,7 +836,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 app.problems.clear(.archive)
                 app.deletionCommitted(problems)
                 app.drawer?.reload()
-            } catch { app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription) }
+            } catch {
+                app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
+                app.deletions.changed(.failure(error))
+            }
         }
     }
 
@@ -866,15 +870,19 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// The field editor can still have undo history after its query was
     /// cleared. A fresh clip deletion in that empty field takes precedence.
     private func searchUndo(_ event: NSEvent) -> Bool {
-        guard firstResponder === editor, !editor.hasMarkedText(),
-              event.charactersIgnoringModifiers?.lowercased() == "z" else { return false }
+        guard firstResponder === editor, !editor.hasMarkedText() else { return false }
         let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        if modifiers == [.command, .shift] {
+        // Match the Command layout, including its ASCII fallback, just as
+        // for the paste shortcut. The unmodified character may be Cyrillic.
+        guard modifiers == .command || modifiers == [.command, .shift],
+              event.keyCode == KeyLayout.code(typing: "z", fallback: kVK_ANSI_Z) else { return false }
+        if modifiers.contains(.shift) {
             editor.undoManager?.redo()
-        } else if modifiers == .command {
-            if editor.string.isEmpty && app.deletions.pending != nil { undoDeletion() }
-            else { editor.undoManager?.undo() }
-        } else { return false }
+        } else if editor.string.isEmpty && app.deletions.pending != nil {
+            undoDeletion()
+        } else {
+            editor.undoManager?.undo()
+        }
         return true
     }
 
