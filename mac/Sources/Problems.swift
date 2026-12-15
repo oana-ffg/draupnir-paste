@@ -88,22 +88,22 @@ final class Problems {
         records = records.filter { !$0.key.hasPrefix(prefix) }
         for problem in problems {
             let key = key(source, problem)
-            let continuing = source == .sync && !immediate(source, problem)
-                ? previous.first { !$0.key.hasSuffix(":unauthorized") }?.value : nil
+            let continuing = source == .sync && !immediate(source, problem.code)
+                ? previous.first { !immediate(source, String($0.key.dropFirst(prefix.count))) }?.value : nil
             records[key] = previous[key] ?? continuing ?? Record(firstSeen: now(), notified: false)
         }
         checkDeadlines()
         changed()
     }
 
-    private func immediate(_ source: Source, _ problem: Problem) -> Bool {
-        ["unauthorized", "vault_unavailable", "archive_overdue"].contains(problem.code)
-            || (source == .sync && CoreError.Code(rawValue: problem.code)?.stopsSync == true)
+    private func immediate(_ source: Source, _ code: String) -> Bool {
+        ["unauthorized", "vault_unavailable", "archive_overdue"].contains(code)
+            || (source == .sync && CoreError.Code(rawValue: code)?.stopsSync == true)
     }
 
     private func due(_ source: Source, _ problem: Problem) -> Date? {
         guard let record = records[key(source, problem)], !record.notified else { return nil }
-        if immediate(source, problem) { return record.firstSeen }
+        if immediate(source, problem.code) { return record.firstSeen }
         if source == .sync { return record.firstSeen + 6 * 3600 }
         if problem.code == "storage_unavailable" { return record.firstSeen + 24 * 3600 }
         return nil

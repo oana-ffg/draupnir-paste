@@ -252,6 +252,23 @@ func verifyProblems() throws {
     problems.checkDeadlines()
     problems.checkDeadlines()
     try expect(notified.count == 6 && notified.last == "Never store this text")
+    // A stopped sync is reported immediately. A subsequent outage gets its
+    // own six hours and notification, including across restarts.
+    for code in ["update_required", "account_key_mismatch", "account_mismatch", "invalid", "unauthorized"] {
+        let start = notified.count
+        problems.report(.sync, code: code, "Stopped")
+        try expect(notified.count == start + 1 && notified.last == "Stopped")
+        clock += 3600
+        problems = make()
+        problems.report(.sync, code: "offline", "Offline")
+        clock += 6 * 3600 - 1
+        problems.checkDeadlines()
+        try expect(notified.count == start + 1)
+        clock += 1
+        problems.checkDeadlines()
+        problems.checkDeadlines()
+        try expect(notified.count == start + 2 && notified.last == "Offline")
+    }
     problems.report(.notifications, code: "error", "Synthetic failure")
     let fresh = problems.entries[.notifications]?.first?.action
     problems = make()
