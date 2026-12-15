@@ -110,7 +110,8 @@ internal sealed class TrayIcon : IDisposable
             for (int i = 0; i < Math.Min(problems.Count, MaxProblems); i++)
             {
                 var problem = problems[i];
-                string label = problem.Text.Length > 110 ? problem.Text[..109] + "…" : problem.Text;
+                string text = $"{problem.Code}: {problem.Text}";
+                string label = text.Length > 110 ? text[..109] + "…" : text;
                 if (problem.Action != null) label += "  →  " + problem.Action.Label;
                 Append(menu, 0, ProblemBase + i, label.Replace("&", "&&"));
             }
@@ -118,6 +119,7 @@ internal sealed class TrayIcon : IDisposable
             if (problems.Count > 0) Append(menu, 0x800, 0, null); // MF_SEPARATOR
             Append(menu, 0, 1, "Show shelf");
             Append(menu, 0, 2, App.Preferences.Paused ? "Resume capture" : "Pause capture");
+            Append(menu, 0, 5, "Delete last item…");
             Append(menu, 0, 3, "Settings…");
             Append(menu, 0, 4, "Quit");
             if (!GetCursorPos(out var point)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -138,6 +140,7 @@ internal sealed class TrayIcon : IDisposable
             case 2: drawer.Pause(); break;
             case 3: drawer.Settings(); break;
             case 4: App.Quit(); break;
+            case 5: drawer.DeleteLast(); break;
             case >= ProblemBase when command - ProblemBase < problems.Count:
                 var chosen = problems[command - ProblemBase];
                 if (chosen.Action == null) drawer.Settings();

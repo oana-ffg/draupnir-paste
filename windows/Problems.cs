@@ -22,6 +22,7 @@ internal static class ProblemCode
     internal const string HistoryUnreadable = "history_unreadable";
     internal const string HotkeyUnavailable = "hotkey_unavailable";
     internal const string CaptureUnavailable = "capture_unavailable";
+    internal const string ArchiveFailed = "archive_failed";
 }
 
 // The persistent list of current problems (SHELLS §6). A producer reports a condition under a
@@ -77,14 +78,18 @@ internal sealed class Problems(TimeProvider clock)
     });
 
     // Make the problems of one core reply (open, maintain, sync) the current set for that operation:
-    // each stays listed until a later reply of the same operation no longer contains it.
+    // each stays listed until a later reply of the same operation no longer contains it. A problem
+    // is identified by its code (and its place among problems with the same code), so a message
+    // that changes from reply to reply, such as a count, updates the entry without announcing it again.
     internal void ReportGroup(string operation, IEnumerable<(string Code, string Message)> current)
     {
         string prefix = operation + ":";
         var keys = new HashSet<string>();
+        var seen = new Dictionary<string, int>();
         foreach (var (code, message) in current)
         {
-            string key = prefix + code + ":" + message;
+            int place = seen[code] = seen.GetValueOrDefault(code, -1) + 1;
+            string key = $"{prefix}{code}:{place}";
             keys.Add(key);
             Report(key, code, message);
         }

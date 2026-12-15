@@ -43,8 +43,9 @@ internal static class VaultLock
         return VaultKey.Take(await Modal.PromptAsync(() => Unlock(wrapped, handle)));
     }
 
-    // Confirm the person at the keyboard is the signed-in user before a sync credential changes:
-    // with the vault's own authentication when it is set up, else with the Windows password.
+    // Confirm the person at the keyboard is the signed-in user before a sync credential, a storage
+    // folder or agents' archive access changes: with the vault's own authentication when it is set
+    // up, else with the Windows password.
     internal static async Task VerifyUserAsync(WrappedKey? vault, Window? owner)
     {
         if (vault != null)

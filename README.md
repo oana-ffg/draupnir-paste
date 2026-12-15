@@ -24,37 +24,50 @@
 Download the latest release from this repository's **Releases** page.
 
 - **macOS:** unzip `Draupnir-X.Y.Z-macos-arm64.zip`, move `Draupnir.app` to Applications and open it. For direct paste, grant Accessibility from Settings. Without it, ⌘C in the drawer copies an ordinary clip. When macOS asks about pasteboard access, allow it only if you want automatic history. To import a Pesty export, choose its folder in Settings; the source stays in place.
-- **Windows:** run `Draupnir.Paste-win-Setup.exe`. It installs for the current user under `%LOCALAPPDATA%\Draupnir.Paste` and can install the .NET 10 Desktop Runtime and the Visual C++ runtime, which may need elevation. The installer has no Authenticode signature, so SmartScreen may warn on first run.
+- **Windows:** [verify](#verify-a-download) `Draupnir.Paste-win-Setup.exe`, then run it. It installs for the current user under `%LOCALAPPDATA%\Draupnir.Paste` and can install the .NET 10 Desktop Runtime and the Visual C++ runtime, which may need elevation. The installer has no Authenticode signature, so SmartScreen warns on first run and Windows cannot tell you who made it; the signed manifest below is what does.
 - **iPhone:** see [the iOS build](ios/README.md).
 
 Run the app and the CLI under the same user account. Update checks are off until you enable them in Settings. Builds made without the project's update key (see [releases](docs/releases.md#update-trust)) cannot update and show the update controls disabled.
 
+### Verify a download
+
+Each release has `release-manifest.json`, listing every file's SHA-256 with the version and the commit it was built from, and `release-manifest.json.sig`, its Ed25519 signature. Check the signature against the Windows update key committed in this repository, never against a key that came with the download. You need OpenSSL 3 or newer: on macOS from Homebrew (`openssl@3`; the system `openssl` cannot verify Ed25519), on Windows the one in Git Bash, which also runs these commands. In the folder with the downloads, set `key` to the path of `assets/update-public-key-windows.txt` in a clone of this repository, then run:
+
+```sh
+openssl pkeyutl -verify -pubin -keyform DER -rawin -in release-manifest.json \
+  -inkey <({ printf '\060\052\060\005\006\003\053\145\160\003\041\000'; base64 -d < "$key"; }) \
+  -sigfile <(base64 -d < release-manifest.json.sig)
+```
+
+It must print `Signature Verified Successfully`. The `printf` bytes turn the raw key into the standard public key format. Then look up the file's digest in the manifest; the line must name the file you downloaded:
+
+```sh
+grep "$(openssl dgst -sha256 -r Draupnir.Paste-win-Setup.exe | cut -d' ' -f1)" release-manifest.json
+```
+
+In PowerShell, `Select-String (Get-FileHash .\Draupnir.Paste-win-Setup.exe).Hash release-manifest.json` does the same once the signature is checked. If either step fails, do not run the file.
+
 ### Put the CLI on PATH
 
-The installers do not do this yet. The CLI ships inside the app:
+The CLI ships inside the app:
 
 | Platform | Installed CLI |
 | --- | --- |
 | macOS | `/Applications/Draupnir.app/Contents/Helpers/draupnir` |
 | Windows | `%LOCALAPPDATA%\Draupnir.Paste\current\draupnir.exe` |
 
-On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, replaces only an earlier link, and says when the folder is not on `PATH`. By hand:
+On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, replaces only an earlier link, and says when the folder is not on `PATH`. By hand, with the same rule:
 
 ```sh
 mkdir -p ~/.local/bin
-ln -sf /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
+if [ -e ~/.local/bin/draupnir ] && [ ! -L ~/.local/bin/draupnir ]; then
+  echo "~/.local/bin/draupnir exists and is not a link; remove it first" >&2
+else
+  ln -sfn /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
+fi
 ```
 
-On Windows, add the stable `current` directory to your user `PATH` in PowerShell, then open a new terminal:
-
-```powershell
-$dir = "$env:LOCALAPPDATA\Draupnir.Paste\current"
-$path = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($path -split ';') -notcontains $dir) {
-  $parts = @($path -split ';' | Where-Object { $_ }) + $dir
-  [Environment]::SetEnvironmentVariable('Path', ($parts -join ';'), 'User')
-}
-```
+On Windows, setup adds the stable `current` directory to your user `PATH` on first install, and uninstalling removes it; open a new terminal afterwards. Updates leave `PATH` alone, so a directory you removed stays removed; **Add CLI to PATH** in Settings › General adds it again. The portable build leaves `PATH` alone; add its `current` directory yourself.
 
 Check with `draupnir --help`. The commands need the desktop app running.
 
@@ -77,7 +90,7 @@ Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels
 
 - Right-click for plain text, markup removal, pinning and labels. Pinned and labeled clips outlive normal retention.
 - Settings controls capture, excluded apps, storage, retention and optional sync. History defaults to 30 days. Set zero for indefinite ordinary history.
-- The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. Possible secrets that do not go to the Vault stay on this device only, masked, until you mark them **Not a secret** or move them to the Vault. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
+- The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. Possible secrets that do not go to the Vault stay masked and on this device only until you mark them **Not a secret** or move them to the Vault. Like other history, they expire with the retention setting unless pinned or labeled. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
 - Agent slots hold text, including concealed secrets, in memory for 15 minutes. A staged clip intentionally goes into regular history. See [CLI usage and permissions](docs/agent.md).
 
 ## Security model
@@ -87,7 +100,7 @@ Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels
 - **Local data is encrypted.** History lives in a SQLCipher database with encrypted attachments; [storage](docs/storage.md) covers the archive and external drives. A detected secret is sealed under a separate public key before entering the vault. On macOS 26+ with a Secure Enclave, new vault entries also use hardware-backed ML-KEM-768. Upgrading binds the database to the device and prevents older builds from reopening it. See [vault recovery limits](docs/storage.md#mac-sensitive-vault).
 - **Pasting secrets briefly touches the system clipboard.** Marked concealed copies are skipped by capture, but other software running under your login can read the clipboard. Screen capture exclusion is best effort.
 - **Paste delivery cannot be guaranteed.** A target change, an unrestorable prior clipboard or a missing permission can abort a paste. Check the destination before retrying.
-- **Updates** are signed with one Ed25519 key held off GitHub; see [update trust](docs/releases.md#update-trust).
+- **Updates** are signed with an Ed25519 key per desktop platform, held off GitHub; see [update trust](docs/releases.md#update-trust).
 
 ## Build and test
 

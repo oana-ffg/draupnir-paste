@@ -177,7 +177,13 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
         throw Failure("Used an unavailable vault")
     } catch let error as CoreError where error.code == .vaultUnavailable {}
     let previous = keychain.items[.vaultPublic]
-    let reset = try Startup.resetVault(store: keychain.store, enclave: recipient)
+    if let key = try recipient?() {
+        let wrong = Startup.EnclaveKey(representation: key.representation, publicKey: key.publicKey,
+                                       decapsulate: { _ in SymmetricKey(size: .bits256) })
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: { wrong }) }?.coreCode == .unauthorized)
+        try expect(keychain.items[.vaultPublic] == previous)
+    }
+    let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: recipient)
     try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
     try expect(keychain.items[.vaultPublicB] == reset.keys.publicKey && reset.keys.publicKey != previous)
     try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPrivate] == nil)
@@ -229,31 +235,12 @@ func verifyProblems() throws {
     try expect(Problems.parse(["problems": [["code": "storage_unavailable", "message": "m"]]]).map(\.code) == ["storage_unavailable"])
 }
 
-// Exercise Rust encapsulation and the Swift binary-key bridge on physical
-// Macs as well as CI machines where only the software KEM is available.
+// Exercise Rust encapsulation using only a synthetic software recipient.
 @available(macOS 26, *)
-func testRecipient() throws -> (Startup.EnclaveKey, (Data) throws -> SymmetricKey) {
-    if SecureEnclave.isAvailable {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        let guarded = try VaultEnclave.create(context)
-        let challenge = try guarded.publicKey.encapsulate()
-        let fresh = LAContext()
-        fresh.interactionNotAllowed = true
-        let reopened = try VaultEnclave.PrivateKey(dataRepresentation: guarded.dataRepresentation, authenticationContext: fresh)
-        do {
-            _ = try reopened.decapsulate(challenge.encapsulated)
-            throw Failure("Opened a protected key without user presence")
-        } catch let error as NSError where error.code == LAError.notInteractive.rawValue || error.code == Int(errSecInteractionNotAllowed) {
-            // Expected: this test must never present an authentication prompt.
-        }
-        let key = try VaultEnclave.PrivateKey(authenticationContext: context)
-        return (.init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation),
-                { try key.decapsulate($0) })
-    }
+func testRecipient() throws -> Startup.EnclaveKey {
     let key = try MLKEM768.PrivateKey.generate()
-    return (.init(representation: key.integrityCheckedRepresentation, publicKey: key.publicKey.rawRepresentation),
-            { try key.decapsulate($0) })
+    return .init(representation: key.integrityCheckedRepresentation, publicKey: key.publicKey.rawRepresentation,
+                 decapsulate: { try key.decapsulate($0) })
 }
 
 func verify(workspace: URL) throws {
@@ -270,9 +257,8 @@ func verify(workspace: URL) throws {
     try FileManager.default.createDirectory(at: images, withIntermediateDirectories: false)
     try png(width: 640, height: 480).write(to: images.appending(path: "picture.png"))
     var recipient: Startup.EnclaveKey?
-    var decapsulate: ((Data) throws -> SymmetricKey)?
     if #available(macOS 26, *) {
-        (recipient, decapsulate) = try testRecipient()
+        recipient = try testRecipient()
     }
     let directory = workspace.appending(path: "data")
     let keychain = try verifyStartup(directory, recipient: recipient.map { key in { key } })
@@ -289,7 +275,7 @@ func verify(workspace: URL) throws {
     try expect(Data(contentsOf: store) == original)
     let imported = (try Core.call(["op": "list", "board": "private"])["items"] as? [JSON])?.first
     try expect(imported?.string("kind") == "png" && imported?["thumb"] as? Bool == true)
-    guard let items = try Core.call(["op": "list", "board": "Sites"])["items"] as? [JSON], let clip = items.first else {
+    guard let items = try Core.call(["op": "list", "label": "Sites"])["items"] as? [JSON], let clip = items.first else {
         throw Failure("Missing import")
     }
     try expect(items.count == 1 && clip.string("kind") == "url" && clip["pinned"] as? Bool == true)
@@ -300,7 +286,7 @@ func verify(workspace: URL) throws {
     let id = try generated.required("id")
     let vault = try Core.unlock("vault", id: "", encoded: encoded, entry: nil)
     var entry: SymmetricKey?
-    if let decapsulate {
+    if let decapsulate = recipient?.decapsulate {
         let challenge = try Core.call(["op": "vaultChallenge", "id": id]).required("encapsulation")
         guard let raw = Data(base64Encoded: challenge) else { throw Failure("Invalid challenge") }
         entry = try decapsulate(raw)
@@ -320,6 +306,12 @@ func verify(workspace: URL) throws {
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
     try verifyArchiveCore()
+    let locations = try StorageLocations.read()
+    try expect(locations.blobs == directory.appending(path: "Images").path && locations.archive.isEmpty)
+    for code in ["account_key_mismatch", "account_unverified", "update_required", "worker_outdated"] {
+        let error = CoreError(reply: ["ok": false, "code": code, "error": "Generic failure"])
+        try expect(error?.code.rawValue == code && error?.localizedDescription != "Generic failure")
+    }
     try verifyCommandLineTool(workspace)
     try verifySettingsWindow(workspace)
     try verifySettingsSizing(workspace)

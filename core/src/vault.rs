@@ -3,6 +3,7 @@
 use super::*;
 use aws_lc_rs::kem::{EncapsulationKey, ML_KEM_768};
 use rusqlite::{Connection, OptionalExtension};
+use zeroize::Zeroizing;
 
 const MAGIC: &[u8] = b"Draupnir/ML-KEM-768/v1\0";
 const HEADER: usize = MAGIC.len() + 1088; // FIPS 203 ML-KEM-768 ciphertext
@@ -35,6 +36,25 @@ pub fn check_enrollment(q: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// The ML-KEM-768 public key a request carries as Base64, if any.
+pub fn kem_bytes(value: Option<&Value>) -> Result<Option<Vec<u8>>> {
+    value
+        .map(|value| {
+            let encoded = value
+                .as_str()
+                .ok_or_else(|| coded("invalid", "missing ML-KEM public key"))?;
+            let bytes = decode(encoded)?;
+            kem_key(&bytes)?;
+            Ok(bytes)
+        })
+        .transpose()
+}
+
+fn kem_key(bytes: &[u8]) -> Result<EncapsulationKey> {
+    EncapsulationKey::new(&ML_KEM_768, bytes)
+        .map_err(|_| coded("invalid", "invalid ML-KEM public key"))
+}
+
 // Pin both public keys together. A pre-upgrade binary compares this same
 // setting with its bare Curve25519 key and refuses to write weaker entries.
 // A failure leaves the vault unavailable: no entry can be written with keys
@@ -42,7 +62,7 @@ pub fn check_enrollment(q: &Value) -> Result<Value> {
 pub fn bind(
     db: &Connection,
     public: Option<[u8; 32]>,
-    kem: Option<&Value>,
+    kem: Option<&[u8]>,
 ) -> Result<Option<EncapsulationKey>> {
     let stored = pin(db)?;
     let Some(pk) = public else {
@@ -56,16 +76,8 @@ pub fn bind(
     let classical = b64(pk);
     let mut pin = classical.clone();
     let mut key = None;
-    if let Some(value) = kem {
-        let bytes = decode(
-            value
-                .as_str()
-                .ok_or_else(|| coded("invalid", "missing ML-KEM public key"))?,
-        )?;
-        key = Some(
-            EncapsulationKey::new(&ML_KEM_768, &bytes)
-                .map_err(|_| coded("invalid", "invalid ML-KEM public key"))?,
-        );
+    if let Some(bytes) = kem {
+        key = Some(kem_key(bytes)?);
         pin = format!("v1:{classical}:{}", b64(bytes));
     }
     match stored.as_deref() {
@@ -121,7 +133,105 @@ pub fn protect(pk: &EncapsulationKey, data: &[u8], id: &str) -> Result<Vec<u8>> 
     Ok(boxed)
 }
 
+/// How long a reset challenge stays valid.
+const RESET_SECONDS: i64 = 300;
+
+/// A Sensitive Vault reset waiting for the caller to prove it holds the
+/// private keys it is about to bind.
+pub struct Reset {
+    id: String,
+    created: i64,
+    /// The new ML-KEM-768 public key, and the secret encapsulated to it,
+    /// which only the holder of its decapsulation key can recover.
+    kem: Option<(Vec<u8>, Zeroizing<[u8; 32]>)>,
+}
+
+#[cfg(test)]
+impl Reset {
+    /// Let the challenge run out.
+    pub(crate) fn expire(&mut self) {
+        self.created -= RESET_SECONDS;
+    }
+}
+
 impl Store {
+    /// Start a vault reset. Binding keys whose private half the caller cannot
+    /// use would destroy the vault for nothing, so the reset itself
+    /// (`draupnir_vault("vaultReset", id, privateKey, entryKey)`) must present
+    /// the new Curve25519 private key and, with an enclave key, the secret
+    /// encapsulated here. A newer challenge replaces an older one.
+    pub fn vault_reset_challenge(&mut self, q: &Value) -> Result<Value> {
+        let kem = kem_bytes(q.get("vaultMLKEM768"))?;
+        let hybrid = pin(&self.db)?.is_some_and(|bound| bound.starts_with("v1:"));
+        check(
+            !hybrid || kem.is_some(),
+            "invalid",
+            "This vault is protected by a Secure Enclave key. Reset it with a new one.",
+        )?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut reply = json!({"id":id});
+        let kem = match kem {
+            Some(bytes) => {
+                let (ciphertext, shared) = kem_key(&bytes)?
+                    .encapsulate()
+                    .map_err(|_| anyhow::anyhow!("ML-KEM encapsulation failed"))?;
+                let shared = Zeroizing::new(
+                    <[u8; 32]>::try_from(shared.as_ref()).context("invalid ML-KEM key length")?,
+                );
+                reply["encapsulation"] = json!(b64(ciphertext.as_ref()));
+                Some((bytes, shared))
+            }
+            None => None,
+        };
+        self.reset = Some(Reset {
+            id,
+            created: now(),
+            kem,
+        });
+        Ok(reply)
+    }
+
+    /// Discard every vault entry and bind the keys of the pending challenge
+    /// `id`. Any attempt uses the challenge up. The shell authenticates the
+    /// user first.
+    pub(crate) fn vault_reset(
+        &mut self,
+        id: &str,
+        private: &[u8; 32],
+        entry: Option<&[u8; 32]>,
+    ) -> Result<Value> {
+        let reset = self
+            .reset
+            .take()
+            .filter(|reset| reset.id == id && reset.created + RESET_SECONDS > now())
+            .ok_or_else(|| coded("invalid", "The vault reset expired. Start it again."))?;
+        let proven = match (&reset.kem, entry) {
+            (Some((_, shared)), Some(entry)) => {
+                aws_lc_rs::constant_time::verify_slices_are_equal(shared.as_slice(), entry).is_ok()
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        check(proven, "unauthorized", "Secure Enclave key rejected")?;
+        // Derived, so it is a valid key whose private half the caller holds.
+        let public = *crypto_box::SecretKey::from(*private)
+            .public_key()
+            .as_bytes();
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM vault", [])?;
+        tx.execute("DELETE FROM epochs", [])?;
+        tx.execute("DELETE FROM settings WHERE k='public'", [])?;
+        let kem = bind(
+            &tx,
+            Some(public),
+            reset.kem.as_ref().map(|(bytes, _)| bytes.as_slice()),
+        )?;
+        tx.commit()?;
+        self.public = Some(public);
+        self.kem = kem;
+        Ok(json!({}))
+    }
+
     pub fn vault_challenge(&self, id: &str) -> Result<Value> {
         self.vault_ready()?;
         let header: Vec<u8> = store::found(
@@ -260,8 +370,10 @@ mod tests {
                 db.db
                     .query_row("SELECT v FROM settings WHERE k='public'", [], |r| r.get(0))?;
             assert!(pin.starts_with("v1:"));
+            // Not the rescued text: the user declared that one not a secret.
+            let secret = "-----BEGIN PRIVATE KEY-----\nMIIkept\n-----END PRIVATE KEY-----";
             let kept = db.capture(
-                &json!({"kind":"text","text":TEST_SECRET,"source":"test"}),
+                &json!({"kind":"text","text":secret,"source":"test"}),
                 Origin::Native,
             )?;
             assert_eq!(kept["class"], "private");
@@ -279,6 +391,81 @@ mod tests {
                 "vault_unavailable"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hybrid_reset_proves_the_new_enclave_key() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let enclave = |kem: &DecapsulationKey| -> String {
+            b64(kem
+                .encapsulation_key()
+                .unwrap()
+                .key_bytes()
+                .unwrap()
+                .as_ref())
+        };
+        let first = DecapsulationKey::generate(&ML_KEM_768).unwrap();
+        let options = json!({"db":temp.path().join("db"), "blobs":temp.path().join("images"),
+            "device":"test", "key":b64([42;32]), "publicKey":pair()["publicKey"],
+            "vaultMLKEM768":enclave(&first)});
+        let (mut db, _) = Store::open(&options)?;
+        db.native("generate", &json!({}))?;
+        // A reset must not quietly drop the enclave protection.
+        assert_eq!(
+            code_of(&db.native("vaultResetChallenge", &json!({})).unwrap_err()),
+            "invalid"
+        );
+        let next = DecapsulationKey::generate(&ML_KEM_768).unwrap();
+        let keys = pair();
+        let private = key(req(&keys, "privateKey")?)?;
+        let start = |db: &mut Store| -> Result<(String, [u8; 32])> {
+            let challenge = db.native(
+                "vaultResetChallenge",
+                &json!({"vaultMLKEM768":enclave(&next)}),
+            )?;
+            let ciphertext = decode(req(&challenge, "encapsulation")?)?;
+            let shared = next
+                .decapsulate(Ciphertext::from(ciphertext.as_slice()))
+                .unwrap();
+            Ok((
+                req(&challenge, "id")?.to_owned(),
+                <[u8; 32]>::try_from(shared.as_ref())?,
+            ))
+        };
+        // The old enclave key's answer, or none, is not proof.
+        let (id, _) = start(&mut db)?;
+        let refused = |result: Result<Value>| code_of(&result.unwrap_err());
+        assert_eq!(
+            refused(db.unlock_vault("vaultReset", &id, &private, None)),
+            "unauthorized"
+        );
+        let (id, shared) = start(&mut db)?;
+        assert_eq!(
+            refused(db.unlock_vault("vaultReset", &id, &private, Some(&[7; 32]))),
+            "unauthorized"
+        );
+        assert_eq!(db.vault_summary()?["count"], 1);
+        assert_eq!(
+            refused(db.unlock_vault("vaultReset", &id, &private, Some(&shared))),
+            "invalid"
+        );
+        let (id, shared) = start(&mut db)?;
+        db.unlock_vault("vaultReset", &id, &private, Some(&shared))?;
+        assert_eq!(db.vault_summary()?["count"], 0);
+        let generated = db.native("generate", &json!({}))?;
+        let id = req(&generated, "id")?;
+        let ciphertext = decode(req(&db.vault_challenge(id)?, "encapsulation")?)?;
+        let entry = next
+            .decapsulate(Ciphertext::from(ciphertext.as_slice()))
+            .unwrap();
+        let entry = <[u8; 32]>::try_from(entry.as_ref())?;
+        db.unlock_vault("reveal", id, &private, Some(&entry))?;
+        drop(db);
+        let mut options = options;
+        options["publicKey"] = keys["publicKey"].clone();
+        options["vaultMLKEM768"] = json!(enclave(&next));
+        assert_eq!(Store::open(&options)?.1, json!({"vault":"ready"}));
         Ok(())
     }
 

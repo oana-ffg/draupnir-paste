@@ -43,6 +43,9 @@ internal sealed class ShelfList
         return added;
     }
 
+    // Take a card away; the selection moves as it does when a reload no longer has the clip.
+    internal void Remove(string id) => Reset(items.Where(item => item.Id != id).ToList());
+
     internal void Clear()
     {
         items.Clear();

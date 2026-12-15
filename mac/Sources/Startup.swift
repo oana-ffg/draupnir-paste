@@ -16,6 +16,7 @@ enum Startup {
     struct EnclaveKey {
         let representation: Data
         let publicKey: Data
+        let decapsulate: (Data) throws -> SymmetricKey
     }
 
     /// Prepares the slot's enclave key at launch (creating it after the
@@ -191,7 +192,7 @@ enum Startup {
     /// The new keys go into the slot not in use, complete, before the core
     /// switches to them; the old slot stays until it has (`VaultSlots`).
     /// A vault protected by the Secure Enclave is never reset without it.
-    static func resetVault(store: KeyStore, enclave: (() throws -> EnclaveKey)?) throws -> Reset {
+    static func resetVault(store: KeyStore, context: LAContext, enclave: (() throws -> EnclaveKey)?) throws -> Reset {
         let slots = try VaultSlots.read(store)
         if enclave == nil, try store.find(slots.current.enclave) != nil {
             throw Failure("This Sensitive Vault is protected by the Secure Enclave, which is unavailable right now. Try again later.")
@@ -199,8 +200,9 @@ enum Startup {
         let next = slots.current.other
         try next.discard(store)
         try VaultSlots(current: slots.current, resetting: next).write(store)
-        var request: JSON = ["op": "vaultReset"]
-        if let key = try enclave?() {
+        var request: JSON = ["op": "vaultResetChallenge"]
+        let recipient = try enclave?()
+        if let key = recipient {
             try store.add(next.enclave, key.representation.base64EncodedString(), nil)
             request["vaultMLKEM768"] = key.publicKey.base64EncodedString()
         }
@@ -208,11 +210,20 @@ enum Startup {
         let keys = VaultKeys(slot: next, publicKey: try pair.required("publicKey"))
         try store.add(next.privateKey, pair.required("privateKey"), keys.tag)
         try store.add(next.publicKey, keys.publicKey, nil)
-        request["publicKey"] = keys.publicKey
+        let challenge = try Core.call(request)
+        var entry: SymmetricKey?
+        if let recipient {
+            guard let ciphertext = Data(base64Encoded: try challenge.required("encapsulation")), ciphertext.count == 1088
+            else { throw Failure("Invalid Sensitive Vault reset challenge.") }
+            entry = try recipient.decapsulate(ciphertext)
+        }
+        // Prove possession of the saved private key with the same authenticated context.
+        var encoded = try keys.privateKey(store, context: context)
+        defer { encoded.resetBytes(in: encoded.indices) }
         // On failure the record still names the new slot: the next launch
         // opens with it if the core switched after all, and otherwise says
         // the reset did not finish.
-        try Core.call(request)
+        _ = try Core.unlock("vaultReset", id: challenge.required("id"), encoded: encoded, entry: entry)
         do {
             try VaultSlots.finish(next, store)
             return Reset(keys: keys, unfinished: nil)

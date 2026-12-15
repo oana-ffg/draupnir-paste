@@ -407,10 +407,11 @@ final class App: NSObject, NSApplicationDelegate {
                     if #available(macOS 26, *), usesEnclave {
                         enclave = {
                             let key = try VaultEnclave.create(context)
-                            return .init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation)
+                            return .init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation,
+                                         decapsulate: { try key.decapsulate($0) })
                         }
                     }
-                    return try Startup.resetVault(store: keys, enclave: enclave)
+                    return try Startup.resetVault(store: keys, context: context, enclave: enclave)
                 }) { [weak self] result in
                     guard let self else { return }
                     do {

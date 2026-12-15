@@ -29,6 +29,7 @@ final class SettingsWindow: NSWindow {
     private let progress = note()
     private var importing = false
     private var retention = 30
+    private var locations: StorageLocations?
     let sync: SyncSection
     /// The tabs' contents, which decide the tabs' height.
     private var panes: [NSView] = []
@@ -129,8 +130,13 @@ final class SettingsWindow: NSWindow {
         updates.state = app.updater?.updater.automaticallyChecksForUpdates == true ? .on : .off
         denied.stringValue = app.denied.sorted().joined(separator: ", ")
         device.stringValue = preferences.device
-        storage.stringValue = "Images: " + preferences.blobs(in: app.profile.directory)
-        archive.stringValue = "Archive: " + (preferences.archive.isEmpty ? "off" : preferences.archive)
+        locations = nil
+        storage.stringValue = "Reading storage…"
+        archive.stringValue = ""
+        Core.background(StorageLocations.read) { [weak self] result in
+            do { self?.showLocations(try result.get()) }
+            catch { self?.storage.stringValue = error.localizedDescription }
+        }
         days.stringValue = ""
         Core.background({ try Core.call(["op": "retention"]) }) { [weak self] result in
             do {
@@ -299,21 +305,25 @@ final class SettingsWindow: NSWindow {
         return picker.runModal() == .OK ? picker.url : nil
     }
 
+    private func showLocations(_ current: StorageLocations) {
+        locations = current
+        storage.stringValue = "Images: " + current.blobs
+        archive.stringValue = "Archive: " + (current.archive.isEmpty ? "off" : current.archive)
+    }
+
     private func chooseLocation(cold: Bool) {
+        guard let locations else { return }
         guard let url = chooseDirectory("Choose a dedicated storage folder"),
               confirm("Move encrypted storage?", url.path, action: "Move") else { return }
         authenticate("Change encrypted storage locations") { [weak self] _ in
             guard let self else { return }
-            let blobs = cold ? self.preferences.blobs(in: self.app.profile.directory) : url.path
-            let archive = cold ? url.path : self.preferences.archive
+            let blobs = cold ? locations.blobs : url.path
+            let archive = cold ? url.path : locations.archive
             self.progress.stringValue = "Changing storage…"
             Core.background({ try StorageLocations.move(blobs: blobs, archive: archive) }) { result in
                 do {
                     let problems = try result.get()
-                    self.preferences.set(blobs, .blobs)
-                    self.preferences.set(archive, .archive)
-                    self.storage.stringValue = "Images: " + blobs
-                    self.archive.stringValue = "Archive: " + archive
+                    self.showLocations(StorageLocations(blobs: blobs, archive: archive))
                     self.progress.stringValue = (["Storage updated."] + problems.map(\.message)).joined(separator: " ")
                 } catch { self.progress.stringValue = error.localizedDescription }
             }
@@ -341,14 +351,19 @@ final class SettingsWindow: NSWindow {
     }
 }
 
-/// `paths`: move image and archive storage. Its reply is read only here.
-enum StorageLocations {
-    /// Problems with the move that did not stop it, such as old files not yet removed.
+struct StorageLocations: Equatable {
+    let blobs: String
+    let archive: String
+
+    static func read() throws -> Self {
+        let reply = try Core.call(["op": "storage"])
+        return Self(blobs: try reply.required("blobs"), archive: reply.string("archive"))
+    }
+
     static func move(blobs: String, archive: String) throws -> [Problems.Problem] {
         let reply = try Core.call(["op": "paths", "blobs": blobs, "archive": archive])
-        // The current core reports leftovers as `warning`; the next reports `problems`.
-        let warning = reply.string("warning")
-        return Problems.parse(reply) + (warning.isEmpty ? [] : [.init(code: "storage_unavailable", message: warning)])
+        guard reply["problems"] is [JSON] else { throw Failure("Invalid storage reply") }
+        return Problems.parse(reply)
     }
 }
 

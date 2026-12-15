@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0-windows10.0.19041": {
+      "BouncyCastle.Cryptography": {
+        "type": "Direct",
+        "requested": "[2.7.0, )",
+        "resolved": "2.7.0",
+        "contentHash": "U+12df8UEWHgBi04YVf/Lgi2dy3SItlIYvHjjEVa/BngCQIzDCDRBk50DDByCfDvSbe5pRNFr3b7UrVK2kMcLw=="
+      },
+      "QRCoder": {
+        "type": "Direct",
+        "requested": "[1.9.0, )",
+        "resolved": "1.9.0",
+        "contentHash": "5hLj/PNkFnIcSk9VOJzhBgspByhSkBtF0tAJpWyLOXqZ0c2WE2H8YTWEEOArLkjwXZh5LHfpoqjDwomrJq0mGA=="
+      },
+      "TesseractOCR": {
+        "type": "Direct",
+        "requested": "[5.5.8, 5.5.8]",
+        "resolved": "5.5.8",
+        "contentHash": "lTjeChA2KWuShEJl7TeAiKOpZ1eTP4G7+TKye6t1QF1nxVDSvcAL7DLrGVp4barMENCMkW5G19KdbwfitR4ySA==",
+        "dependencies": {
+          "Microsoft.Extensions.Logging.Abstractions": "11.0.1",
+          "Microsoft.Extensions.ObjectPool": "11.0.1"
+        }
+      },
+      "TesseractOCR.Languages.Danish": {
+        "type": "Direct",
+        "requested": "[1.0.0, 1.0.0]",
+        "resolved": "1.0.0",
+        "contentHash": "G9vHTQkEG2fczBcPKQb4ATsEiPNxrPLegjLXN/vjs25JMVyG0rWlwJQ4XKkvy0cMFOQiywQhMiShmn3ZcMFuHg==",
+        "dependencies": {
+          "TesseractOCR": "5.5.2"
+        }
+      },
+      "TesseractOCR.Languages.English": {
+        "type": "Direct",
+        "requested": "[1.0.0, 1.0.0]",
+        "resolved": "1.0.0",
+        "contentHash": "qTZ+m/y0+b5MwJsjENMvHYPL1R+k34cdVOMZJRNiu4YFkNnwBh5psBfpZpaPynafrxf6TL+ixVy4QGWaN8zykw==",
+        "dependencies": {
+          "TesseractOCR": "5.5.2"
+        }
+      },
+      "Velopack": {
+        "type": "Direct",
+        "requested": "[1.2.161, )",
+        "resolved": "1.2.161",
+        "contentHash": "OpHNacIumnkhaaX3ZlQ/TCR4YPOJvud2/PAOoWb6o+mIrLwIVA275I5wAgt4q/1O2VrJeDwR1qFQyqzG4lUArg=="
+      },
+      "Microsoft.Extensions.DependencyInjection.Abstractions": {
+        "type": "Transitive",
+        "resolved": "11.0.1",
+        "contentHash": "mvuQFlzKlwR+g6igrL1So6G1IpOCDwbAHe46fMoynN1nE9G9QS8v6AZYiefkUYS0wq91kr69AgMufn0MuvvDig=="
+      },
+      "Microsoft.Extensions.Logging.Abstractions": {
+        "type": "Transitive",
+        "resolved": "11.0.1",
+        "contentHash": "j+PCC0f+zoadnp5WKUi3nEXgKRzT9YngpHyxxcYeWyf9HnJIbnOYRKXfLnrUwtDhwuBvIiBcNMTNxs7tdeWo/A==",
+        "dependencies": {
+          "Microsoft.Extensions.DependencyInjection.Abstractions": "11.0.1",
+          "System.Diagnostics.DiagnosticSource": "11.0.1"
+        }
+      },
+      "Microsoft.Extensions.ObjectPool": {
+        "type": "Transitive",
+        "resolved": "11.0.1",
+        "contentHash": "6ruj+aEpMjIABqhZ4gBZswbEDIVy7pFzFiVekEt0X1nhujD1AL8BGjm9I2XIO+BDn5ZX8/OzSAZu8Dh7s5JuCg=="
+      },
+      "System.Diagnostics.DiagnosticSource": {
+        "type": "Transitive",
+        "resolved": "11.0.1",
+        "contentHash": "ZoXxzRlqESIeIQTa849ROokip2026g20rvyfA5ogrOmhrxXqn7Sqs8Y2iI2vlVVBxACbKlGmIdxGGeRYlauikA=="
+      }
+    },
+    "net10.0-windows10.0.19041/win-x64": {
+      "TesseractOCR": {
+        "type": "Direct",
+        "requested": "[5.5.8, 5.5.8]",
+        "resolved": "5.5.8",
+        "contentHash": "lTjeChA2KWuShEJl7TeAiKOpZ1eTP4G7+TKye6t1QF1nxVDSvcAL7DLrGVp4barMENCMkW5G19KdbwfitR4ySA==",
+        "dependencies": {
+          "Microsoft.Extensions.Logging.Abstractions": "11.0.1",
+          "Microsoft.Extensions.ObjectPool": "11.0.1"
+        }
+      }
+    }
+  }
+}

@@ -1,6 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Globalization;
+using System.Linq;
 using System.Runtime.InteropServices;
 
 namespace Draupnir;
@@ -12,29 +13,61 @@ internal sealed class Shortcut(nint window)
     private static extern bool RegisterHotKey(nint window, int id, int modifiers, int key);
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool UnregisterHotKey(nint window, int id);
+
+    // The macOS presets with ⌘ as Win and ⌥ as Alt. Letter keys follow the keyboard layout:
+    // Windows gives VK_V to whichever key types V.
+    internal static readonly string[] Presets = ["Alt+Win+V", "Shift+Win+V", "Ctrl+Alt+V", "Alt+Win+C", "Ctrl+Shift+V"];
+
+    // MOD_ALT, MOD_CONTROL, MOD_SHIFT and MOD_WIN, in display order. WPF's ModifierKeys has the same values.
+    private static readonly (int Flag, string Name)[] Modifiers = [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")];
+    private const int NoRepeat = 0x4000, Typing = 4;
     private int current;
 
-    // "Alt+Win+V" → (MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_V). Keys are A–Z and F1–F11; F12 is
-    // reserved for debuggers.
+    // The shortcut that opens the shelf now, or null when none is registered.
+    internal string? Registered { get; private set; }
+
+    // "alt + win + v" → (MOD_ALT | MOD_WIN | MOD_NOREPEAT, VK_V).
     internal static (int Modifiers, int Key) Parse(string shortcut)
     {
-        var parts = shortcut.ToUpperInvariant().Split('+', StringSplitOptions.TrimEntries);
+        var parts = shortcut.Split('+', StringSplitOptions.TrimEntries);
         int modifiers = 0;
         foreach (var part in parts[..^1])
-            modifiers |= part switch
-            {
-                "ALT" => 1, "CTRL" => 2, "SHIFT" => 4, "WIN" => 8,
-                _ => throw new FormatException("Use Alt, Ctrl, Shift or Win.")
-            };
-        int key = parts[^1] switch
         {
-            [var letter] when letter is >= 'A' and <= 'Z' => letter,
+            var (flag, _) = Modifiers.FirstOrDefault(modifier => modifier.Name.Equals(part, StringComparison.OrdinalIgnoreCase));
+            if (flag == 0) throw new FormatException("Use Ctrl, Alt, Shift or Win.");
+            modifiers |= flag;
+        }
+        int key = parts[^1].ToUpperInvariant() switch
+        {
+            [var letter] when letter is >= 'A' and <= 'Z' or >= '0' and <= '9' => letter,
             ['F', .. var number] when int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out int f) && f is >= 1 and <= 11 => 0x6F + f,
             _ => 0
         };
-        if (modifiers == 0 || key == 0) throw new FormatException("Choose a modifier and A–Z or F1–F11.");
-        return (modifiers | 0x4000, key);
+        return (Check(modifiers, key), key);
     }
+
+    // A recorded key press as a shortcut name: modifiers as ModifierKeys flags, key as a virtual-key code.
+    internal static string Name(int modifiers, int key) => Format(Check(modifiers, key), key);
+
+    // The canonical spelling, so "win+alt+v" and "Alt+Win+V" are one shortcut.
+    internal static string Normalize(string shortcut)
+    {
+        var (modifiers, key) = Parse(shortcut);
+        return Format(modifiers, key);
+    }
+
+    // Shift alone would take a capital letter from every app. F12 is reserved for debuggers.
+    private static int Check(int modifiers, int key)
+    {
+        bool known = key is >= 'A' and <= 'Z' or >= '0' and <= '9' or >= 0x70 and <= 0x7A;
+        if (!known || (modifiers & ~Typing) == 0 || (modifiers & ~0xF) != 0)
+            throw new FormatException("Use Ctrl, Alt or Win with a letter, a digit or F1–F11.");
+        return modifiers | NoRepeat;
+    }
+
+    private static string Format(int modifiers, int key) =>
+        string.Join('+', Modifiers.Where(modifier => (modifiers & modifier.Flag) != 0).Select(modifier => modifier.Name)
+            .Append(key >= 0x70 ? "F" + (key - 0x6F).ToString(CultureInfo.InvariantCulture) : ((char)key).ToString()));
 
     // Register a hotkey. The previous one stays registered until the new one succeeds. Returns
     // false when the previous one could not be released (it then keeps opening the shelf too).
@@ -45,6 +78,7 @@ internal sealed class Shortcut(nint window)
         if (!RegisterHotKey(window, next, modifiers, key)) throw new Win32Exception(Marshal.GetLastWin32Error());
         bool released = Release();
         current = next;
+        Registered = Format(modifiers, key);
         return released;
     }
 
@@ -52,6 +86,7 @@ internal sealed class Shortcut(nint window)
     {
         bool released = current == 0 || UnregisterHotKey(window, current);
         current = 0;
+        Registered = null;
         return released;
     }
 }

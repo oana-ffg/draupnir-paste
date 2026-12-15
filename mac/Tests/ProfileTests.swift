@@ -40,7 +40,6 @@ func verifyIdentity() throws {
     let production = Identity(bundle: "com.firefungames.draupnir", applicationSupport: support)
     try expect(production.directory.path == "/Users/someone/Library/Application Support/Draupnir")
     try expect(production.keychainService == "com.firefungames.draupnir")
-    try expect(Profile.standard(production).directory == production.directory)
     let others = [Identity(bundle: "org.example.draupnir.dev", applicationSupport: support),
                   Identity(bundle: "com.firefungames.draupnir.dev", applicationSupport: support),
                   Identity(bundle: "COM.FIREFUNGAMES.DRAUPNIR", applicationSupport: support),

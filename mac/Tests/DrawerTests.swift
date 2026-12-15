@@ -5,10 +5,10 @@ import LocalAuthentication
 func verifyDrawerModel() throws {
     let tabs = DrawerTab.tabs(labels: ["Sites", "Work"])
     try expect(tabs == [.all, .pinned, .board("Sites"), .board("Work"), .staged, .private, .vault, .archive, .activity])
-    try expect(tabs.map(\.title) == ["All", "Pinned", "Sites", "Work", "Staged", "Private", "Vault", "Archive", "Activity"])
+    try expect(tabs.map(\.title) == ["All", "Pinned", "• Sites", "• Work", "Staged", "Private", "Vault", "Archive", "Activity"])
     try expect(DrawerTab.all.moved(-1, in: tabs) == .activity && DrawerTab.activity.moved(1, in: tabs) == .all)
     try expect(DrawerTab.board("Work").moved(1, in: tabs) == .staged && DrawerTab.board("Gone").moved(1, in: tabs) == .all)
-    try expect(tabs.compactMap(\.board) == ["all", "pinned", "Sites", "Work", "staged", "private"])
+    try expect(tabs.compactMap(\.board) == ["all", "pinned", "all", "all", "staged", "private"])
     try expect(tabs.filter(\.prefill.offered) == [.pinned, .board("Sites"), .board("Work")])
     try expect(DrawerTab.board("Work").prefill.label == "Work")
 
@@ -38,9 +38,8 @@ func verifyDrawerModel() throws {
     try expect(ActivityRows.audit(["agent": "claude", "outcome": "ok"], now: now)[1...] == ["claude", "", "", "", "OK"])
     try expect(ActivityRows.audit(["outcome": "refused"], now: now)[5] == "refused")
     let slot = ActivityRows.slot(["name": "draft", "agent": "codex", "purpose": "reply", "bytes": 2048,
-                                  "expires": now.timeIntervalSince1970 + 600, "concealed": true], now: now)
-    try expect(slot.count == ActivityRows.slotColumns.count && slot[0] == "draft" && slot[5] == "Concealed")
-    try expect(ActivityRows.slot(["concealed": false], now: now)[5] == "Text")
+                                  "expires": now.timeIntervalSince1970 + 600], now: now)
+    try expect(slot.count == ActivityRows.slotColumns.count && slot[0] == "draft" && slot.count == 5 && !slot[4].isEmpty)
 }
 
 /// One unlock per session. Only using the vault renews it; it ends after the
@@ -143,10 +142,14 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try expect(visible("Revoke Agent Access") && !visible("New Prefill…"))
     try command("]", 30)
 
-    // The core decides which labels are reserved.
-    try expect(failure { try Core.call(ClipRules.prefill(text: "x", label: "Archive", pinned: true)) }?.coreCode == .invalid)
+    for name in ["Archive", "private", "Vault", "All", "all", " All "] {
+        let added = try Core.call(["op": "capture", "kind": "text", "text": "Board test", "label": name, "source": "Test"])
+        let request = DrawerTab.board(name).list(query: "Board", before: nil, limit: 5)
+        let found = try Core.call(request)["items"] as? [JSON]
+        try expect(found?.map { $0.string("id") } == [added.string("id")])
+    }
     let reply = try Core.call(ClipRules.prefill(text: "Prefilled greeting", label: "Replies", pinned: true))
-    let listed = try Core.call(["op": "list", "board": "Replies"])["items"] as? [JSON] ?? []
+    let listed = try Core.call(["op": "list", "label": "Replies"])["items"] as? [JSON] ?? []
     try expect(reply.string("class") == "ordinary" && listed.first?.string("id") == reply.string("id")
                && listed.first?["pinned"] as? Bool == true)
 
@@ -180,14 +183,8 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     locked.hide()
 }
 
-/// The archive operations, once the core that has them is merged.
 func verifyArchiveCore() throws {
-    let page: ArchiveIndex.Page
-    do { page = try ArchiveIndex.search(query: "", before: nil, limit: 5) } catch let error as CoreError
-        where error.code == .invalid && error.message == "unknown operation" {
-        print("PENDING CORE MERGE: archiveSearch, archiveRestore and archiveDelete are not in this core; archive core checks not run.")
-        return
-    }
+    let page = try ArchiveIndex.search(query: "", before: nil, limit: 5)
     try expect(page.items.count <= 5)
     try expect(failure { try ArchiveIndex.restore("missing") }?.coreCode == .notFound)
     try expect(failure { try ArchiveIndex.delete("missing") }?.coreCode == .notFound)

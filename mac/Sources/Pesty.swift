@@ -57,24 +57,6 @@ enum Pesty {
                         capture: (JSON) throws -> JSON) throws -> Summary {
         let store = try JSONDecoder().decode(Store.self, from: bytes(root.appending(path: "store.json"), max: 64 << 20))
         var summary = Summary()
-        // Pesty board name → the label the core accepted for it.
-        var labels: [String: String] = [:]
-        func submit(_ request: JSON, board: String?) throws -> JSON {
-            guard let board else { return try capture(request) }
-            var labelled = request
-            labelled["label"] = labels[board] ?? board
-            do {
-                return try capture(labelled)
-            } catch let error as CoreError where error.code == .invalid && labels[board] == nil {
-                // A board named like a built-in one ("Pinned", "Vault", …) keeps
-                // its clips under a label of its own instead of failing.
-                let renamed = "\(board) (Pesty)"
-                labelled["label"] = renamed
-                let reply = try capture(labelled)
-                labels[board] = renamed
-                return reply
-            }
-        }
         func save(_ clip: Clip, board: String?) {
             if let bundle = clip.sourceBundleID, denied.contains(bundle) { summary.excluded += 1; return }
             do {
@@ -110,7 +92,8 @@ enum Pesty {
                 }
                 request["importId"] = "pesty:\(clip.id)"
                 request["pinned"] = board != nil
-                try summary.count(submit(request, board: board))
+                request["label"] = board
+                try summary.count(capture(request))
             } catch {
                 summary.failed += 1
                 // Only our own and the core's messages, which never name files or content.

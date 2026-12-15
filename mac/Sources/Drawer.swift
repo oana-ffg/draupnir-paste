@@ -195,7 +195,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     private func configure(for choice: DrawerTab) {
         selectedTab = choice
-        search.isHidden = choice.board == nil && choice != .archive
+        search.isHidden = choice == .private || (choice.board == nil && choice != .archive)
         search.placeholderString = choice == .archive ? "Search the archive and image text" : "Search clipboard and image text"
         passwordBar.isHidden = choice != .vault
         prefill.isHidden = !choice.prefill.offered
@@ -265,8 +265,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             let page = try ArchiveIndex.search(query: query, before: before, limit: limit)
             return .clips(page.items, more: page.more, notes: page.notes)
         case .all, .pinned, .board, .staged, .private:
-            var request: JSON = ["op": "list", "board": tab.board ?? "all", "query": query, "limit": limit + 1]
-            if let before { request["before"] = before }
+            let request = tab.list(query: query, before: before, limit: limit + 1)
             let found = try items(Core.call(request))
             return .clips(Array(found.prefix(limit)), more: found.count > limit, notes: [])
         }
@@ -670,7 +669,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
     }
 
-    /// Pinning and labelling need no authentication; the core refuses built-in board names.
+    /// Pinning and labelling need no authentication. Board labels have their own namespace.
     private func edit(_ item: JSON) {
         modal = true
         defer { modal = false }

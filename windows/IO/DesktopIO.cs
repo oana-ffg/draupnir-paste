@@ -16,10 +16,13 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     private readonly AgentPipe agents;
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly CancellationTokenSource stop = new();
+    private readonly Func<string?> shortcut;
 
-    // Throws Win32Exception when Windows refuses the clipboard window or listener.
-    internal DesktopIO()
+    // Throws Win32Exception when Windows refuses the clipboard window or listener. shortcut names
+    // the registered shelf hotkey for agents' config.
+    internal DesktopIO(Func<string?> shortcut)
     {
+        this.shortcut = shortcut;
         string pipe = AgentPipe.UserPipe();
         clipboard = new ClipboardHost(Failed);
         capture = new Capture(clipboard, Failed);
@@ -115,6 +118,10 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     });
 
     public string? ForegroundTarget() => WindowTarget.Foreground()?.Id;
+
+    public string Shortcut => shortcut() ?? "";
+
+    public bool CapturePaused => App.Preferences.Paused;
 
     // An agent paste-once. Unlike a shelf paste it refuses with a reason, and it never activates a
     // window: the target must already be in front.

@@ -53,7 +53,7 @@ func verifyVaultKeyChecks(_ pair: JSON) throws {
 
     // A vault protected by the Secure Enclave is not reset without it.
     let hybrid = keychain { $0.items[.vaultEnclave] = "enclave representation" }
-    try expect(failure { try Startup.resetVault(store: hybrid.store, enclave: nil) } is Failure)
+    try expect(failure { try Startup.resetVault(store: hybrid.store, context: LAContext(), enclave: nil) } is Failure)
     try expect(hybrid.items[.vaultSlots] == nil && hybrid.items[.vaultPublicB] == nil && hybrid.items[.vaultPublic] == publicKey)
 
     // In use, the private key must be there and belong to the public key.
@@ -143,7 +143,7 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(opened.vault == nil && opened.vaultReason?.hasPrefix("Resetting the Sensitive Vault did not finish.") == true)
         try expect(keychain.items[.vaultSlots] == "a>b" && keychain.items[.vaultPublic] != nil)
         try expect(try secretClass() == "private")
-        let reset = try Startup.resetVault(store: keychain.store, enclave: nil)
+        let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: nil)
         try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
         try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPublicB] == reset.keys.publicKey)
         try usable(reset.keys)
@@ -156,7 +156,7 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
             if account == .vaultSlots && value == "b" { throw Failure("Keychain • simulated failure") }
             try set(account, value)
         }
-        let reset = try Startup.resetVault(store: store, enclave: nil)
+        let reset = try Startup.resetVault(store: store, context: LAContext(), enclave: nil)
         try expect(reset.unfinished != nil && keychain.items[.vaultSlots] == "a>b" && keychain.items[.vaultPublic] == old.publicKey)
         try usable(reset.keys)
         try keychain.save(saved)

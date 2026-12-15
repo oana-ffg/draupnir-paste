@@ -12,7 +12,7 @@ enum DrawerTab: Hashable {
         switch self {
         case .all: "All"
         case .pinned: "Pinned"
-        case .board(let label): label
+        case .board(let label): "• " + label
         case .staged: "Staged"
         case .private: "Private"
         case .vault: "Vault"
@@ -26,11 +26,18 @@ enum DrawerTab: Hashable {
         switch self {
         case .all: "all"
         case .pinned: "pinned"
-        case .board(let label): label
+        case .board: "all"
         case .staged: "staged"
         case .private: "private"
         case .vault, .archive, .activity: nil
         }
+    }
+
+    func list(query: String, before: JSON?, limit: Int) -> JSON {
+        var request: JSON = ["op": "list", "board": board ?? "all", "query": self == .private ? "" : query, "limit": limit]
+        if case .board(let label) = self { request["label"] = label }
+        if let before { request["before"] = before }
+        return request
     }
 
     /// Pinned and the boards offer New Prefill…; the board is its default label.
@@ -121,7 +128,7 @@ enum ArchiveIndex {
 /// The Activity tab's tables: every field is untrusted plain text from agents.
 enum ActivityRows {
     static let auditColumns = ["Time", "Agent", "Operation", "Purpose", "Item", "Outcome"]
-    static let slotColumns = ["Slot", "Agent", "Purpose", "Size", "Expires", "Content"]
+    static let slotColumns = ["Slot", "Agent", "Purpose", "Size", "Expires"]
 
     static func audit(_ entry: JSON, now: Date) -> [String] {
         let outcome = entry.string("outcome")
@@ -135,7 +142,7 @@ enum ActivityRows {
         let size = ByteCountFormatter.string(fromByteCount: Int64((entry["bytes"] as? NSNumber)?.intValue ?? 0),
                                              countStyle: .file)
         return [entry.string("name"), entry.string("agent"), entry.string("purpose"), size,
-                time(entry["expires"], now: now), entry["concealed"] as? Bool == true ? "Concealed" : "Text"]
+                time(entry["expires"], now: now)]
     }
 
     private static func time(_ value: Any?, now: Date) -> String {

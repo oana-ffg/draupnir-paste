@@ -19,10 +19,20 @@ struct CoreError: LocalizedError {
         case accountMismatch = "account_mismatch", invalidPairing = "invalid_pairing"
         case storageUnavailable = "storage_unavailable", vaultUnavailable = "vault_unavailable"
         case newerSchema = "newer_schema"
+        case updateRequired = "update_required", workerOutdated = "worker_outdated"
+        case accountKeyMismatch = "account_key_mismatch", accountUnverified = "account_unverified"
     }
     let code: Code
     let message: String
-    var errorDescription: String? { message }
+    var errorDescription: String? {
+        switch code {
+        case .updateRequired: "The relay requires a newer Draupnir. Update this app to continue syncing."
+        case .workerOutdated: "This relay uses an older sync protocol. Update its Worker before syncing."
+        case .accountKeyMismatch: "This device’s encryption key differs from the account’s. Pair again from a working device."
+        case .accountUnverified: "The relay has no account key check yet. Sync an already paired device, then try again."
+        default: message
+        }
+    }
 
     init(_ code: Code, _ message: String) {
         self.code = code
