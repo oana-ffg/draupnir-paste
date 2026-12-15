@@ -3511,3 +3511,73 @@ fn a_peer_deletion_retires_the_live_second_replacement_on_the_relay() -> Result<
     assert!(!c.has(&z));
     Ok(())
 }
+
+#[test]
+fn journal_failure_before_creation_cannot_wedge_staging_or_spool_draining() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let id = a.capture(photo("spooled frame"));
+    std::fs::rename(&away, &blobs)?;
+    a.execute_sql("CREATE TRIGGER stop_claim BEFORE INSERT ON garbage BEGIN SELECT RAISE(ABORT,'journal unavailable'); END",[]);
+    assert!(
+        a.store(|s| s.maintain(&json!({"syncEnabled":false})))
+            .is_err()
+    );
+    let other = blobs.join(Uuid::new_v4().to_string());
+    assert!(
+        a.store(|s| archive::stage(&s.db, &other, b"encrypted"))
+            .is_err()
+    );
+    assert!(!blobs.join(&id).exists() && !other.exists());
+    a.execute_sql("DROP TRIGGER stop_claim", []);
+    // Interrupt immediately after exclusive creation, before ownership is confirmed.
+    a.execute_sql("CREATE TRIGGER stop_confirm BEFORE UPDATE OF creating ON garbage BEGIN SELECT RAISE(ABORT,'interrupted'); END",[]);
+    assert!(
+        a.store(|s| s.maintain(&json!({"syncEnabled":false})))
+            .is_err()
+    );
+    assert_eq!(std::fs::metadata(blobs.join(&id))?.len(), 0);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM garbage WHERE creating"),
+        1
+    );
+    a.execute_sql("DROP TRIGGER stop_confirm", []);
+    // A competing file that appeared after the absence check stays intact.
+    std::fs::write(&other, b"other owner")?;
+    a.execute_sql(
+        "INSERT INTO garbage(path,creating) VALUES(?,1)",
+        [archive::path_str(&other)?],
+    );
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert_eq!(std::fs::read(other)?, b"other owner");
+    assert_eq!(a.query::<i64>("SELECT spooled FROM clips"), 0);
+    assert_eq!(
+        a.store.borrow().full(&id)?["data"],
+        photo("spooled frame")["data"]
+    );
+    Ok(())
+}
+
+#[test]
+fn journal_drain_authenticates_the_spool_before_reserving() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let id = a.capture(photo("frame"));
+    std::fs::rename(&away, &blobs)?;
+    let spool = a.store(|s| store::spool(&s.db))?;
+    let path = spool.join(&id);
+    let mut broken = std::fs::read(&path)?;
+    broken[0] ^= 1;
+    std::fs::write(path, broken)?;
+    a.execute_sql("CREATE TRIGGER unexpected_claim BEFORE INSERT ON garbage BEGIN SELECT RAISE(ABORT,'unauthenticated reservation'); END",[]);
+    let status = a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(codes(&status).contains(&STORAGE.into()));
+    assert!(!blobs.join(id).exists());
+    Ok(())
+}

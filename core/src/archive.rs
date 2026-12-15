@@ -205,26 +205,54 @@ fn claimed(db: &Connection, path: &Path) -> Result<bool> {
         .exists([path_str(path)?])?)
 }
 
-/// Claim a file only after exclusive creation proves it belongs to us.
-/// Before the journal commit a crash can leave at most an empty file.
-/// Never pre-journal a batch of destinations that may already exist.
+/// Record one destination before exclusive creation. Never journal an
+/// existing file. If interrupted before confirmation, cleanup may remove
+/// only an empty reservation, since writing cannot have started.
+fn ensure_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(coded(sync::STORAGE, "A destination file already exists.")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn begin_file(db: &Connection, path: &Path, claimed: bool, size: i64) -> Result<()> {
+    db.execute(
+        "INSERT INTO garbage(path,claimed,spooled,creating) VALUES(?,?,?,1)",
+        params![path_str(path)?, claimed, size],
+    )?;
+    Ok(())
+}
+
+fn confirm_file(db: &Connection, path: &Path, created: &std::io::Result<File>) -> Result<()> {
+    if created.is_ok() {
+        ensure!(
+            db.execute(
+                "UPDATE garbage SET creating=0 WHERE path=? AND creating",
+                [path_str(path)?]
+            )? == 1,
+            "lost file reservation"
+        );
+    } else {
+        // Lost the exclusive create, so no file at this path belongs to us.
+        retain(db, path)?;
+    }
+    Ok(())
+}
+
 fn reserve<S: Shared>(session: &Session<S>, path: &Path) -> Result<File> {
+    ensure_absent(path)?;
     session.with(|store| {
         let known = store
             .db
             .prepare("SELECT 1 FROM garbage WHERE path=?")?
             .exists([path_str(path)?])?;
-        check(!known, "busy", CLEANUP_BUSY)
+        check(!known, "busy", CLEANUP_BUSY)?;
+        begin_file(&store.db, path, true, 0)
     })?;
-    let file = create(path)?;
-    session.with(|store| {
-        store.db.execute(
-            "INSERT INTO garbage(path,claimed) VALUES(?,1)",
-            [path_str(path)?],
-        )?;
-        Ok(())
-    })?;
-    Ok(file)
+    let file = create(path);
+    session.with(|store| confirm_file(&store.db, path, &file))?;
+    Ok(file?)
 }
 
 /// Leave a claimed file to cleanup.
@@ -271,13 +299,13 @@ pub(super) fn stage(db: &Connection, path: &Path, sealed: &[u8]) -> Result<i64> 
     } else {
         0
     };
-    let file = create(path)?;
-    db.execute(
-        "INSERT INTO garbage(path,spooled) VALUES(?,?)
-         ON CONFLICT(path) DO UPDATE SET spooled=excluded.spooled",
-        params![path_str(path)?, size],
-    )?;
-    fill(file, path, &[sealed])?;
+    ensure_absent(path)?;
+    // A previous unclaimed removal may already have removed this name.
+    retain(db, path)?;
+    begin_file(db, path, false, size)?;
+    let file = create(path);
+    confirm_file(db, path, &file)?;
+    fill(file?, path, &[sealed])?;
     Ok(size)
 }
 
@@ -337,16 +365,30 @@ fn drain<S: Shared>(session: &Session<S>) -> Result<bool> {
             .prepare(
                 "UPDATE garbage SET claimed=1 WHERE rowid IN
                    (SELECT rowid FROM garbage WHERE NOT claimed ORDER BY tried,rowid LIMIT ?)
-                 RETURNING path",
+                 RETURNING path,creating",
             )?
-            .query_map([DRAIN_BATCH], |r| r.get::<_, String>(0))?
+            .query_map([DRAIN_BATCH], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     let full = batch.len() as i64 == DRAIN_BATCH;
     let outcomes: Vec<(String, bool)> = batch
         .into_iter()
-        .map(|path| {
-            let removed = remove(Path::new(&path));
+        .map(|(path, creating)| {
+            // An unconfirmed reservation cannot own a nonempty file or link.
+            let removed = if creating {
+                match fs::symlink_metadata(&path) {
+                    Ok(m) if !m.is_file() || m.len() != 0 => true,
+                    Ok(_) => remove(Path::new(&path)),
+                    Err(error) => {
+                        error.kind() == ErrorKind::NotFound
+                            && Path::new(&path).parent().is_some_and(Path::is_dir)
+                    }
+                }
+            } else {
+                remove(Path::new(&path))
+            };
             (path, removed)
         })
         .collect();
@@ -425,11 +467,11 @@ fn drain_spool<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
         budget = budget.saturating_sub(size as u64);
         let mut created = false;
         let copy = (|| -> Result<()> {
-            let target = reserve(session, &dest)?;
-            created = true;
             let bytes = read_limited(File::open(&src)?, MAX_BLOB)?;
             ensure!(bytes.len() as i64 == size, "wrong attachment size");
             drop(Zeroizing::new(decrypt(&files.key, &bytes, id)?));
+            let target = reserve(session, &dest)?;
+            created = true;
             write_verified(&bytes, target, &dest)
         })();
         let copy = match copy {
