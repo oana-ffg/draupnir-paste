@@ -71,14 +71,13 @@ struct OutboxStore: Sendable {
     /// a recovered key or a changed outbox as permission to discard files.
     func reset(_ confirmed: OutboxKeyMissing) throws {
         let folder = try directory()
-        let manager = FileManager.default
         guard !confirmed.files.isEmpty, try encrypted(in: folder) == confirmed.files, try read() == nil else {
             throw Problem("Sharing setup changed. Check the queue again.")
         }
         let files = confirmed.files.map { folder.appending(path: $0) }
         try Outbox.validateFiles(files)
         try Outbox.rotateGeneration(in: folder)
-        for url in files { try manager.removeItem(at: url) }
+        for url in files { try Outbox.removeFile(url) }
         _ = try open(initialize: true)
     }
 }

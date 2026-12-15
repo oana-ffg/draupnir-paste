@@ -551,7 +551,7 @@ actor Core {
     private func commit(_ capture: Capture, url: URL, fence: String?, outbox: Outbox) throws -> Committed {
         try Task.checkCancellation()
         // Discard can run during OCR. Do not publish bytes from a removed file.
-        do { _ = try FileManager.default.attributesOfItem(atPath: url.path) }
+        do { try Outbox.validateFiles([url]) }
         catch CocoaError.fileReadNoSuchFile { return .discarded }
         if let fence, try fence != outbox.generation() { return .held }
         struct Captured: Decodable { let id: String?; let `class`: String; let duplicate: Bool? }
@@ -561,7 +561,7 @@ actor Core {
         let replay = captured.duplicate == true && captured.id == nil
         var cleanup: String?
         do {
-            try FileManager.default.removeItem(at: url)
+            try Outbox.removeFile(url)
             approved.remove(Outbox.id(of: url))
         } catch { cleanup = "A share reached history but its encrypted copy still needs cleanup. Retry the import." }
         return .captured(replay ? nil : captured.class, cleanup: cleanup)
