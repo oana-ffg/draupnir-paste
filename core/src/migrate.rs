@@ -417,7 +417,7 @@ mod tests {
             store.full(&legacy.image)?["data"],
             b64(b"\x89PNG synthetic")
         );
-        let pinned = store.list(&json!({"board":"Company"}))?;
+        let pinned = store.list(&json!({"label":"Company"}))?;
         assert_eq!(pinned["items"][0]["id"], legacy.pinned);
         assert_eq!(pinned["items"][0]["pinned"], true);
         let private = key(s(&legacy.keys, "privateKey"))?;

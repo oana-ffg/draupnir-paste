@@ -793,7 +793,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     assert_eq!(merged.expires, 0);
     for db in [left, right] {
         assert_eq!(
-            db.list(&json!({"board":"Board"}))?["items"]
+            db.list(&json!({"label":"Board"}))?["items"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -1152,7 +1152,7 @@ fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
     assert_eq!(update.expected, Some(nonce));
     assert_eq!(update.expires, 0);
     assert_eq!(
-        b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
+        b.list(&json!({"label":"Board"}))?["items"][0]["pinned"],
         true
     );
     Ok(())

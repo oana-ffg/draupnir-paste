@@ -139,21 +139,6 @@ pub(crate) fn validate(
     )?;
     validate_label(label)
 }
-/// Built-in board names a label chosen on this device may not take.
-const BOARDS: &[&str] = &[
-    "all", "pinned", "staged", "private", "vault", "archive", "activity",
-];
-/// Labels from peers and labels already stored are never checked, so a rule
-/// added later cannot reject or quarantine them.
-fn check_board_name(label: &str) -> Result<()> {
-    check(
-        !BOARDS
-            .iter()
-            .any(|board| label.trim().eq_ignore_ascii_case(board)),
-        "invalid",
-        "this label is the name of a built-in board; choose another",
-    )
-}
 pub(crate) fn validate_label(label: &str) -> Result<()> {
     check(
         label.len() <= MAX_LABEL,
@@ -320,9 +305,6 @@ impl<'a> Clip<'a> {
             clip.source,
             clip.created,
         )?;
-        if origin == Origin::Native {
-            check_board_name(clip.label)?;
-        }
         Ok(clip)
     }
 
@@ -510,16 +492,25 @@ impl Store {
 
     pub fn list(&self, q: &Value) -> Result<Value> {
         let query = s(q, "query");
+        let label = s(q, "label");
         let limit = q["limit"].as_i64().unwrap_or(50).clamp(1, 200);
+        let board = s(q, "board");
+        let condition = match board {
+            "" | "all" => "1",
+            "pinned" => "pinned",
+            "staged" => "agent!=''",
+            "private" => "private",
+            _ => return Err(coded("invalid", "unknown board")),
+        };
         // Private clips appear, masked by the shell, only in the unfiltered
-        // full history and on their own board.
-        let board = match (s(q, "board"), query.is_empty()) {
-            ("" | "all", true) => "1",
-            ("" | "all", false) => "NOT private",
-            ("pinned", _) => "pinned AND NOT private",
-            ("staged", _) => "agent!='' AND NOT private",
-            ("private", _) => "private",
-            _ => "label=?1 AND NOT private",
+        // full history and on their own board. A search never matches them:
+        // a masked result would confirm a guessed secret.
+        let private_listed =
+            query.is_empty() && (board == "private" || (label.is_empty() && condition == "1"));
+        let board = if private_listed {
+            format!("{condition} AND (?1='' OR label=?1)")
+        } else {
+            format!("{condition} AND (?1='' OR label=?1) AND NOT private")
         };
         let (filter, term) = match phrase(query) {
             Some(phrase) => (
@@ -540,7 +531,7 @@ impl Store {
         let items = self
             .db
             .prepare(&sql)?
-            .query_map(params![s(q, "board"), term, limit, created, anchor], item)?
+            .query_map(params![label, term, limit, created, anchor], item)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"items":items}))
     }
@@ -609,7 +600,6 @@ impl Store {
         // peer, never blocks a pin change.
         if label != current {
             validate_label(label)?;
-            check_board_name(label)?;
         }
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=CASE WHEN NOT ?1 AND ?2='' AND (pinned OR label!='') THEN ?3 ELSE grace END WHERE id=?4",
@@ -1387,7 +1377,7 @@ mod tests {
             json!({"query":"words"}),
             json!({"query":"hu"}),
             json!({"board":"pinned"}),
-            json!({"board":"Board"}),
+            json!({"label":"Board"}),
         ] {
             assert!(!ids(&db, hidden.clone())?.contains(&json!(id)), "{hidden}");
         }
@@ -1400,7 +1390,7 @@ mod tests {
                 .prepare("SELECT 1 FROM pending WHERE id=? AND op='put'")?
                 .exists([&id])?
         );
-        assert!(ids(&db, json!({"board":"Board"}))?.contains(&json!(id)));
+        assert!(ids(&db, json!({"label":"Board"}))?.contains(&json!(id)));
         assert_eq!(failure(db.declassify("missing")), "not_found");
         Ok(())
     }
@@ -1614,36 +1604,99 @@ mod tests {
     }
 
     #[test]
-    fn local_labels_cannot_take_board_names() -> Result<()> {
+    fn boards_and_labels_filter_separately_and_no_label_is_reserved() -> Result<()> {
         let (_t, mut db) = test_store();
-        for label in [
-            "all", "pinned", "Staged", "PRIVATE", " vault ", "archive", "activity",
-        ] {
-            let q = json!({"kind":"text","text":"note","source":"editor","label":label});
-            assert_eq!(
-                failure(db.capture(&q, Origin::Native)),
-                "invalid",
-                "{label}"
-            );
-        }
-        let id = db.capture(
-            &json!({"kind":"text","text":"note","source":"editor","label":"Pinboard"}),
-            Origin::Native,
-        )?["id"]
-            .clone();
-        let edit = json!({"id":id,"label":"Vault","pinned":false});
-        assert_eq!(failure(db.edit(&edit)), "invalid");
-        // A label from a peer or from the archive stays, and stays editable.
-        let remote = json!({"kind":"text","text":"from afar","source":"editor","label":"pinned",
-            "id":uuid::Uuid::new_v4().to_string(),"device":"pc"});
-        let remote = db.capture(&remote, Origin::Remote)?;
-        db.edit(&json!({"id":remote["id"],"label":"pinned","pinned":true}))?;
-        assert_eq!(db.full(req(&remote, "id")?)?["pinned"], true);
-        let restored = db.capture(
-            &json!({"kind":"text","text":"back","source":"editor","label":"staged"}),
-            Origin::Restore,
+        let capture = |db: &mut Store, extra: Value| -> Result<String> {
+            let mut q = json!({"kind":"text","text":"note","source":"Pesty","importId":uuid::Uuid::new_v4().to_string()});
+            q.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Ok(req(&db.native("capture", &q)?, "id")?.to_owned())
+        };
+        // An imported board may carry a built-in board's name.
+        let named_pinned = capture(&mut db, json!({"label":"Pinned","pinned":true}))?;
+        let plain_pinned = capture(&mut db, json!({"pinned":true}))?;
+        let lower = capture(&mut db, json!({"label":"pinned"}))?;
+        let ids = |db: &mut Store, q: Value| -> Result<Vec<String>> {
+            Ok(db.native("list", &q)?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| s(i, "id").to_owned())
+                .collect())
+        };
+        assert_eq!(
+            ids(&mut db, json!({"board":"pinned"}))?,
+            [plain_pinned.clone(), named_pinned.clone()]
+        );
+        assert_eq!(
+            ids(&mut db, json!({"label":"Pinned"}))?,
+            std::slice::from_ref(&named_pinned)
+        );
+        assert_eq!(
+            ids(&mut db, json!({"label":"pinned"}))?,
+            std::slice::from_ref(&lower)
+        );
+        assert_eq!(
+            ids(&mut db, json!({"board":"pinned","label":"Pinned"}))?,
+            std::slice::from_ref(&named_pinned)
+        );
+        assert_eq!(
+            ids(&mut db, json!({"board":"pinned","label":"pinned"}))?,
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            failure(db.native("list", &json!({"board":"Pinned"}))),
+            "invalid"
+        );
+        db.native(
+            "edit",
+            &json!({"id":plain_pinned,"label":"Vault","pinned":true}),
         )?;
-        assert_eq!(db.full(req(&restored, "id")?)?["label"], "staged");
+        assert_eq!(ids(&mut db, json!({"label":"Vault"}))?, [plain_pinned]);
+        let mut labels = db.native("boards", &json!({}))?["labels"].clone();
+        labels
+            .as_array_mut()
+            .unwrap()
+            .sort_by_key(|l| l.to_string());
+        assert_eq!(labels, json!(["Pinned", "Vault", "pinned"]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_never_matches_private_clips_on_any_board() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let private = db.capture_as(
+            &json!({"kind":"png","text":"zqvault phrase","ocr":"blue kqw lettering","source":"editor",
+                "data":b64(png(8, 8)),"label":"Keys"}),
+            Class::Private,
+        )?;
+        let id = json!(req(&private, "id")?);
+        let ids = |db: &mut Store, q: Value| -> Result<Vec<Value>> {
+            Ok(db.native("list", &q)?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].clone())
+                .collect())
+        };
+        for board in ["all", "private"] {
+            for query in ["z", "zqvault", "phrase", "kqw", "lettering"] {
+                let q = json!({"board":board,"query":query});
+                assert_eq!(ids(&mut db, q.clone())?, Vec::<Value>::new(), "{q}");
+            }
+        }
+        // Without a query the private board and the full history list it masked.
+        assert_eq!(
+            ids(&mut db, json!({"board":"private"}))?,
+            std::slice::from_ref(&id)
+        );
+        assert_eq!(ids(&mut db, json!({}))?, std::slice::from_ref(&id));
+        assert_eq!(
+            ids(&mut db, json!({"board":"private","label":"Keys"}))?,
+            [id]
+        );
+        assert_eq!(ids(&mut db, json!({"label":"Keys"}))?, Vec::<Value>::new());
         Ok(())
     }
 
