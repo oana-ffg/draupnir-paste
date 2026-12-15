@@ -137,9 +137,10 @@ internal sealed class ProfileStore
     private static bool History(string name) =>
         Copy(name, "history.sqlite") || name.StartsWith("history.sqlite-", StringComparison.OrdinalIgnoreCase);
     private static bool Owned(string name) => Path.GetFileName(name) == name && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
-        (History(name) || name == "images" || Copy(name, "profile.dat") || Copy(name, "keys.dat") ||
+        (History(name) || OwnedFolder(name) || Copy(name, "profile.dat") || Copy(name, "keys.dat") ||
          Copy(name, "settings.dat") || Copy(name, "accounts.dat") || Copy(name, "incidents.dat"));
-    private static bool OwnedFolder(string name) => name is "images" or "history.sqlite.spool";
+    private static bool OwnedFolder(string name) => name.Equals("images", StringComparison.OrdinalIgnoreCase) ||
+        name.Equals("history.sqlite.spool", StringComparison.OrdinalIgnoreCase);
     internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFileSystemEntries(root).Any(path => History(Path.GetFileName(path)));
     // A surviving key, account or local attachment can belong to a database
     // that was lost. Even a failed first launch needs an explicit fresh start.

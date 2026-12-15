@@ -84,9 +84,11 @@ internal static class RecoveryTests
                 catch (IOException) { Require(owner.CanWrite, "One owner across sessions"); }
                 var when = new DateTime(2026, 3, 4, 5, 6, 7);
                 var occupied = Directory.CreateDirectory(Path.Combine(store.Root, "unreadable-20260304-050607"));
-                Directory.CreateDirectory(store.Database + ".spool");
+                names[^2] = stop % 2 == 0 ? "history.sqlite.spool" : "history.sqlite.SPOOL";
+                names[^1] = stop % 2 == 0 ? "images" : "Images";
+                Directory.CreateDirectory(Path.Combine(store.Root, names[^2]));
                 foreach (string name in names[..^2]) File.WriteAllText(Path.Combine(store.Root, name), "synthetic");
-                Directory.CreateDirectory(store.Images);
+                Directory.CreateDirectory(Path.Combine(store.Root, names[^1]));
                 var extra = Path.Combine(store.Root, "history.sqlite2");
                 File.WriteAllText(extra, "unrelated");
                 int step = 0;
