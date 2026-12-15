@@ -66,7 +66,12 @@ internal static class VaultLock
         if (wrapped.HelloId is Guid id) return HelloVault.Unlock(id, wrapped.Ciphertext, owner);
         using var cipher = PasswordCipher(wrapped.Salt, owner, "Unlock the Sensitive Vault with your Windows sign-in password.");
         byte[] secret = new byte[32];
-        cipher.Decrypt(wrapped.Nonce, wrapped.Ciphertext, wrapped.Tag, secret);
+        try { cipher.Decrypt(wrapped.Nonce, wrapped.Ciphertext, wrapped.Tag, secret); }
+        catch (AuthenticationTagMismatchException ex)
+        {
+            CryptographicOperations.ZeroMemory(secret);
+            throw new VaultKeyLostException("Your current sign-in password cannot open the saved vault key.", ex);
+        }
         return secret;
     }
 

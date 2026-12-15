@@ -13,8 +13,8 @@ internal sealed record WrappedKey(byte[] Salt, byte[] Nonce, byte[] Ciphertext, 
 {
     // Each method has a fixed shape; anything else cannot unlock and is damage.
     internal bool Valid => HelloId is Guid id
-        ? id != Guid.Empty && Ciphertext.Length == 256 && Salt.Length == 0 && Nonce.Length == 0 && Tag.Length == 0
-        : Salt.Length == 16 && Nonce.Length == 12 && Ciphertext.Length == 32 && Tag.Length == 16;
+        ? id != Guid.Empty && Ciphertext?.Length == 256 && Salt?.Length == 0 && Nonce?.Length == 0 && Tag?.Length == 0
+        : Salt?.Length == 16 && Nonce?.Length == 12 && Ciphertext?.Length == 32 && Tag?.Length == 16;
 }
 
 // Key material: the history key, and the vault's public key and wrapped private key once the
@@ -44,21 +44,14 @@ internal enum KeyFit
 
 // One readable copy of keys.dat. VaultDamaged: its vault parts could not be used, so only its
 // history key counts.
-internal sealed record KeyCopy(string Path, Keys Keys, bool VaultDamaged)
-{
-    internal string Name => System.IO.Path.GetFileName(Path);
-}
+internal sealed record KeyCopy(string Path, Keys Keys, bool VaultDamaged);
 
 // The keys to open the history with. Keys is null when no copy opens it: Unopenable says that
 // readable copies exist but none has the history key; otherwise there are none at all. Damaged
 // names copies that could not be read; Superseded holds newer generations that do not fit the
 // database (an interrupted vault reset, for example).
 internal sealed record KeySelection(Keys? Keys, KeyFit Fit, string? Source, bool VaultDamaged,
-    IReadOnlyList<string> Damaged, IReadOnlyList<Keys> Superseded, bool Unopenable = false)
-{
-    // The database is bound to a vault whose private key this device no longer has.
-    internal bool VaultLost => Fit is KeyFit.VaultMissing or KeyFit.VaultMismatch;
-}
+    IReadOnlyList<string> Damaged, IReadOnlyList<Keys> Superseded, bool Unopenable = false);
 
 // keys.dat: written when the profile is created and when a vault transition commits, never on a
 // preference change. Loading compares every readable copy with the database before repairing
@@ -95,7 +88,10 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         foreach (var copy in intact)
             fits.Add((copy, check == null ? KeyFit.Fits : await check(copy.Keys)));
         var usable = fits.Where(candidate => candidate.Fit != KeyFit.WrongHistory)
-            .OrderBy(candidate => candidate.Fit is KeyFit.Fits or KeyFit.Unbound ? 0 : 1)
+            // An unbound staged key is not proof that setup committed. Prefer an exact
+            // history-only match over silently completing an interrupted enrollment.
+            .OrderBy(candidate => candidate.Fit switch { KeyFit.Fits => 0, KeyFit.Unbound => 1, _ => 2 })
+            .ThenBy(candidate => candidate.Copy.VaultDamaged)
             .ThenByDescending(candidate => candidate.Copy.Keys.Generation)
             .ThenBy(candidate => Rank(candidate.Copy.Path))
             .ToList();
@@ -103,8 +99,8 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         var (chosen, fit) = usable[0];
         // Newer generations that do not fit belong to a transition that never committed. Copies
         // already set aside were settled by an earlier repair.
-        var superseded = fits.Where(candidate => !IsKept(candidate.Copy.Path) && candidate.Copy.Keys.Generation > chosen.Keys.Generation &&
-                candidate.Fit is KeyFit.VaultMismatch or KeyFit.VaultMissing && candidate.Copy.Keys.Vault != null)
+        var superseded = fits.Where(candidate => fit == KeyFit.Fits && !IsKept(candidate.Copy.Path) && candidate.Copy.Keys.Generation > chosen.Keys.Generation &&
+                candidate.Fit == KeyFit.VaultMismatch && candidate.Copy.Keys.Vault != null)
             .Select(candidate => candidate.Copy.Keys).ToList();
         return new(chosen.Keys, fit, chosen.Path, chosen.VaultDamaged, damaged, superseded);
     }
@@ -117,7 +113,7 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
     {
         var keys = selection.Keys ?? throw new InvalidOperationException("No keys were chosen.");
         var kept = new List<string>();
-        bool Holds(string copy) => file.Read(copy, Parse) is { } read && Same(read.Keys, keys);
+        bool Holds(string copy) => file.Read(copy, Parse) is { VaultDamaged: false } read && Same(read.Keys, keys);
         string Reason(string copy) => file.Read(copy, Parse) == null ? "damaged" : "unused";
         byte[] content = Serialize(keys);
         try
@@ -162,7 +158,7 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
     // next start: the database binding decides which generation is current.
     internal (Keys Keys, string Staged) Stage(Keys next)
     {
-        long generation = Scan().Intact.Select(copy => copy.Keys.Generation).DefaultIfEmpty(0).Max() + 1;
+        long generation = checked(Scan().Intact.Select(copy => copy.Keys.Generation).DefaultIfEmpty(0).Max() + 1);
         var staged = next with { Generation = generation };
         byte[] content = Serialize(staged);
         try { return (staged, file.WriteNew(content, $"staged-{generation}-{Guid.NewGuid():N}")); }
@@ -197,6 +193,9 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
     internal static bool Same(Keys a, Keys b) =>
         a.Generation == b.Generation && a.Key.AsSpan().SequenceEqual(b.Key) &&
         (a.PublicKey ?? []).AsSpan().SequenceEqual(b.PublicKey ?? []) && a.Vault?.HelloId == b.Vault?.HelloId &&
+        (a.Vault?.Salt ?? []).AsSpan().SequenceEqual(b.Vault?.Salt ?? []) &&
+        (a.Vault?.Nonce ?? []).AsSpan().SequenceEqual(b.Vault?.Nonce ?? []) &&
+        (a.Vault?.Tag ?? []).AsSpan().SequenceEqual(b.Vault?.Tag ?? []) &&
         (a.Vault?.Ciphertext ?? []).AsSpan().SequenceEqual(b.Vault?.Ciphertext ?? []);
 
     internal static byte[] Serialize(Keys keys) => JsonSerializer.SerializeToUtf8Bytes(keys);

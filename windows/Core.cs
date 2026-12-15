@@ -30,7 +30,7 @@ internal static class CoreCode
 }
 
 // A failed core operation. Branch on Code; Message is written for people and never holds clip content.
-internal sealed class CoreException(string code, string message) : Exception(code switch
+internal sealed class CoreException(string code, string message, int? currentDays = null) : Exception(code switch
 {
     "update_required" => "The relay requires a newer Draupnir. Update this app to resume sync.",
     "worker_outdated" => "The relay does not support sync protocol v2. Update the sync Worker first.",
@@ -40,6 +40,7 @@ internal sealed class CoreException(string code, string message) : Exception(cod
 })
 {
     internal string Code { get; } = code;
+    internal int? CurrentDays { get; } = currentDays;
 }
 
 // The 32-byte vault private key in a pinned array, so no compacting GC leaves a copy behind.
@@ -106,7 +107,12 @@ internal static class Core
         long count = Call(new { op = "vaultSummary" }).GetProperty("count").GetInt64();
         if (count != expectedEntries) throw new VaultChangedException(count);
         string id = Call(new { op = "vaultResetChallenge" }).Text("id");
-        return Vault("vaultReset", id, key);
+        try { return Vault("vaultReset", id, key); }
+        catch (CoreException ex) when (ex.Code == CoreCode.Error)
+        {
+            // The core could have committed before the reply failed. Keep the staged key.
+            throw new IOException("The reset outcome is unknown. Restart Draupnir to check the vault binding.", ex);
+        }
     });
 
     // A new vault key pair. The private key goes from the core's reply straight into a pinned
@@ -198,7 +204,8 @@ internal static class Core
         {
             var value = JsonSerializer.Deserialize<JsonElement>(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)reply));
             if (!value.Flag("ok"))
-                throw new CoreException(value.Text("code") is { Length: > 0 } code ? code : CoreCode.Error, value.Text("error"));
+                throw new CoreException(value.Text("code") is { Length: > 0 } code ? code : CoreCode.Error, value.Text("error"),
+                    value.TryGetProperty("days", out var days) && days.TryGetInt32(out int current) ? current : null);
             return value;
         }
         finally { draupnir_free(reply); }

@@ -43,10 +43,23 @@ internal static class KeysBridge
         var file = new DurableFile(Path.Combine(profile, "keys.dat"), protector);
         foreach (var (keys, suffix) in new[] { (history, "bak"), (vault, "new"), (other, "staged-3-synthetic") })
             file.WriteNew(KeyStore.Serialize(keys), suffix);
+        var password = new WrappedKey(new byte[16], new byte[12], new byte[32], new byte[16]);
+        var protectedKeys = vault with { Vault = password };
+        Require(!KeyStore.Same(protectedKeys, protectedKeys with { Vault = password with { Tag = RandomNumberGenerator.GetBytes(16) } }),
+            "Distinct wrapping tags cannot be discarded as identical keys");
+        var bad = vault with { Vault = password with { Nonce = null! } };
+        Require(KeyStore.Parse(KeyStore.Serialize(bad)).VaultDamaged, "Damaged wrap loses no history key");
         var store = new KeyStore(file.Current, protector, [], _ => throw new InvalidDataException("No legacy copies."));
         var selection = await store.SelectAsync(HistoryCheck.For(db));
         Require(selection.Fit == KeyFit.Fits && KeyStore.Same(selection.Keys!, vault), "The binding chooses the key copy");
         Require(selection.Superseded.Single().Vault!.HelloId == other.Vault!.HelloId, "The unapplied reset is superseded");
+        var unbound = await store.SelectAsync(keys => Task.FromResult(keys.Vault == null ? KeyFit.Fits : KeyFit.Unbound));
+        Require(unbound.Source == file.Backup, "Uncommitted setup never binds on its own after cancellation");
+        await Core.CallAsync(new { op = "generate" });
+        await Core.CallAsync(new { op = "vaultDisable" });
+        Require(await FailureCode(() => Core.CallAsync(new { op = "generate" })) == CoreCode.VaultUnavailable &&
+            (await Core.CallAsync(new { op = "vaultSummary" })).Number("count") == 1 &&
+            await HistoryCheck.FitAsync(db, vault) == KeyFit.Fits, "Key loss blocks further deposits without erasing entries or binding");
     }
 
     // DPAPI is Windows-only; the bridge checks the core, not the encryption.

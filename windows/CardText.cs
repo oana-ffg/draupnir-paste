@@ -24,8 +24,18 @@ internal static class CardText
 
     internal static bool IsImage(string kind) => kind is "png" or "webp" or "jpeg";
 
-    // The core shares only text clips that are not private with agents (`grant`).
-    internal static bool Grantable(string kind, bool isPrivate) => !isPrivate && !IsImage(kind) && kind != "file";
+    internal static string Outcome(System.Text.Json.JsonElement row)
+    {
+        string outcome = row.Text("outcome");
+        if (row.Text("op") != "paste-once" || outcome != "ok") return outcome.Length == 0 ? "running" : outcome;
+        return row.Text("delivery") switch
+        {
+            "refused" => "refused · " + row.Text("code"),
+            "delivered" => "data requested",
+            "not_requested" => "no request observed",
+            _ => "approved · result unknown"
+        };
+    }
 
     // A private clip, masked: its length from the list preview, which stops at 512 characters.
     internal static string PrivateMask(string kind, string preview)

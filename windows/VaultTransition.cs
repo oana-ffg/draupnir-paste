@@ -75,7 +75,14 @@ internal sealed class VaultTransition(KeyStore store)
             using (secret)
             {
                 var wrapped = await setup.WrapAsync(secret);
-                var (next, staged) = store.Stage(current with { PublicKey = publicKey, Vault = wrapped });
+                Keys next;
+                string staged;
+                try { (next, staged) = store.Stage(current with { PublicKey = publicKey, Vault = wrapped }); }
+                catch
+                {
+                    if (wrapped.HelloId is Guid unused) setup.DeleteProviderKey(unused);
+                    throw;
+                }
                 try { await setup.CommitAsync(entries, publicKey, secret); }
                 catch (Exception ex) when (ex is CoreException or VaultChangedException)
                 {

@@ -422,7 +422,7 @@ internal partial class Drawer : Window
             try { key = await VaultLock.UnlockAsync(wrapped, this); }
             catch (VaultKeyLostException ex)
             {
-                App.VaultLost(ex.Message);
+                await App.VaultLostAsync(ex.Message);
                 throw;
             }
             if (!IsVisible || (!IsActive && !Activate()))
@@ -685,7 +685,7 @@ internal partial class Drawer : Window
         if (pane == Pane.Activity)
             return BodyText(item.Id.StartsWith("slot:", StringComparison.Ordinal)
                 ? $"Slot {row.Text("name")}\n{row.Number("bytes")} bytes"
-                : $"{row.Text("op")}  ·  {(row.Text("outcome") is { Length: > 0 } outcome ? outcome : "running")}\n{row.Text("item")}");
+                : $"{row.Text("op")}  ·  {CardText.Outcome(row)}\n{row.Text("item")}");
         if (row.Flag("private")) return BodyText(CardText.PrivateMask(row.Text("kind"), row.Text("text")));
         if (!CardText.IsImage(row.Text("kind"))) return BodyText(row.Text("text"));
         if (thumbnails.TryGetValue(item.Id, out var image)) return new Image { Source = image, Stretch = Stretch.Uniform };
@@ -809,7 +809,7 @@ internal partial class Drawer : Window
         Add("Strip markup and paste", () => PasteAsync(item, "strip"));
         Add("Copy", () => CopyAsync(item, concealed: false), "Ctrl+C");
         Add("Pin or label…", () => PinOrLabelAsync(item));
-        if (CardText.Grantable(row.Text("kind"), isPrivate: false)) Add("Send to agent", () => SendToAgentAsync(id));
+        if (row.Flag("grantable")) Add("Send to agent", () => SendToAgentAsync(id));
         Add("Delete", () => DeleteAsync(item), "Del");
         return menu;
     }

@@ -399,6 +399,7 @@ internal sealed class App : Application
                 // The provider cannot answer now; that is not a lost key.
                 Problems.Report(HelloCheckProblem, CoreCode.Error, "Draupnir could not check the Windows Hello key of the Sensitive Vault. " + ex.Message,
                     Problems.Dismiss(HelloCheckProblem));
+                return (VaultState.Lost, "Windows Hello could not verify its key. Restart and try again before considering a reset.");
             }
         }
         return (VaultState.Ready, null);
@@ -444,13 +445,20 @@ internal sealed class App : Application
             "this computer only, masked. If you have an earlier copy of keys.dat, put it in the Draupnir data folder and restart Draupnir instead of resetting.",
             new("Reset Sensitive Vault…", () => SetUpVaultAsync(null)));
 
-    // A vault key that turned out to be gone for good while running (AR-W11). The core keeps the
-    // public key it opened with until Draupnir restarts.
-    internal static void VaultLost(string reason)
+    internal static async Task VaultLostAsync(string reason)
     {
         Vault = VaultState.Lost;
         drawer.LockVault();
-        ReportVaultLost(reason + " Restart Draupnir so new possible secrets stay masked in history instead of entering a vault nobody can open.");
+        try { await Core.CallAsync(new { op = "vaultDisable" }); }
+        catch (Exception ex)
+        {
+            // Never run capture with a public key we know cannot be decrypted.
+            drawer.Stop();
+            Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                "Could not disable the unusable vault. Clipboard services stopped. Restart Draupnir. " + ex.Message);
+            return;
+        }
+        ReportVaultLost(reason);
     }
 
     // Create a new vault key pair behind Windows Hello or the Windows password and bind it to the
@@ -458,7 +466,14 @@ internal sealed class App : Application
     internal static async Task SetUpVaultAsync(Window? owner)
     {
         var keys = Keys ?? throw new InvalidOperationException("Open the clipboard history first.");
-        var next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner));
+        drawer.LockVault();
+        Keys? next;
+        try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner)); }
+        catch (IOException)
+        {
+            await VaultLostAsync("The key change may be incomplete. Restart to check the saved generations.");
+            throw;
+        }
         if (next == null) return;
         drawer.LockVault();
         Keys = next;
@@ -490,7 +505,7 @@ internal sealed class App : Application
             string message = plan.State switch
             {
                 VaultState.Lost => $"Reset the Sensitive Vault? Its key is missing on this computer, so {entries} cannot be read. " +
-                    $"Resetting deletes {entries} for good, here and in every backup of this history. If you have an earlier copy of " +
+                    $"Resetting permanently removes {entries} from this history. If you have an earlier copy of " +
                     "keys.dat, cancel, put it in the Draupnir data folder and restart Draupnir instead.",
                 _ => $"Reset the Sensitive Vault? This deletes {entries} for good. New secrets use a new key."
             };

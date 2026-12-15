@@ -395,7 +395,14 @@ internal partial class SettingsWindow : Window
             if (Draupnir.Retention.Shorter(current, days) && !Dialogs.Confirm(this,
                 $"Change retention from {(current == 0 ? "unlimited" : current + " days")} to {days} days? Maintenance can expire older unpinned, unlabeled history. The change reaches other devices on sync."))
                 return false;
-            await Core.CallAsync(new { op = "retention", days });
+            try { await Core.CallAsync(new { op = "retention", days, expectedDays = current }); }
+            catch (CoreException ex) when (ex.Code == "stale" && ex.CurrentDays is int actual)
+            {
+                retention = actual;
+                Days.Text = actual.ToString(CultureInfo.InvariantCulture);
+                Status.Text = $"Retention changed to {actual} days (0 means unlimited). Nothing was saved. Review the current value and decide again.";
+                return false;
+            }
             retention = days;
             App.Refresh();
             Status.Text = "Retention saved.";
@@ -491,7 +498,15 @@ internal partial class SettingsWindow : Window
     private static string Origin(string config) => SyncAccount.Origin(config) ?? throw new FormatException("That is not a pairing code.");
 
     // A vault that cannot be opened here cannot confirm anyone, so the Windows password does.
-    private Task AuthenticateAsync() => VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this);
+    private async Task AuthenticateAsync()
+    {
+        try { await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this); }
+        catch (VaultKeyLostException ex)
+        {
+            await App.VaultLostAsync(ex.Message);
+            throw;
+        }
+    }
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>
     {

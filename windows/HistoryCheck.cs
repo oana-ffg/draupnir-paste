@@ -1,5 +1,4 @@
 using System;
-using System.Security.Cryptography;
 using System.Threading.Tasks;
 
 namespace Draupnir;
@@ -13,18 +12,12 @@ internal static class HistoryCheck
 
     internal static async Task<KeyFit> FitAsync(string database, Keys keys)
     {
-        // A fresh random public key the database cannot be bound to: refused exactly when the
-        // database has a vault binding.
-        bool bound;
-        try
-        {
-            await Core.CallAsync(new { op = "checkVaultEnrollment", db = database, key = keys.Key, publicKey = RandomNumberGenerator.GetBytes(32) });
-            bound = false;
-        }
+        string binding;
+        try { binding = (await Core.CallAsync(new { op = "vaultBinding", db = database, key = keys.Key })).Text("binding"); }
         catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized) { return KeyFit.WrongHistory; }
-        catch (CoreException ex) when (ex.Code == CoreCode.VaultUnavailable) { bound = true; }
-        if (keys.PublicKey == null) return bound ? KeyFit.VaultMissing : KeyFit.Fits;
-        if (!bound) return KeyFit.Unbound;
+        if (binding == "none") return keys.PublicKey == null ? KeyFit.Fits : KeyFit.Unbound;
+        if (binding is not ("classical" or "hybrid")) throw new CoreException(CoreCode.Error, "Unknown vault binding.");
+        if (keys.PublicKey == null) return KeyFit.VaultMissing;
         try
         {
             await Core.CallAsync(new { op = "checkVaultEnrollment", db = database, key = keys.Key, publicKey = keys.PublicKey });

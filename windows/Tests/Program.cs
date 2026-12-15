@@ -157,11 +157,16 @@ Require(unread.Text("class") == "private", "Unread image not private");
 Require((await Core.CallAsync(new { op = "list", board = "private" })).GetProperty("items").EnumerateArray().Any(row => row.Text("id") == unread.Text("id")),
     "Unread image missing from the private board");
 
+Require((await Core.CallAsync(new { op = "privacy", id = unread.Text("id") })).Flag("private") &&
+    (await Core.CallAsync(new { op = "thumbnail", id = unread.Text("id") })).Flag("private"), "Private thumbnail disclosure");
+Require(custom.GetProperty("items")[0].Flag("grantable") &&
+    !images.Single(row => row.Text("id") == image.Text("id")).Flag("grantable"), "Authoritative grant eligibility");
+
 // Send to agent: offered only where the core grants, and Revoke agent access.
 await Core.CallAsync(new { op = "grant", id });
-Require(!CardText.Grantable("png", false) && await FailureCode(() => Core.CallAsync(new { op = "grant", id = image.Text("id") })) == CoreCode.Refused,
+Require(await FailureCode(() => Core.CallAsync(new { op = "grant", id = image.Text("id") })) == CoreCode.Refused,
     "An image was shared with agents");
-Require(!CardText.Grantable("png", true) && await FailureCode(() => Core.CallAsync(new { op = "grant", id = unread.Text("id") })) == CoreCode.Refused,
+Require(await FailureCode(() => Core.CallAsync(new { op = "grant", id = unread.Text("id") })) == CoreCode.Refused,
     "A private clip was shared with agents");
 await Core.CallAsync(new { op = "revokeGrants" });
 
@@ -186,6 +191,18 @@ Require((await StoragePaths.ApplyAsync(imageFolder, null)).Count == 0, "Moving t
 Require(await StoragePaths.ReadAsync() == new StoragePaths(imageFolder, null), "Committed storage was not read back");
 Require((await Core.CallAsync(new { op = "get", id = image.Text("id") })).GetProperty("item").GetProperty("data").GetBytesFromBase64().SequenceEqual(png),
     "An image was unreadable after the move");
+
+await Core.CallAsync(new { op = "retention", days = 0 });
+try
+{
+    await Core.CallAsync(new { op = "retention", expectedDays = 30, days = 60 });
+    throw new Exception("Stale retention was written.");
+}
+catch (CoreException ex) when (ex.Code == "stale")
+{
+    Require(ex.CurrentDays == 0 && (await Core.CallAsync(new { op = "retention" })).Number("days") == 0,
+        "Stale retention must surface the committed value");
+}
 
 // Maintenance as the shell calls it hourly, and the local unbind behind "Forget pairing".
 var maintained = await Core.CallAsync(new { op = "maintain", syncEnabled = false });
