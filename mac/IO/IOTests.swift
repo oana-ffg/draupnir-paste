@@ -279,7 +279,7 @@ struct IOTests {
         let process = Process()
         process.executableURL = Bundle.main.executableURL
         process.arguments = [writerArgument, board.name.rawValue, text]
-        guard (try? process.run()) != nil else { fatalError("Could not start the writer process.") }
+        do { try process.run() } catch { fatalError("Could not start the writer process: \(error)") }
         process.waitUntilExit()
         precondition(process.terminationStatus == 0, "The writer process could not copy.")
     }
