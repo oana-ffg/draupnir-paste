@@ -18,11 +18,35 @@ const MAX_FRAME: u64 = 1024 * 1024;
 const MAX_TEXT: u64 = 64 * 1024;
 /// Connection setup and the last instant at which the app may act.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-/// After the request deadline allow for delivery (2 s to ask + 1 s reading),
-/// the server's 500 ms reply write, and 1.5 s for restore, audit and scheduling.
-const REPLY_GRACE: Duration = Duration::from_secs(3)
-    .saturating_add(Duration::from_millis(500))
-    .saturating_add(Duration::from_millis(1500));
+/// Mac: 2 s to ask + 1 s reading, 500 ms socket write and 1.5 s
+/// for clipboard restoration, audit and scheduling after the deadline.
+#[cfg(unix)]
+const REPLY_GRACE: Duration = {
+    const DELIVERY: Duration = Duration::from_secs(3);
+    const WRITE: Duration = Duration::from_millis(500);
+    const MARGIN: Duration = Duration::from_millis(1500);
+    DELIVERY.saturating_add(WRITE).saturating_add(MARGIN)
+};
+
+/// Windows: 2 s delivery + 150 ms settle + 1 s close + 3 s restore
+/// + 1 s pipe write, plus 2.85 s for audit and scheduling.
+#[cfg(any(windows, test))]
+const WINDOWS_REPLY_GRACE: Duration = {
+    const DELIVERY: Duration = Duration::from_secs(2);
+    const SETTLE: Duration = Duration::from_millis(150);
+    const CLOSE: Duration = Duration::from_secs(1);
+    const RESTORE: Duration = Duration::from_secs(3);
+    const WRITE: Duration = Duration::from_secs(1);
+    const MARGIN: Duration = Duration::from_millis(2850);
+    DELIVERY
+        .saturating_add(SETTLE)
+        .saturating_add(CLOSE)
+        .saturating_add(RESTORE)
+        .saturating_add(WRITE)
+        .saturating_add(MARGIN)
+};
+#[cfg(windows)]
+const REPLY_GRACE: Duration = WINDOWS_REPLY_GRACE;
 
 /// Exit statuses. Anything but `UNKNOWN` tells the agent what happened.
 const NOT_DONE: u8 = 1;
@@ -505,6 +529,22 @@ mod tests {
         let (code, advice) = status(Err(Failure::Unknown(anyhow!("lost"))));
         assert_eq!(code, UNKNOWN);
         assert!(advice.contains("--request-id id"));
+    }
+
+    #[test]
+    fn windows_result_wait_covers_clipboard_close_restore_and_pipe_write() {
+        let start = Instant::now();
+        let request_deadline = start + REQUEST_TIMEOUT;
+        let reply_deadline = request_deadline + WINDOWS_REPLY_GRACE;
+        assert_eq!(request_deadline - start, Duration::from_secs(5));
+        assert_eq!(reply_deadline - start, Duration::from_secs(15));
+        #[cfg(windows)]
+        assert_eq!(REPLY_GRACE, WINDOWS_REPLY_GRACE);
+        #[cfg(unix)]
+        assert_eq!(
+            request_deadline + REPLY_GRACE - start,
+            Duration::from_secs(10)
+        );
     }
 
     #[cfg(unix)]
