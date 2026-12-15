@@ -2047,6 +2047,75 @@ fn a_restored_relay_never_resurrects_a_manual_deletion() -> Result<()> {
 }
 
 #[test]
+fn restore_republishes_clearance_from_either_device_without_other_edits() -> Result<()> {
+    for cleared_here in [true, false] {
+        let (relay, a, b, id) = private_import()?;
+        let old = relay.row(&id).unwrap();
+        b.native("declassify", json!({"id":id}))?;
+        b.sync()?;
+        a.sync()?;
+        restore_relay(&relay, &id, old);
+        let restoring = if cleared_here { &b } else { &a };
+        let before = relay.head();
+        restoring.sync()?;
+        assert!(relay.row(&id).unwrap().metadata.is_some());
+        let c = Node::joined(&relay, restoring, "Phone");
+        let repaired = relay.head();
+        assert!(repaired > before);
+        for node in [&a, &b, &c] {
+            node.sync()?;
+            assert!(node.query::<bool>(
+                "SELECT NOT private AND declassified AND NOT pinned AND label='' FROM clips"
+            ));
+            assert_eq!(
+                node.native("list", json!({}))?["items"][0]["grantable"],
+                Rc::ptr_eq(node, &b)
+            );
+        }
+        assert_eq!(relay.head(), repaired);
+    }
+    Ok(())
+}
+
+#[test]
+fn restore_republishes_later_capture_and_grace_without_pin_changes() -> Result<()> {
+    let (relay, a, _, id) = private_import()?;
+    let old = relay.row(&id).unwrap();
+    let repeated = now();
+    a.execute_sql("UPDATE clips SET created=?", [repeated]);
+    a.store(|s| store::queue_put(&s.db, &id, store::EDIT_DATE))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.sync()?;
+    let target = relay.row(&id).unwrap();
+    assert!(target.grace > 0);
+    restore_relay(&relay, &id, old);
+    a.sync()?;
+    let repaired = relay.row(&id).unwrap();
+    assert_eq!(
+        (repaired.anchor, repaired.grace),
+        (target.anchor, target.grace)
+    );
+    Ok(())
+}
+
+#[test]
+fn restore_during_a_pending_clearance_keeps_later_protection() -> Result<()> {
+    let (relay, a, b, id) = private_import()?;
+    let old = relay.row(&id).unwrap();
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Important"}))?;
+    a.sync()?;
+    b.sync()?;
+    b.native("declassify", json!({"id":id}))?;
+    restore_relay(&relay, &id, old);
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    let c = Node::joined(&relay, &b, "Phone");
+    assert!(c.query::<bool>("SELECT pinned AND label='Important' AND declassified FROM clips"));
+    Ok(())
+}
+
+#[test]
 fn a_restored_relay_never_drops_a_pin() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
