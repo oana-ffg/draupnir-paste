@@ -91,6 +91,10 @@ func verifyIsolatedStartups(_ workspace: URL) throws {
         try run("seedHybrid", in: "hybridPending")
         try run("unfinishedHybrid", in: "hybridPending")
     }
+    if #available(macOS 26, *) {
+        try run("commitHybrid", in: "committedHybrid")
+        try run("preserveHybrid", in: "committedHybrid")
+    }
     try run("archiveLifecycle", in: "archiving")
     try run("seed", in: "seed")
     for name in ["incomplete", "unfinished", "committed"] {
@@ -235,6 +239,31 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         try expect(old.slot == .a && keychain.items[.vaultSlots] == "a" && keychain.items[.vaultPublicB] == nil)
         try usable(old)
         try expect(try secretClass() == "secret")
+    case "commitHybrid":
+        guard #available(macOS 26, *), let first = try open().vault else { throw Failure("Vault unavailable") }
+        var store = keychain.store
+        let set = store.set
+        store.set = { account, value in
+            if account == .vaultSlots && value == "b" { throw Failure("Simulated interruption") }
+            try set(account, value)
+        }
+        let reset = try Startup.resetVault(store: store, context: LAContext(), enclave: testRecipient, active: first)
+        try expect(reset.unfinished != nil && keychain.items[.vaultSlots] == "a>b")
+        try expect(try secretClass() == "secret")
+        try keychain.save(saved)
+    case "preserveHybrid":
+        try expect(try open().vault == nil)
+        let before = keychain.items, tags = keychain.tags
+        try expect(before[.vaultEnclaveB] != nil && before[.vaultEnclave] == nil)
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: nil) } != nil)
+        try expect(keychain.items == before && keychain.tags == tags)
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(),
+                                                    enclave: { throw Failure("Enclave busy") }) } != nil)
+        try expect(keychain.items == before && keychain.tags == tags)
+        if #available(macOS 26, *) {
+            try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: testRecipient) } is Failure)
+            try expect(keychain.items == before && keychain.tags == tags)
+        }
     case "committedReset":
         // The core switched, then selecting the new slot failed: the record still says a reset is running.
         guard let old = try open().vault else { throw Failure("Vault unavailable") }

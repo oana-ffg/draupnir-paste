@@ -174,6 +174,15 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
         throw Failure("Used an unavailable vault")
     } catch let error as CoreError where error.code == .vaultUnavailable {}
     let previous = keychain.items[.vaultPublic]
+    // A pre-commit write failure must not block a subsequent reset with no active slot.
+    var partial = keychain.store
+    let add = partial.add
+    partial.add = { account, value, tag in
+        if account == .vaultPublicB { throw Failure("Public key write failed") }
+        try add(account, value, tag)
+    }
+    try expect(failure { try Startup.resetVault(store: partial, context: LAContext(), enclave: recipient) } != nil)
+    try expect(try !VaultSlot.b.exists(keychain.store))
     if let key = try recipient?() {
         let wrong = Startup.EnclaveKey(representation: key.representation, publicKey: key.publicKey,
                                        decapsulate: { _ in SymmetricKey(size: .bits256) })
