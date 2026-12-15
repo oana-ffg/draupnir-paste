@@ -197,6 +197,9 @@ final class ClipboardWatcher {
         if let observed, excluded(observed) { return .success(nil) }
         guard board.changeCount == count, let items = board.pasteboardItems,
               items.allSatisfy({ Clipboard.excluded.isDisjoint(with: $0.types) }) else { return .success(nil) }
+        do {
+            if try ClipboardSnapshot.isProtected(board.name) { return .success(nil) }
+        } catch { return .failure(error) }
         var named = observed?.isEmpty == false
         for item in items where item.types.contains(.source) {
             guard board.changeCount == count else { return .success(nil) }

@@ -78,13 +78,15 @@ struct IOTests {
         }
     }
 
-    /// Text with a concealed marker flagged not-to-be-saved, as some password managers write it through Carbon.
-    private static func notSavedConcealed(_ board: NSPasteboard) throws {
+    /// Carbon protection on the text itself or on a concealed marker.
+    private static func notSaved(_ board: NSPasteboard, concealed: Bool = true) throws {
         var reference: Pasteboard?
         try check(PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr)
         guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
         try check(PasteboardClear(reference) == noErr)
-        try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData, []) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData,
+                                          concealed ? [] : .notSaved) == noErr)
+        guard concealed else { return }
         try check(PasteboardPutItemFlavor(reference, item, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
                                           text("synthetic transaction") as CFData, []) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
@@ -168,7 +170,7 @@ struct IOTests {
             try check(board.writeObjects([item]))
             try check(try snapshot(board, access: .allowed).unrestorable == .protected && provider.requests == 0)
         }
-        try notSavedConcealed(board)
+        try notSaved(board)
         try check(try snapshot(board, access: .allowed).unrestorable == .protected)
 
         // Even a matching transaction cannot override an explicit Carbon not-saved flag.
@@ -467,11 +469,11 @@ struct IOTests {
         }
 
         // Concealed content whose marker cannot be recreated is never put back as plain text.
-        try notSavedConcealed(board)
+        try notSaved(board)
         try expect(.unrestorable) { try transaction(board) { fatalError("Sent over another app's secret.") } }
         try check(board.string(forType: .string) == "hunter2" && board.types?.contains(.concealed) == true)
         let staleConsent = try IOTests.snapshot(board, access: .allowed)
-        try notSavedConcealed(board)
+        try notSaved(board)
         try expect(.clipboardChanged) {
             try transaction(board, prepared: staleConsent, allowUnrestorable: true) { }
         }
@@ -874,6 +876,20 @@ struct IOTests {
     }
 
     // MARK: Capture
+
+    private static func watcherProtection() throws {
+        let board = board(), queue = DispatchQueue(label: "test.notSaved")
+        var captures = 0
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: "test", name: nil) },
+                                       fullscreen: { false }, secureInput: { false }, access: { _ in .allowed }, ocr: { _ in "" }) {
+            if case .captured = $0 { captures += 1 }
+        }
+        queue.sync { watcher.options.paused = false; watcher.poll() }
+        try notSaved(board, concealed: false)
+        try check(try snapshot(board, access: .allowed).unrestorable == .protected)
+        queue.sync { watcher.poll() }
+        try check(watcher.drain(within: .seconds(2)) && captures == 0)
+    }
 
     private static func watcherTests() throws {
         let board = board()
@@ -1310,6 +1326,7 @@ struct IOTests {
             try keyTests()
             try targetTests()
             try imageTests()
+            try watcherProtection()
             try watcherTests()
             try socketTests(socketDirectory(among: Array(CommandLine.arguments.dropFirst())))
             print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper, capture and IPC passed.")

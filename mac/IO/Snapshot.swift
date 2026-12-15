@@ -192,9 +192,7 @@ struct ClipboardSnapshot {
         return String(data: data as Data, encoding: .utf8) == own.transaction
     }
 
-    /// The restorable flavours, and whether they are Draupnir's own concealed copy `own`.
-    private static func read(_ name: NSPasteboard.Name, own: ConcealedCopy?, byteBudget: Int,
-                             timeBudget: TimeInterval) throws -> (items: [[Flavor]], own: Bool) {
+    private static func inspect(_ name: NSPasteboard.Name) throws -> (Pasteboard, Listing, protected: Bool) {
         var reference: Pasteboard?
         guard PasteboardCreate(name.rawValue as CFString, &reference) == noErr, let reference else {
             throw Unrestorable.providerGone
@@ -203,6 +201,18 @@ struct ClipboardSnapshot {
         let listing = try list(reference)
         // Before any data is read, so a protected copy's provider is never asked.
         let protected = listing.contains { $0.flavors.contains(where: protects) }
+        return (reference, listing, protected)
+    }
+
+    /// Check every item's Carbon flags before capture reads even a source marker.
+    static func isProtected(_ name: NSPasteboard.Name) throws -> Bool {
+        try inspect(name).protected
+    }
+
+    /// The restorable flavours, and whether they are Draupnir's own concealed copy `own`.
+    private static func read(_ name: NSPasteboard.Name, own: ConcealedCopy?, byteBudget: Int,
+                             timeBudget: TimeInterval) throws -> (items: [[Flavor]], own: Bool) {
+        let (reference, listing, protected) = try inspect(name)
         if protected && !isOwn(listing, own, in: reference) { throw Unrestorable.protected }
         let started = DispatchTime.now()
         var remaining = byteBudget
