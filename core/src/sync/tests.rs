@@ -769,7 +769,8 @@ fn encrypted_roundtrip_and_authenticated_deletion() -> Result<()> {
 }
 
 #[test]
-fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archive() -> Result<()> {
+fn expired_offline_pin_is_rekeyed_once_and_a_signed_delete_purges_the_whole_capture() -> Result<()>
+{
     let (tmp, mut db) = test_store();
     let root = [7; 32];
     db.paths(&json!({"blobs":db.blobs,"archive":tmp.path().join("archive")}))?;
@@ -810,7 +811,8 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
     assert!(recovered.retention.0, "a pinned clip is kept");
     db.finish_upload(&root, &recovered, true)?;
     assert!(db.next_upload(&root, None)?.is_none());
-    // A signed deletion of the old ID still reaches its archived copy.
+    // A signed deletion of the old ID reaches its archived copy and the
+    // replacement: both are one capture.
     let nonce = Uuid::new_v4().to_string();
     db.receive(
         &root,
@@ -824,7 +826,8 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
         db.archive_search(&json!({}), archive::Reader::Owner)?["items"],
         json!([])
     );
-    assert!(db.has_clip(&new_id)?);
+    assert!(!db.has_clip(&new_id)?);
+    assert!(db.deleted_manually(&new_id)?);
     Ok(())
 }
 
@@ -1832,6 +1835,103 @@ fn a_reissued_repeat_never_unpins_a_peers_reissued_pin() -> Result<()> {
         assert_eq!(node.query::<String>("SELECT id FROM clips"), replacement);
     }
     assert!(relay.row(&replacement).unwrap().keep);
+    Ok(())
+}
+
+/// A relay, two devices and the ID of a capture the relay expired.
+type Expired = (Rc<Relay>, Rc<Node>, Rc<Node>, String);
+
+fn expired_capture() -> Result<Expired> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    a.native("retention", json!({"days":30}))?;
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-40*DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(relay.row(&id).unwrap().expired);
+    Ok((relay, a, b, id))
+}
+
+#[test]
+fn deleting_a_capture_while_a_peer_republishes_it_deletes_the_replacement() -> Result<()> {
+    let (relay, a, b, id) = expired_capture()?;
+    b.native("delete", json!({"id":id}))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    assert!(relay.row(&id).unwrap().proof.is_some());
+    assert!(
+        relay
+            .row(&replacement)
+            .is_some_and(|row| row.deleted && !row.expired)
+    );
+    for node in [&a, &b] {
+        assert!(!node.has(&id) && !node.has(&replacement));
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_a_replacement_purges_the_archived_original() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    {
+        let mut store = a.store.borrow_mut();
+        let blobs = store.blobs.clone();
+        store.paths(&json!({"blobs":blobs,"archive":a.dir.path().join("archive")}))?;
+    }
+    let id = b.capture(json!({"kind":"text","text":"old","created":now()-31*DAY,"source":"app"}));
+    b.sync()?;
+    a.sync()?;
+    a.store
+        .borrow_mut()
+        .maintain(&json!({"syncEnabled":true}))?;
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    relay.sweep();
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    b.sync()?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    assert!(a.has(&replacement));
+    b.native("delete", json!({"id":replacement}))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(!a.has(&replacement));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 0);
+    assert_eq!(
+        a.store
+            .borrow_mut()
+            .archive_search(&json!({}), archive::Reader::Owner)?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_reissue_never_cancels_a_deletion_of_its_replacement() -> Result<()> {
+    let (relay, a, b, id) = expired_capture()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    relay.prune();
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    let replacement = replacement_id(&a.root(), &id);
+    b.sync_once()?;
+    b.sync_once()?;
+    assert!(b.has(&replacement) && b.has(&id));
+    b.native("delete", json!({"id":replacement}))?;
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(!node.has(&id) && !node.has(&replacement));
+    }
+    assert!(relay.row(&replacement).unwrap().deleted);
     Ok(())
 }
 

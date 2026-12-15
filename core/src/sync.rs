@@ -297,6 +297,13 @@ impl Store {
             .prepare("SELECT 1 FROM clips WHERE id=?")?
             .exists([id])?)
     }
+    /// A deletion of `id` is queued here.
+    fn deleting(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
+            .exists([id])?)
+    }
     fn deleted_manually(&self, id: &str) -> Result<bool> {
         Ok(self
             .db
@@ -423,6 +430,11 @@ impl Store {
     /// peer published first.
     fn reissue(&mut self, root: &[u8; 32], id: &str, blob: bool) -> Result<()> {
         let new_id = replacement_id(root, id);
+        // The replacement was deleted, so the capture was.
+        if self.deleted_manually(&new_id)? || self.deleting(&new_id)? {
+            self.delete(id, true)?;
+            return Ok(());
+        }
         let edits: Option<i64> =
             self.db
                 .query_row("SELECT edits FROM pending WHERE id=?", [id], |r| r.get(0))?;
@@ -466,6 +478,10 @@ impl Store {
         }
         tx.execute("DELETE FROM versions WHERE id=?", [id])?;
         tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO lineage VALUES(?,?)",
+            params![new_id, id],
+        )?;
         store::queue_put(&tx, &new_id, edits.unwrap_or(store::EDIT_ALL))?;
         tx.commit()?;
         self.grants.remove(id);
@@ -865,6 +881,15 @@ impl Store {
                 self.db
                     .query_row("SELECT grace FROM clips WHERE id=?", [&id], |r| r.get(0))?;
             value["grace"] = json!(grace);
+            let replaces: Option<String> = self
+                .db
+                .query_row("SELECT replaces FROM lineage WHERE id=?", [&id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if let Some(previous) = replaces {
+                value["replaces"] = json!(previous);
+            }
             let bound = retention_of(&value);
             if let Retention::V2 {
                 keep,
@@ -963,11 +988,9 @@ impl Store {
     /// A live version of an ID this account deleted came back, as after a
     /// relay restore. Delete it there again.
     fn republish_deletion(&mut self, id: &str) -> Result<()> {
+        let queued = self.deleting(id)?;
         let tx = self.db.transaction()?;
-        if !tx
-            .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
-            .exists([id])?
-        {
+        if !queued {
             store::queue_delete(&tx, id)?;
         }
         // A withdrawn clip still here must recognise this deletion as its own.
@@ -997,16 +1020,23 @@ impl Store {
             .db
             .prepare("SELECT 1 FROM withdrawals WHERE id=? AND nonce=?")?
             .exists(params![id, nonce])?;
+        // The deletion covers the capture's whole lineage.
+        let members = archive::lineage(&self.db, id)?;
         if !own {
             self.delete_remote(id, true)?;
         }
         let tx = self.db.transaction()?;
-        tx.execute("DELETE FROM pending WHERE id=?", [id])?;
-        tx.execute("DELETE FROM versions WHERE id=?", [id])?;
-        tx.execute(
-            "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
-            params![id, now()],
-        )?;
+        for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            tx.execute(
+                "DELETE FROM pending WHERE id=? AND (?2 OR op!='delete')",
+                params![member, member == id],
+            )?;
+            tx.execute("DELETE FROM versions WHERE id=?", [member])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
+                params![member, now()],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -1023,8 +1053,28 @@ impl Store {
             decrypt(root, cipher, &aad(id, nonce, retention))
                 .map_err(|_| set_aside("undecryptable"))?,
         );
-        let data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
+        let mut data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
         drop(raw);
+        // A replacement names the capture it replaces, which only a device
+        // of this account can do.
+        let replaces = match data.as_object_mut().and_then(|o| o.remove("replaces")) {
+            None => None,
+            Some(Value::String(previous)) if replacement_id(root, &previous) == id => {
+                Some(previous)
+            }
+            Some(_) => return Err(set_aside("invalid")),
+        };
+        if let Some(previous) = &replaces {
+            self.db.execute(
+                "INSERT OR IGNORE INTO lineage VALUES(?,?)",
+                params![id, previous],
+            )?;
+            // The capture was deleted here before its replacement arrived.
+            if self.deleted_manually(previous)? || self.deleting(previous)? {
+                self.delete(id, true)?;
+                return self.republish_deletion(id);
+            }
+        }
         let pending: Option<(String, Option<i64>)> = self
             .db
             .query_row("SELECT op,edits FROM pending WHERE id=?", [id], |r| {

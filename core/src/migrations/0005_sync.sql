@@ -5,6 +5,11 @@
 -- uploads queued before: they merge without dropping a pin or label.
 ALTER TABLE pending ADD COLUMN edits INTEGER;
 
+-- A replacement published after the relay expired the capture it replaces.
+-- Both are one capture: a manual deletion of either deletes both.
+CREATE TABLE lineage(id TEXT PRIMARY KEY, replaces TEXT NOT NULL);
+CREATE INDEX lineage_replaces ON lineage(replaces);
+
 -- Clips withdrawn from the relay while this device keeps them (made private).
 -- nonce is that of the signed deletion this device sent: its own echo leaves
 -- the local copy alone, any other deletion of the ID still removes it.

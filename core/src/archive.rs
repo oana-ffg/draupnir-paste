@@ -414,6 +414,20 @@ fn index(db: &Connection, id: &str, hash: &str, item: &Value) -> Result<()> {
     Ok(())
 }
 
+/// Other IDs of the same capture: replacements published after the relay
+/// expired it, what they replaced, and so on.
+pub(super) fn lineage(db: &Connection, id: &str) -> Result<Vec<String>> {
+    Ok(db
+        .prepare(
+            "WITH RECURSIVE members(id) AS (SELECT ?1
+               UNION SELECT l.id FROM lineage l JOIN members m ON l.replaces=m.id
+               UNION SELECT l.replaces FROM lineage l JOIN members m ON l.id=m.id)
+             SELECT id FROM members WHERE id!=?1",
+        )?
+        .query_map([id], |r| r.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// Remove a clip, its attachment and, when purged, its archived copy.
 /// Returns the files journalled for removal.
 fn remove_clip(
@@ -1300,19 +1314,39 @@ impl Store {
         Ok(())
     }
 
-    /// Remove a clip and its files now. Returns how many files wait.
+    /// Remove a clip and its files now. Returns how many files wait. A
+    /// manual deletion covers the whole lineage of the capture; a published
+    /// one is sent for every member, so archives that hold only one purge it.
     fn delete_now(&mut self, id: &str, purge: bool, publish: bool) -> Result<i64> {
         let tx = self.db.transaction()?;
-        let paths = remove_clip(
-            &tx,
-            &self.blobs,
-            self.archive.as_deref(),
-            id,
-            purge,
-            publish,
-        )?;
+        let members = if purge { lineage(&tx, id)? } else { Vec::new() };
+        let mut paths = Vec::new();
+        for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            paths.extend(remove_clip(
+                &tx,
+                &self.blobs,
+                self.archive.as_deref(),
+                member,
+                purge,
+                publish,
+            )?);
+            // Members already deleted, or being deleted, need nothing more.
+            if publish
+                && member != id
+                && !tx
+                    .prepare(
+                        "SELECT 1 FROM pending WHERE id=?1 AND op='delete'
+                         UNION ALL SELECT 1 FROM tombstones WHERE id=?1 AND manual",
+                    )?
+                    .exists([member])?
+            {
+                store::queue_delete(&tx, member)?;
+            }
+        }
         tx.commit()?;
-        self.grants.remove(id);
+        for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
+            self.grants.remove(member);
+        }
         remove_now(&self.db, &paths)
     }
 
