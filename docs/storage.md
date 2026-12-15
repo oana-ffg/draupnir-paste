@@ -1,6 +1,6 @@
 # Storage and recovery
 
-Keep the SQLCipher database on internal storage. Its encrypted tables hold searchable history, the archive manifest, the cleanup queue and desktop storage paths. Use dedicated local folders for blobs and the optional archive. The app only opens individual files during an operation. Disconnecting an external drive leaves text history available. Operations needing absent files report an error or maintenance warning.
+Keep the SQLCipher database on internal storage. Its encrypted tables hold searchable history, the archive manifest, the cleanup queue and desktop storage paths. Use dedicated local folders for blobs and the optional archive. The app only opens individual files during an operation. Disconnecting an external drive leaves text history available. Operations needing absent files report an error or a `storage_unavailable` problem.
 
 ## Moving storage
 
@@ -12,9 +12,11 @@ Save GUI preferences after success, including success with a cleanup warning. A 
 
 ## Retention and deletion
 
-Run `maintain` hourly, including offline. Surface any returned `warning`. The default history window is 30 days. Zero disables ordinary expiry. Pins, labels and the unpin grace period protect items. With an archive configured, a failure to preserve an eligible clip leaves it active for retry. Other clips can still expire. A synced profile waits for server tombstones before expiring syncable clips. File paths stay device-local and never enter the archive.
+Run `maintain {syncEnabled}` hourly, including offline, passing whether sync is currently enabled. It returns `{problems:[{code,message}],more:bool}`; call again soon while `more` is true. The default history window is 30 days. Zero disables ordinary expiry. Pins, labels and the unpin grace period protect items. Clips that never sync, and every clip while sync is off, expire by the local setting alone. While sync is on, a synced clip expires when the relay's tombstone arrives, or 16 days past retention without one unless its upload is still pending. File paths stay device-local and never enter the archive.
 
-Manual deletion removes active and archived entries in one transaction and queues a cloud deletion for syncable clips. If storage is offline, the records disappear immediately. Physical cleanup retries after reconnection. Remote manual deletions also purge the archive. Automatic expiry keeps preserved copies.
+With an archive configured, maintenance mirrors expirable clips into it well before expiry, at most 16 files per call, so preservation receipts reach the relay early. It verifies the copy again just before removing a clip from history. A damaged or missing copy is rewritten from history (`archive_repaired`). A clip that cannot be preserved stays in history for retry (`archive_failed`). An offline archive or blob folder is reported as `storage_unavailable`; text history continues.
+
+Manual deletion removes active and archived entries in one transaction and queues a signed cloud deletion, also for items only in the archive. It returns `{problems}` and succeeds while storage is offline; physical cleanup retries after reconnection. Remote manual deletions also purge the archive, even after the clip expired from history here. Automatic expiry keeps preserved copies.
 
 The Sensitive Vault always expires entries at 30 days. Maintenance removes expired records and unreferenced daily epoch keys independently of ordinary retention. Logical deletion cannot erase prior filesystem snapshots or backups.
 

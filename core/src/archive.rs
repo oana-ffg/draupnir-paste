@@ -6,6 +6,46 @@ use std::path::{Path, PathBuf};
 
 const MAX_HEADER: usize = 8 * 1024 * 1024;
 const MAX_BLOB: usize = 25 * 1024 * 1024 + 40;
+/// Archive files written or verified per maintenance call.
+const ARCHIVE_BATCH: usize = 16;
+
+/// A current condition for the shell's problem list. Never clip content or paths.
+pub(super) fn problem(code: &str, message: impl Into<String>) -> Value {
+    json!({"code":code,"message":message.into()})
+}
+
+pub(super) fn storage_problem(waiting: i64) -> Value {
+    problem(
+        sync::STORAGE,
+        format!("Reconnect storage. {waiting} items are waiting for it."),
+    )
+}
+
+pub(super) fn repaired_problem(repaired: usize) -> Value {
+    problem(
+        "archive_repaired",
+        format!("Replaced {repaired} damaged archive files from history. Check the archive drive."),
+    )
+}
+
+/// How `archive_one` found the preserved copy.
+#[derive(PartialEq, Debug)]
+pub(super) enum Archived {
+    Verified,
+    Written,
+    /// The copy was damaged or missing and was written again.
+    Repaired,
+}
+
+/// Whether a preserved copy can back a receipt.
+pub(super) enum Preserved {
+    Verified,
+    Repaired,
+    /// Archive storage is offline. Try again later.
+    Unavailable,
+    /// Damaged, and history no longer holds the item.
+    Lost,
+}
 
 fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
     let blobs = store::dir(req(q, "blobs")?)?;
@@ -101,6 +141,51 @@ fn forget_archive(db: &Connection, root: Option<&Path>, id: &str) -> Result<bool
     Ok(found)
 }
 
+/// Bounded archive work of one maintenance call.
+struct Work {
+    budget: usize,
+    done: usize,
+    failed: usize,
+    repaired: usize,
+    waiting: i64,
+    error: Option<String>,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        Self {
+            budget: ARCHIVE_BATCH,
+            done: 0,
+            failed: 0,
+            repaired: 0,
+            waiting: 0,
+            error: None,
+        }
+    }
+}
+
+impl Work {
+    /// Archive or verify one clip. Failures keep it in history and are
+    /// reported once per call with the first error.
+    fn archive(&mut self, store: &mut Store, id: &str) -> bool {
+        self.budget -= 1;
+        match store.archive_one(id) {
+            Ok(outcome) => {
+                self.done += 1;
+                if outcome == Archived::Repaired {
+                    self.repaired += 1;
+                }
+                true
+            }
+            Err(error) => {
+                self.failed += 1;
+                self.error.get_or_insert_with(|| error.to_string());
+                false
+            }
+        }
+    }
+}
+
 #[derive(PartialEq)]
 enum ReadMode {
     Header,
@@ -193,14 +278,26 @@ impl Store {
         Ok(result)
     }
 
+    /// Manual deletion, the primitive behind deleting from history and from
+    /// the archive. It queues the signed deletion for every device. Files
+    /// that cannot be removed yet stay journalled and are reported.
     pub fn delete(&mut self, id: &str, manual: bool) -> Result<Value> {
         self.remove_clip(id, manual, manual)?;
-        if manual {
-            cleanup(&self.db)?;
+        let pending = drain(&self.db)?;
+        let problems = if pending > 0 {
+            vec![storage_problem(pending as i64)]
         } else {
-            drain(&self.db)?;
-        }
-        Ok(json!({}))
+            Vec::new()
+        };
+        Ok(json!({"problems":problems}))
+    }
+
+    pub(super) fn blobs_ready(&self) -> bool {
+        self.blobs.is_dir()
+    }
+
+    pub(super) fn archive_ready(&self) -> bool {
+        self.archive.as_deref().is_some_and(Path::is_dir)
     }
 
     pub fn delete_remote(&mut self, id: &str, manual: bool) -> Result<()> {
@@ -236,7 +333,15 @@ impl Store {
         Ok(())
     }
 
-    pub fn maintain(&mut self) -> Result<Value> {
+    /// Expire history by the local retention setting. While sync is
+    /// enabled, synced clips wait for the relay's tombstone, but never longer
+    /// than `RELAY_HOLD` past retention unless an upload is still pending.
+    /// With an archive, expirable clips are mirrored early so receipts reach
+    /// the relay before items fall due, and verified once more before removal.
+    pub fn maintain(&mut self, q: &Value) -> Result<Value> {
+        let sync_enabled = q["syncEnabled"]
+            .as_bool()
+            .ok_or_else(|| coded("invalid", "maintain needs syncEnabled"))?;
         let time = now();
         self.slots.prune(time);
         self.grants.retain(|_, expires| *expires > time);
@@ -249,56 +354,105 @@ impl Store {
             [],
         )?;
         tx.commit()?;
-        let days: i64 = self.days()?;
-        let synced = self
-            .db
-            .prepare("SELECT 1 FROM settings WHERE k='account'")?
-            .exists([])?;
-        let mut warnings = Vec::new();
         drain(&self.db)?;
-        let mut failed = 0;
+        let mut work = Work::default();
+        let days = self.days()?;
         if days > 0 {
-            let mut statement = self.db.prepare(
-                "SELECT id,hoardable,syncable FROM clips
-                 WHERE created<=? AND grace<=? AND NOT pinned AND label=''",
-            )?;
-            let expired = statement
-                .query_map(params![time - days * DAY, time], |r| {
+            if self.archive.is_some() {
+                self.mirror(&mut work)?;
+            }
+            self.expire(time - days * DAY, sync_enabled, &mut work)?;
+        }
+        // An expiry tombstone has done its job once the clip is gone.
+        self.db.execute(
+            "DELETE FROM tombstones WHERE NOT manual
+             AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=tombstones.id)",
+            [],
+        )?;
+        let mut problems = Vec::new();
+        if let Some(error) = work.error {
+            problems.push(problem(
+                "archive_failed",
+                format!(
+                    "Could not preserve {} items. They stay in history for retry. {error}",
+                    work.failed
+                ),
+            ));
+        }
+        if work.repaired > 0 {
+            problems.push(repaired_problem(work.repaired));
+        }
+        let pending = drain(&self.db)? as i64;
+        if work.waiting + pending > 0 {
+            problems.push(storage_problem(work.waiting + pending));
+        }
+        Ok(json!({"problems":problems,"more":work.budget == 0 && work.done > 0}))
+    }
+
+    fn mirror(&mut self, work: &mut Work) -> Result<()> {
+        let unarchived = "SELECT id FROM clips WHERE hoardable AND NOT pinned AND label=''
+             AND NOT EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)";
+        if !self.archive_ready() {
+            work.waiting +=
+                self.db
+                    .query_row(&format!("SELECT count(*) FROM ({unarchived})"), [], |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+            return Ok(());
+        }
+        let ids = self
+            .db
+            .prepare(&format!("{unarchived} ORDER BY created LIMIT ?"))?
+            .query_map([work.budget as i64], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            work.archive(self, &id);
+        }
+        Ok(())
+    }
+
+    fn expire(&mut self, cutoff: i64, sync_enabled: bool, work: &mut Work) -> Result<()> {
+        let candidates = self
+            .db
+            .prepare(
+                "SELECT id,hoardable,
+                   EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id),
+                   NOT syncable OR NOT ?3
+                   OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
+                   OR (created<=?4 AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id))
+                 FROM clips WHERE created<=?1 AND grace<=?2 AND NOT pinned AND label=''",
+            )?
+            .query_map(
+                params![cutoff, now(), sync_enabled, cutoff - sync::RELAY_HOLD],
+                |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, bool>(1)?,
                         r.get::<_, bool>(2)?,
+                        r.get::<_, bool>(3)?,
                     ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(statement);
-            for (id, hoardable, syncable) in expired {
-                if hoardable
-                    && self.archive.is_some()
-                    && let Err(e) = self.archive_one(&id)
-                {
-                    if failed == 0 {
-                        warnings.push(format!("Preservation failed. {e}"));
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, hoardable, archived, due) in candidates {
+            if !due {
+                continue;
+            }
+            if hoardable && self.archive.is_some() {
+                if !self.archive_ready() {
+                    // Unarchived ones were counted by `mirror`.
+                    if archived {
+                        work.waiting += 1;
                     }
-                    failed += 1;
                     continue;
                 }
-                if !synced || !syncable {
-                    self.remove_clip(&id, false, false)?;
+                if work.budget == 0 || !work.archive(self, &id) {
+                    continue;
                 }
             }
+            self.remove_clip(&id, false, false)?;
         }
-        if failed > 0 {
-            warnings.push(format!("Retained {failed} items in history for retry."));
-        }
-        if let Err(e) = cleanup(&self.db) {
-            warnings.push(e.to_string());
-        }
-        if warnings.is_empty() {
-            Ok(json!({}))
-        } else {
-            Ok(json!({"warning":warnings.join(" ")}))
-        }
+        Ok(())
     }
 
     // Framing: encrypted JSON header length, encrypted JSON, optional encrypted
@@ -334,13 +488,16 @@ impl Store {
         Ok(item)
     }
 
-    pub fn archive_one(&mut self, id: &str) -> Result<()> {
+    /// Preserve an active clip, or verify its preserved copy. A damaged or
+    /// missing copy is written again while the archive drive is present.
+    pub fn archive_one(&mut self, id: &str) -> Result<Archived> {
         ensure!(
             self.db
                 .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
                 .exists([id])?,
             "ineligible for preservation"
         );
+        let mut outcome = Archived::Written;
         if let Some(hash) = self
             .db
             .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| {
@@ -348,8 +505,19 @@ impl Store {
             })
             .optional()?
         {
-            self.read_archive(id, &hash, ReadMode::Verify)?;
-            return Ok(());
+            match self.read_archive(id, &hash, ReadMode::Verify) {
+                Ok(_) => return Ok(Archived::Verified),
+                Err(_) if !self.archive_ready() => {
+                    return Err(coded(sync::STORAGE, "Archive storage is unavailable."));
+                }
+                Err(_) => {
+                    let tx = self.db.transaction()?;
+                    forget_archive(&tx, self.archive.as_deref(), id)?;
+                    tx.commit()?;
+                    drain(&self.db)?;
+                    outcome = Archived::Repaired;
+                }
+            }
         }
         let path = archive_path(self.archive.as_deref().context("archive unconfigured")?, id);
         let (mut value, has_blob) = self.metadata(id)?;
@@ -381,7 +549,35 @@ impl Store {
         )?;
         retain(&tx, &path)?;
         tx.commit()?;
-        Ok(())
+        Ok(outcome)
+    }
+
+    /// Check the preserved copy behind a receipt.
+    pub(super) fn preserved(&mut self, id: &str) -> Result<Preserved> {
+        if !self.archive_ready() {
+            return Ok(Preserved::Unavailable);
+        }
+        let active = self
+            .db
+            .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
+            .exists([id])?;
+        if active {
+            return match self.archive_one(id) {
+                Ok(Archived::Repaired) => Ok(Preserved::Repaired),
+                Ok(_) => Ok(Preserved::Verified),
+                Err(_) if !self.archive_ready() => Ok(Preserved::Unavailable),
+                Err(error) => Err(error),
+            };
+        }
+        let hash: String =
+            self.db
+                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0))?;
+        Ok(match self.read_archive(id, &hash, ReadMode::Verify) {
+            Ok(_) => Preserved::Verified,
+            Err(_) if !self.archive_ready() => Preserved::Unavailable,
+            // Reported as a persistent problem by sync.
+            Err(_) => Preserved::Lost,
+        })
     }
 
     pub fn archive_search(&self, q: &Value) -> Result<Value> {
@@ -439,10 +635,24 @@ mod tests {
             .db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
     }
+    fn unsynced() -> Value {
+        json!({"syncEnabled":false})
+    }
+    fn codes(result: &Value) -> Vec<&str> {
+        result["problems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["code"].as_str().unwrap())
+            .collect()
+    }
     #[test]
     fn encrypted_roundtrip_and_manual_delete() -> Result<()> {
         let (_root, mut store, id) = archived_store()?;
-        assert_eq!(store.maintain()?, json!({}));
+        assert_eq!(
+            store.maintain(&unsynced())?,
+            json!({"problems":[],"more":false})
+        );
         assert_eq!(count(&store, "clips")?, 0);
         assert_eq!(count(&store, "pending")?, 0);
         assert!(!store.blobs.join(&id).exists());
@@ -468,7 +678,7 @@ mod tests {
         let restored = req(&capture, "id")?;
         assert_ne!(id, restored);
         assert_eq!(store.full(restored)?["data"], b64(b"image contents"));
-        store.delete(&id, true)?;
+        assert_eq!(store.delete(&id, true)?, json!({"problems":[]}));
         assert!(!file.exists());
         assert_eq!(count(&store, "archives")?, 0);
         assert!(
@@ -480,10 +690,10 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn tampering_blocks_expiry_and_restore() -> Result<()> {
+    fn damage_is_repaired_from_history_and_blocks_restore_without_it() -> Result<()> {
         let (_root, mut store, id) = archived_store()?;
-        store.archive_one(&id)?;
-        store.archive_one(&id)?;
+        assert_eq!(store.archive_one(&id)?, Archived::Written);
+        assert_eq!(store.archive_one(&id)?, Archived::Verified);
         let file = archive_path(store.archive.as_ref().unwrap(), &id);
         let mut bytes = fs::read(&file)?;
         *bytes.last_mut().unwrap() ^= 1;
@@ -493,17 +703,24 @@ mod tests {
             Origin::Local,
         )?;
         store.db.execute("UPDATE clips SET created=0", [])?;
-        assert!(store.maintain()?["warning"].is_string());
-        assert_eq!(count(&store, "clips")?, 1);
+        assert_eq!(codes(&store.maintain(&unsynced())?), ["archive_repaired"]);
+        assert_eq!(count(&store, "clips")?, 0);
         assert_eq!(count(&store, "archives")?, 2);
-        assert!(store.archive_restore(&json!({"id":id})).is_err());
-        assert!(store.full(&id).is_ok());
+        store.archive_restore(&json!({"id":id}))?;
+        // Once history no longer holds it, damage blocks restore.
+        let mut bytes = fs::read(&file)?;
         bytes[4] ^= 1;
         fs::write(&file, bytes)?;
+        assert!(store.archive_restore(&json!({"id":id})).is_err());
         assert!(store.archive_search(&json!({"query":"pic"})).is_err());
         store.delete_remote(&id, true)?;
         assert_eq!(count(&store, "archives")?, 1);
-        assert_eq!(count(&store, "pending")?, 0);
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM pending WHERE op='delete'")?
+                .exists([])?
+        );
         assert!(!file.exists());
         Ok(())
     }
@@ -538,28 +755,32 @@ mod tests {
     }
 
     #[test]
-    fn unplug_defers_expiry_and_retries_manual_cleanup() -> Result<()> {
+    fn unplugged_archive_defers_expiry_but_not_manual_deletion() -> Result<()> {
         let (root, mut store, id) = archived_store()?;
         let archive = store.archive.clone().unwrap();
         let unplugged = root.path().join("unplugged");
         fs::rename(&archive, &unplugged)?;
-        assert!(store.maintain()?["warning"].is_string());
+        assert_eq!(codes(&store.maintain(&unsynced())?), [sync::STORAGE]);
         assert!(store.full(&id).is_ok());
         assert_eq!(count(&store, "archives")?, 0);
         fs::rename(&unplugged, &archive)?;
         store.archive_one(&id)?;
         fs::rename(&archive, &unplugged)?;
-        assert!(store.delete(&id, true).is_err());
+        // The deletion succeeds now. Only the file removal waits.
+        assert_eq!(codes(&store.delete(&id, true)?), [sync::STORAGE]);
         assert_eq!(count(&store, "clips")?, 0);
         assert_eq!(count(&store, "archives")?, 0);
         assert_eq!(count(&store, "garbage")?, 1);
         fs::rename(unplugged, &archive)?;
-        assert_eq!(store.maintain()?, json!({}));
+        assert_eq!(
+            store.maintain(&unsynced())?,
+            json!({"problems":[],"more":false})
+        );
         assert!(!archive_path(&archive, &id).exists());
         Ok(())
     }
     #[test]
-    fn retention_protects_labels_pins_grace_and_synced_items() -> Result<()> {
+    fn retention_protects_labels_pins_grace_and_unsent_items() -> Result<()> {
         let (_root, mut store, id) = archived_store()?;
         for (pinned, label) in [(true, ""), (false, "board")] {
             store.capture(
@@ -570,19 +791,18 @@ mod tests {
         store
             .db
             .execute("UPDATE clips SET created=0,grace=?", [now() + DAY])?;
-        store.maintain()?;
+        store.maintain(&unsynced())?;
         assert_eq!(count(&store, "clips")?, 3);
+        // Mirrored ahead of expiry.
+        assert_eq!(count(&store, "archives")?, 1);
         store.db.execute("UPDATE clips SET grace=0", [])?;
         store.set_days(0, false)?;
-        store.maintain()?;
+        store.maintain(&unsynced())?;
         assert_eq!(count(&store, "clips")?, 3);
         store.set_days(30, false)?;
-        store
-            .db
-            .execute("INSERT INTO settings VALUES('account','test')", [])?;
-        store.maintain()?;
+        // While synced, a clip that has not reached the relay stays.
+        store.maintain(&json!({"syncEnabled":true}))?;
         assert_eq!(count(&store, "clips")?, 3);
-        assert_eq!(count(&store, "archives")?, 1);
         store.delete_remote(&id, false)?;
         assert_eq!(count(&store, "clips")?, 2);
         assert_eq!(count(&store, "archives")?, 1);
@@ -597,7 +817,7 @@ mod tests {
         store.set_days(0, false)?;
         store.deposit("expired", now() - 30 * DAY, "test", "password", &json!({}))?;
         store.deposit("fresh", now(), "test", "password", &json!({}))?;
-        store.maintain()?;
+        store.maintain(&unsynced())?;
         assert_eq!(count(&store, "vault")?, 1);
         assert_eq!(count(&store, "epochs")?, 1);
         assert!(

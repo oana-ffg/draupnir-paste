@@ -1,0 +1,1472 @@
+//! Engine tests. The in-process relay follows `worker/index.js`: admission,
+//! paging, tombstones, pruning, tickets and the device registry.
+use super::*;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
+use transport::{Reply, Request};
+
+const ORIGIN: &str = "https://relay.test";
+const GRACE: i64 = 14 * DAY;
+
+#[derive(Clone)]
+struct Row {
+    cursor: i64,
+    nonce: String,
+    expires: i64,
+    cipher: Option<Vec<u8>>,
+    object: Option<String>,
+    deleted: bool,
+    expired: bool,
+    proof: Option<String>,
+    preserved: bool,
+    received: i64,
+}
+
+impl Row {
+    fn wire(&self, id: &str, size: Option<usize>) -> Value {
+        json!({
+            "cursor":self.cursor,"id":id,"nonce":self.nonce,"expires":self.expires,
+            "deleted":self.deleted,"expired":self.expired,"proof":self.proof,
+            "blob":self.object.is_some(),"cipher":self.cipher.as_ref().map(b64),"size":size,
+        })
+    }
+}
+
+struct Registered {
+    digest: String,
+    revoked: bool,
+    label: Option<String>,
+    created: i64,
+    last_seen: i64,
+}
+
+struct Ticket {
+    issuer: String,
+    check: String,
+    expires: i64,
+    device: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    time: i64,
+    epoch: String,
+    next: i64,
+    devices: BTreeMap<String, Registered>,
+    history: BTreeMap<String, Row>,
+    /// Pruned signed deletions, still part of snapshots.
+    deletions: BTreeMap<String, Row>,
+    retired: BTreeMap<String, i64>,
+    operations: HashMap<String, String>,
+    objects: HashMap<String, Vec<u8>>,
+    uploads: HashMap<String, (String, usize)>,
+    tickets: HashMap<String, Ticket>,
+    routes: Vec<String>,
+    throttle: bool,
+}
+
+fn status(code: u16) -> Reply {
+    Reply {
+        status: code,
+        retry_after: None,
+        body: b"{\"ok\":false}".to_vec(),
+    }
+}
+
+fn reply(body: Value) -> Reply {
+    Reply {
+        status: 200,
+        retry_after: None,
+        body: body.to_string().into_bytes(),
+    }
+}
+
+fn header<'a>(request: &'a Request<'_>, name: &str) -> Option<&'a str> {
+    request
+        .headers
+        .iter()
+        .find(|(key, _)| *key == name)
+        .map(|(_, value)| *value)
+}
+
+impl State {
+    fn cursor(&mut self) -> i64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn handle(&mut self, route: &str, request: &Request<'_>) -> Reply {
+        if std::mem::take(&mut self.throttle) {
+            return Reply {
+                retry_after: Some(7),
+                ..status(429)
+            };
+        }
+        if route == "/v1/join" {
+            return self.join(&serde_json::from_slice(request.body).unwrap());
+        }
+        let Some(device) = self.authenticate(request) else {
+            return status(401);
+        };
+        if route == "/v1/stream" {
+            let key = header(request, "X-Object").unwrap().to_owned();
+            return match self.uploads.get(&key) {
+                Some((_, size))
+                    if *size == request.body.len() && !self.objects.contains_key(&key) =>
+                {
+                    self.objects.insert(key, request.body.to_vec());
+                    status(204)
+                }
+                _ => status(409),
+            };
+        }
+        let body: Value = serde_json::from_slice(request.body).unwrap();
+        match route {
+            "/v1/pull" => self.pull(&device, &body),
+            "/v1/push" => self.push(&body),
+            "/v1/upload" => {
+                let key = Uuid::new_v4().to_string();
+                let size = body["size"].as_u64().unwrap() as usize;
+                self.uploads
+                    .insert(key.clone(), (s(&body, "nonce").to_owned(), size));
+                reply(json!({"key":key,"url":null}))
+            }
+            "/v1/blob" => match self.history.get(s(&body, "id")) {
+                Some(row) if row.nonce == s(&body, "nonce") && row.object.is_some() => {
+                    match self.objects.get(row.object.as_ref().unwrap()) {
+                        Some(bytes) => Reply {
+                            status: 200,
+                            retry_after: None,
+                            body: bytes.clone(),
+                        },
+                        None => status(410),
+                    }
+                }
+                _ => status(409),
+            },
+            "/v1/record" => {
+                let (id, nonce) = (s(&body, "id"), s(&body, "nonce"));
+                let row = self
+                    .history
+                    .get(id)
+                    .or_else(|| self.deletions.get(id))
+                    .filter(|row| row.nonce == nonce);
+                reply(json!({"change":row.map(|row| row.wire(id, self.size(row)))}))
+            }
+            "/v1/receipt" => {
+                for item in body["items"].as_array().unwrap() {
+                    if let Some(row) = self.history.get_mut(s(item, "id"))
+                        && row.nonce == s(item, "nonce")
+                        && !row.deleted
+                    {
+                        row.preserved = true;
+                    }
+                }
+                status(204)
+            }
+            "/v1/label" => {
+                self.devices.get_mut(&device).unwrap().label =
+                    body["label"].as_str().map(Into::into);
+                status(204)
+            }
+            "/v1/devices" => {
+                let devices = self
+                    .devices
+                    .iter()
+                    .filter(|(_, d)| !d.revoked)
+                    .map(|(id, d)| {
+                        json!({"id":id,"label":d.label,"created":d.created,"lastSeen":d.last_seen})
+                    })
+                    .collect::<Vec<_>>();
+                reply(json!({"devices":devices}))
+            }
+            "/v1/revoke" => match self.devices.get_mut(s(&body, "device")) {
+                Some(target) => {
+                    target.revoked = true;
+                    let issuer = s(&body, "device").to_owned();
+                    self.tickets
+                        .retain(|_, t| t.issuer != issuer || t.device.is_some());
+                    status(204)
+                }
+                None => status(404),
+            },
+            "/v1/ticket" => {
+                let open = self
+                    .tickets
+                    .values()
+                    .filter(|t| t.issuer == device && t.device.is_none() && t.expires > self.time)
+                    .count();
+                if open >= 4 {
+                    return status(409);
+                }
+                let expires = self.time + 600;
+                self.tickets.insert(
+                    s(&body, "digest").to_owned(),
+                    Ticket {
+                        issuer: device,
+                        check: s(&body, "check").to_owned(),
+                        expires,
+                        device: None,
+                    },
+                );
+                reply(json!({"expires":expires}))
+            }
+            "/v1/pair" => status(410),
+            _ => status(404),
+        }
+    }
+
+    fn authenticate(&mut self, request: &Request<'_>) -> Option<String> {
+        let device = header(request, "X-Device")?;
+        let token = header(request, "Authorization")?.strip_prefix("Bearer ")?;
+        let time = self.time;
+        let known = self.devices.get_mut(device)?;
+        if known.revoked || known.digest != secret_digest(token) {
+            return None;
+        }
+        known.last_seen = time;
+        Some(device.to_owned())
+    }
+
+    fn size(&self, row: &Row) -> Option<usize> {
+        row.object
+            .as_ref()
+            .and_then(|key| self.uploads.get(key))
+            .map(|(_, size)| *size)
+    }
+
+    fn pull(&mut self, _device: &str, body: &Value) -> Reply {
+        let cursor = body["cursor"].as_i64().unwrap();
+        let from = cursor.abs();
+        let floor = self.retired.values().copied().max().unwrap_or(0);
+        let head = self
+            .history
+            .values()
+            .map(|r| r.cursor)
+            .max()
+            .unwrap_or(0)
+            .max(floor);
+        let reset = cursor != 0 && (from > head || (cursor > 0 && cursor < floor));
+        let mut rows = self
+            .history
+            .iter()
+            .chain(&self.deletions)
+            .filter(|(_, row)| row.cursor > from)
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(_, row)| row.cursor);
+        let mut changes = Vec::new();
+        let mut last = None;
+        if !reset {
+            for (id, row) in rows.into_iter().take(16) {
+                if row.object.is_some() && !changes.is_empty() {
+                    break;
+                }
+                changes.push(row.wire(id, self.size(row)));
+                last = Some(row.cursor);
+                if row.object.is_some() {
+                    break;
+                }
+            }
+        }
+        let next = last.unwrap_or(floor.max(from));
+        let due = self
+            .history
+            .values()
+            .filter(|r| r.expires > 0 && !r.preserved && !r.deleted)
+            .map(|r| r.expires.max(r.received))
+            .min();
+        let overdue = due.filter(|due| *due <= self.time - 2 * DAY);
+        reply(json!({
+            "changes":changes,"reset":reset,"overdue":overdue.is_some(),"overdueSince":overdue,
+            "epoch":self.epoch,"serverTime":self.time,
+            "cursor":if reset { 0 } else if next < floor { -next } else { next },
+        }))
+    }
+
+    fn push(&mut self, body: &Value) -> Reply {
+        let (id, nonce) = (s(body, "id").to_owned(), s(body, "nonce").to_owned());
+        let deleted = body["deleted"].as_bool().unwrap();
+        let expected = body["expected"].as_str();
+        let key = body["key"].as_str();
+        let row = self.history.get(&id);
+        let admitted = !self.deletions.contains_key(&id)
+            && (deleted || !self.retired.contains_key(&id))
+            && !row.is_some_and(|r| r.deleted && (!r.expired || !deleted))
+            && !self.operations.contains_key(&nonce)
+            && (deleted || expected == row.map(|r| r.nonce.as_str()))
+            && key.is_none_or(|key| {
+                self.objects.contains_key(key)
+                    && self.uploads.get(key).is_some_and(|(n, _)| *n == nonce)
+            });
+        if admitted {
+            let cursor = self.cursor();
+            let cipher = body["cipher"].as_str().map(|c| decode(c).unwrap());
+            self.history.insert(
+                id.clone(),
+                Row {
+                    cursor,
+                    nonce: nonce.clone(),
+                    expires: body["expires"].as_i64().unwrap(),
+                    cipher,
+                    object: key.map(Into::into),
+                    deleted,
+                    expired: false,
+                    proof: body["proof"].as_str().map(Into::into),
+                    preserved: false,
+                    received: self.time,
+                },
+            );
+            self.operations.insert(nonce.clone(), id.clone());
+        }
+        let row = self.history.get(&id);
+        let manual =
+            row.is_some_and(|r| r.deleted && !r.expired) || self.deletions.contains_key(&id);
+        let dead = self.retired.contains_key(&id)
+            || self.deletions.contains_key(&id)
+            || row.is_some_and(|r| r.deleted);
+        let owner = self.operations.get(&nonce);
+        if !(deleted || !manual) || !(owner == Some(&id) || (owner.is_none() && dead)) {
+            return status(409);
+        }
+        reply(json!({"accepted":deleted || !dead}))
+    }
+
+    fn join(&mut self, body: &Value) -> Reply {
+        let id = secret_digest(s(body, "ticket"));
+        let device = s(body, "device").to_owned();
+        let digest = s(body, "digest").to_owned();
+        let time = self.time;
+        if let Some(ticket) = self.tickets.get_mut(&id)
+            && ticket.check == s(body, "check")
+            && ticket.expires > time
+            && ticket.device.is_none()
+        {
+            self.devices.entry(device.clone()).or_insert(Registered {
+                digest: digest.clone(),
+                revoked: false,
+                label: body["label"].as_str().map(Into::into),
+                created: time,
+                last_seen: time,
+            });
+            if self
+                .devices
+                .get(&device)
+                .is_some_and(|d| d.digest == digest && !d.revoked)
+            {
+                ticket.device = Some(device.clone());
+            }
+        }
+        let joined = self.tickets.get(&id).is_some_and(|t| {
+            t.check == s(body, "check") && t.device.as_deref() == Some(device.as_str())
+        }) && self
+            .devices
+            .get(&device)
+            .is_some_and(|d| d.digest == digest && !d.revoked);
+        status(if joined { 204 } else { 403 })
+    }
+}
+
+#[derive(Default)]
+struct Relay {
+    state: RefCell<State>,
+    before_push: RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl Relay {
+    fn new() -> Rc<Self> {
+        let relay = Rc::new(Self::default());
+        relay.state.borrow_mut().time = now();
+        relay.state.borrow_mut().epoch = Uuid::new_v4().to_string();
+        relay
+    }
+    fn enroll(&self, device: &str, digest: &str) {
+        let mut state = self.state.borrow_mut();
+        let time = state.time;
+        state.devices.insert(
+            device.to_owned(),
+            Registered {
+                digest: digest.to_owned(),
+                revoked: false,
+                label: None,
+                created: time,
+                last_seen: 0,
+            },
+        );
+    }
+    fn advance(&self, seconds: i64) {
+        self.state.borrow_mut().time += seconds;
+    }
+    /// The scheduled sweep: expire due items, preserved ones first.
+    fn sweep(&self) {
+        let mut state = self.state.borrow_mut();
+        let time = state.time;
+        let due = state
+            .history
+            .iter()
+            .filter(|(_, r)| {
+                let at = r.expires.max(r.received);
+                !r.deleted && r.expires > 0 && at + if r.preserved { 0 } else { GRACE } <= time
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in due {
+            let cursor = state.cursor();
+            state.history.insert(
+                id,
+                Row {
+                    cursor,
+                    nonce: Uuid::new_v4().to_string(),
+                    expires: 0,
+                    cipher: None,
+                    object: None,
+                    deleted: true,
+                    expired: true,
+                    proof: None,
+                    preserved: false,
+                    received: time,
+                },
+            );
+        }
+    }
+    /// Drop every tombstone, as after the tombstone lifetime.
+    fn prune(&self) {
+        let mut state = self.state.borrow_mut();
+        let tombstones = state
+            .history
+            .iter()
+            .filter(|(_, r)| r.deleted)
+            .map(|(id, r)| (id.clone(), r.clone()))
+            .collect::<Vec<_>>();
+        for (id, row) in tombstones {
+            if !row.expired {
+                state.deletions.insert(id.clone(), row.clone());
+            }
+            state.retired.insert(id.clone(), row.cursor);
+            state.history.remove(&id);
+        }
+    }
+    fn insert(&self, id: &str, nonce: &str, expires: i64, cipher: Vec<u8>) {
+        let mut state = self.state.borrow_mut();
+        let (cursor, time) = (state.cursor(), state.time);
+        state.history.insert(
+            id.to_owned(),
+            Row {
+                cursor,
+                nonce: nonce.to_owned(),
+                expires,
+                cipher: Some(cipher),
+                object: None,
+                deleted: false,
+                expired: false,
+                proof: None,
+                preserved: false,
+                received: time,
+            },
+        );
+    }
+    fn row(&self, id: &str) -> Option<Row> {
+        self.state.borrow().history.get(id).cloned()
+    }
+    fn head(&self) -> i64 {
+        self.state.borrow().next
+    }
+    fn routes(&self, route: &str) -> usize {
+        self.state
+            .borrow()
+            .routes
+            .iter()
+            .filter(|r| *r == route)
+            .count()
+    }
+}
+
+struct Link(Rc<Relay>);
+
+impl Http for Link {
+    fn send(&self, request: Request<'_>) -> Result<Reply> {
+        let route = request
+            .url
+            .strip_prefix(ORIGIN)
+            .context("unexpected host")?
+            .to_owned();
+        if route == "/v1/push" {
+            let hook = self.0.before_push.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let mut state = self.0.state.borrow_mut();
+        state.routes.push(route.clone());
+        Ok(state.handle(&route, &request))
+    }
+}
+
+/// One device: its own history and stored credentials.
+struct Node {
+    dir: tempfile::TempDir,
+    store: RefCell<Store>,
+    relay: Rc<Relay>,
+    config: RefCell<Option<String>>,
+}
+
+impl Host for Node {
+    fn store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        f(&mut self.store.borrow_mut())
+    }
+    fn http(&self) -> Box<dyn Http> {
+        Box::new(Link(self.relay.clone()))
+    }
+}
+
+impl Node {
+    fn new(relay: &Rc<Relay>, name: &str) -> Rc<Self> {
+        let (dir, mut store) = test_store();
+        store.device = name.into();
+        // Real devices hold different history keys, so their join identities differ.
+        store.key = Zeroizing::new(OsRng.r#gen());
+        Rc::new(Self {
+            dir,
+            store: RefCell::new(store),
+            relay: relay.clone(),
+            config: RefCell::new(None),
+        })
+    }
+    /// Bootstrap and enroll the first device of a new account.
+    fn first(relay: &Rc<Relay>, name: &str) -> Rc<Self> {
+        let node = Self::new(relay, name);
+        let boot = node.call("bootstrap", json!({"url":ORIGIN})).unwrap();
+        relay.enroll(s(&boot, "deviceId"), s(&boot, "digest"));
+        *node.config.borrow_mut() = Some(s(&boot, "config").to_owned());
+        node.sync().unwrap();
+        node
+    }
+    fn joined(relay: &Rc<Relay>, issuer: &Node, name: &str) -> Rc<Self> {
+        let node = Self::new(relay, name);
+        let code = issuer.call("pair", json!({})).unwrap();
+        node.join(s(&code, "code")).unwrap();
+        node.sync().unwrap();
+        node
+    }
+    fn join(&self, code: &str) -> Result<Value> {
+        let joined = execute(self, "join", &json!({"config":code}))?;
+        *self.config.borrow_mut() = Some(s(&joined, "config").to_owned());
+        Ok(joined)
+    }
+    fn call(&self, op: &str, mut q: Value) -> Result<Value> {
+        if let Some(config) = self.config.borrow().as_deref() {
+            q["config"] = json!(config);
+        }
+        execute(self, op, &q)
+    }
+    fn sync_once(&self) -> Result<Value> {
+        self.call("sync", json!({}))
+    }
+    /// Sync until nothing is waiting. Returns the last reply.
+    fn sync(&self) -> Result<Value> {
+        for _ in 0..200 {
+            let result = self.sync_once()?;
+            if result["more"] == false {
+                return Ok(result);
+            }
+        }
+        bail!("sync did not settle")
+    }
+    fn root(&self) -> [u8; 32] {
+        let config = Config::parse(self.config.borrow().as_deref().unwrap()).unwrap();
+        key(&config.root).unwrap()
+    }
+    fn device_id(&self) -> String {
+        Config::parse(self.config.borrow().as_deref().unwrap())
+            .unwrap()
+            .device
+            .clone()
+    }
+    fn capture(&self, q: Value) -> String {
+        let mut store = self.store.borrow_mut();
+        let before = ids(&store);
+        store.capture(&q, Origin::Local).unwrap();
+        ids(&store)
+            .into_iter()
+            .find(|id| !before.contains(id))
+            .expect("captured clip")
+    }
+    fn native(&self, op: &str, q: Value) -> Result<Value> {
+        self.store.borrow_mut().native(op, &q)
+    }
+    fn has(&self, id: &str) -> bool {
+        self.store.borrow().has_clip(id).unwrap()
+    }
+    fn query<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
+        self.store
+            .borrow()
+            .db
+            .query_row(sql, [], |r| r.get(0))
+            .unwrap()
+    }
+    fn execute_sql(&self, sql: &str, values: impl rusqlite::Params) {
+        self.store.borrow().db.execute(sql, values).unwrap();
+    }
+}
+
+fn ids(store: &Store) -> Vec<String> {
+    store
+        .db
+        .prepare("SELECT id FROM clips")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+}
+
+fn codes(reply: &Value) -> Vec<String> {
+    reply["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| s(p, "code").to_owned())
+        .collect()
+}
+
+fn code_of(error: anyhow::Error) -> &'static str {
+    error.downcast_ref::<Coded>().map_or("error", |c| c.code)
+}
+
+fn text(body: &str) -> Value {
+    json!({"kind":"text","text":body,"source":"editor"})
+}
+
+/// An upload as the relay would deliver it, for engine-level tests.
+fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
+    let u = store.next_upload(root, None)?.context("missing upload")?;
+    let payload = match u.cipher {
+        Some(cipher) => Payload::Data(cipher),
+        None => Payload::Deleted(deletion_proof(root, &u.id, &u.nonce)),
+    };
+    Ok(Change {
+        cursor: 1,
+        id: u.id,
+        nonce: u.nonce,
+        expires: u.expires,
+        payload,
+    })
+}
+
+fn tombstone(id: &str, payload: Payload) -> Change {
+    Change {
+        cursor: 2,
+        id: id.to_owned(),
+        nonce: Uuid::new_v4().to_string(),
+        expires: 0,
+        payload,
+    }
+}
+
+fn reason_of(store: &Store, id: &str) -> Option<String> {
+    store
+        .db
+        .query_row("SELECT reason FROM unapplied WHERE id=?", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .unwrap()
+}
+
+#[test]
+fn encrypted_roundtrip_and_authenticated_deletion() -> Result<()> {
+    let (_a, mut a) = test_store();
+    let (_b, mut b) = test_store();
+    let root = [4; 32];
+    a.capture(&text("alpha"), Origin::Local)?;
+    let id = ids(&a)[0].clone();
+    assert!(!b.receive(&[9; 32], next(&a, &root)?)?);
+    assert_eq!(reason_of(&b, &id).as_deref(), Some("undecryptable"));
+    assert!(b.receive(&root, next(&a, &root)?)?);
+    assert_eq!(reason_of(&b, &id), None);
+    assert_eq!(b.list(&json!({"query":"lph"}))?["items"][0]["remote"], true);
+    assert_eq!(
+        b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+        json!([])
+    );
+    a.delete(&id, true)?;
+    let mut forged = next(&a, &root)?;
+    forged.payload = Payload::Deleted(deletion_proof(&[5; 32], &id, &forged.nonce));
+    assert!(!b.receive(&root, forged)?);
+    assert_eq!(reason_of(&b, &id).as_deref(), Some("invalid_proof"));
+    // An unsigned expiry never removes a clip that is not yet expirable.
+    b.receive(&root, tombstone(&id, Payload::Expired))?;
+    assert_eq!(b.list(&json!({}))?["items"][0]["text"], "alpha");
+    b.receive(&root, next(&a, &root)?)?;
+    assert_eq!(b.list(&json!({}))?["items"], json!([]));
+    assert!(b.deleted_manually(&id)?);
+    Ok(())
+}
+
+#[test]
+fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archive() -> Result<()> {
+    let (tmp, mut db) = test_store();
+    let root = [7; 32];
+    db.paths(&json!({"blobs":db.blobs,"archive":tmp.path().join("archive")}))?;
+    let image = b64(b"encrypted attachment");
+    db.capture(
+        &json!({"kind":"png","text":"old title","source":"app","data":image,"importId":"item"}),
+        Origin::Local,
+    )?;
+    let id = ids(&db)[0].clone();
+    db.archive_one(&id)?;
+    db.native("edit", &json!({"id":id,"pinned":true,"label":""}))?;
+    let new_id = replacement_id(&root, &id);
+    let source = db.blobs.join(&id);
+    let hidden = tmp.path().join("disconnected");
+    std::fs::rename(&source, &hidden)?;
+    // The attachment is unreadable: wait for it instead of failing the page.
+    assert!(!db.receive(&root, tombstone(&id, Payload::Expired))?);
+    assert_eq!(reason_of(&db, &id).as_deref(), Some(STORAGE));
+    assert!(db.has_clip(&id)?);
+    std::fs::rename(&hidden, &source)?;
+    db.receive(&root, tombstone(&id, Payload::Expired))?;
+    db.receive(&root, tombstone(&id, Payload::Expired))?;
+    db.maintain(&json!({"syncEnabled":true}))?;
+    assert!(!source.exists());
+    assert_eq!(db.archive_search(&json!({}))?["items"][0]["id"], id);
+    assert_eq!(db.full(&new_id)?["data"], image);
+    assert_eq!(
+        db.db
+            .query_row("SELECT id FROM imports WHERE origin='item'", [], |r| r
+                .get::<_, String>(
+                0
+            ))?,
+        new_id
+    );
+    let recovered = db.next_upload(&root, None)?.unwrap();
+    assert_eq!(recovered.id, new_id);
+    assert_eq!(recovered.expected, None);
+    assert_eq!(recovered.expires, 0);
+    db.finish_upload(&root, &recovered, true)?;
+    assert!(db.next_upload(&root, None)?.is_none());
+    // A signed deletion of the old ID still reaches its archived copy.
+    let nonce = Uuid::new_v4().to_string();
+    db.receive(
+        &root,
+        Change {
+            payload: Payload::Deleted(deletion_proof(&root, &id, &nonce)),
+            nonce,
+            ..tombstone(&id, Payload::Expired)
+        },
+    )?;
+    assert_eq!(db.archive_search(&json!({}))?["items"], json!([]));
+    assert!(db.has_clip(&new_id)?);
+    Ok(())
+}
+
+#[test]
+fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> {
+    let (_left, mut left) = test_store();
+    let (_right, mut right) = test_store();
+    let root = [8; 32];
+    left.capture(
+        &json!({"kind":"png","text":"same","source":"app","data":b64(b"image")}),
+        Origin::Local,
+    )?;
+    let id = ids(&left)[0].clone();
+    right.receive(&root, next(&left, &root)?)?;
+    right.db.execute("UPDATE versions SET stale=1", [])?;
+    for db in [&mut left, &mut right] {
+        db.native("edit", &json!({"id":id,"pinned":false,"label":"Board"}))?;
+    }
+    let upload = left.next_upload(&root, None)?.unwrap();
+    left.finish_upload(&root, &upload, false)?;
+    left.finish_upload(&root, &upload, false)?;
+    let elected = next(&left, &root)?;
+    let new_id = elected.id.clone();
+    let nonce = elected.nonce.clone();
+    right.receive(&root, elected)?;
+    right.finish_snapshot(&root)?;
+    right.finish_snapshot(&root)?;
+    let merged = right.next_upload(&root, None)?.unwrap();
+    assert_eq!(merged.expected, Some(nonce));
+    assert_eq!(merged.id, new_id);
+    assert_eq!(merged.expires, 0);
+    for db in [left, right] {
+        assert_eq!(
+            db.list(&json!({"board":"Board"}))?["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(!db.has_clip(&id)?);
+        assert_eq!(db.full(&new_id)?["data"], b64(b"image"));
+    }
+    Ok(())
+}
+
+#[test]
+fn local_vault_items_never_enter_device_sync() -> Result<()> {
+    let (_a, mut a) = test_store();
+    let (_b, mut b) = test_store();
+    let keys = pair();
+    a.public = Some(key(req(&keys, "publicKey")?)?);
+    let generated = a.native("generate", &json!({}))?;
+    a.capture(&text("PASSWORD=synthetic"), Origin::Local)?;
+    let local = json!({"privateKey": keys["privateKey"], "id": generated["id"]});
+    assert_eq!(
+        a.vault("vault", &local)?["items"].as_array().unwrap().len(),
+        2
+    );
+    assert!(a.vault("rescue", &local).is_err());
+    assert!(a.next_upload(&[1; 32], None)?.is_none());
+    assert!(b.vault("vault", &local).is_err());
+    assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Result<()> {
+    let (_a, mut a) = test_store();
+    let (_b, mut b) = test_store();
+    let root = [9; 32];
+    let keys = pair();
+    a.public = Some(key(req(&keys, "publicKey")?)?);
+    a.capture(&text("PASSWORD=synthetic"), Origin::Local)?;
+    let flagged: String = a.db.query_row("SELECT id FROM vault", [], |r| r.get(0))?;
+    let rescued = a.vault(
+        "rescue",
+        &json!({"id":flagged,"privateKey":keys["privateKey"]}),
+    )?;
+    let mut malformed = next(&a, &root)?;
+    let mut data = a.full(&malformed.id)?;
+    data["grace"] = json!(0);
+    data["importId"] = json!("foreign");
+    malformed.payload = Payload::Data(encrypt(
+        &root,
+        &serde_json::to_vec(&data)?,
+        &aad(&malformed.id, &malformed.nonce, malformed.expires),
+    )?);
+    let id = malformed.id.clone();
+    assert!(!b.receive(&root, malformed)?);
+    assert_eq!(reason_of(&b, &id).as_deref(), Some("invalid"));
+    assert!(!b.has_clip(&id)?);
+    b.receive(&root, next(&a, &root)?)?;
+    b.receive(&root, next(&a, &root)?)?;
+    assert_eq!(reason_of(&b, &id), None);
+    assert_eq!(b.full(req(&rescued, "id")?)?["text"], "PASSWORD=synthetic");
+    assert_eq!(b.list(&json!({}))?["items"].as_array().unwrap().len(), 1);
+    assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
+    assert_eq!(
+        b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
+        json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
+    let (_a, mut a) = test_store();
+    let (_b, mut b) = test_store();
+    let root = [6; 32];
+    a.capture(&text("retain me"), Origin::Local)?;
+    let id = ids(&a)[0].clone();
+    b.receive(&root, next(&a, &root)?)?;
+    b.set_days(10, true)?;
+    a.native("edit", &json!({"id":id,"pinned":true,"label":"Board"}))?;
+    let change = next(&a, &root)?;
+    let nonce = change.nonce.clone();
+    b.receive(&root, change)?;
+    b.db.execute("DELETE FROM pending WHERE id=?", [POLICY])?;
+    let update = b.next_upload(&root, None)?.unwrap();
+    assert_eq!(update.expected, Some(nonce));
+    assert_eq!(update.expires, 0);
+    assert_eq!(
+        b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
+        true
+    );
+    Ok(())
+}
+
+#[test]
+fn expiry_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
+    let (_a, mut a) = test_store();
+    a.capture(&text("rounded"), Origin::Local)?;
+    let upload = a.next_upload(&[1; 32], None)?.unwrap();
+    assert_eq!(upload.expires % DAY, 0);
+    assert!(upload.expires >= now() + 30 * DAY);
+    Ok(())
+}
+
+#[test]
+fn repeated_conflicts_rescan_once_then_report() -> Result<()> {
+    let (_a, a) = test_store();
+    a.db.execute("UPDATE settings SET v='9' WHERE k='cursor'", [])?;
+    a.db.execute("INSERT INTO versions(id,nonce) VALUES('x','y')", [])?;
+    assert_eq!(a.conflict("n")?, Conflict::First);
+    assert_eq!(a.conflict("n")?, Conflict::Rescan);
+    assert_eq!(a.cursor()?, 0);
+    assert!(
+        a.db.prepare("SELECT 1 FROM versions WHERE stale")?
+            .exists([])?
+    );
+    assert_eq!(a.conflict("n")?, Conflict::Stuck);
+    assert_eq!(a.conflict("other")?, Conflict::First);
+    Ok(())
+}
+
+#[test]
+fn local_retention_applies_whenever_sync_is_off() -> Result<()> {
+    let (_t, mut db) = test_store();
+    let old = now() - 31 * DAY;
+    for body in ["waiting", "abandoned", "tombstoned"] {
+        db.capture(&text(body), Origin::Local)?;
+    }
+    db.db.execute("UPDATE clips SET created=?", [old])?;
+    let id = |db: &Store, body: &str| -> String {
+        db.db
+            .query_row("SELECT id FROM clips WHERE text=?", [body], |r| r.get(0))
+            .unwrap()
+    };
+    let abandoned = id(&db, "abandoned");
+    let tombstoned = id(&db, "tombstoned");
+    // Uploaded long ago, but the relay never sent a tombstone.
+    db.db.execute(
+        "UPDATE clips SET created=? WHERE id=?",
+        params![old - RELAY_HOLD, abandoned],
+    )?;
+    db.db
+        .execute("DELETE FROM pending WHERE id!=?", [id(&db, "waiting")])?;
+    db.db
+        .execute("INSERT INTO tombstones VALUES(?,0,0)", [&tombstoned])?;
+    assert_eq!(
+        db.maintain(&json!({})).map_err(code_of).unwrap_err(),
+        "invalid"
+    );
+    db.maintain(&json!({"syncEnabled":true}))?;
+    assert_eq!(
+        db.list(&json!({}))?["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| s(item, "text").to_owned())
+            .collect::<Vec<_>>(),
+        ["waiting"]
+    );
+    assert!(!db.db.prepare("SELECT 1 FROM tombstones")?.exists([])?);
+    // Turning sync off expires by the local setting alone.
+    db.maintain(&json!({"syncEnabled":false}))?;
+    assert_eq!(db.list(&json!({}))?["items"], json!([]));
+    assert!(!db.db.prepare("SELECT 1 FROM pending")?.exists([])?);
+    Ok(())
+}
+
+#[test]
+fn snapshot_after_pruning_delivers_manual_deletes_and_expiries() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let kept = a.capture(json!({"kind":"text","text":"keep me","source":"editor","label":"Board"}));
+    let old = a.capture(text("old"));
+    a.execute_sql(
+        "UPDATE clips SET created=? WHERE id=?",
+        params![now() - 31 * DAY, old],
+    );
+    a.sync()?;
+    b.sync()?;
+    assert!(b.has(&kept) && b.has(&old));
+    // While the laptop is away: a manual delete, an expiry, then pruning.
+    a.native("delete", json!({"id":kept}))?;
+    a.sync()?;
+    relay.advance(GRACE + 2 * DAY);
+    relay.sweep();
+    relay.prune();
+    b.native("edit", json!({"id":kept,"pinned":true,"label":"Board"}))?;
+    b.sync()?;
+    assert!(!b.has(&kept) && !b.has(&old));
+    assert!(!b.has(&replacement_id(&b.root(), &kept)));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert!(b.store.borrow().deleted_manually(&kept)?);
+    assert!(relay.row(&kept).is_none());
+    a.sync()?;
+    assert!(!a.has(&kept) && !a.has(&replacement_id(&a.root(), &kept)));
+    Ok(())
+}
+
+#[test]
+fn bad_records_are_set_aside_and_the_stream_continues() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let before = a.capture(text("before"));
+    a.sync()?;
+    relay.insert(
+        &Uuid::new_v4().to_string(),
+        &Uuid::new_v4().to_string(),
+        0,
+        b"not an envelope at all, longer than forty bytes".to_vec(),
+    );
+    let future = Uuid::new_v4().to_string();
+    let nonce = Uuid::new_v4().to_string();
+    let clip = json!({"id":future,"kind":"hologram","text":"","ocr":"","purpose":"","agent":"",
+        "source":"app","device":"Desk","created":now(),"grace":0,"label":"","pinned":true});
+    relay.insert(
+        &future,
+        &nonce,
+        0,
+        encrypt(
+            &a.root(),
+            &serde_json::to_vec(&clip)?,
+            &aad(&future, &nonce, 0),
+        )?,
+    );
+    let image = a.capture(json!({"kind":"png","text":"large","source":"app",
+        "data":b64((0..40_000).map(|i| (i % 251) as u8).collect::<Vec<_>>())}));
+    let after = a.capture(text("after"));
+    a.sync()?;
+    let object = relay.row(&image).unwrap().object.unwrap();
+    relay.state.borrow_mut().objects.remove(&object);
+    let result = b.sync()?;
+    assert!(b.has(&before) && b.has(&after) && !b.has(&image));
+    assert_eq!(result["quarantined"], 3);
+    assert!(codes(&result).contains(&"quarantined".to_owned()));
+    assert_eq!(
+        b.query::<String>("SELECT v FROM settings WHERE k='cursor'"),
+        relay.head().to_string()
+    );
+    assert_eq!(
+        reason_of(&b.store.borrow(), &future).as_deref(),
+        Some("unsupported")
+    );
+    assert_eq!(
+        reason_of(&b.store.borrow(), &image).as_deref(),
+        Some("missing_blob")
+    );
+    // A different core version retries quarantined changes once.
+    b.execute_sql("UPDATE unapplied SET version='0.0.0' WHERE id=?", [&future]);
+    let records = relay.routes("/v1/record");
+    b.sync()?;
+    assert_eq!(relay.routes("/v1/record"), records + 1);
+    assert_eq!(
+        b.query::<String>(&format!(
+            "SELECT version FROM unapplied WHERE id='{future}'"
+        )),
+        env!("CARGO_PKG_VERSION")
+    );
+    // A newer version replaces the one that was set aside.
+    a.native("edit", json!({"id":image,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let result = b.sync()?;
+    assert!(b.has(&image));
+    assert_eq!(result["quarantined"], 2);
+    Ok(())
+}
+
+#[test]
+fn missing_storage_defers_attachments_but_not_text() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let blobs = b.store.borrow().blobs.clone();
+    let away = b.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let image =
+        a.capture(json!({"kind":"png","text":"photo","source":"app","data":b64(b"pixels")}));
+    let note = a.capture(text("note"));
+    a.sync()?;
+    let result = b.sync()?;
+    assert!(b.has(&note) && !b.has(&image));
+    assert!(codes(&result).contains(&STORAGE.to_owned()));
+    assert_eq!(result["quarantined"], 0);
+    assert_eq!(
+        b.query::<String>("SELECT v FROM settings WHERE k='cursor'"),
+        relay.head().to_string()
+    );
+    std::fs::rename(&away, &blobs)?;
+    let result = b.sync()?;
+    assert!(b.has(&image));
+    assert!(codes(&result).is_empty());
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM unapplied"), 0);
+    Ok(())
+}
+
+#[test]
+fn a_restored_relay_is_rescanned_and_gets_lost_items_back() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let first = a.capture(text("first"));
+    let second = a.capture(text("second"));
+    a.sync()?;
+    b.sync()?;
+    {
+        let mut state = relay.state.borrow_mut();
+        state.epoch = Uuid::new_v4().to_string();
+        state.history.remove(&second);
+    }
+    b.sync()?;
+    assert!(relay.row(&second).is_some_and(|row| !row.deleted));
+    assert_eq!(
+        b.query::<String>("SELECT v FROM settings WHERE k='epoch'"),
+        relay.state.borrow().epoch
+    );
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM settings WHERE k='restore'"),
+        0
+    );
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(node.has(&first) && node.has(&second));
+        assert_eq!(node.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn concurrent_pin_and_label_merge_after_a_conflict() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("shared"));
+    a.sync()?;
+    b.sync()?;
+    b.native("edit", json!({"id":id,"pinned":false,"label":"Board"}))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    let peer = a.clone();
+    *relay.before_push.borrow_mut() = Some(Box::new(move || {
+        peer.sync().unwrap();
+    }));
+    let first = b.sync_once()?;
+    assert_eq!(first["more"], true);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 1);
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        let item = node.store.borrow().full(&id)?;
+        assert_eq!(
+            (item["pinned"].clone(), s(&item, "label")),
+            (json!(true), "Board")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wrong_base_version_heals_by_rescanning() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(text("drifted"));
+    a.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.execute_sql(
+        "UPDATE versions SET nonce=? WHERE id=?",
+        params![Uuid::new_v4().to_string(), id],
+    );
+    let result = a.sync()?;
+    assert!(codes(&result).is_empty());
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert_eq!(relay.row(&id).unwrap().expires, 0);
+    Ok(())
+}
+
+#[test]
+fn pairing_tickets_are_single_use_expire_and_check_the_account_key() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let code = a.call("pair", json!({}))?;
+    let pairing: Value = serde_json::from_str(s(&code, "code"))?;
+    assert_eq!(
+        pairing.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["root", "ticket", "url"]
+    );
+    // The relay holds only the ticket's digest until it is redeemed.
+    assert!(
+        relay
+            .state
+            .borrow()
+            .tickets
+            .contains_key(&secret_digest(s(&pairing, "ticket")))
+    );
+    let b = Node::new(&relay, "Laptop");
+    let joined = b.join(s(&code, "code"))?;
+    assert_eq!(b.join(s(&code, "code"))?["deviceId"], joined["deviceId"]);
+    b.sync()?;
+    let c = Node::new(&relay, "Phone");
+    assert_eq!(
+        code_of(c.join(s(&code, "code")).unwrap_err()),
+        "invalid_pairing"
+    );
+    let late = a.call("pair", json!({}))?;
+    relay.advance(601);
+    assert_eq!(
+        code_of(c.join(s(&late, "code")).unwrap_err()),
+        "invalid_pairing"
+    );
+    let fresh = a.call("pair", json!({}))?;
+    let mut forged: Value = serde_json::from_str(s(&fresh, "code"))?;
+    forged["root"] = json!(b64([3; 32]));
+    assert_eq!(
+        code_of(c.join(&forged.to_string()).unwrap_err()),
+        "invalid_pairing"
+    );
+    c.join(s(&fresh, "code"))?;
+    let devices = a.call("devices", json!({}))?;
+    let mut listed = devices["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| {
+            (
+                s(d, "label").to_owned(),
+                d["current"] == true,
+                d["lastSeen"].is_i64(),
+            )
+        })
+        .collect::<Vec<_>>();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("Desk".to_owned(), true, true),
+            ("Laptop".to_owned(), false, true),
+            ("Phone".to_owned(), false, true),
+        ]
+    );
+    // Revoke by an upper-case ID, then revoke this device itself.
+    a.call("revoke", json!({"deviceId":c.device_id().to_uppercase()}))?;
+    assert_eq!(code_of(c.sync_once().unwrap_err()), "unauthorized");
+    b.call("revoke", json!({"deviceId":b.device_id()}))?;
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM settings WHERE k='account'"),
+        0
+    );
+    assert_eq!(code_of(b.sync_once().unwrap_err()), "unauthorized");
+    assert_eq!(
+        code_of(
+            a.call("revoke", json!({"deviceId":Uuid::new_v4().to_string()}))
+                .unwrap_err()
+        ),
+        "not_found"
+    );
+    Ok(())
+}
+
+#[test]
+fn forgetting_the_account_keeps_history_and_unsent_changes() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let synced = a.capture(text("synced"));
+    a.sync()?;
+    let unsent = a.capture(text("unsent"));
+    assert_eq!(
+        code_of(a.call("bootstrap", json!({"url":ORIGIN})).unwrap_err()),
+        "account_mismatch"
+    );
+    let busy = SYNC.lock().unwrap();
+    assert_eq!(
+        code_of(run("forgetAccount", &json!({})).unwrap_err()),
+        "busy"
+    );
+    drop(busy);
+    a.call("forgetAccount", json!({}))?;
+    assert!(a.has(&synced) && a.has(&unsent));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert_eq!(
+        a.query::<String>("SELECT v FROM settings WHERE k='cursor'"),
+        "0"
+    );
+    assert_eq!(
+        a.query::<String>(&format!("SELECT op FROM pending WHERE id='{unsent}'")),
+        "put"
+    );
+    // Joining the same account again uploads what was waiting.
+    a.sync()?;
+    assert!(relay.row(&unsent).is_some());
+    assert!(a.call("bootstrap", json!({"url":ORIGIN})).is_err());
+    a.call("forgetAccount", json!({}))?;
+    a.call("bootstrap", json!({"url":ORIGIN}))?;
+    Ok(())
+}
+
+#[test]
+fn earlier_credentials_and_account_binding_still_work() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.capture(text("readable"));
+    a.sync()?;
+    let root = a.root();
+    a.execute_sql(
+        "UPDATE settings SET v=? WHERE k='account'",
+        [legacy_account_id(&root, ORIGIN)],
+    );
+    a.sync()?;
+    assert_eq!(
+        a.query::<String>("SELECT v FROM settings WHERE k='account'"),
+        account_id(&root)
+    );
+    // A full configuration, as issued by the earlier pairing flow.
+    let old = |root: &str| {
+        let config = Config {
+            url: ORIGIN.into(),
+            root: root.into(),
+            token: b64([11; 32]),
+            device: Uuid::new_v4().to_string(),
+        };
+        relay.enroll(&config.device, &secret_digest(&config.token));
+        serde_json::to_string(&config).unwrap()
+    };
+    let d = Node::new(&relay, "Old");
+    assert_eq!(
+        code_of(d.join(&old(&b64([12; 32]))).unwrap_err()),
+        "invalid_pairing"
+    );
+    d.join(&old(&b64(root)))?;
+    d.sync()?;
+    assert_eq!(d.query::<i64>("SELECT count(*) FROM clips"), 1);
+    Ok(())
+}
+
+#[test]
+fn throttling_and_clock_skew_are_reported_without_failing() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    relay.state.borrow_mut().throttle = true;
+    let throttled = a.sync_once()?;
+    assert_eq!(
+        (throttled["more"].clone(), throttled["retryAfter"].clone()),
+        (json!(true), json!(7))
+    );
+    relay.advance(2 * 3600);
+    let skewed = a.sync()?;
+    assert!(codes(&skewed).contains(&"clock_skew".to_owned()));
+    assert_eq!(skewed["serverTime"], relay.state.borrow().time);
+    Ok(())
+}
+
+#[test]
+fn archive_receipts_and_a_manual_delete_after_relay_expiry() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    {
+        let mut store = a.store.borrow_mut();
+        let blobs = store.blobs.clone();
+        store.paths(&json!({"blobs":blobs,"archive":archive}))?;
+    }
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = b.capture(text("archived then deleted"));
+    b.sync()?;
+    a.sync()?;
+    // Mirrored early, so the receipt reaches the relay long before expiry.
+    a.native("maintain", json!({"syncEnabled":true}))?;
+    let receipts = relay.routes("/v1/receipt");
+    a.sync()?;
+    assert_eq!(relay.routes("/v1/receipt"), receipts + 1);
+    assert!(relay.row(&id).unwrap().preserved);
+    a.execute_sql(
+        "UPDATE clips SET created=? WHERE id=?",
+        params![now() - 31 * DAY, id],
+    );
+    relay.advance(32 * DAY);
+    relay.sweep();
+    a.sync()?;
+    a.native("maintain", json!({"syncEnabled":true}))?;
+    assert!(!a.has(&id));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+    // The laptop deletes it before it learns of the expiry.
+    b.native("delete", json!({"id":id}))?;
+    b.sync()?;
+    assert!(
+        relay
+            .row(&id)
+            .is_some_and(|row| row.deleted && !row.expired)
+    );
+    a.sync()?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 0);
+    assert_eq!(std::fs::read_dir(&archive)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn receipts_verify_the_archive_and_repair_it_from_history() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    {
+        let mut store = a.store.borrow_mut();
+        let blobs = store.blobs.clone();
+        store.paths(&json!({"blobs":blobs,"archive":archive}))?;
+    }
+    let damaged = a.capture(text("damaged"));
+    let lost = a.capture(text("lost"));
+    a.sync()?;
+    a.native("maintain", json!({"syncEnabled":true}))?;
+    let corrupt = |id: &str| {
+        let file = archive.join(format!("{id}.clip"));
+        let mut bytes = std::fs::read(&file).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&file, bytes).unwrap();
+    };
+    a.execute_sql("UPDATE clips SET created=0 WHERE id=?", [&lost]);
+    a.native("maintain", json!({"syncEnabled":false}))?;
+    assert!(!a.has(&lost));
+    corrupt(&damaged);
+    corrupt(&lost);
+    let result = a.sync()?;
+    let problems = codes(&result);
+    assert!(relay.row(&damaged).unwrap().preserved);
+    assert!(!relay.row(&lost).unwrap().preserved);
+    assert!(problems.contains(&"archive_corrupt".to_owned()));
+    assert_eq!(
+        a.query::<i64>(&format!("SELECT received FROM versions WHERE id='{lost}'")),
+        -1
+    );
+    let restored = a.store.borrow_mut().archive_restore(&json!({"id":damaged}));
+    assert!(restored.is_ok());
+    Ok(())
+}
+
+#[test]
+fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db");
+    let mut db = rusqlite::Connection::open(&path)?;
+    db.execute_batch(include_str!("../schema.sql"))?;
+    db.execute_batch(
+        "INSERT INTO settings VALUES('account','legacy');
+         UPDATE settings SET v='42' WHERE k='cursor';
+         INSERT INTO versions(id,nonce,received) VALUES('a','n1',1),('b','n2',0);
+         INSERT INTO pending VALUES('c','put','n3');",
+    )?;
+    migrate::apply(&mut db, &path)?;
+    let versions = db
+        .prepare("SELECT id,nonce,received,pinned,label FROM versions ORDER BY id")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<bool>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        versions,
+        [
+            ("a".into(), "n1".into(), 1, None, None),
+            ("b".into(), "n2".into(), 0, None, None)
+        ]
+    );
+    queue(&db, "d", "delete")?;
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    db.execute(
+        "INSERT INTO unapplied VALUES('x','n',1,'invalid','0.1.0',0)",
+        [],
+    )?;
+    db.execute("INSERT INTO tombstones VALUES('y',1,0)", [])?;
+    let cursor: String =
+        db.query_row("SELECT v FROM settings WHERE k='cursor'", [], |r| r.get(0))?;
+    assert_eq!(cursor, "42");
+    Ok(())
+}

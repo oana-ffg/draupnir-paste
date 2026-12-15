@@ -56,13 +56,6 @@ impl std::fmt::Display for Coded {
 }
 impl std::error::Error for Coded {}
 /// Build a classified failure. Unclassified failures report the code `error`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "first production callers arrive with the classified sync and capture failures"
-    )
-)]
 fn coded(code: &'static str, message: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(Coded {
         code,
@@ -142,7 +135,7 @@ impl Store {
                 Ok(json!({}))
             }
             "delete" => self.delete(req(q, "id")?, true),
-            "maintain" => self.maintain(),
+            "maintain" => self.maintain(q),
             "paths" => self.paths(q),
             "retention" => {
                 if let Some(days) = q["days"].as_i64() {
@@ -209,7 +202,9 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
             *guard = Some(Store::open(q)?);
             Ok(json!({}))
         }
-        "bootstrap" | "join" | "sync" | "pair" | "revoke" => sync::run(op, q),
+        "bootstrap" | "join" | "sync" | "pair" | "revoke" | "devices" | "forgetAccount" => {
+            sync::run(op, q)
+        }
         _ => with_store(|db| db.native(op, q)),
     }
 }

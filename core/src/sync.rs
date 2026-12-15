@@ -1,12 +1,33 @@
-//! Network waits never hold the history mutex. Pending nonces protect edits
-//! made while a page or an attachment is in flight.
+//! History sync. Network waits never hold the history mutex: each step takes
+//! the store briefly. Pending nonces protect edits made while a page or an
+//! attachment is in flight. One change that cannot be applied is set aside
+//! and never blocks the rest of the stream.
 use super::*;
+use archive::{Preserved, problem};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use transport::{Change, Client};
+use transport::{Change, Client, Http, Payload, Push, Throttled, Ureq};
 use uuid::Uuid;
+use zeroize::Zeroizing;
+
 const POLICY: &str = "00000000-0000-4000-8000-000000000001";
+/// Uploads attempted per call. Calls are paced by the shell.
+const UPLOADS: usize = 6;
+/// Receipts verified and sent per call (one request).
+const RECEIPTS: usize = 16;
+/// Set-aside changes fetched again per call.
+const RETRIES: usize = 4;
+/// Local copies of synced clips wait this long past retention for a relay
+/// tombstone: the relay's grace period plus a day of expiry rounding and a
+/// day of clock tolerance.
+pub(crate) const RELAY_HOLD: i64 = 16 * DAY;
+/// Clock difference to the relay that is reported as a problem.
+const SKEW: i64 = 3600;
+/// Reason for changes waiting for blob storage. They retry when it returns.
+pub(crate) const STORAGE: &str = "storage_unavailable";
 static SYNC: Mutex<()> = Mutex::new(());
+
+/// Device credentials. Shells keep this compact JSON string in the OS key store.
 #[derive(Deserialize, Serialize, zeroize::ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -16,34 +37,65 @@ struct Config {
     #[serde(rename = "deviceId")]
     device: String,
 }
+
+/// A one-time pairing code: the account key plus a ticket the relay expires.
+#[derive(Deserialize, Serialize, zeroize::ZeroizeOnDrop)]
+#[serde(deny_unknown_fields)]
+struct Code {
+    url: String,
+    root: String,
+    ticket: String,
+}
+
+fn invalid_config() -> anyhow::Error {
+    coded("invalid", "Invalid sync configuration.")
+}
+
+fn invalid_pairing() -> anyhow::Error {
+    coded(
+        "invalid_pairing",
+        "This pairing code is wrong, expired or already used.",
+    )
+}
+
 impl Config {
-    fn new(url: String, root: String) -> Self {
-        Self {
-            url,
-            root,
-            token: b64(OsRng.r#gen::<[u8; 32]>()),
-            device: Uuid::new_v4().to_string(),
-        }
+    fn parse(text: &str) -> Result<Self> {
+        serde_json::from_str(text).map_err(|_| invalid_config())
     }
     fn export(&self) -> Result<Value> {
         Ok(json!({"config":serde_json::to_string(self)?,"deviceId":self.device}))
     }
-    fn client(&self) -> Result<Client> {
-        Client::new(&self.url, &self.token, &self.device)
-    }
 }
-struct Upload {
-    id: String,
-    nonce: String,
-    cipher: Option<Vec<u8>>,
-    expected: Option<String>,
-    expires: i64,
+
+fn root_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>> {
+    Ok(Zeroizing::new(key(encoded).map_err(|_| invalid_config())?))
 }
+
+fn secret_digest(token: &str) -> String {
+    use sha2::Digest;
+    b64(sha2::Sha256::digest(token.as_bytes()))
+}
+
 fn aad(id: &str, nonce: &str, expires: i64) -> String {
     format!("draupnir/v1/{id}/{nonce}/{expires}")
 }
 fn deletion_proof(root: &[u8; 32], id: &str, nonce: &str) -> String {
     b64(blake3::keyed_hash(root, format!("draupnir/delete/v1/{id}/{nonce}").as_bytes()).as_bytes())
+}
+/// Proves knowledge of the account key to the relay without revealing it.
+fn ticket_check(root: &[u8; 32], ticket: &str) -> String {
+    b64(blake3::keyed_hash(root, format!("draupnir/pair/v1/{ticket}").as_bytes()).as_bytes())
+}
+fn account_id(root: &[u8; 32]) -> String {
+    blake3::keyed_hash(root, b"draupnir/account/v1")
+        .to_hex()
+        .to_string()
+}
+/// Earlier versions bound the history to the relay URL.
+fn legacy_account_id(root: &[u8; 32], url: &str) -> String {
+    blake3::keyed_hash(root, url.as_bytes())
+        .to_hex()
+        .to_string()
 }
 // Two offline devices pinning the same expired capture must converge on one
 // replacement. The account key keeps its relationship to the old ID private.
@@ -55,45 +107,237 @@ fn replacement_id(root: &[u8; 32], id: &str) -> String {
         .into_uuid()
         .to_string()
 }
+/// The relay sees expiry rounded up to a day, not the capture second.
+fn round_up_to_day(time: i64) -> i64 {
+    (time + DAY - 1).div_euclid(DAY) * DAY
+}
 
+// Device names are encrypted for the account. The relay stores ciphertext.
+fn label_key(root: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(blake3::derive_key("draupnir device label v1", root))
+}
+fn seal_label(root: &[u8; 32], device: &str, name: &str) -> Result<String> {
+    let mut end = 0;
+    for (index, c) in name.char_indices().take(64) {
+        if index + c.len_utf8() > 128 {
+            break;
+        }
+        end = index + c.len_utf8();
+    }
+    Ok(b64(encrypt(
+        &label_key(root),
+        &name.as_bytes()[..end],
+        &format!("draupnir/label/v1/{device}"),
+    )?))
+}
+/// A missing or unreadable label is shown as an unnamed device.
+fn open_label(root: &[u8; 32], device: &str, label: &str) -> Option<String> {
+    let bytes = decode(label).ok()?;
+    let plain = decrypt(
+        &label_key(root),
+        &bytes,
+        &format!("draupnir/label/v1/{device}"),
+    )
+    .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+/// Why a change was set aside instead of applied.
+#[derive(Debug)]
+struct SetAside(&'static str);
+impl std::fmt::Display for SetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sync change set aside: {}", self.0)
+    }
+}
+impl std::error::Error for SetAside {}
+
+fn set_aside(reason: &'static str) -> anyhow::Error {
+    anyhow::Error::new(SetAside(reason))
+}
+
+/// A database failure stops sync. Missing files wait for storage. Anything
+/// else is a property of the record and is quarantined.
+fn reason(error: &anyhow::Error) -> Option<&'static str> {
+    if let Some(SetAside(reason)) = error.downcast_ref() {
+        return Some(reason);
+    }
+    if error.chain().any(|e| e.is::<rusqlite::Error>()) {
+        return None;
+    }
+    if error.chain().any(|e| e.is::<std::io::Error>()) {
+        return Some(STORAGE);
+    }
+    Some("invalid")
+}
+
+/// Remote clips must satisfy the same rules on every device.
 fn validate_clip(data: &Value, id: &str, expires: i64) -> Result<()> {
-    let label = data["label"].as_str().context("missing label")?;
-    let pinned = data["pinned"].as_bool().context("missing pin state")?;
-    ensure!(
-        s(data, "id") == id
-            && matches!(
-                s(data, "kind"),
-                "text" | "url" | "color" | "html" | "rtf" | "png" | "webp"
-            )
-            && data.get("importId").is_none()
-            && data.get("data").is_none_or(Value::is_string)
-            && ["text", "ocr", "purpose", "agent"]
-                .iter()
-                .all(|key| data[key].is_string())
-            && !s(data, "source").is_empty()
-            && !s(data, "device").is_empty()
-            && ["created", "grace"].iter().all(|key| data[key]
+    if !matches!(
+        s(data, "kind"),
+        "text" | "url" | "color" | "html" | "rtf" | "png" | "webp" | "jpeg"
+    ) {
+        return Err(set_aside("unsupported"));
+    }
+    let label = data["label"].as_str();
+    let pinned = data["pinned"].as_bool();
+    let valid = s(data, "id") == id
+        && data.get("importId").is_none()
+        && data.get("data").is_none_or(Value::is_string)
+        && ["text", "ocr", "purpose", "agent"]
+            .iter()
+            .all(|key| data[key].is_string())
+        && !s(data, "source").is_empty()
+        && !s(data, "device").is_empty()
+        && ["created", "grace"].iter().all(|key| {
+            data[key]
                 .as_i64()
-                .is_some_and(|v| (0..=253402300799).contains(&v)))
-            && label.len() <= 128
-            && !policy::signature(label)
-            && (expires == 0 || (!pinned && label.is_empty())),
-        "invalid remote capture"
-    );
-    Ok(())
+                .is_some_and(|v| (0..=253402300799).contains(&v))
+        })
+        && label.is_some_and(|label| label.len() <= 128 && !policy::signature(label))
+        && pinned.is_some()
+        && (expires == 0 || (pinned == Some(false) && label == Some("")));
+    if valid {
+        Ok(())
+    } else {
+        Err(set_aside("invalid"))
+    }
+}
+
+/// Merge one field of a concurrent edit: keep the local value only if it
+/// changed since the last version this device saw.
+fn merge<T: PartialEq>(local: T, base: Option<T>, remote: T) -> T {
+    match base {
+        Some(base) if local == base => remote,
+        _ => local,
+    }
+}
+
+struct Upload {
+    id: String,
+    nonce: String,
+    cipher: Option<Vec<u8>>,
+    expected: Option<String>,
+    expires: i64,
+    /// Pin and label sent, the merge base once accepted.
+    fields: Option<(bool, String)>,
+}
+
+#[derive(PartialEq, Debug)]
+enum Conflict {
+    First,
+    Rescan,
+    Stuck,
 }
 
 impl Store {
+    fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT v FROM settings WHERE k=?", [key], |r| r.get(0))
+            .optional()?)
+    }
+    fn put_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO settings VALUES(?,?)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
     fn may_expire(&self, id: &str) -> Result<bool> {
         let days = self.days()?;
-        Ok(days>0 && self.db.prepare("SELECT 1 FROM clips WHERE id=? AND created<=? AND grace<=? AND NOT pinned AND label=''")?
-            .exists(params![id,now()-days*DAY,now()])?)
+        Ok(days > 0
+            && self
+                .db
+                .prepare(
+                    "SELECT 1 FROM clips WHERE id=? AND created<=? AND grace<=?
+                     AND NOT pinned AND label=''",
+                )?
+                .exists(params![id, now() - days * DAY, now()])?)
     }
     fn has_clip(&self, id: &str) -> Result<bool> {
         Ok(self
             .db
             .prepare("SELECT 1 FROM clips WHERE id=?")?
             .exists([id])?)
+    }
+    fn deleted_manually(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare("SELECT 1 FROM tombstones WHERE id=? AND manual")?
+            .exists([id])?)
+    }
+    /// Applied before. A set-aside version is not known.
+    fn known(&self, id: &str, nonce: &str) -> Result<bool> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT 1 FROM versions v WHERE id=? AND nonce=? AND NOT EXISTS
+                 (SELECT 1 FROM unapplied u WHERE u.id=v.id AND u.nonce=v.nonce)",
+            )?
+            .exists(params![id, nonce])?)
+    }
+
+    /// Bind this history to one account, upgrading the URL-based binding.
+    fn account(&self, root: &[u8; 32], url: &str, bind: bool) -> Result<()> {
+        let current = account_id(root);
+        match self.setting("account")? {
+            Some(bound) if bound == current => {}
+            Some(bound) if bound == legacy_account_id(root, url) => {
+                self.put_setting("account", &current)?
+            }
+            Some(_) => {
+                return Err(coded(
+                    "account_mismatch",
+                    "This history belongs to another sync account. Forget that account first.",
+                ));
+            }
+            None if bind => self.put_setting("account", &current)?,
+            None => {}
+        }
+        Ok(())
+    }
+    fn ensure_unbound(&self) -> Result<()> {
+        ensure!(
+            self.setting("account")?.is_none(),
+            coded(
+                "account_mismatch",
+                "This history belongs to a sync account. Forget that account first."
+            )
+        );
+        Ok(())
+    }
+    /// Local unbind. Clips, unsent edits and deletions, and the memory of
+    /// deleted IDs stay, so joining again loses nothing.
+    fn forget_account(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "DELETE FROM settings WHERE k IN ('account','epoch','labelSent','conflict','restore')",
+            [],
+        )?;
+        tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
+        tx.execute("DELETE FROM versions", [])?;
+        tx.execute("DELETE FROM unapplied", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// Credentials for redeeming one ticket. Deterministic, so a retry after
+    /// a lost response registers the same device instead of failing.
+    fn join_identity(&self, ticket: &str) -> (String, String) {
+        let seed = Zeroizing::new(blake3::derive_key(
+            "draupnir join credential v1",
+            self.key.as_slice(),
+        ));
+        let token = blake3::keyed_hash(&seed, format!("token/{ticket}").as_bytes());
+        let device = blake3::keyed_hash(&seed, format!("device/{ticket}").as_bytes());
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&device.as_bytes()[..16]);
+        (
+            uuid::Builder::from_random_bytes(bytes)
+                .into_uuid()
+                .to_string(),
+            b64(token.as_bytes()),
+        )
     }
 
     fn reissue_pin(&mut self, root: &[u8; 32], id: &str, blob: bool) -> Result<()> {
@@ -143,43 +387,109 @@ impl Store {
         Ok(())
     }
 
+    /// The relay expired the ID or no longer has it. Only a pending pin or
+    /// label edit republishes it, under a replacement ID. Otherwise the clip
+    /// expires locally once local retention allows, after the archive check
+    /// in `maintain` where an archive keeps it.
     fn retired(&mut self, root: &[u8; 32], id: &str) -> Result<()> {
-        // Only a pending user edit authorizes republishing on a fresh ID.
         let protected = self
             .db
             .query_row(
                 "SELECT blob FROM clips JOIN pending USING(id)
-            WHERE id=? AND syncable AND op='put' AND (pinned OR label!='')",
+                 WHERE id=? AND syncable AND op='put' AND (pinned OR label!='')",
                 [id],
                 |r| r.get::<_, bool>(0),
             )
             .optional()?;
         if let Some(blob) = protected {
+            if blob && !self.blobs_ready() {
+                return Err(set_aside(STORAGE));
+            }
             return self.reissue_pin(root, id, blob);
         }
-        // An expiry or missing server row never authorizes purging the hoard.
-        if self.may_expire(id)? {
-            if self.archive.is_some() {
-                self.archive_one(id)?;
-            }
-            self.delete_remote(id, false)?;
-        }
+        // An unsigned expiry never cancels a local manual deletion.
+        self.db
+            .execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         self.db.execute("DELETE FROM versions WHERE id=?", [id])?;
+        let archived = self
+            .db
+            .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
+            .exists([id])?
+            && self.archive.is_some();
+        if self.may_expire(id)? && !archived {
+            self.delete_remote(id, false)?;
+        } else if self.has_clip(id)? {
+            self.db.execute(
+                "INSERT OR IGNORE INTO tombstones VALUES(?,0,?)",
+                params![id, now()],
+            )?;
+        }
         Ok(())
     }
 
+    fn rescan(&self) -> Result<()> {
+        self.db
+            .execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
+        self.db.execute("UPDATE versions SET stale=1", [])?;
+        Ok(())
+    }
+
+    /// A different relay epoch means the relay database was restored or
+    /// replaced. Rescan it and restore what it lost from this device.
+    fn check_epoch(&mut self, epoch: &str) -> Result<bool> {
+        match self.setting("epoch")? {
+            Some(known) if known == epoch => Ok(false),
+            None => {
+                self.put_setting("epoch", epoch)?;
+                Ok(false)
+            }
+            Some(_) => {
+                let tx = self.db.transaction()?;
+                tx.execute("INSERT OR REPLACE INTO settings VALUES('epoch',?)", [epoch])?;
+                tx.execute("INSERT OR REPLACE INTO settings VALUES('restore','1')", [])?;
+                tx.execute("DELETE FROM settings WHERE k='conflict'", [])?;
+                tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
+                tx.execute("UPDATE versions SET stale=1,received=0", [])?;
+                tx.commit()?;
+                Ok(true)
+            }
+        }
+    }
+
     fn finish_snapshot(&mut self, root: &[u8; 32]) -> Result<()> {
+        let restore = self.setting("restore")?.is_some();
         let gone = self
             .db
             .prepare("SELECT id FROM versions WHERE stale")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in gone {
-            if id != POLICY {
-                self.retired(root, &id)?;
+            if restore {
+                // Upload what the restored relay lost. A retime is never
+                // reissued under a new ID, so it cannot revive a deletion.
+                let local = id == POLICY
+                    || self
+                        .db
+                        .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
+                        .exists([&id])?;
+                if local {
+                    self.db.execute(
+                        "INSERT OR IGNORE INTO pending VALUES(?,'retime',?)",
+                        params![id, Uuid::new_v4().to_string()],
+                    )?;
+                }
+            } else if id != POLICY {
+                match self.retired(root, &id) {
+                    Ok(()) => {}
+                    // A reissue needs its attachment. Finish it next time.
+                    Err(error) if reason(&error) == Some(STORAGE) => continue,
+                    Err(error) => return Err(error),
+                }
             }
+            self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
         }
-        self.db.execute("DELETE FROM versions WHERE stale", [])?;
+        self.db
+            .execute("DELETE FROM settings WHERE k='restore'", [])?;
         Ok(())
     }
 
@@ -187,11 +497,50 @@ impl Store {
         if !accepted && upload.id != POLICY {
             self.retired(root, &upload.id)?;
         }
-        self.db.execute(
+        let tx = self.db.transaction()?;
+        tx.execute(
             "DELETE FROM pending WHERE id=? AND nonce=?",
             params![upload.id, upload.nonce],
         )?;
+        if accepted {
+            if upload.cipher.is_some() {
+                let (pinned, label) = upload.fields.clone().unzip();
+                tx.execute(
+                    "INSERT INTO versions(id,nonce,pinned,label) VALUES(?1,?2,?3,?4)
+                     ON CONFLICT(id) DO UPDATE SET nonce=?2,pinned=?3,label=?4,stale=0,received=0",
+                    params![upload.id, upload.nonce, pinned, label],
+                )?;
+            } else {
+                tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
+                    params![upload.id, now()],
+                )?;
+            }
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// The second conflict on the same upload rescans the relay. A third
+    /// means pulling cannot resolve it.
+    fn conflict(&self, nonce: &str) -> Result<Conflict> {
+        let seen = self.setting("conflict")?;
+        let stuck = format!("{nonce}!");
+        let outcome = match seen.as_deref() {
+            Some(seen) if seen == nonce => Conflict::Rescan,
+            Some(seen) if seen == stuck => Conflict::Stuck,
+            _ => Conflict::First,
+        };
+        match outcome {
+            Conflict::First => self.put_setting("conflict", nonce)?,
+            Conflict::Rescan => {
+                self.put_setting("conflict", &stuck)?;
+                self.rescan()?;
+            }
+            Conflict::Stuck => {}
+        }
+        Ok(outcome)
     }
 
     pub fn days(&self) -> Result<i64> {
@@ -225,36 +574,22 @@ impl Store {
         Ok(())
     }
     fn cursor(&self) -> Result<i64> {
-        Ok(self
-            .db
-            .query_row("SELECT v FROM settings WHERE k='cursor'", [], |r| {
-                r.get::<_, String>(0)
-            })?
-            .parse()?)
+        Ok(self.setting("cursor")?.context("missing cursor")?.parse()?)
     }
-    fn account(&self, config: &Config, root: &[u8; 32]) -> Result<String> {
-        let fingerprint = blake3::keyed_hash(root, config.url.as_bytes())
-            .to_hex()
-            .to_string();
-        let account = self
-            .db
-            .query_row("SELECT v FROM settings WHERE k='account'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .optional()?;
-        ensure!(
-            account.is_none_or(|a| a == fingerprint),
-            "different sync account, use a separate profile"
-        );
-        Ok(fingerprint)
+    fn set_cursor(&self, cursor: i64) -> Result<()> {
+        self.put_setting("cursor", &cursor.to_string())
     }
-    fn next_upload(&self, root: &[u8; 32]) -> Result<Option<Upload>> {
+
+    /// The next pending operation, except `skip`. Attachments wait while
+    /// their storage is offline; text still syncs.
+    fn next_upload(&self, root: &[u8; 32], skip: Option<&str>) -> Result<Option<Upload>> {
         let row = self
             .db
             .query_row(
                 "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
+                 WHERE (?1 OR NOT coalesce(c.blob,0)) AND p.nonce IS NOT ?2
                  ORDER BY p.op='delete' DESC,coalesce(c.blob,0),p.rowid LIMIT 1",
-                [],
+                params![self.blobs_ready(), skip],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -268,6 +603,7 @@ impl Store {
             return Ok(None);
         };
         let mut expires = 0;
+        let mut fields = None;
         let cipher = if op == "delete" {
             None
         } else {
@@ -280,10 +616,13 @@ impl Store {
                     self.db
                         .query_row("SELECT grace FROM clips WHERE id=?", [&id], |r| r.get(0))?;
                 value["grace"] = json!(grace);
-                if days != 0 && value["pinned"] == false && s(&value, "label").is_empty() {
-                    expires = (value["created"].as_i64().context("missing date")? + days * DAY)
-                        .max(grace);
+                let pinned = value["pinned"].as_bool().context("missing pin state")?;
+                let label = s(&value, "label").to_owned();
+                if days != 0 && !pinned && label.is_empty() {
+                    let created = value["created"].as_i64().context("missing date")?;
+                    expires = round_up_to_day((created + days * DAY).max(grace));
                 }
+                fields = Some((pinned, label));
                 value
             };
             Some(encrypt(
@@ -302,425 +641,710 @@ impl Store {
             nonce,
             cipher,
             expires,
+            fields,
         }))
     }
-    fn apply(&mut self, root: &[u8; 32], change: Change) -> Result<()> {
+
+    /// Whether to download an attachment-sized version now.
+    fn wants_blob(&self, id: &str, nonce: &str) -> Result<bool> {
+        Ok(!self.known(id, nonce)?
+            && !self.deleted_manually(id)?
+            && (self.has_clip(id)? || self.blobs_ready()))
+    }
+
+    /// Apply one change, or set it aside with its reason. Only database
+    /// failures propagate. Returns whether it was applied.
+    fn receive(&mut self, root: &[u8; 32], change: Change) -> Result<bool> {
         let Change {
+            cursor,
             id,
             nonce,
-            cipher,
             expires,
-            expired,
-            proof,
-            ..
+            payload,
         } = change;
-        let Some(cipher) = cipher else {
-            if id != POLICY {
-                if expired {
-                    self.retired(root, &id)?;
-                } else {
-                    ensure!(
-                        proof.as_deref() == Some(&deletion_proof(root, &id, &nonce)),
-                        "invalid deletion authentication"
-                    );
-                    // A replay for a retired ID cannot remove an archive-only item.
-                    if self.has_clip(&id)? {
-                        self.delete_remote(&id, true)?;
-                    }
-                    self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
-                }
-                self.db.execute("DELETE FROM pending WHERE id=?", [&id])?;
-            }
-            return Ok(());
+        if self.known(&id, &nonce)? {
+            self.db
+                .execute("UPDATE versions SET stale=0 WHERE id=?", [&id])?;
+            return Ok(true);
+        }
+        let version = matches!(payload, Payload::Data(_) | Payload::Blob(_) | Payload::Lost);
+        let outcome = match payload {
+            // The newer version follows later in the stream.
+            Payload::Superseded => return Ok(true),
+            Payload::Data(cipher) => self.apply(root, &id, &nonce, expires, &cipher),
+            Payload::Blob(_) if self.deleted_manually(&id)? => Ok(()),
+            Payload::Blob(_) => Err(set_aside(STORAGE)),
+            Payload::Lost => Err(set_aside("missing_blob")),
+            Payload::Expired if id == POLICY => Ok(()),
+            Payload::Expired => self.retired(root, &id),
+            Payload::Deleted(proof) => self.apply_deletion(root, &id, &nonce, &proof),
         };
-        let raw = decrypt(root, &cipher, &aad(&id, &nonce, expires))?;
-        drop(cipher);
-        let data: Value = serde_json::from_slice(&raw).context("invalid encrypted clip")?;
-        drop(raw);
-        if id != POLICY {
-            validate_clip(&data, &id, expires)?;
-            if !self.has_clip(&id)? && self.has_clip(&replacement_id(root, &id))? {
-                return Ok(());
+        match outcome {
+            Ok(()) => {
+                self.db.execute("DELETE FROM unapplied WHERE id=?", [&id])?;
+                Ok(true)
+            }
+            Err(error) => {
+                let reason = reason(&error).ok_or(error)?;
+                self.db.execute(
+                    "INSERT OR REPLACE INTO unapplied VALUES(?,?,?,?,?,?)",
+                    params![id, nonce, cursor, reason, env!("CARGO_PKG_VERSION"), now()],
+                )?;
+                // Local edits of this ID must build on the relay's version.
+                if version {
+                    self.db.execute(
+                        "INSERT INTO versions(id,nonce) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE
+                         SET stale=0,received=CASE WHEN nonce=?2 THEN received ELSE 0 END,nonce=?2",
+                        params![id, nonce],
+                    )?;
+                }
+                Ok(false)
             }
         }
+    }
+
+    fn apply_deletion(
+        &mut self,
+        root: &[u8; 32],
+        id: &str,
+        nonce: &str,
+        proof: &str,
+    ) -> Result<()> {
+        if id == POLICY {
+            return Ok(());
+        }
+        if proof != deletion_proof(root, id, nonce) {
+            // The relay refuses edits of a deleted ID, so they cannot succeed.
+            self.db
+                .execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
+            return Err(set_aside("invalid_proof"));
+        }
+        // Proofs are keyed to the account. Purge archived copies too, even
+        // when the clip already expired from history here.
+        self.delete_remote(id, true)?;
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+        tx.execute("DELETE FROM versions WHERE id=?", [id])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
+            params![id, now()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        root: &[u8; 32],
+        id: &str,
+        nonce: &str,
+        expires: i64,
+        cipher: &[u8],
+    ) -> Result<()> {
+        // A replayed version must not revive a manual deletion.
+        if self.deleted_manually(id)? {
+            return Ok(());
+        }
+        let raw = Zeroizing::new(
+            decrypt(root, cipher, &aad(id, nonce, expires))
+                .map_err(|_| set_aside("undecryptable"))?,
+        );
+        let data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
+        drop(raw);
         let pending: Option<String> = self
             .db
-            .query_row("SELECT op FROM pending WHERE id=?", [&id], |r| r.get(0))
+            .query_row("SELECT op FROM pending WHERE id=?", [id], |r| r.get(0))
             .optional()?;
-        // A retention-only write must preserve a concurrent pin/label change.
-        if pending.is_none() || pending.as_deref() == Some("retime") {
-            if id == POLICY {
-                self.set_days(data["days"].as_i64().context("missing policy")?, false)?;
-            } else {
-                if !self.has_clip(&id)? {
-                    let result = self.capture(&data, Origin::Remote)?;
-                    ensure!(
-                        s(&result, "id") == id && result["ignored"] == false,
-                        "remote capture was not stored"
-                    );
-                }
-                self.db.execute(
-                    "UPDATE clips SET pinned=?,label=?,grace=? WHERE id=?",
-                    params![
-                        data["pinned"].as_bool().unwrap_or(false),
-                        s(&data, "label"),
-                        data["grace"].as_i64().unwrap_or(0),
-                        id
-                    ],
-                )?;
+        if id == POLICY {
+            let days = data["days"]
+                .as_i64()
+                .filter(|days| (0..=36500).contains(days))
+                .ok_or_else(|| set_aside("invalid"))?;
+            if pending.is_none() {
+                self.set_days(days, false)?;
             }
+            return self.record_version(id, nonce, None);
         }
-        self.db.execute("INSERT INTO versions(id,nonce) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET stale=0,received=CASE WHEN nonce=excluded.nonce THEN received ELSE 0 END,nonce=excluded.nonce",params![id,nonce])?;
+        validate_clip(&data, id, expires)?;
+        // A local deletion is on its way and wins.
+        if pending.as_deref() == Some("delete") {
+            return self.record_version(id, nonce, None);
+        }
+        let exists = self.has_clip(id)?;
+        if !exists && self.has_clip(&replacement_id(root, id))? {
+            return Ok(());
+        }
+        let remote_pinned = data["pinned"].as_bool().unwrap_or(false);
+        let remote_label = s(&data, "label").to_owned();
+        let remote_grace = data["grace"].as_i64().unwrap_or(0);
+        let (pinned, label, grace) = if exists {
+            let (pinned, label, grace, base_pinned, base_label) = self.db.query_row(
+                "SELECT c.pinned,c.label,c.grace,v.pinned,v.label
+                 FROM clips c LEFT JOIN versions v USING(id) WHERE c.id=?",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, bool>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<bool>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )?;
+            if pending.as_deref() == Some("put") {
+                (
+                    merge(pinned, base_pinned, remote_pinned),
+                    merge(label, base_label, remote_label.clone()),
+                    grace.max(remote_grace),
+                )
+            } else {
+                (remote_pinned, remote_label.clone(), remote_grace)
+            }
+        } else {
+            if data.get("data").is_some_and(|v| v != "") && !self.blobs_ready() {
+                return Err(set_aside(STORAGE));
+            }
+            self.capture(&data, Origin::Remote)?;
+            if !self.has_clip(id)? {
+                return Err(set_aside("invalid"));
+            }
+            (remote_pinned, remote_label.clone(), remote_grace)
+        };
+        self.db.execute(
+            "UPDATE clips SET pinned=?,label=?,grace=? WHERE id=?",
+            params![pinned, label, grace, id],
+        )?;
+        self.record_version(id, nonce, Some((remote_pinned, remote_label)))
+    }
+
+    /// Remember the relay's version and, when known, its pin and label as
+    /// the base for merging the next local edit.
+    fn record_version(&self, id: &str, nonce: &str, fields: Option<(bool, String)>) -> Result<()> {
+        let (pinned, label) = fields.unzip();
+        self.db.execute(
+            "INSERT INTO versions(id,nonce,pinned,label) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(id) DO UPDATE SET stale=0,
+               received=CASE WHEN nonce=?2 THEN received ELSE 0 END,
+               nonce=?2,pinned=?3,label=?4",
+            params![id, nonce, pinned, label],
+        )?;
         Ok(())
     }
-    fn receipt(&self) -> Result<Option<(String, String)>> {
-        Ok(self.db.query_row("SELECT id,nonce FROM versions JOIN archives USING(id) WHERE received=0 AND NOT EXISTS (SELECT 1 FROM pending p WHERE p.id=versions.id) LIMIT 1",[],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+
+    /// Set-aside changes worth fetching again: waiting for storage that is
+    /// back, or quarantined by a different core version.
+    fn retries_due(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .db
+            .prepare(
+                "SELECT id,nonce FROM unapplied
+                 WHERE CASE WHEN reason=?1 THEN ?2 ELSE version!=?3 END
+                 ORDER BY cursor LIMIT ?4",
+            )?
+            .query_map(
+                params![
+                    STORAGE,
+                    self.blobs_ready(),
+                    env!("CARGO_PKG_VERSION"),
+                    RETRIES as i64
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Archived versions awaiting a receipt. Each is verified before sending.
+    fn receipts_due(&self) -> Result<Vec<(String, String)>> {
+        if self.archive.is_none() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .db
+            .prepare(
+                "SELECT id,nonce FROM versions v JOIN archives USING(id)
+                 WHERE received=0 AND NOT stale
+                 AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=v.id)
+                 AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=v.id)
+                 LIMIT ?",
+            )?
+            .query_map([RECEIPTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn label_due(&self) -> Result<Option<String>> {
+        Ok(
+            (self.setting("labelSent")?.as_deref() != Some(self.device.as_str()))
+                .then(|| self.device.clone()),
+        )
+    }
+
+    /// Current conditions of this device's sync, as problems.
+    fn sync_problems(&self, problems: &mut Vec<Value>) -> Result<i64> {
+        let quarantined: i64 = self.db.query_row(
+            "SELECT count(*) FROM unapplied WHERE reason!=?",
+            [STORAGE],
+            |r| r.get(0),
+        )?;
+        if quarantined > 0 {
+            problems.push(problem(
+                "quarantined",
+                format!(
+                    "{quarantined} synced changes could not be applied and were set aside. \
+                     They are retried after an update."
+                ),
+            ));
+        }
+        let mut waiting: i64 = self.db.query_row(
+            "SELECT count(*) FROM unapplied WHERE reason=?",
+            [STORAGE],
+            |r| r.get(0),
+        )?;
+        if !self.blobs_ready() {
+            waiting += self.db.query_row(
+                "SELECT count(*) FROM pending JOIN clips USING(id) WHERE blob",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+        if self.archive.is_some() && !self.archive_ready() {
+            waiting += self.db.query_row(
+                "SELECT count(*) FROM versions JOIN archives USING(id) WHERE received=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+        if waiting > 0 {
+            problems.push(archive::storage_problem(waiting));
+        }
+        let lost: i64 =
+            self.db
+                .query_row("SELECT count(*) FROM versions WHERE received<0", [], |r| {
+                    r.get(0)
+                })?;
+        if lost > 0 {
+            problems.push(problem(
+                "archive_corrupt",
+                format!(
+                    "{lost} archived items failed verification and are no longer in history. \
+                     They were not confirmed to the relay."
+                ),
+            ));
+        }
+        Ok(quarantined)
     }
 }
+
+/// What the engine needs from its surroundings. Production uses the shared
+/// store and the network; tests use a private store and an in-process relay.
+trait Host {
+    fn store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T>;
+    fn http(&self) -> Box<dyn Http>;
+}
+
+struct Live;
+impl Host for Live {
+    fn store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        with_store(f)
+    }
+    fn http(&self) -> Box<dyn Http> {
+        Box::new(Ureq::new())
+    }
+}
+
 pub fn run(op: &str, q: &Value) -> Result<Value> {
-    let _guard = SYNC.try_lock().map_err(|_| anyhow::anyhow!("sync busy"))?;
-    if op == "bootstrap" {
-        let config = Config::new(
-            req(q, "url")?.trim_end_matches('/').to_owned(),
-            b64(OsRng.r#gen::<[u8; 32]>()),
-        );
-        config.client()?;
-        let mut out = config.export()?;
-        use sha2::Digest;
-        out["digest"] = json!(b64(sha2::Sha256::digest(config.token.as_bytes())));
-        return Ok(out);
-    }
-    let config: Config = serde_json::from_str(req(q, "config")?)
-        .map_err(|_| anyhow::anyhow!("invalid pairing code"))?;
-    let client = config.client()?;
-    let root = zeroize::Zeroizing::new(key(&config.root)?);
-    let fingerprint = with_store(|db| db.account(&config, &root))?;
+    let _guard = match SYNC.try_lock() {
+        Ok(guard) => guard,
+        // The lock guards no data, so a panic in an earlier sync leaves
+        // nothing inconsistent behind it.
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            return Err(coded("busy", "Sync is already running."));
+        }
+    };
+    execute(&Live, op, q)
+}
+
+fn execute(host: &impl Host, op: &str, q: &Value) -> Result<Value> {
     match op {
-        "join" => {
-            client.pull(0)?;
-            return Ok(json!({"deviceId":config.device}));
+        "bootstrap" => bootstrap(host, req(q, "url")?),
+        "join" => join(host, req(q, "config")?),
+        "forgetAccount" => {
+            host.store(|db| db.forget_account())?;
+            Ok(json!({}))
         }
-        "pair" => {
-            let child = Config::new(config.url.clone(), config.root.clone());
-            client.pair(&child.device, &child.token)?;
-            return child.export();
+        _ => {
+            let session = Session::open(host, Config::parse(req(q, "config")?)?, false)?;
+            match op {
+                "sync" => session.sync(),
+                "pair" => session.pair(),
+                "devices" => session.devices(),
+                "revoke" => session.revoke(req(q, "deviceId")?),
+                _ => bail!("unknown operation"),
+            }
         }
-        "revoke" => {
-            client.revoke(req(q, "deviceId")?)?;
-            return Ok(json!({}));
-        }
-        _ => {}
     }
-    let page = client.pull(with_store(|db| db.cursor())?)?;
-    let mut result = json!({"more":true});
-    if page.overdue {
-        result["warning"] = json!(
-            "Archive overdue. Reconnect archive storage before the 14-day grace period ends."
-        );
+}
+
+fn bootstrap(host: &impl Host, url: &str) -> Result<Value> {
+    host.store(|db| db.ensure_unbound())?;
+    let config = Config {
+        url: url.trim_end_matches('/').to_owned(),
+        root: b64(OsRng.r#gen::<[u8; 32]>()),
+        token: b64(OsRng.r#gen::<[u8; 32]>()),
+        device: Uuid::new_v4().to_string(),
+    };
+    Client::new(&config.url, &config.token, &config.device, host.http())?;
+    let mut out = config.export()?;
+    out["digest"] = json!(secret_digest(&config.token));
+    Ok(out)
+}
+
+fn join(host: &impl Host, text: &str) -> Result<Value> {
+    if let Ok(code) = serde_json::from_str::<Code>(text) {
+        return redeem(host, &code);
     }
-    let downloading = page.reset || !page.changes.is_empty();
-    with_store(|db| {
-        db.db.execute(
-            "INSERT OR IGNORE INTO settings VALUES ('account',?)",
-            [fingerprint],
-        )?;
-        if page.reset {
-            db.db.execute("UPDATE versions SET stale=1", [])?;
-        }
-        for change in page.changes {
-            ensure!(change.cursor > 0, "invalid cursor");
-            db.apply(&root, change)?;
-        }
-        if !downloading {
-            db.finish_snapshot(&root)?;
-        }
-        db.db.execute(
-            "UPDATE settings SET v=? WHERE k='cursor'",
-            [page.cursor.to_string()],
-        )?;
-        Ok(())
+    // A full configuration from a recovery copy or an earlier version.
+    let config: Config = serde_json::from_str(text).map_err(|_| invalid_pairing())?;
+    let session = Session::open(host, config, false)?;
+    let page = session
+        .client
+        .pull(0)
+        .map_err(|error| match error.downcast_ref::<Coded>() {
+            Some(coded) if coded.code == "unauthorized" => invalid_pairing(),
+            _ => error,
+        })?;
+    // Confirm the account key against the first readable record, if any.
+    let probe = page
+        .changes
+        .iter()
+        .find_map(|change| match &change.payload {
+            Payload::Data(cipher) => Some((change, cipher)),
+            _ => None,
+        });
+    if let Some((change, cipher)) = probe {
+        decrypt(
+            &session.root,
+            cipher,
+            &aad(&change.id, &change.nonce, change.expires),
+        )
+        .map_err(|_| invalid_pairing())?;
+    }
+    host.store(|db| db.account(&session.root, &session.config.url, true))?;
+    session.config.export()
+}
+
+fn redeem(host: &impl Host, code: &Code) -> Result<Value> {
+    let root = root_key(&code.root).map_err(|_| invalid_pairing())?;
+    transport::check_key(&code.ticket).map_err(|_| invalid_pairing())?;
+    let (device, token, name) = host.store(|db| {
+        db.account(&root, &code.url, false)?;
+        let (device, token) = db.join_identity(&code.ticket);
+        Ok((device, token, db.device.clone()))
     })?;
-    if downloading {
-        return Ok(result);
+    // The relay learns only the digest of the credential this device made.
+    Client::anonymous(&code.url, host.http())?.join(
+        &code.ticket,
+        &ticket_check(&root, &code.ticket),
+        &device,
+        &secret_digest(&token),
+        &seal_label(&root, &device, &name)?,
+    )?;
+    let config = Config {
+        url: code.url.clone(),
+        root: code.root.clone(),
+        token,
+        device,
+    };
+    let session = Session::open(host, config, true)?;
+    session.client.pull(0)?;
+    host.store(|db| db.put_setting("labelSent", &name))?;
+    session.config.export()
+}
+
+struct Session<'h, H: Host> {
+    host: &'h H,
+    config: Config,
+    root: Zeroizing<[u8; 32]>,
+    client: Client,
+}
+
+impl<'h, H: Host> Session<'h, H> {
+    fn open(host: &'h H, config: Config, bind: bool) -> Result<Self> {
+        let root = root_key(&config.root)?;
+        let client = Client::new(&config.url, &config.token, &config.device, host.http())?;
+        host.store(|db| db.account(&root, &config.url, bind))?;
+        Ok(Self {
+            host,
+            config,
+            root,
+            client,
+        })
     }
-    for _ in 0..6 {
-        if let Some((id, nonce)) = with_store(|db| db.receipt())? {
-            client.receipt(&id, &nonce)?;
-            with_store(|db| {
+
+    fn pair(&self) -> Result<Value> {
+        let ticket = b64(OsRng.r#gen::<[u8; 32]>());
+        let expires = self
+            .client
+            .ticket(&secret_digest(&ticket), &ticket_check(&self.root, &ticket))?;
+        let code = Code {
+            url: self.config.url.clone(),
+            root: self.config.root.clone(),
+            ticket,
+        };
+        Ok(json!({"code":serde_json::to_string(&code)?,"expires":expires}))
+    }
+
+    fn devices(&self) -> Result<Value> {
+        let current = transport::check_uuid(&self.config.device)?;
+        let items = self
+            .client
+            .devices()?
+            .into_iter()
+            .map(|device| {
+                let label = device
+                    .label
+                    .as_deref()
+                    .and_then(|label| open_label(&self.root, &device.id, label));
+                json!({
+                    "id":device.id,"label":label,
+                    "created":(device.created > 0).then_some(device.created),
+                    "lastSeen":(device.last_seen > 0).then_some(device.last_seen),
+                    "current":device.id == current,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({"items":items}))
+    }
+
+    /// Revoking this device also forgets the account locally.
+    fn revoke(&self, device: &str) -> Result<Value> {
+        let device = transport::check_uuid(device)?;
+        self.client.revoke(&device)?;
+        if device == transport::check_uuid(&self.config.device)? {
+            self.host.store(|db| db.forget_account())?;
+        }
+        Ok(json!({}))
+    }
+
+    fn sync(&self) -> Result<Value> {
+        let mut report = Report::default();
+        let more = match self.step(&mut report) {
+            Ok(more) => more,
+            Err(error) => match error.downcast_ref::<Throttled>() {
+                Some(Throttled(seconds)) => {
+                    report.retry_after = Some(*seconds);
+                    true
+                }
+                None => return Err(error),
+            },
+        };
+        let quarantined = self
+            .host
+            .store(|db| db.sync_problems(&mut report.problems))?;
+        let mut out = json!({
+            "more":more,"problems":report.problems,"quarantined":quarantined,
+        });
+        if let Some(time) = report.server_time {
+            out["serverTime"] = json!(time);
+        }
+        if let Some(since) = report.overdue_since {
+            out["overdueSince"] = json!(since);
+        }
+        if let Some(seconds) = report.retry_after {
+            out["retryAfter"] = json!(seconds);
+        }
+        Ok(out)
+    }
+
+    /// One pull, then, once caught up, retries, receipts and uploads.
+    /// Returns whether more work is waiting.
+    fn step(&self, report: &mut Report) -> Result<bool> {
+        let root = &*self.root;
+        let page = self.client.pull(self.host.store(|db| db.cursor())?)?;
+        // Bind only once the relay accepted these credentials.
+        self.host
+            .store(|db| db.account(root, &self.config.url, true))?;
+        report.server_time = Some(page.server_time);
+        if (page.server_time - now()).abs() > SKEW {
+            report.problems.push(problem(
+                "clock_skew",
+                "This device's clock differs from the relay's by more than an hour. \
+                 Set the correct time so items expire when they should.",
+            ));
+        }
+        if let Some(since) = page.overdue_since {
+            report.overdue_since = Some(since);
+            report.problems.push(problem(
+                "archive_overdue",
+                format!(
+                    "The archive has not confirmed synced items for {} days. \
+                     Unconfirmed items are deleted from the relay 14 days after they fall due.",
+                    (page.server_time - since).max(0) / DAY
+                ),
+            ));
+        }
+        if self.host.store(|db| db.check_epoch(&page.epoch))? {
+            return Ok(true);
+        }
+        if page.reset {
+            self.host.store(|db| db.rescan())?;
+            return Ok(true);
+        }
+        if !page.changes.is_empty() {
+            for change in page.changes {
+                let change = self.download(change)?;
+                self.host.store(|db| db.receive(root, change))?;
+            }
+            self.host.store(|db| db.set_cursor(page.cursor))?;
+            return Ok(true);
+        }
+        self.host.store(|db| {
+            db.finish_snapshot(root)?;
+            db.set_cursor(page.cursor)
+        })?;
+        let mut more = self.retry()?;
+        more |= self.send_receipts(report)?;
+        if let Some(name) = self.host.store(|db| db.label_due())? {
+            self.client
+                .label(&seal_label(root, &self.config.device, &name)?)?;
+            self.host.store(|db| db.put_setting("labelSent", &name))?;
+        }
+        Ok(self.upload(report)? || more)
+    }
+
+    fn download(&self, change: Change) -> Result<Change> {
+        let Payload::Blob(size) = change.payload else {
+            return Ok(change);
+        };
+        if !self
+            .host
+            .store(|db| db.wants_blob(&change.id, &change.nonce))?
+        {
+            return Ok(change);
+        }
+        let payload = self.client.blob(&change.id, &change.nonce, size)?;
+        Ok(Change { payload, ..change })
+    }
+
+    fn retry(&self) -> Result<bool> {
+        let due = self.host.store(|db| db.retries_due())?;
+        let mut applied = 0;
+        for (id, nonce) in &due {
+            match self.client.record(id, nonce)? {
+                // The relay moved on. The stream carries the newer version.
+                None => self.host.store(|db| {
+                    db.db.execute(
+                        "DELETE FROM unapplied WHERE id=? AND nonce=?",
+                        params![id, nonce],
+                    )?;
+                    Ok(())
+                })?,
+                Some(change) => {
+                    let change = self.download(change)?;
+                    if self.host.store(|db| db.receive(&self.root, change))? {
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        Ok(due.len() == RETRIES && applied == RETRIES)
+    }
+
+    fn send_receipts(&self, report: &mut Report) -> Result<bool> {
+        let due = self.host.store(|db| db.receipts_due())?;
+        let mut verified = Vec::new();
+        let mut repaired = 0;
+        for (id, nonce) in &due {
+            match self.host.store(|db| db.preserved(id))? {
+                Preserved::Verified => verified.push((id.clone(), nonce.clone())),
+                Preserved::Repaired => {
+                    repaired += 1;
+                    verified.push((id.clone(), nonce.clone()));
+                }
+                // Reported by `sync_problems` while storage is away.
+                Preserved::Unavailable => break,
+                Preserved::Lost => self.host.store(|db| {
+                    db.db.execute(
+                        "UPDATE versions SET received=-1 WHERE id=? AND nonce=?",
+                        params![id, nonce],
+                    )?;
+                    Ok(())
+                })?,
+            }
+        }
+        if repaired > 0 {
+            report.problems.push(archive::repaired_problem(repaired));
+        }
+        if verified.is_empty() {
+            return Ok(false);
+        }
+        self.client.receipts(&verified)?;
+        self.host.store(|db| {
+            for (id, nonce) in &verified {
                 db.db.execute(
                     "UPDATE versions SET received=1 WHERE id=? AND nonce=?",
                     params![id, nonce],
                 )?;
-                Ok(())
-            })?;
-            continue;
-        }
-        let Some(upload) = with_store(|db| db.next_upload(&root))? else {
-            result["more"] = json!(false);
-            break;
-        };
-        let proof = upload
-            .cipher
-            .is_none()
-            .then(|| deletion_proof(&root, &upload.id, &upload.nonce));
-        let accepted = client.push(
-            &upload.id,
-            &upload.nonce,
-            upload.cipher.as_deref(),
-            upload.expires,
-            proof.as_deref(),
-            upload.expected.as_deref(),
-        )?;
-        with_store(|db| db.finish_upload(&root, &upload, accepted))?;
+            }
+            Ok(())
+        })?;
+        Ok(due.len() == RECEIPTS)
     }
-    Ok(result)
+
+    fn upload(&self, report: &mut Report) -> Result<bool> {
+        let root = &*self.root;
+        let mut stuck = None;
+        for _ in 0..UPLOADS {
+            let Some(upload) = self
+                .host
+                .store(|db| db.next_upload(root, stuck.as_deref()))?
+            else {
+                return Ok(false);
+            };
+            let proof = upload
+                .cipher
+                .is_none()
+                .then(|| deletion_proof(root, &upload.id, &upload.nonce));
+            let accepted = match self.client.push(
+                &upload.id,
+                &upload.nonce,
+                upload.cipher.as_deref(),
+                upload.expires,
+                proof.as_deref(),
+                upload.expected.as_deref(),
+            )? {
+                Push::Accepted => true,
+                Push::Rejected => false,
+                // Someone else wrote first: pull it, merge, then retry.
+                Push::Conflict => {
+                    if self.host.store(|db| db.conflict(&upload.nonce))? != Conflict::Stuck {
+                        return Ok(true);
+                    }
+                    // Pulling cannot resolve it. Let the rest of the queue pass.
+                    report.problems.push(problem(
+                        "conflict",
+                        "A change could not be uploaded because the relay keeps \
+                         reporting a newer version. It is retried with each sync.",
+                    ));
+                    stuck = Some(upload.nonce.clone());
+                    continue;
+                }
+            };
+            self.host
+                .store(|db| db.finish_upload(root, &upload, accepted))?;
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    problems: Vec<Value>,
+    server_time: Option<i64>,
+    overdue_since: Option<i64>,
+    retry_after: Option<u64>,
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
-        let u = store.next_upload(root)?.context("missing upload")?;
-        let proof = u
-            .cipher
-            .is_none()
-            .then(|| deletion_proof(root, &u.id, &u.nonce));
-        Ok(Change {
-            cursor: 1,
-            id: u.id,
-            nonce: u.nonce,
-            cipher: u.cipher,
-            expires: u.expires,
-            expired: false,
-            proof,
-        })
-    }
-    #[test]
-    fn encrypted_roundtrip_and_authenticated_deletion() -> Result<()> {
-        let (_a, mut a) = test_store();
-        let (_b, mut b) = test_store();
-        let root = [4; 32];
-        let id = a.capture(
-            &json!({"kind":"text","text":"alpha","source":"editor"}),
-            Origin::Local,
-        )?["id"]
-            .clone();
-        assert!(b.apply(&[9; 32], next(&a, &root)?).is_err());
-        b.apply(&root, next(&a, &root)?)?;
-        assert_eq!(b.list(&json!({"query":"lph"}))?["items"][0]["remote"], true);
-        assert_eq!(
-            b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
-            json!([])
-        );
-        a.delete(id.as_str().unwrap(), true)?;
-        let mut forged = next(&a, &root)?;
-        forged.proof = None;
-        assert!(b.apply(&root, forged).is_err());
-        let mut early = next(&a, &root)?;
-        early.expired = true;
-        early.proof = None;
-        b.apply(&root, early)?;
-        assert_eq!(b.list(&json!({}))?["items"][0]["text"], "alpha");
-        b.apply(&root, next(&a, &root)?)?;
-        assert_eq!(b.list(&json!({}))?["items"], json!([]));
-        Ok(())
-    }
-    fn tombstone(id: &str, expired: bool, root: &[u8; 32]) -> Change {
-        let nonce = Uuid::new_v4().to_string();
-        Change {
-            cursor: 2,
-            id: id.to_owned(),
-            proof: (!expired).then(|| deletion_proof(root, id, &nonce)),
-            nonce,
-            cipher: None,
-            expires: 0,
-            expired,
-        }
-    }
-
-    #[test]
-    fn expired_offline_pin_is_rekeyed_once_and_old_archive_survives() -> Result<()> {
-        let (tmp, mut db) = test_store();
-        let root = [7; 32];
-        db.paths(&json!({"blobs":db.blobs,"archive":tmp.path().join("archive")}))?;
-        let image = b64(b"encrypted attachment");
-        let capture = db.capture(
-            &json!({"kind":"png","text":"old title","source":"app","data":image,"importId":"item"}),
-            Origin::Local,
-        )?;
-        let id = req(&capture, "id")?;
-        db.archive_one(id)?;
-        db.native("edit", &json!({"id":id,"pinned":true,"label":""}))?;
-        let new_id = replacement_id(&root, id);
-        let source = db.blobs.join(id);
-        let hidden = tmp.path().join("disconnected");
-        std::fs::rename(&source, &hidden)?;
-        assert!(db.apply(&root, tombstone(id, true, &root)).is_err());
-        assert!(db.has_clip(id)?);
-        std::fs::rename(&hidden, &source)?;
-        db.apply(&root, tombstone(id, true, &root))?;
-        db.apply(&root, tombstone(id, true, &root))?;
-        db.apply(&root, tombstone(id, false, &root))?;
-        db.maintain()?;
-        assert!(!source.exists());
-        assert_eq!(db.archive_search(&json!({}))?["items"][0]["id"], id);
-        assert_eq!(db.full(&new_id)?["data"], image);
-        assert_eq!(
-            db.list(&json!({"query":"title"}))?["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
-        assert_eq!(
-            db.db
-                .query_row("SELECT id FROM imports WHERE origin='item'", [], |r| r
-                    .get::<_, String>(
-                    0
-                ))?,
-            new_id
-        );
-        let recovered = db.next_upload(&root)?.unwrap();
-        assert_eq!(recovered.id, new_id);
-        assert_eq!(recovered.expected, None);
-        assert_eq!(recovered.expires, 0);
-        db.finish_upload(&root, &recovered, true)?;
-        assert!(db.next_upload(&root)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> {
-        let (_left, mut left) = test_store();
-        let (_right, mut right) = test_store();
-        let root = [8; 32];
-        let capture = left.capture(
-            &json!({"kind":"png","text":"same","source":"app","data":b64(b"image")}),
-            Origin::Local,
-        )?;
-        let id = req(&capture, "id")?;
-        right.apply(&root, next(&left, &root)?)?;
-        right.db.execute("UPDATE versions SET stale=1", [])?;
-        for db in [&mut left, &mut right] {
-            db.native("edit", &json!({"id":id,"pinned":false,"label":"Board"}))?;
-        }
-        let upload = left.next_upload(&root)?.unwrap();
-        left.finish_upload(&root, &upload, false)?;
-        left.finish_upload(&root, &upload, false)?;
-        let elected = next(&left, &root)?;
-        let new_id = elected.id.clone();
-        let nonce = elected.nonce.clone();
-        right.apply(&root, elected)?;
-        right.finish_snapshot(&root)?;
-        right.finish_snapshot(&root)?;
-        let merged = right.next_upload(&root)?.unwrap();
-        assert_eq!(merged.expected, Some(nonce));
-        assert_eq!(merged.id, new_id);
-        assert_eq!(merged.expires, 0);
-        for db in [left, right] {
-            assert_eq!(
-                db.list(&json!({"board":"Board"}))?["items"]
-                    .as_array()
-                    .unwrap()
-                    .len(),
-                1
-            );
-            assert!(!db.has_clip(id)?);
-            assert_eq!(db.full(&new_id)?["data"], b64(b"image"));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn local_vault_items_never_enter_device_sync() -> Result<()> {
-        let (_a, mut a) = test_store();
-        let (_b, mut b) = test_store();
-        let keys = pair();
-        a.public = Some(key(req(&keys, "publicKey")?)?);
-        let generated = a.native("generate", &json!({}))?;
-        let flagged = a.capture(
-            &json!({"kind":"text","text":"PASSWORD=synthetic","source":"app"}),
-            Origin::Local,
-        )?;
-        assert_eq!(flagged["sensitive"], true);
-        let local = json!({"privateKey": keys["privateKey"], "id": generated["id"]});
-        assert_eq!(
-            a.vault("vault", &local)?["items"].as_array().unwrap().len(),
-            2
-        );
-        assert!(a.vault("rescue", &local).is_err());
-        assert!(a.next_upload(&[1; 32])?.is_none());
-        assert!(b.vault("vault", &local).is_err());
-        assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
-        Ok(())
-    }
-
-    #[test]
-    fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_rejected() -> Result<()> {
-        let (_a, mut a) = test_store();
-        let (_b, mut b) = test_store();
-        let root = [9; 32];
-        let keys = pair();
-        a.public = Some(key(req(&keys, "publicKey")?)?);
-        let capture = a.capture(
-            &json!({"kind":"text","text":"PASSWORD=synthetic","source":"app"}),
-            Origin::Local,
-        )?;
-        assert_eq!(capture["sensitive"], true);
-        let rescued = a.vault(
-            "rescue",
-            &json!({"id":capture["id"],"privateKey":keys["privateKey"]}),
-        )?;
-        let mut malformed = next(&a, &root)?;
-        let mut data = a.full(&malformed.id)?;
-        data["grace"] = json!(0);
-        data["importId"] = json!("foreign");
-        malformed.cipher = Some(encrypt(
-            &root,
-            &serde_json::to_vec(&data)?,
-            &aad(&malformed.id, &malformed.nonce, malformed.expires),
-        )?);
-        assert!(b.apply(&root, malformed).is_err());
-        assert!(!b.db.prepare("SELECT 1 FROM versions")?.exists([])?);
-        b.apply(&root, next(&a, &root)?)?;
-        b.apply(&root, next(&a, &root)?)?;
-        assert_eq!(b.full(req(&rescued, "id")?)?["text"], "PASSWORD=synthetic");
-        assert_eq!(b.list(&json!({}))?["items"].as_array().unwrap().len(), 1);
-        assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
-        assert_eq!(
-            b.agent(&json!({"op":"history","agent":"reader"}))?["items"],
-            json!([])
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
-        let (_a, mut a) = test_store();
-        let (_b, mut b) = test_store();
-        let root = [6; 32];
-        let created = a.capture(
-            &json!({"kind":"text","text":"retain me","source":"editor"}),
-            Origin::Local,
-        )?;
-        b.apply(&root, next(&a, &root)?)?;
-        b.set_days(10, true)?;
-        a.native(
-            "edit",
-            &json!({"id":created["id"],"pinned":true,"label":"Board"}),
-        )?;
-        let change = next(&a, &root)?;
-        let nonce = change.nonce.clone();
-        b.apply(&root, change)?;
-        b.db.execute("DELETE FROM pending WHERE id=?", [POLICY])?;
-        let update = b.next_upload(&root)?.unwrap();
-        assert_eq!(update.expected, Some(nonce));
-        assert_eq!(update.expires, 0);
-        assert_eq!(
-            b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
-            true
-        );
-        Ok(())
-    }
-}
+mod tests;
