@@ -2825,3 +2825,119 @@ fn metadata_is_bound_to_the_base_ciphertext_and_the_new_retention() -> Result<()
     }
     Ok(())
 }
+
+#[test]
+fn probe_repin_resumes_after_the_relay_prunes_the_expiry() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let mut image = photo("old picture");
+    image["created"] = json!(now() - 40 * DAY);
+    let id = a.capture(image);
+    a.sync()?;
+    b.sync()?;
+    let blobs = b.store.borrow().blobs.clone();
+    let away = b.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.state.borrow_mut().time = now();
+    b.sync()?;
+    assert!(
+        codes(&b.store(|db| db.maintain(&json!({"syncEnabled":true})))?).contains(&STORAGE.into())
+    );
+    relay.prune();
+    std::fs::rename(&away, &blobs)?;
+    b.sync()?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    assert!(a.has(&replacement) && b.has(&replacement) && relay.row(&replacement).unwrap().keep);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM unapplied"), 0);
+    Ok(())
+}
+
+#[test]
+fn probe_unread_version_stops_receipts_until_replaced_then_repeated_copy_refreshes_date()
+-> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b.dir.path().join("archive")})))?;
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-7*DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    let nonce = Uuid::new_v4().to_string();
+    relay.insert_v1(&id, &nonce, 0, vec![4; 68]);
+    assert_eq!(b.sync()?["quarantined"], 1);
+    b.native("capture", text("old"))?;
+    assert_eq!(b.sync()?["quarantined"], 1);
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(!relay.row(&id).unwrap().preserved);
+    assert!(b.store.borrow().receipts_due()?.is_empty());
+    let current = Uuid::new_v4().to_string();
+    let mut value = a.store.borrow().full(&id)?;
+    value["grace"] = json!(0);
+    let cipher = encrypt(
+        &a.root(),
+        &serde_json::to_vec(&value)?,
+        &aad(&id, &current, Retention::V1 { expires: 0 }),
+    )?;
+    relay.insert_v1(&id, &current, 0, cipher);
+    assert_eq!(b.sync()?["quarantined"], 0);
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    assert_eq!(
+        b.query::<i64>("SELECT clips.created-archives.created FROM clips JOIN archives USING(id)"),
+        0
+    );
+    assert!(b.query::<i64>("SELECT created FROM archives") > now() - DAY);
+    Ok(())
+}
+
+#[test]
+fn probe_populated_v1_rescan_then_repeat_keeps_a_concurrent_pin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let opts = json!({"db":dir.path().join("db"),"blobs":dir.path().join("blobs"),"device":"Laptop","key":b64([42;32])});
+    let (db, _) = Store::connect(&opts, rusqlite::OpenFlags::default())?;
+    db.execute_batch(include_str!("../schema.sql"))?;
+    let id = Uuid::new_v4().to_string();
+    let n = Uuid::new_v4().to_string();
+    db.execute("INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,visible,syncable,hoardable,blob) VALUES(?,'text','normal','',?,'app','Desk',1,0,1,1,0)",params![id,now()-DAY])?;
+    db.execute("INSERT INTO versions VALUES(?,?,1,0)", params![id, n])?;
+    drop(db);
+    let (mut store, _) = Store::open(&opts)?;
+    store.rescan()?;
+    let root = [3; 32];
+    for (cursor, nonce, pinned) in [(1, n, false), (2, Uuid::new_v4().to_string(), true)] {
+        let clip = json!({"id":id,"kind":"text","text":"normal","device":"Desk","pinned":pinned,"label":"","source":"app","agent":"","purpose":"","ocr":"","created":now()-DAY,"grace":0});
+        let retention = Retention::V1 { expires: 0 };
+        let data = encrypt(
+            &root,
+            &serde_json::to_vec(&clip)?,
+            &aad(&id, &nonce, retention),
+        )?;
+        assert!(store.receive(
+            &root,
+            Change {
+                cursor,
+                id: id.clone(),
+                nonce,
+                retention,
+                metadata: None,
+                payload: Payload::Data(data)
+            }
+        )?);
+        if cursor == 1 {
+            store.finish_snapshot(&root)?;
+            store.native("capture", &text("normal"))?;
+        }
+    }
+    let upload = store.next_upload(&root, &[])?.unwrap();
+    assert!(upload.edit && upload.retention.0);
+    assert_eq!(store.full(&id)?["pinned"], true);
+    Ok(())
+}
