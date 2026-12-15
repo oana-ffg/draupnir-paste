@@ -3911,6 +3911,58 @@ fn unreadable_markup_waits_locally_without_withdrawing_intact_peer_copies() -> R
 }
 
 #[test]
+fn open_authenticates_a_masked_replacement_with_local_clearance() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let blobs = dir.path().join("blobs");
+    let opts =
+        json!({"db":dir.path().join("history"),"blobs":blobs,"device":"Desk","key":b64([7;32])});
+    let (mut db, _) = Store::open(&opts)?;
+    let root = [9; 32];
+    let mut html = json!({"kind":"html","text":"Huginn2026!","source":"app",
+                       "data":b64(format!("<b>{TEST_SECRET}</b>"))});
+    let id = req(&db.native("capture", &html)?, "id")?.to_owned();
+    db.declassify(&id)?;
+    let replacement = replacement_id(&root, &id);
+    html["id"] = json!(replacement);
+    html["device"] = json!("Peer");
+    html["detector"] = json!(store::DETECTOR);
+    db.capture(&html, Origin::Remote)?;
+    // The verified original was cleared here. Its replacement was
+    // previously masked and has its own cached text verdict.
+    db.db.execute(
+        "UPDATE clips SET checked=-1,private=1,hoardable=0 WHERE id=?",
+        [&replacement],
+    )?;
+    db.reissue(&root, &id, true)?;
+    let state = |db: &Store| -> rusqlite::Result<(i64, i64, bool, bool)> {
+        db.db.query_row(
+            "SELECT declassified,checked,private,agent_blocked FROM clips WHERE id=?",
+            [&replacement],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+    };
+    let masked = (store::CLEARED_HERE, -1, true, true);
+    assert_eq!(state(&db)?, masked);
+    drop(db);
+    let path = blobs.join(&replacement);
+    let offline = dir.path().join("offline");
+    std::fs::rename(&path, &offline)?;
+    let (db, opened) = Store::open(&opts)?;
+    assert_eq!(codes(&opened), [STORAGE]);
+    assert_eq!(state(&db)?, masked);
+    drop(db);
+    std::fs::rename(offline, path)?;
+    let (db, opened) = Store::open(&opts)?;
+    assert_eq!(
+        state(&db)?,
+        (store::CLEARED_HERE, store::DETECTOR, false, true)
+    );
+    assert!(opened.get("problems").is_none());
+    assert_eq!(db.full(&replacement)?["data"], html["data"]);
+    Ok(())
+}
+
+#[test]
 fn masked_markup_is_reported_at_open_and_repaired_by_a_matching_repeat() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let blobs = dir.path().join("blobs");
