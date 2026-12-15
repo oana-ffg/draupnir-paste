@@ -68,6 +68,13 @@ internal static class ShortcutTests
             notices == 1 && incidents.Current.Count == 1, "Pre-show failure is visible without notifications");
         Require(ShelfActivation.TryOpen(() => { }, incidents, _ => notices++) && incidents.Current.Count == 0,
             "Successful placement resolves the opening problem");
+        var menu = new TrayMenu();
+        Require(menu.Begin() && !menu.Begin(), "Nested popup cannot steal menu state");
+        Require(menu.CloseForShelf(() => false, () => notices++) && notices == 2 && !menu.Finish(0),
+            "Failed EndMenu cannot queue a shelf toggle");
+        Require(menu.Begin() && menu.CloseForShelf(() => true, Deny) && !menu.Finish(3), "A real command wins");
+        Require(menu.Begin() && !menu.Finish(0) && menu.Begin() && menu.CloseForShelf(() => true, Deny) && menu.Finish(0),
+            "Only a successfully cancelled menu opens the shelf");
         int raises = 0;
         bool Denied() { raises++; return false; }
         Require(ShelfActivation.Route(false, null, false, false, false) == ShelfAction.Open, "Normal Settings is modeless");

@@ -119,21 +119,18 @@ internal sealed class TrayIcon : IDisposable
     }
 
     [DllImport("user32")] private static extern bool EndMenu();
-    private bool menuOpen, openAfterMenu;
+    private readonly TrayMenu popup = new();
 
-    internal bool CloseMenuForShelf()
-    {
-        if (!menuOpen) return false;
-        openAfterMenu = true;
-        if (!EndMenu()) Dialogs.Attention("Close the tray menu to open the shelf.");
-        return true;
-    }
+    internal bool CloseMenuForShelf() => popup.CloseForShelf(EndMenu,
+        () => Dialogs.Attention("Close the tray menu and press the shortcut again."));
 
     private async void ShowMenu()
     {
+        if (!popup.Begin()) return;
         var problems = App.Problems.Current;
         var menu = CreatePopupMenu();
-        int command;
+        int command = 0;
+        bool openShelf;
         try
         {
             if (menu == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -155,9 +152,7 @@ internal sealed class TrayIcon : IDisposable
             if (!GetCursorPos(out var point)) throw new Win32Exception(Marshal.GetLastWin32Error());
             SetForegroundWindow(window);
             const uint flags = 0x100 | 0x02; // TPM_RETURNCMD | TPM_RIGHTBUTTON
-            menuOpen = true;
-            try { command = TrackPopupMenu(menu, flags, point.X, point.Y, 0, window, 0); }
-            finally { menuOpen = false; }
+            command = TrackPopupMenu(menu, flags, point.X, point.Y, 0, window, 0);
             PostMessageW(window, 0, 0, 0); // WM_NULL lets the next popup dismiss correctly.
         }
         catch (Win32Exception ex)
@@ -165,10 +160,13 @@ internal sealed class TrayIcon : IDisposable
             Balloon($"Could not open the tray menu. {ex.Message}", warning: true);
             return;
         }
-        finally { if (menu != 0) DestroyMenu(menu); }
-        if (openAfterMenu || Modal.Active)
+        finally
         {
-            openAfterMenu = false;
+            openShelf = popup.Finish(command);
+            if (menu != 0) DestroyMenu(menu);
+        }
+        if (openShelf || Modal.Active)
+        {
             drawer.Toggle();
             return;
         }

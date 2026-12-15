@@ -158,3 +158,29 @@ internal static class ShelfActivation
         return foreground ? ShelfAction.Hide : ShelfAction.RetryFocus;
     }
 }
+
+internal sealed class TrayMenu
+{
+    private bool open, requested;
+
+    internal bool Begin()
+    {
+        if (open) return false;
+        requested = false;
+        open = true;
+        return true;
+    }
+
+    internal bool CloseForShelf(Func<bool> end, Action failed)
+    {
+        if (!open) return false;
+        if (!requested && !(requested = end())) failed();
+        return true;
+    }
+
+    internal bool Finish(int command)
+    {
+        open = false;
+        return requested && command == 0;
+    }
+}
