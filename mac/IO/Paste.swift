@@ -331,6 +331,7 @@ enum Paste {
     static func transaction(_ board: NSPasteboard, content: PasteContent, protection: Protection,
                             prepared: ClipboardSnapshot? = nil, own: ConcealedCopy? = nil, allowUnrestorable: Bool,
                             deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
+                            track: (PasteDelivery) -> Void = { _ in },
                             connected: () -> Bool, verify: () -> Bool, send: () -> Void,
                             changed: (Change) -> Void) throws -> Outcome {
         // A drawer confirmation covers one generation only. Never transfer it
@@ -351,6 +352,8 @@ enum Paste {
         }
         // Everything that can fail is prepared before the clipboard is touched.
         let delivery = PasteDelivery(content, secret: protection == .secret)
+        track(delivery)
+        defer { delivery.withdraw() }
         let written: (item: NSPasteboardItem, transaction: String)
         let keep = snapshot.unrestorable != nil && protection == .ordinary
         if keep {
@@ -369,6 +372,7 @@ enum Paste {
         changed(.own(own))
         /// Undo the write before anything was sent, and say when that failed.
         func undo(_ abort: Abort) -> Abort {
+            delivery.withdraw()
             var abort = abort
             if keep {
                 abort.previousLost = true // Confirmed: the clip stays, the previous content is gone.

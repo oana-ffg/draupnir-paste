@@ -618,13 +618,33 @@ struct IOTests {
         let ordinary = PasteDelivery(text, secret: false)
         ordinary.pasteboard(nil, item: early, provideDataForType: .string)
         try check(early.string(forType: .string) == "served" && ordinary.arm() && !ordinary.waitForDelivery(unread))
-        ordinary.pasteboard(nil, item: late, provideDataForType: .string)
-        try check(late.string(forType: .string) == "served" && ordinary.waitForDelivery(unread))
+        let next = PasteDelivery(text, secret: false)
+        try check(next.arm())
+        next.pasteboard(nil, item: late, provideDataForType: .string)
+        try check(late.string(forType: .string) == "served" && next.waitForDelivery(unread))
         let secret = PasteDelivery(text, secret: true), declined = NSPasteboardItem()
         secret.pasteboard(nil, item: declined, provideDataForType: .string)
         try check(declined.types.isEmpty && !secret.arm())
         secret.pasteboard(nil, item: declined, provideDataForType: .string)
         try check(declined.types.isEmpty && !secret.waitForDelivery(unread))
+
+        // A request first arriving during restoration cannot receive the secret.
+        let timedOut = PasteDelivery(text, secret: true)
+        try check(timedOut.arm() && !timedOut.waitForDelivery(.init(request: .milliseconds(0))))
+        let afterTimeout = NSPasteboardItem()
+        timedOut.pasteboard(nil, item: afterTimeout, provideDataForType: .string)
+        try check(afterTimeout.types.isEmpty && !timedOut.arm())
+
+        for quit in [false, true] {
+            let io = MacIO(board: Self.board(), agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in })
+            let active = PasteDelivery(text, secret: true)
+            io.track(active)
+            try check(active.arm())
+            if quit { io.stop() } else { try check(io.clearConcealed()) }
+            let afterLock = NSPasteboardItem()
+            active.pasteboard(nil, item: afterLock, provideDataForType: .string)
+            try check(afterLock.types.isEmpty && !active.waitForDelivery(unread))
+        }
 
         // Copy writes every flavour at once; nothing lazy outlives Draupnir.
         let board = board()
