@@ -823,6 +823,35 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
 }
 
 #[test]
+fn a_clip_made_unsyncable_after_queueing_is_never_uploaded() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let hidden = a.capture(text("made private before the next sync"));
+    let shared = a.capture(text("shared"));
+    a.execute_sql("UPDATE clips SET syncable=0 WHERE id=?", [&hidden]);
+    a.sync()?;
+    assert!(relay.row(&hidden).is_none());
+    assert!(relay.row(&shared).is_some());
+    Ok(())
+}
+
+#[test]
+fn malformed_requests_are_invalid() {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    assert_eq!(
+        code_of(execute(&*a, "sync", &json!({})).unwrap_err()),
+        "invalid"
+    );
+    assert_eq!(code_of(a.call("revoke", json!({})).unwrap_err()), "invalid");
+    assert_eq!(code_of(a.call("rename", json!({})).unwrap_err()), "invalid");
+    assert_eq!(
+        code_of(execute(&*a, "bootstrap", &json!({})).unwrap_err()),
+        "invalid"
+    );
+}
+
+#[test]
 fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Result<()> {
     let (_a, mut a) = test_store();
     let (_b, mut b) = test_store();

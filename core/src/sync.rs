@@ -581,13 +581,16 @@ impl Store {
     }
 
     /// The next pending operation, except `skip`. Attachments wait while
-    /// their storage is offline; text still syncs.
+    /// their storage is offline; text still syncs. A clip that stopped being
+    /// syncable after it was queued is never sent; removing it drops the
+    /// queued change.
     fn next_upload(&self, root: &[u8; 32], skip: Option<&str>) -> Result<Option<Upload>> {
         let row = self
             .db
             .query_row(
                 "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
                  WHERE (?1 OR NOT coalesce(c.blob,0)) AND p.nonce IS NOT ?2
+                 AND (p.op='delete' OR c.id IS NULL OR c.syncable)
                  ORDER BY p.op='delete' DESC,coalesce(c.blob,0),p.rowid LIMIT 1",
                 params![self.blobs_ready(), skip],
                 |r| {
@@ -965,24 +968,25 @@ pub fn run(op: &str, q: &Value) -> Result<Value> {
     execute(&Live, op, q)
 }
 
+/// A required request field. A missing one is the caller's mistake.
+fn field<'a>(q: &'a Value, name: &str) -> Result<&'a str> {
+    req(q, name).map_err(|_| coded("invalid", format!("missing {name}")))
+}
+
 fn execute(host: &impl Host, op: &str, q: &Value) -> Result<Value> {
+    let session = || Session::open(host, Config::parse(field(q, "config")?)?);
     match op {
-        "bootstrap" => bootstrap(host, req(q, "url")?),
-        "join" => join(host, req(q, "config")?),
+        "bootstrap" => bootstrap(host, field(q, "url")?),
+        "join" => join(host, field(q, "config")?),
         "forgetAccount" => {
             host.store(|db| db.forget_account())?;
             Ok(json!({}))
         }
-        _ => {
-            let session = Session::open(host, Config::parse(req(q, "config")?)?, false)?;
-            match op {
-                "sync" => session.sync(),
-                "pair" => session.pair(),
-                "devices" => session.devices(),
-                "revoke" => session.revoke(req(q, "deviceId")?),
-                _ => bail!("unknown operation"),
-            }
-        }
+        "sync" => session()?.sync(),
+        "pair" => session()?.pair(),
+        "devices" => session()?.devices(),
+        "revoke" => session()?.revoke(field(q, "deviceId")?),
+        _ => Err(coded("invalid", "unknown sync operation")),
     }
 }
 
@@ -1006,7 +1010,7 @@ fn join(host: &impl Host, text: &str) -> Result<Value> {
     }
     // A full configuration from a recovery copy or an earlier version.
     let config: Config = serde_json::from_str(text).map_err(|_| invalid_pairing())?;
-    let session = Session::open(host, config, false)?;
+    let session = Session::open(host, config)?;
     let page = session
         .client
         .pull(0)
@@ -1056,9 +1060,12 @@ fn redeem(host: &impl Host, code: &Code) -> Result<Value> {
         token,
         device,
     };
-    let session = Session::open(host, config, true)?;
+    let session = Session::open(host, config)?;
     session.client.pull(0)?;
-    host.store(|db| db.put_setting("labelSent", &name))?;
+    host.store(|db| {
+        db.account(&session.root, &session.config.url, true)?;
+        db.put_setting("labelSent", &name)
+    })?;
     session.config.export()
 }
 
@@ -1070,10 +1077,11 @@ struct Session<'h, H: Host> {
 }
 
 impl<'h, H: Host> Session<'h, H> {
-    fn open(host: &'h H, config: Config, bind: bool) -> Result<Self> {
+    /// Refuses credentials of another account. Binding waits for the relay.
+    fn open(host: &'h H, config: Config) -> Result<Self> {
         let root = root_key(&config.root)?;
         let client = Client::new(&config.url, &config.token, &config.device, host.http())?;
-        host.store(|db| db.account(&root, &config.url, bind))?;
+        host.store(|db| db.account(&root, &config.url, false))?;
         Ok(Self {
             host,
             config,
