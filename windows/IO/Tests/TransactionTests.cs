@@ -66,6 +66,7 @@ internal static class TransactionTests
     {
         await TestRun.Portable(nameof(FormatQueryRace), FormatQueryRace);
         await TestRun.Portable(nameof(SynthesisMismatch), SynthesisMismatch);
+        await TestRun.Portable(nameof(UnverifiedPlacement), UnverifiedPlacement);
         await TestRun.Portable(nameof(RestoredConversions), RestoredConversions);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
         await TestRun.Portable(nameof(DestroyNotifications), DestroyNotifications);
@@ -252,6 +253,48 @@ internal static class TransactionTests
             blocked.Board.Busy = false;
             Check((await blocked.Snapshot()).Data.Formats.Count == 0, "deferred revocation clears a mismatched copy");
         }
+    }
+
+    private static async Task UnverifiedPlacement()
+    {
+        foreach (bool quit in new[] { false, true })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), sensitive: false);
+            try
+            {
+                f.Board.SkipTextConversions = true;
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                Check(offer.Unverified && offer.Generation == f.Board.Sequence && !offer.Invalidated,
+                    "the zero-delta offer has matching sequence numbers but missing formats");
+                Check(!f.Host.Current(offer), "the input thread independently rejects an unverified generation");
+                Check(!await f.Host.ArmAsync(offer, default), "the clipboard thread refuses to arm an unverified generation");
+                Check(f.Board.Request(88) == null && !offer.ReadEarly,
+                    "an unverified ordinary offer cannot render even without the sensitive early-read guard");
+
+                f.Board.SkipTextConversions = false;
+                if (quit) f.Host.Dispose();
+                else offer.RenderAll();
+                Check(offer.Result == SettleResult.Done && f.Board.Text == 1, "final cleanup restores even an unverified ordinary offer");
+                if (!quit) Check((await f.Snapshot()).Unrestorable == null,
+                    "render-all verifies the restored placement after close-time conversions");
+            }
+            finally { offer.Release(); }
+        }
+
+        using var copy = new Fixture();
+        copy.Board.SkipTextConversions = true;
+        await copy.Host.CopyAsync(Payload(), true, null, default);
+        Check((await copy.Snapshot()).Unrestorable != null && copy.Board.Reads.Count == 0,
+            "a concealed copy without verified conversions does not bypass snapshot protection");
+
+        using var amended = new Fixture();
+        await amended.Host.CopyAsync(Payload(), true, null, default);
+        Check(amended.Problems.Current.Count == 0, "the original concealed copy verified");
+        amended.Board.Amend(0xC456, 3);
+        await ExpireCopyAsync(amended);
+        Check(amended.Board.Data.Count == 0 && amended.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+            "expiry warns about an amendment made after a verified close");
     }
 
     private static async Task RestoredConversions()
@@ -461,6 +504,7 @@ internal static class TransactionTests
             catch (PasteRefusedException ex) { Check(ex.CleanupFailed, "a blocked clear remains visible"); }
             busy.Board.Fail = null;
             if (superseded) busy.Board.Foreign(7);
+            else busy.Board.Amend(0xC456, 3);
             await busy.Snapshot();
             Check(superseded ? busy.Board.Text == 7 : busy.Board.Data.Count == 0,
                 "a deferred clear only removes the partial copy it owns");

@@ -40,10 +40,19 @@ internal static class ImageProcessTests
         await child.WaitForExitAsync().Bounded("killed worker");
         // Force HasExited before FinishAsync, exactly as with a synchronous pipe
         // that only returned EOF once the process had already died.
-        if (phase is Phase.Failure or Phase.Timeout)
+        if (phase == Phase.Timeout)
         {
-            if (phase == Phase.Timeout) await Reject<IOException>(() => worker.ReadAsync(1024));
-            await Reject<IOException>(worker.FinishAsync);
+            const string timeout = "Reading the image took too long.";
+            var read = await Reject<IOException>(() => worker.ReadAsync(1024));
+            var finish = await Reject<IOException>(worker.FinishAsync);
+            Check(read.Message == timeout && finish.Message == timeout, "both read and finish identify the worker timeout");
+            return;
+        }
+        if (phase == Phase.Failure)
+        {
+            var crash = await Reject<IOException>(worker.FinishAsync);
+            Check(child.ExitCode == 3 && crash.Message.Contains("exit code 3", StringComparison.Ordinal),
+                "a crash retains the child's exit code after a late stop");
             return;
         }
         try { await (pending ?? worker.FinishAsync()).Bounded("stopped worker"); }
