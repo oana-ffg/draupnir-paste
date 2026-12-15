@@ -12,6 +12,14 @@ ALTER TABLE archives ADD COLUMN purpose TEXT NOT NULL DEFAULT '';
 ALTER TABLE archives ADD COLUMN text TEXT NOT NULL DEFAULT '';
 ALTER TABLE archives ADD COLUMN ocr TEXT NOT NULL DEFAULT '';
 CREATE INDEX archives_by_created ON archives(created);
+-- Set when verification found the file damaged or missing; kept until the
+-- copy verifies or is replaced, so the problem stays reported.
+ALTER TABLE archives ADD COLUMN damaged INTEGER NOT NULL DEFAULT 0;
+
+-- Retries of clips that could not be preserved back off one by one, so
+-- failing clips never hold up the others.
+ALTER TABLE clips ADD COLUMN archive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE clips ADD COLUMN archive_after INTEGER NOT NULL DEFAULT 0;
 
 -- Same tokenizer and deletion guarantee as history search.
 CREATE VIRTUAL TABLE archive_search USING fts5(text,ocr,label,purpose,tokenize='trigram');

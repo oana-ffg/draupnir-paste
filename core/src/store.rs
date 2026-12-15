@@ -625,6 +625,13 @@ impl Store {
         Ok(json!({}))
     }
 
+    /// The class `capture` would give, without storing anything.
+    pub(crate) fn capture_class(&self, q: &Value, origin: Origin) -> Result<&'static str> {
+        let clip = Clip::parse(q, origin)?;
+        let class = clip.class(origin);
+        Ok(self.placement(&clip, class, origin).class())
+    }
+
     pub fn capture(&mut self, q: &Value, origin: Origin) -> Result<Value> {
         let clip = Clip::parse(q, origin)?;
         let class = clip.class(origin);
@@ -1584,7 +1591,7 @@ mod tests {
             let id = req(clip, "id")?;
             db.archive_one(id)?;
             db.delete(id, false)?;
-            restored.push(db.archive_restore(id)?);
+            restored.push(db.archive_restore(id, archive::Reader::Owner)?);
         }
         let history = db.agent(&agent::request(json!({"op":"history","agent":"dev"})))?;
         let shown: Vec<_> = history["items"]

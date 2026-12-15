@@ -135,7 +135,7 @@ pub(crate) fn run(op: &str, q: &Value) -> Result<Value> {
     match op {
         "maintain" => maintain(&Global, q),
         "paths" => move_storage(&Global, q),
-        "archiveRestore" => restore(&Global, req(q, "id")?),
+        "archiveRestore" => restore(&Global, req(q, "id")?, Reader::Owner),
         _ => Err(coded("invalid", "unknown operation")),
     }
 }
@@ -215,6 +215,11 @@ fn fill(mut file: File, path: &Path, parts: &[&[u8]]) -> Result<()> {
         file.write_all(bytes)?;
     }
     file.sync_all()?;
+    sync_dir(path)
+}
+
+/// Make a new or renamed directory entry durable.
+fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path.parent().context("storage path has no parent")?)?.sync_all()?;
     Ok(())
@@ -342,7 +347,17 @@ fn read_archive(
     expected: Option<&str>,
     mode: ReadMode,
 ) -> Result<(Value, String)> {
-    let mut file = File::open(archive_path(root, id))?;
+    read_record(&archive_path(root, id), key, id, expected, mode)
+}
+
+fn read_record(
+    path: &Path,
+    key: &[u8; 32],
+    id: &str,
+    expected: Option<&str>,
+    mode: ReadMode,
+) -> Result<(Value, String)> {
+    let mut file = File::open(path)?;
     let mut size = [0; 4];
     file.read_exact(&mut size)?;
     let size = u32::from_le_bytes(size) as usize;
@@ -443,7 +458,6 @@ struct Work {
     bytes: u64,
     /// Work was left for the next call.
     more: bool,
-    failed: usize,
     repaired: usize,
     waiting: i64,
     error: Option<String>,
@@ -455,7 +469,6 @@ impl Default for Work {
             files: ARCHIVE_FILES,
             bytes: ARCHIVE_BYTES,
             more: false,
-            failed: 0,
             repaired: 0,
             waiting: 0,
             error: None,
@@ -477,39 +490,90 @@ impl Work {
     }
 
     /// Archive or verify one clip within the call's budget. Returns whether
-    /// it is preserved. Failures keep it in history for retry and are
-    /// reported once per call with the first error.
-    fn preserve<S: Shared>(&mut self, session: &Session<S>, files: &Files, id: &str) -> bool {
+    /// it is preserved. A failure keeps it in history and backs off its
+    /// retries, so other clips keep their turn.
+    fn preserve<S: Shared>(
+        &mut self,
+        session: &Session<S>,
+        files: &Files,
+        id: &str,
+    ) -> Result<bool> {
         let result = preserve(session, files, id, &mut |size| self.afford(size));
-        match result {
+        Ok(match result {
             Ok(Some(outcome)) => {
                 if outcome == Archived::Repaired {
                     self.repaired += 1;
                 }
+                session.with(|store| store.retry(id, false))?;
                 true
             }
             Ok(None) => false,
             Err(error) => {
-                self.failed += 1;
                 self.error.get_or_insert_with(|| error.to_string());
+                session.with(|store| store.retry(id, true))?;
                 false
             }
-        }
+        })
     }
 }
 
-/// How to preserve an active clip.
-enum Plan {
-    /// Verify the copy with this header digest.
-    Verify(String),
-    /// Write a copy of this item, with the attachment at this path.
-    Write(Value, Option<PathBuf>),
+/// Fields a preservation receipt vouches for besides the content. A copy
+/// whose header differs, such as after a repeated capture moved the date,
+/// is written again.
+const COVERED: &[&str] = &[
+    "kind", "text", "ocr", "created", "device", "source", "label", "purpose",
+];
+
+/// An active clip to preserve: the digest of its archived copy, if any, the
+/// item as history holds it and its attachment.
+struct Plan {
+    hash: Option<String>,
+    item: Value,
+    blob: Option<PathBuf>,
 }
 
-/// Preserve an active clip, or verify its preserved copy. A damaged or
-/// missing copy is written again from history. Files are read and written
-/// between lock holds. None when `afford` declines the work for now, or the
-/// clip left history meanwhile.
+/// What verification found in an archive file.
+enum Copy {
+    /// Authentic, with this header.
+    Intact(Value),
+    /// Read but not authentic, or truncated.
+    Damaged,
+    /// Gone while its folder is present.
+    Missing,
+}
+
+/// What a failed archive read says about the file. Any other read failure,
+/// such as missing permission or a drive error, says nothing about the copy
+/// and fails, so it never starts a repair.
+fn failed_read(root: &Path, error: &anyhow::Error) -> Result<Copy> {
+    if !root.is_dir() {
+        return Err(coded(sync::STORAGE, "Archive storage is unavailable."));
+    }
+    match error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+    {
+        Some(ErrorKind::NotFound) => Ok(Copy::Missing),
+        None | Some(ErrorKind::UnexpectedEof) => Ok(Copy::Damaged),
+        Some(_) => Err(coded(
+            sync::STORAGE,
+            "An archive file cannot be read. Check the archive drive and its permissions.",
+        )),
+    }
+}
+
+fn verify(root: &Path, key: &[u8; 32], id: &str, hash: &str) -> Result<Copy> {
+    match read_archive(root, key, id, Some(hash), ReadMode::Verify) {
+        Ok((item, _)) => Ok(Copy::Intact(item)),
+        Err(error) => failed_read(root, &error),
+    }
+}
+
+/// Preserve an active clip, or verify its preserved copy. Files are read and
+/// written between lock holds. A damaged, missing or outdated copy is
+/// replaced from history through a separate file, so the old copy and its
+/// manifest entry stay until the new one is verified. None when `afford`
+/// declines the work for now, or the clip left history meanwhile.
 fn preserve<S: Shared>(
     session: &Session<S>,
     files: &Files,
@@ -517,82 +581,107 @@ fn preserve<S: Shared>(
     afford: &mut dyn FnMut(u64) -> bool,
 ) -> Result<Option<Archived>> {
     let root = files.archive.as_deref().context("archive unconfigured")?;
+    let Plan {
+        hash,
+        mut item,
+        blob,
+    } = session.with(|store| store.plan(id))?;
+    let result = preserve_planned(
+        session,
+        files,
+        root,
+        id,
+        hash,
+        &mut item,
+        blob.as_deref(),
+        afford,
+    );
+    wipe(&mut item);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preserve_planned<S: Shared>(
+    session: &Session<S>,
+    files: &Files,
+    root: &Path,
+    id: &str,
+    hash: Option<String>,
+    item: &mut Value,
+    blob: Option<&Path>,
+    afford: &mut dyn FnMut(u64) -> bool,
+) -> Result<Option<Archived>> {
     let path = archive_path(root, id);
-    let mut outcome = Archived::Written;
-    loop {
-        match session.with(|store| store.plan(id))? {
-            Plan::Verify(hash) => {
-                ensure!(
-                    outcome != Archived::Repaired,
-                    "archive copy replaced during repair"
-                );
-                if !afford(fs::metadata(&path).map_or(0, |m| m.len())) {
-                    return Ok(None);
-                }
-                match read_archive(root, &files.key, id, Some(&hash), ReadMode::Verify) {
-                    Ok(_) => return Ok(Some(Archived::Verified)),
-                    Err(_) if !root.is_dir() => {
-                        return Err(coded(sync::STORAGE, "Archive storage is unavailable."));
-                    }
-                    Err(_) => {
-                        session.with(|store| store.forget_damaged(&path, id, &hash))?;
-                        outcome = Archived::Repaired;
-                    }
-                }
+    let (outcome, written) = match &hash {
+        None => {
+            let size = s(item, "text").len() as u64
+                + s(item, "ocr").len() as u64
+                + blob.map_or(0, |blob| fs::metadata(blob).map_or(0, |m| m.len()));
+            if !afford(size) {
+                return Ok(None);
             }
-            Plan::Write(mut item, blob) => {
-                let size = s(&item, "text").len() as u64
-                    + s(&item, "ocr").len() as u64
-                    + blob
-                        .as_deref()
-                        .map_or(0, |blob| fs::metadata(blob).map_or(0, |m| m.len()));
-                // The verification above already took the budget.
-                if outcome != Archived::Repaired && !afford(size) {
-                    wipe(&mut item);
-                    return Ok(None);
-                }
-                session.with(|store| reserve(&store.db, &path))?;
-                let file = match create(&path) {
-                    Ok(file) => file,
-                    Err(error) => {
-                        // Never journal a file this step did not create.
-                        session.with(|store| retain(&store.db, &path))?;
-                        wipe(&mut item);
-                        return Err(error.into());
-                    }
-                };
-                let result = match write_copy(file, files, root, id, &mut item, blob.as_deref()) {
-                    Ok(hash) => session
-                        .with(|store| store.commit_copy(id, &hash, &item, &path))
-                        .map(|committed| committed.then_some(outcome)),
-                    Err(error) => session
-                        .with(|store| release(&store.db, &path))
-                        .and(Err(error)),
-                };
-                wipe(&mut item);
-                return result;
-            }
+            (Archived::Written, path.clone())
         }
+        Some(hash) => {
+            if !afford(fs::metadata(&path).map_or(0, |m| m.len())) {
+                return Ok(None);
+            }
+            let outcome = match verify(root, &files.key, id, hash)? {
+                Copy::Intact(header)
+                    if COVERED.iter().all(|field| header[field] == item[field]) =>
+                {
+                    session.with(|store| store.damaged(id, hash, false))?;
+                    return Ok(Some(Archived::Verified));
+                }
+                Copy::Intact(_) => Archived::Written,
+                Copy::Damaged | Copy::Missing => {
+                    session.with(|store| store.damaged(id, hash, true))?;
+                    Archived::Repaired
+                }
+            };
+            (outcome, root.join(format!("{id}.replacement")))
+        }
+    };
+    session.with(|store| reserve(&store.db, &written))?;
+    let file = match create(&written) {
+        Ok(file) => file,
+        Err(error) => {
+            // Never journal a file this step did not create.
+            session.with(|store| retain(&store.db, &written))?;
+            return Err(error.into());
+        }
+    };
+    match write_copy(file, files, &written, id, item, blob) {
+        Ok(new) => session
+            .with(|store| store.commit_copy(id, hash.as_deref(), &new, item, &written, &path))
+            .map(|committed| committed.then_some(outcome)),
+        Err(error) => session
+            .with(|store| {
+                release(&store.db, &written)?;
+                remove_now(&store.db, std::slice::from_ref(&written))
+            })
+            .and(Err(error)),
     }
 }
 
-/// Write and read back an archive copy. Returns its header digest.
+/// Write and read back an archive copy at `path`, after authenticating the
+/// attachment it copies. Returns its header digest.
 fn write_copy(
     file: File,
     files: &Files,
-    root: &Path,
+    path: &Path,
     id: &str,
     item: &mut Value,
     blob: Option<&Path>,
 ) -> Result<String> {
     let payload = match blob {
-        Some(blob) => read_limited(File::open(blob)?, MAX_BLOB)?,
+        Some(blob) => {
+            let payload = read_limited(File::open(blob)?, MAX_BLOB)?;
+            Zeroizing::new(decrypt(&files.key, &payload, id).context("damaged attachment")?);
+            payload
+        }
         None => Vec::new(),
     };
-    ensure!(
-        blob.is_none() || !payload.is_empty(),
-        "empty active payload"
-    );
     item["blobDigest"] = json!(digest(&payload));
     let plain = Zeroizing::new(serde_json::to_vec(item)?);
     let header = encrypt(&files.key, &plain, &format!("archive-v1:{id}"))?;
@@ -600,11 +689,11 @@ fn write_copy(
     let hash = digest(&header);
     fill(
         file,
-        &archive_path(root, id),
+        path,
         &[&(header.len() as u32).to_le_bytes(), &header, &payload],
     )?;
     drop(payload);
-    read_archive(root, &files.key, id, Some(&hash), ReadMode::Verify)?;
+    read_record(path, &files.key, id, Some(&hash), ReadMode::Verify)?;
     Ok(hash)
 }
 
@@ -686,19 +775,29 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
             [],
         )?;
         let mut problems = Vec::new();
-        if let Some(error) = &work.error {
+        // Failed clips are retried later, so the problem outlives this call.
+        let failed: i64 = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE archive_failures>0
+             AND NOT EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)",
+            [],
+            |r| r.get(0),
+        )?;
+        if failed > 0 {
             problems.push(problem(
                 "archive_failed",
                 format!(
-                    "Could not preserve {} items. They stay in history for retry. {error}",
-                    work.failed
-                ),
+                    "Could not preserve {failed} items. They stay in history and are retried. {}",
+                    work.error.as_deref().unwrap_or_default()
+                )
+                .trim_end()
+                .to_owned(),
             ));
         }
         if work.repaired > 0 {
             problems.push(repaired_problem(work.repaired));
         }
-        // Progress of indexing shows as `more`; only unreadable files are a problem.
+        // Progress of indexing shows as `more`; only unreadable and damaged
+        // files are a problem.
         problems.extend(
             store
                 .index_problems()?
@@ -833,28 +932,34 @@ fn list_archive(root: &Path) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Copy unprotected clips into the archive ahead of expiry. Clips whose
+/// preservation failed wait for their retry, and attachments wait for their
+/// folder, so neither holds up the others.
 fn mirror<S: Shared>(session: &Session<S>, files: &Files, work: &mut Work) -> Result<()> {
-    let unarchived = "SELECT id FROM clips WHERE hoardable AND NOT pinned AND label=''
+    let unarchived = "FROM clips WHERE hoardable AND NOT pinned AND label=''
          AND NOT EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)";
     let ids = session.with(|store| {
-        if !store.archive_ready() {
-            work.waiting +=
-                store
-                    .db
-                    .query_row(&format!("SELECT count(*) FROM ({unarchived})"), [], |r| {
-                        r.get::<_, i64>(0)
-                    })?;
-            return Ok(Vec::new());
-        }
+        let (archive, blobs) = (store.archive_ready(), store.blobs_ready());
+        work.waiting += store.db.query_row(
+            &format!("SELECT count(*) {unarchived} AND NOT (?1 AND (?2 OR NOT blob))"),
+            params![archive, blobs],
+            |r| r.get::<_, i64>(0),
+        )?;
         Ok(store
             .db
-            .prepare(&format!("{unarchived} ORDER BY created LIMIT ?"))?
+            .prepare(&format!(
+                "SELECT id {unarchived} AND ?1 AND (?2 OR NOT blob) AND archive_after<=?3
+                 ORDER BY created LIMIT ?4"
+            ))?
             // One more than fits, so a full batch reports `more`.
-            .query_map([ARCHIVE_FILES as i64 + 1], |r| r.get::<_, String>(0))?
+            .query_map(
+                params![archive, blobs, now(), ARCHIVE_FILES as i64 + 1],
+                |r| r.get::<_, String>(0),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
     for id in ids {
-        work.preserve(session, files, &id);
+        work.preserve(session, files, &id)?;
     }
     Ok(())
 }
@@ -876,23 +981,28 @@ fn expire<S: Shared>(
         params.push((":limit", &limit));
         let candidates = tx
             .prepare(&format!(
-                "SELECT id,hoardable,EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)
-                 FROM clips WHERE {DUE} ORDER BY created LIMIT :limit"
+                "SELECT id,hoardable,EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id),
+                   archive_after>:now AS backing_off
+                 FROM clips WHERE {DUE} ORDER BY backing_off,created LIMIT :limit"
             ))?
             .query_map(&*params, |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, bool>(1)?,
                     r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         work.more |= candidates.len() > EXPIRE_BATCH;
         let mut preserve = Vec::new();
         let mut expired = Vec::new();
-        for (id, hoardable, archived) in candidates.into_iter().take(EXPIRE_BATCH) {
+        for (id, hoardable, archived, backing_off) in candidates.into_iter().take(EXPIRE_BATCH) {
             if hoardable && archiving {
-                preserve.push((id, archived));
+                // A clip whose preservation failed waits for its retry.
+                if !backing_off {
+                    preserve.push((id, archived));
+                }
             } else {
                 remove_clip(
                     &tx,
@@ -920,7 +1030,7 @@ fn expire<S: Shared>(
             }
             continue;
         }
-        if work.preserve(session, files, &id) {
+        if work.preserve(session, files, &id)? {
             session.with(|store| store.expire_one(&id, due))?;
         }
     }
@@ -1031,8 +1141,9 @@ fn copy_verified(src: &Path, file: File, dest: &Path) -> Result<()> {
 
 /// Restore an archived item into history, reading its file without the
 /// lock. It keeps the agent visibility it was archived with. Replies like
-/// `capture`.
-fn restore<S: Shared>(shared: &S, id: &str) -> Result<Value> {
+/// `capture`. An agent's restore of an item that is not ordinary is refused
+/// before anything changes.
+fn restore<S: Shared>(shared: &S, id: &str, reader: Reader) -> Result<Value> {
     let (root, key, hash) = shared.with(|store| {
         let hash = store.archive_digest(id)?;
         let root = store.archive.clone().ok_or_else(|| {
@@ -1044,26 +1155,27 @@ fn restore<S: Shared>(shared: &S, id: &str) -> Result<Value> {
         Ok((root, store.key.clone(), hash))
     })?;
     let read = read_archive(&root, &key, id, Some(&hash), ReadMode::Restore);
-    let ready = root.is_dir();
     shared.with(|store| {
-        let (mut item, _) = read.map_err(|_| {
-            if ready {
-                coded(
+        let mut item = match read {
+            Ok((item, _)) => item,
+            Err(error) => {
+                failed_read(&root, &error)?;
+                store.damaged(id, &hash, true)?;
+                return Err(coded(
                     "error",
                     "The archived copy is damaged and cannot be restored.",
-                )
-            } else {
-                coded(
-                    sync::STORAGE,
-                    "Archive storage is not connected. Reconnect it.",
-                )
+                ));
             }
-        })?;
-        // Deleted meanwhile: the item is gone.
-        let restored = if store.archive_digest(id)? == hash {
-            store.capture(&item, Origin::Restore)
-        } else {
+        };
+        let restored = if store.archive_digest(id)? != hash {
+            // Deleted meanwhile.
             Err(coded("not_found", "archived item not found"))
+        } else if reader == Reader::Agent
+            && store.capture_class(&item, Origin::Restore)? != "ordinary"
+        {
+            Err(coded("refused", "the archived item is not ordinary text"))
+        } else {
+            store.capture(&item, Origin::Restore)
         };
         wipe(&mut item);
         restored
@@ -1229,55 +1341,92 @@ impl Store {
                 .exists([id])?,
             "ineligible for preservation"
         );
-        if let Some(hash) = self
+        let hash = self
             .db
             .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| {
                 r.get::<_, String>(0)
             })
-            .optional()?
-        {
-            return Ok(Plan::Verify(hash));
-        }
+            .optional()?;
         let (item, blob) = self.metadata(id)?;
-        Ok(Plan::Write(item, blob.then(|| self.blobs.join(id))))
+        Ok(Plan {
+            hash,
+            item,
+            blob: blob.then(|| self.blobs.join(id)),
+        })
     }
 
-    /// Forget a copy that failed verification, unless it was replaced
-    /// meanwhile, and remove it so it can be written again.
-    fn forget_damaged(&mut self, path: &Path, id: &str, hash: &str) -> Result<()> {
-        let tx = self.db.transaction()?;
-        let current = tx.execute("DELETE FROM archives WHERE id=? AND digest=?", [id, hash])? > 0;
-        if current {
-            defer(&tx, path)?;
-        }
-        tx.commit()?;
-        if current && remove_now(&self.db, &[path.to_owned()])? > 0 {
-            return Err(coded(
-                sync::STORAGE,
-                "A damaged archive file cannot be replaced. Check the archive drive.",
-            ));
+    /// Record whether verification found an archived copy damaged or missing.
+    /// Kept until the copy verifies or is replaced, so it stays reported.
+    fn damaged(&self, id: &str, hash: &str, damaged: bool) -> Result<()> {
+        self.db.execute(
+            "UPDATE archives SET damaged=? WHERE id=? AND digest=?",
+            params![damaged, id, hash],
+        )?;
+        Ok(())
+    }
+
+    /// Back off retries of a clip that could not be preserved, or reset them.
+    fn retry(&self, id: &str, failed: bool) -> Result<()> {
+        if failed {
+            self.db.execute(
+                "UPDATE clips SET archive_failures=archive_failures+1,
+                   archive_after=?2+min(60<<min(archive_failures,10),?3) WHERE id=?1",
+                params![id, now(), DAY],
+            )?;
+        } else {
+            self.db.execute(
+                "UPDATE clips SET archive_failures=0,archive_after=0
+                 WHERE id=? AND archive_failures>0",
+                [id],
+            )?;
         }
         Ok(())
     }
 
-    /// Commit a written copy. A clip that left history meanwhile leaves the
-    /// copy to cleanup. Returns whether it was committed.
-    fn commit_copy(&mut self, id: &str, hash: &str, item: &Value, path: &Path) -> Result<bool> {
+    /// Commit a copy written at `written` as the archived copy at `path`, if
+    /// history still holds the clip and the manifest still names `old`;
+    /// otherwise leave it to cleanup. A replacement is renamed over the old
+    /// copy before the manifest changes: after a crash in between, the
+    /// manifest's digest rejects the new file, and it is written again.
+    /// Returns whether the copy was committed.
+    fn commit_copy(
+        &mut self,
+        id: &str,
+        old: Option<&str>,
+        hash: &str,
+        item: &Value,
+        written: &Path,
+        path: &Path,
+    ) -> Result<bool> {
         let tx = self.db.transaction()?;
         let current = tx
             .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
             .exists([id])?
-            && !tx
-                .prepare("SELECT 1 FROM archives WHERE id=?")?
-                .exists([id])?;
-        if current {
-            index(&tx, id, hash, item)?;
-            retain(&tx, path)?;
-        } else {
-            release(&tx, path)?;
+            && tx
+                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+                .as_deref()
+                == old;
+        if !current {
+            release(&tx, written)?;
+            tx.commit()?;
+            return Ok(false);
         }
+        if written != path {
+            if let Err(error) = fs::rename(written, path) {
+                release(&tx, written)?;
+                tx.commit()?;
+                return Err(error.into());
+            }
+            sync_dir(path)?;
+            tx.execute("DELETE FROM archives WHERE id=?", [id])?;
+        }
+        index(&tx, id, hash, item)?;
+        retain(&tx, written)?;
         tx.commit()?;
-        Ok(current)
+        Ok(true)
     }
 
     /// Remove a clip whose copy was verified, if it is still due.
@@ -1311,16 +1460,12 @@ impl Store {
             .ok_or_else(|| coded("busy", "The clip changed while it was archived."))
     }
 
-    fn read_own(&self, id: &str, expected: &str, mode: ReadMode) -> Result<Value> {
-        let root = self.archive.as_deref().context("archive unconfigured")?;
-        Ok(read_archive(root, &self.key, id, Some(expected), mode)?.0)
-    }
-
-    /// Check the preserved copy behind a receipt.
+    /// Check the preserved copy behind a receipt. A copy that cannot be read
+    /// right now is unavailable, never lost.
     pub(super) fn preserved(&mut self, id: &str) -> Result<Preserved> {
-        if !self.archive_ready() {
+        let Some(root) = self.archive.clone().filter(|root| root.is_dir()) else {
             return Ok(Preserved::Unavailable);
-        }
+        };
         let active = self
             .db
             .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
@@ -1329,16 +1474,23 @@ impl Store {
             return match self.archive_one(id) {
                 Ok(Archived::Repaired) => Ok(Preserved::Repaired),
                 Ok(_) => Ok(Preserved::Verified),
-                Err(_) if !self.archive_ready() => Ok(Preserved::Unavailable),
+                Err(error) if !root.is_dir() || code_of(&error) == sync::STORAGE => {
+                    Ok(Preserved::Unavailable)
+                }
                 Err(error) => Err(error),
             };
         }
         let hash = self.archive_digest(id)?;
-        Ok(match self.read_own(id, &hash, ReadMode::Verify) {
-            Ok(_) => Preserved::Verified,
-            Err(_) if !self.archive_ready() => Preserved::Unavailable,
-            // Reported as a persistent problem by sync.
-            Err(_) => Preserved::Lost,
+        Ok(match verify(&root, &self.key, id, &hash) {
+            Ok(Copy::Intact(_)) => {
+                self.damaged(id, &hash, false)?;
+                Preserved::Verified
+            }
+            Ok(Copy::Damaged | Copy::Missing) => {
+                self.damaged(id, &hash, true)?;
+                Preserved::Lost
+            }
+            Err(_) => Preserved::Unavailable,
         })
     }
 
@@ -1425,7 +1577,8 @@ impl Store {
     /// Unsearchable archive files, as problems.
     fn index_problems(&self) -> Result<Vec<Value>> {
         let (waiting, unreadable): (i64, i64) = self.db.query_row(
-            "SELECT count(*) FILTER (WHERE indexed=0),count(*) FILTER (WHERE indexed<0) FROM archives",
+            "SELECT count(*) FILTER (WHERE indexed=0),count(*) FILTER (WHERE indexed<0 OR damaged)
+             FROM archives",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -1440,7 +1593,7 @@ impl Store {
         if unreadable > 0 {
             problems.push(problem(
                 "archive_unreadable",
-                format!("{unreadable} archive files cannot be read and are skipped. Check the archive drive."),
+                format!("{unreadable} archive files are damaged, missing or unreadable. Check the archive drive."),
             ));
         }
         Ok(problems)
@@ -1472,8 +1625,8 @@ impl Store {
 
     /// Restore an archived item while the caller holds the store, as an
     /// agent request does.
-    pub fn archive_restore(&mut self, id: &str) -> Result<Value> {
-        restore(&Mutex::new(self), id)
+    pub fn archive_restore(&mut self, id: &str, reader: Reader) -> Result<Value> {
+        restore(&Mutex::new(self), id, reader)
     }
 
     /// Delete an archived item here and, by signed deletion, on every device.
@@ -1581,7 +1734,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(code_of(&missing), "not_found");
         assert_eq!(
-            code_of(&store.archive_restore(&id).unwrap_err()),
+            code_of(&store.archive_restore(&id, Reader::Owner).unwrap_err()),
             "not_found"
         );
         Ok(())
@@ -1603,17 +1756,20 @@ mod tests {
         assert_eq!(codes(&store.maintain(&unsynced())?), ["archive_repaired"]);
         assert_eq!(count(&store, "clips")?, 0);
         assert_eq!(count(&store, "archives")?, 2);
-        store.archive_restore(&id)?;
+        store.archive_restore(&id, Reader::Owner)?;
         // Once history no longer holds it, damage blocks restore, but neither
         // search nor other items.
         let mut bytes = fs::read(&file)?;
         bytes[4] ^= 1;
         fs::write(&file, bytes)?;
-        assert_eq!(code_of(&store.archive_restore(&id).unwrap_err()), "error");
+        assert_eq!(
+            code_of(&store.archive_restore(&id, Reader::Owner).unwrap_err()),
+            "error"
+        );
         let found = store.archive_search(&json!({"query":"pic"}), Reader::Owner)?;
         assert_eq!(found["items"][0]["id"], id);
         let healthy = store.archive_search(&json!({"query":"healthy"}), Reader::Owner)?;
-        store.archive_restore(req(&healthy["items"][0], "id")?)?;
+        store.archive_restore(req(&healthy["items"][0], "id")?, Reader::Owner)?;
         store.delete_remote(&id, true)?;
         assert_eq!(count(&store, "archives")?, 1);
         assert!(
@@ -1651,7 +1807,7 @@ mod tests {
             (store.blobs.clone(), store.archive.clone())
         );
         assert!(store.full(&id).is_ok());
-        store.archive_restore(&id)?;
+        store.archive_restore(&id, Reader::Owner)?;
         Ok(())
     }
 
@@ -1807,7 +1963,7 @@ mod tests {
             json!({"id":second,"kind":"text","text":"second note","created":2,
                 "device":"test","source":"editor","label":"board"})
         );
-        let error = store.archive_restore(&first).unwrap_err();
+        let error = store.archive_restore(&first, Reader::Owner).unwrap_err();
         assert_eq!(code_of(&error), sync::STORAGE);
         fs::rename(root.path().join("unplugged"), &archive)?;
         assert_eq!(codes(&search(&store, json!({}))?), Vec::<&str>::new());
@@ -1855,7 +2011,7 @@ mod tests {
         both.sort_unstable();
         assert_eq!(found, both);
         assert_eq!(
-            code_of(&store.archive_restore(&image).unwrap_err()),
+            code_of(&store.archive_restore(&image, Reader::Owner).unwrap_err()),
             "error"
         );
         // Indexing again, as after an upgrade, skips and counts it.
@@ -1866,7 +2022,7 @@ mod tests {
         let found = store.native_search(&json!({}))?;
         assert_eq!(ids(&found), [&note]);
         assert_eq!(codes(&found), ["archive_unreadable"]);
-        store.archive_restore(&note)?;
+        store.archive_restore(&note, Reader::Owner)?;
         Ok(())
     }
 
@@ -1891,7 +2047,7 @@ mod tests {
         assert_eq!(codes(&result), ["archive_unreadable"]);
         assert_eq!(ids(&store.native_search(&json!({}))?), [&image]);
         assert!(!archive_path(&archive, &deleted).exists());
-        let restored = store.archive_restore(&image)?;
+        let restored = store.archive_restore(&image, Reader::Owner)?;
         assert_eq!(
             store.full(req(&restored, "id")?)?["data"],
             b64(b"image contents")
@@ -1961,7 +2117,7 @@ mod tests {
             json!({"items":[{"id":image,"kind":"png","text":"pic\u{202e}ture","created":0,
                 "device":"test","source":"test","label":""}],"problems":[]})
         );
-        let restored = store.archive_restore(&image)?;
+        let restored = store.archive_restore(&image, Reader::Owner)?;
         assert_eq!(
             store.full(req(&restored, "id")?)?["data"],
             b64(b"image contents")
@@ -2038,7 +2194,7 @@ mod tests {
             store.full(req(&captured, "id")?)?["text"],
             "during maintenance"
         );
-        let restored = store.archive_restore(&id)?;
+        let restored = store.archive_restore(&id, Reader::Owner)?;
         assert_eq!(
             store.full(req(&restored, "id")?)?["data"],
             b64(b"image contents")
@@ -2093,6 +2249,175 @@ mod tests {
             json!({"problems":[],"more":false})
         );
         assert_eq!(count(&store, "clips")? + count(&store, "garbage")?, 0);
+        Ok(())
+    }
+
+    fn archived_digest(store: &Store, id: &str) -> Result<String> {
+        store.archive_digest(id)
+    }
+
+    #[test]
+    fn a_failed_repair_keeps_the_previous_copy() -> Result<()> {
+        let (root, mut store) = test_store();
+        store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+        let capture = store.capture(
+            &json!({"kind":"png","text":"kept","source":"test","data":b64(b"image")}),
+            Origin::Local,
+        )?;
+        let id = req(&capture, "id")?.to_owned();
+        assert_eq!(store.archive_one(&id)?, Archived::Written);
+        let file = archive_path(store.archive.as_ref().unwrap(), &id);
+        let hash = archived_digest(&store, &id)?;
+        // The attachment in history is gone too, so no replacement can be made.
+        let blob = store.blobs.join(&id);
+        let away = root.path().join("away");
+        fs::rename(&blob, &away)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o000))?;
+            // Only meaningful where permissions bind the test user.
+            if File::open(&file).is_err() {
+                let error = store.archive_one(&id).unwrap_err();
+                assert_eq!(code_of(&error), sync::STORAGE);
+                assert!(matches!(store.preserved(&id)?, Preserved::Unavailable));
+            }
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+            assert_eq!(archived_digest(&store, &id)?, hash);
+        }
+        // Damage starts a repair, which fails without its source and keeps
+        // the damaged copy and its manifest entry, reported as damaged.
+        let mut bytes = fs::read(&file)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&file, &bytes)?;
+        assert!(store.archive_one(&id).is_err());
+        assert_eq!(fs::read(&file)?, bytes);
+        assert_eq!(archived_digest(&store, &id)?, hash);
+        let problems = store.native_search(&json!({}))?;
+        assert_eq!(codes(&problems), ["archive_unreadable"]);
+        // With its source back, the replacement verifies and takes its place.
+        fs::rename(&away, &blob)?;
+        assert_eq!(store.archive_one(&id)?, Archived::Repaired);
+        assert_ne!(archived_digest(&store, &id)?, hash);
+        assert_eq!(store.archive_one(&id)?, Archived::Verified);
+        assert_eq!(codes(&store.native_search(&json!({}))?), Vec::<&str>::new());
+        assert_eq!(fs::read_dir(store.archive.as_ref().unwrap())?.count(), 1);
+        assert_eq!(count(&store, "garbage")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn a_repeated_capture_updates_the_archived_date() -> Result<()> {
+        let (root, mut store) = test_store();
+        store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+        let alpha = json!({"kind":"text","text":"alpha","source":"test","created":now() - 7 * DAY});
+        let id = req(&store.capture(&alpha, Origin::Native)?, "id")?.to_owned();
+        assert_eq!(store.archive_one(&id)?, Archived::Written);
+        let again = store.capture(
+            &json!({"kind":"text","text":"alpha","source":"test"}),
+            Origin::Native,
+        )?;
+        assert_eq!(again["duplicate"], true);
+        // The receipt now covers the new date, so the copy follows it.
+        assert_eq!(store.archive_one(&id)?, Archived::Written);
+        let created = store.full(&id)?["created"].clone();
+        assert_eq!(
+            store.native_search(&json!({}))?["items"][0]["created"],
+            created
+        );
+        assert_eq!(store.archive_one(&id)?, Archived::Verified);
+        Ok(())
+    }
+
+    #[test]
+    fn damage_stays_reported_after_history_lets_go() -> Result<()> {
+        let (root, mut store, id) = archived_store()?;
+        store.maintain(&unsynced())?;
+        let file = archive_path(store.archive.as_ref().unwrap(), &id);
+        let intact = fs::read(&file)?;
+        fs::remove_file(&file)?;
+        assert!(matches!(store.preserved(&id)?, Preserved::Lost));
+        let mut store = reopen(&root, store)?;
+        assert_eq!(codes(&store.maintain(&unsynced())?), ["archive_unreadable"]);
+        fs::write(&file, intact)?;
+        assert!(matches!(store.preserved(&id)?, Preserved::Verified));
+        assert_eq!(codes(&store.maintain(&unsynced())?), Vec::<&str>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn failing_clips_back_off_without_holding_up_others() -> Result<()> {
+        let (root, mut store) = test_store();
+        store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+        let mut images = Vec::new();
+        for n in 0..=ARCHIVE_FILES {
+            let capture = store.capture(
+                &json!({"kind":"png","text":format!("pic {n}"),"source":"test",
+                    "created":now() - DAY,"data":b64(b"image")}),
+                Origin::Local,
+            )?;
+            images.push(req(&capture, "id")?.to_owned());
+        }
+        let text = note(&mut store, "archive me", "", now())?;
+        let archived = |store: &Store, id: &str| -> Result<bool> {
+            Ok(store
+                .db
+                .prepare("SELECT 1 FROM archives WHERE id=?")?
+                .exists([id])?)
+        };
+        // A disconnected attachment folder only defers the images.
+        let blobs = store.blobs.clone();
+        fs::rename(&blobs, root.path().join("unplugged"))?;
+        let result = store.maintain(&unsynced())?;
+        assert_eq!(codes(&result), [sync::STORAGE]);
+        assert!(archived(&store, &text)?);
+        fs::rename(root.path().join("unplugged"), &blobs)?;
+        // Attachments missing from a present folder fail and back off.
+        for id in &images {
+            fs::remove_file(blobs.join(id))?;
+        }
+        let later = note(&mut store, "archive me too", "", now())?;
+        let mut calls = 0;
+        while !archived(&store, &later)? {
+            calls += 1;
+            assert!(calls <= 2, "a later clip waited behind failing ones");
+            let result = store.maintain(&unsynced())?;
+            assert_eq!(codes(&result), ["archive_failed"]);
+        }
+        let result = store.maintain(&unsynced())?;
+        assert_eq!(result["more"], false);
+        assert!(
+            result["problems"][0]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with(&format!("Could not preserve {} items.", images.len()))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_agent_restore_changes_nothing() -> Result<()> {
+        let (_root, mut store) = test_store();
+        let id = note(&mut store, "plain", "", 0)?;
+        let root = _root.path().join("archive");
+        store.paths(&json!({"blobs":store.blobs,"archive":root}))?;
+        // Archived before the detector flagged its text.
+        store.db.execute(
+            "UPDATE clips SET text=? WHERE id=?",
+            params![TEST_SECRET, id],
+        )?;
+        store.archive_one(&id)?;
+        store.delete(&id, false)?;
+        store.native("grantArchive", &json!({}))?;
+        let before = (count(&store, "clips")?, count(&store, "pending")?);
+        let restore = agent::request(
+            json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}),
+        );
+        for _ in 0..2 {
+            let refused = store.agent(&restore).unwrap_err();
+            assert_eq!(code_of(&refused), "refused");
+        }
+        assert_eq!((count(&store, "clips")?, count(&store, "pending")?), before);
         Ok(())
     }
 

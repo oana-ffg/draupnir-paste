@@ -1627,7 +1627,10 @@ fn receipts_verify_the_archive_and_repair_it_from_history() -> Result<()> {
         a.query::<i64>(&format!("SELECT received FROM versions WHERE id='{lost}'")),
         -1
     );
-    let restored = a.store.borrow_mut().archive_restore(&damaged);
+    let restored = a
+        .store
+        .borrow_mut()
+        .archive_restore(&damaged, archive::Reader::Owner);
     assert!(restored.is_ok());
     Ok(())
 }

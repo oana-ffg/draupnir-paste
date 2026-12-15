@@ -439,12 +439,7 @@ impl Store {
                     let id = uuid::Uuid::parse_str(req(q, "id")?)
                         .map_err(|_| coded("invalid", "invalid archive ID"))?
                         .to_string();
-                    let restored = self.archive_restore(&id)?;
-                    check(
-                        restored["class"] == "ordinary",
-                        "refused",
-                        "the archived item is not ordinary text",
-                    )?;
+                    let restored = self.archive_restore(&id, archive::Reader::Agent)?;
                     let id = req(&restored, "id")?.to_owned();
                     Ok((json!({"id":id}), id))
                 }
