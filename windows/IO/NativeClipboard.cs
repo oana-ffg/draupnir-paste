@@ -30,9 +30,20 @@ internal static class NativeClipboard
     internal static bool Close() => CloseClipboard();
 
     // Any thread.
-    internal static bool InUse => GetOpenClipboardWindow() != 0;
+    internal static nint OpenWindow => GetOpenClipboardWindow();
+    internal static bool InUse => OpenWindow != 0;
     internal static nint Owner => GetClipboardOwner();
     internal static uint Sequence => GetClipboardSequenceNumber();
+
+    // Unlike EnumClipboardFormats, this query does not require opening the clipboard.
+    internal static uint[] FormatIds()
+    {
+        var ids = new uint[CountClipboardFormats()];
+        if (ids.Length == 0) return [];
+        if (!GetUpdatedClipboardFormats(ids, (uint)ids.Length, out uint count))
+            throw new Win32Exception(Marshal.GetLastPInvokeError());
+        return count == ids.Length ? ids : ids[..(int)count];
+    }
 
     private static string? Name(uint format)
     {
@@ -205,6 +216,9 @@ internal static class NativeClipboard
         return image with { Failures = image.Failures + failures };
     }
 
+    [DllImport("user32")] private static extern int CountClipboardFormats();
+    [DllImport("user32", SetLastError = true)]
+    private static extern bool GetUpdatedClipboardFormats([Out] uint[] formats, uint capacity, out uint count);
     [DllImport("user32")] private static extern nint GetClipboardOwner();
     [DllImport("user32")] private static extern nint GetOpenClipboardWindow();
     [DllImport("user32")] private static extern uint GetClipboardSequenceNumber();

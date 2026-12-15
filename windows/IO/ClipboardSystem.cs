@@ -50,6 +50,8 @@ internal interface IClipboardSystem : IDisposable
     // Whether any app holds the clipboard open.
     bool InUse { get; }
     uint Register(string name);
+    // Currently advertised IDs, including conversions Windows adds at close. No open or render.
+    uint[] FormatIds();
 
     // Clipboard thread, with the clipboard open by TryOpen; Set also inside Render.
     bool TryOpen();

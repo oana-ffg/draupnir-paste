@@ -47,6 +47,9 @@ internal sealed class ClipboardHost : IDisposable
     // Queueing a cleanup cannot itself depend on PostMessage succeeding. Any thread can
     // register one, but only the clipboard thread can execute it, with the clipboard open.
     private readonly List<Func<bool>> pending = [];
+    // Only the last write of this opening can gain synthesized formats at close.
+    // A read-only opening must never revalidate an earlier placement.
+    private (Placed Placement, HashSet<uint> Formats)? written;
     private bool retrying;
     private volatile bool closing;
     private long session;
@@ -64,6 +67,9 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     internal uint Sequence => system.Sequence;
+
+    // Optional operation trace used by the disposable Windows runner. No clipboard bytes.
+    internal Action<string, Placed>? Trace { get; init; }
 
     // Raised on the clipboard thread after the clipboard changed.
     internal event Action? Changed
@@ -89,15 +95,46 @@ internal sealed class ClipboardHost : IDisposable
                     token.ThrowIfCancellationRequested();
                     return (true, body());
                 }
-                finally
-                {
-                    if (!system.Close()) failed(new Win32Exception("Windows did not release the clipboard."));
-                }
+                finally { Close(); }
             }, token);
             if (opened) return value;
             if (time.GetElapsedTime(start) >= budget) throw new ClipboardBusyException();
             await Task.Delay(OpenRetry, token);
         }
+    }
+
+    private void Close()
+    {
+        var last = written;
+        uint before = last?.Placement.Generation ?? 0;
+        written = null;
+        if (!system.Close())
+        {
+            failed(new Win32Exception("Windows did not release the clipboard."));
+            return;
+        }
+        if (last == null) return;
+        var (placement, formats) = last.Value;
+        uint observed = system.Sequence;
+        if (observed != before && placement.Generation == before && Held(placement))
+            ConfirmConversions(placement, formats, observed);
+        Trace?.Invoke($"CloseClipboard before={before} after={observed}", placement);
+    }
+
+    private void ConfirmConversions(Placed placement, HashSet<uint> formats, uint observed)
+    {
+        // CloseClipboard itself can advance the sequence once per synthesized
+        // format. Only accept that exact change, on the same live placement.
+        // Another writer may even add a format without taking ownership.
+        int supplied = formats.Count;
+        ClipboardFormats.AddConversions(formats);
+        if (unchecked(observed - placement.Generation) != formats.Count - supplied) return;
+        try
+        {
+            if (formats.SetEquals(system.FormatIds()) && Held(placement) && system.Sequence == observed)
+                placement.Generation = observed;
+        }
+        catch (Win32Exception ex) { failed(ex); }
     }
 
     // Clipboard thread. A placement still on the clipboard exactly as we left it.
@@ -111,6 +148,7 @@ internal sealed class ClipboardHost : IDisposable
     // emptying fails nothing changed, the previous owner included.
     private void Write(IEnumerable<(uint Format, byte[]? Data)> formats, Placed? next, Action? check = null)
     {
+        var supplied = new HashSet<uint>();
         check?.Invoke();
         try { system.Empty(); }
         catch (Win32Exception ex) { throw new ClipboardWriteException(emptied: false, ex); }
@@ -121,6 +159,7 @@ internal sealed class ClipboardHost : IDisposable
             {
                 check?.Invoke();
                 system.Set(format, data);
+                supplied.Add(format);
             }
             // Cancellation or expiry inside the last SetClipboardData still has to roll back
             // under this open. Settlement itself is deliberately uncancellable.
@@ -129,7 +168,10 @@ internal sealed class ClipboardHost : IDisposable
         catch (Exception ex) { throw new ClipboardWriteException(emptied: true, ex); }
         finally
         {
+            // The in-open value is needed immediately for rollback. Close checks
+            // the final placement even if the body exits through an exception.
             if (next != null) next.Generation = system.Sequence;
+            written = next == null ? null : (next, supplied);
         }
     }
 
@@ -174,12 +216,18 @@ internal sealed class ClipboardHost : IDisposable
     // The clipboard before a paste, read under one opening that also settles any pending cleanup
     // first. Sequence is the clipboard's sequence number after reading, which a paste checks
     // again under the opening that writes the offer.
-    internal Task<ClipboardSnapshot> SnapshotAsync(TimeSpan budget, CancellationToken token, uint? expected = null) => OpenForPasteAsync(() =>
+    internal async Task<ClipboardSnapshot> SnapshotAsync(TimeSpan budget, CancellationToken token, uint? expected = null)
     {
-        if (expected is { } sequence && sequence != system.Sequence) throw ClipboardChanged();
-        if (!ResolvePending()) throw new ClipboardBusyException();
-        return Snapshot();
-    }, budget, token);
+        var (snapshot, restored) = await OpenForPasteAsync(() =>
+        {
+            if (expected is { } sequence && sequence != system.Sequence) throw ClipboardChanged();
+            if (!ResolvePending()) throw new ClipboardBusyException();
+            return (Snapshot(), written?.Placement);
+        }, budget, token);
+        // Resolving a pending restore can make this a write opening. Use only its
+        // verified generation, never a fresh sample of an unlocked clipboard.
+        return restored == null ? snapshot : snapshot with { Sequence = restored.Generation };
+    }
 
     // Clipboard thread, clipboard open. Protection and provenance are decided before any content is
     // read. Another app's concealed, transient or history-excluded copy cannot be put back with its
@@ -243,7 +291,11 @@ internal sealed class ClipboardHost : IDisposable
     internal Task PublishAsync(Offer offer, DateTimeOffset deadline, CancellationToken token) => OpenForPasteAsync(() =>
     {
         if (time.GetUtcNow() >= deadline) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
-        if (system.Sequence != offer.Prior.Sequence || system.OwnerWindow != offer.Prior.OwnerWindow) throw ClipboardChanged();
+        if (system.Sequence != offer.Prior.Sequence || system.OwnerWindow != offer.Prior.OwnerWindow)
+        {
+            Trace?.Invoke($"Publish rejected prior={offer.Prior.Sequence} owner={offer.Prior.OwnerWindow:X}", offer);
+            throw ClipboardChanged();
+        }
         var formats = Markers(offer: true).Concat(offer.Payload.Formats.Select(entry => (entry.Format, (byte[]?)null)));
         try { Write(formats, offer); }
         catch (ClipboardWriteException ex)
@@ -268,13 +320,19 @@ internal sealed class ClipboardHost : IDisposable
     // request for it came before arming.
     internal Task<bool> ArmAsync(Offer offer, CancellationToken token) => system.InvokeAsync(() =>
     {
-        if (offer.Invalidated || !Ours(offer)) return false;
-        offer.Armed = true;
-        return true;
+        bool arm = !offer.Invalidated && Ours(offer);
+        if (arm) offer.Armed = true;
+        Trace?.Invoke($"Arm accepted={arm} samePlacement={system.Owner == offer}", offer);
+        return arm;
     }, token);
 
     // Any thread: whether the offer is still the clipboard, unchanged since our last write or render.
-    internal bool Current(Offer offer) => !offer.Invalidated && !offer.Gone && system.Owned && system.Sequence == offer.Generation;
+    internal bool Current(Offer offer)
+    {
+        bool current = !offer.Invalidated && !offer.Gone && system.Owned && system.Sequence == offer.Generation;
+        if (!current) Trace?.Invoke("Current rejected", offer);
+        return current;
+    }
 
     // Replace the offer as settlement says if it is still on the clipboard. A clipboard held by
     // another app for longer than budget leaves the cleanup pending: it is retried until done.
@@ -323,6 +381,7 @@ internal sealed class ClipboardHost : IDisposable
                 "The clipboard changed while it contained protected data. Check it before pasting again.",
                 problems.Dismiss(RestoreProblem));
         var result = Ours(placement) ? Replace(offer, settlement) : SettleResult.Superseded;
+        if (result == SettleResult.Superseded) Trace?.Invoke("Settle superseded", placement);
         if (result != SettleResult.Pending) offer.Finish(result);
         return result;
     }
@@ -480,7 +539,7 @@ internal sealed class ClipboardHost : IDisposable
         if (system.TryOpen())
         {
             try { if (Clear()) return true; }
-            finally { if (!system.Close()) failed(new Win32Exception("Windows did not release the clipboard.")); }
+            finally { Close(); }
         }
         if (current is Offer waiting) DeferSettle(waiting, waiting.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear);
         else Defer(Clear);
@@ -719,6 +778,7 @@ internal sealed class ClipboardHost : IDisposable
         public override void Render(uint format)
         {
             bool armed = Armed;
+            host.Trace?.Invoke($"WM_RENDERFORMAT requested={format}", this);
             if (Invalidated || !host.Ours(this)) return;
             if (!armed && Sensitive)
             {
@@ -740,6 +800,7 @@ internal sealed class ClipboardHost : IDisposable
                     host.system.Set(format, data);
                     Generation = host.system.Sequence;
                     if (armed) delivered.TrySetResult();
+                    host.Trace?.Invoke($"WM_RENDERFORMAT served={format}", this);
                 }
                 return;
             }

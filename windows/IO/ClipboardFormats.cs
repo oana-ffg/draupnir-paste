@@ -22,6 +22,18 @@ internal static class ClipboardFormats
             throw new Win32Exception(error, $"Windows did not list delayed clipboard format {format} (last error {error}).");
     }
 
+    // Windows advertises synthesized alternatives when the writer closes the clipboard.
+    // Count only missing IDs, never a later replacement of an existing format.
+    // https://learn.microsoft.com/windows/win32/dataxchg/clipboard-formats#synthesized-clipboard-formats
+    internal static void AddConversions(HashSet<uint> formats)
+    {
+        if (formats.Contains(Unicode) || formats.Contains(1) || formats.Contains(7))
+            formats.UnionWith([1, 7, Unicode, 16]); // TEXT, OEMTEXT, UNICODETEXT, LOCALE
+        if (formats.Contains(Dib) || formats.Contains(DibV5))
+            formats.UnionWith([2, Dib, DibV5]); // BITMAP
+        if (formats.Contains(EnhancedMetafile)) formats.Add(3); // METAFILEPICT
+    }
+
     // Whether a format can be copied now and put back later.
     internal static bool Restorable(uint format, string? name)
     {

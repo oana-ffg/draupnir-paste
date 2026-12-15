@@ -64,6 +64,7 @@ internal static class TransactionTests
 
     internal static async Task RunAsync()
     {
+        await ClosingGeneration();
         await Generations();
         await Faults();
         await ExplicitCopy();
@@ -141,6 +142,60 @@ internal static class TransactionTests
         }
     }
 
+    private static async Task ClosingGeneration()
+    {
+        foreach (bool advance in new[] { false, true })
+        {
+            using var f = new Fixture();
+            f.Board.AdvanceOnRender = advance;
+            Check(await f.Run() is { Delivered: true, Status: "restored" } && f.Target.Received == 2 && f.Board.Text == 1,
+                "formats synthesized on close belong to the offer and the restored clipboard");
+            var snapshot = await f.Snapshot();
+            Check(snapshot.Unrestorable == null && snapshot.Sequence == f.Board.Sequence &&
+                snapshot.Data.Formats.Select(x => x.Format).ToHashSet().IsSupersetOf([1u, 7u, 13u, 16u]),
+                "the protected restore includes automatic text encodings and locale");
+        }
+        using (var reading = new Fixture())
+        {
+            await reading.Host.CopyAsync(Payload(), true, null, default);
+            reading.Board.Closed = () =>
+            {
+                reading.Board.Closed = null;
+                reading.Board.Amend(13, 7);
+            };
+            var snapshot = await reading.Snapshot();
+            await reading.Host.RevokeAsync();
+            Check(snapshot.Sequence != reading.Board.Sequence && reading.Board.Text == 7,
+                "a read-only close cannot promote a later write into the snapshot or the expiring copy");
+        }
+        using (var bitmap = new Fixture())
+        {
+            await bitmap.Host.CopyAsync(new([(ClipboardFormats.DibV5, Dib.V5(1, 1, new byte[4]))]), true, null, default);
+            Check((await bitmap.Snapshot()).ConcealedUntil != null, "automatic bitmap and DIB formats preserve ownership");
+            await bitmap.Host.RevokeAsync();
+            Check(bitmap.Board.Data.Count == 0, "lock clears the concealed bitmap after format synthesis");
+        }
+        foreach (var competing in new Action<MemoryClipboard>[]
+        {
+            b => b.Foreign(7), b => b.Foreign(7, sameOwner: true), b => b.Amend(13, 7), b => b.Amend(0xC456, 7),
+            b => b.QueriedFormats = () => b.Amend(13, 7),
+            // Same sequence delta as three conversions, but one unexpected ID.
+            b => { b.Data.Remove(7u); b.Data[0xC456] = [7]; }
+        })
+        {
+            using var f = new Fixture();
+            f.Board.Closed = () =>
+            {
+                if (f.Board.Owner is not ClipboardHost.Offer) return;
+                f.Board.Closed = null;
+                competing(f.Board);
+            };
+            await Reject<PasteRefusedException>(() => f.Run());
+            Check(!f.Target.Sent && f.Board.Empties == 1 && f.Board.Data.Values.Any(value => value is [7]),
+                "a competing write between close and sampling cannot be adopted, even with the same HWND");
+        }
+    }
+
     private static async Task Generations()
     {
         using var f = new Fixture();
@@ -180,6 +235,9 @@ internal static class TransactionTests
             Check(!f.Target.Sent && f.Board.Text == 1 && f.Board.Writes.Select(w => w.Opening).Distinct().Count() <= 1,
                 $"publication failure at {point} rolls back before close");
             Check(f.Failures > 0, "native write failure is reported");
+            var rolledBack = await f.Snapshot();
+            Check(rolledBack.Unrestorable == null && rolledBack.Sequence == f.Board.Sequence,
+                "after a failed write only the rollback may claim the closed generation");
         }
         using var unexpected = new Fixture();
         unexpected.Target.VerifyAction = () => throw new InvalidOperationException("target failed");
@@ -350,7 +408,9 @@ internal static class TransactionTests
         f.Clock.Now += TimeSpan.FromSeconds(5);
         await f.Run();
         var restored = await f.Snapshot();
-        Check(expires != null && restored.ConcealedUntil == expires && restored.Data.Formats.Count == 2, "restoring retains the original expiry");
+        Check(expires != null && restored.ConcealedUntil == expires &&
+            restored.Data.Formats.Select(x => x.Format).ToHashSet().SetEquals([13u, 0xC123u, 1u, 7u, 16u]),
+            "restoring retains the original expiry and formats");
         Check(f.Board.Data.Keys.Take(3).SequenceEqual(new uint[] { 0xC000, 0xC001, 0xC002 }), "protection is installed before data");
         f.Target.AfterSend = () => f.Clock.Now += TimeSpan.FromMinutes(1);
         await f.Run();
@@ -418,7 +478,7 @@ internal static class TransactionTests
             f.Board.Busy = false;
             if (replaced) f.Board.Foreign(3);
             var prior = await f.Snapshot();
-            Check(f.Board.Text == (replaced ? 3 : 1) && prior.Unrestorable == null &&
+            Check(f.Board.Text == (replaced ? 3 : 1) && prior.Unrestorable == null && prior.Sequence == f.Board.Sequence &&
                 !f.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem), "deferred cleanup holds the snapshot and honors supersession");
         }
         using var unavailable = new Fixture();

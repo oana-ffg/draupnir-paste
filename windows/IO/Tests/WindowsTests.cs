@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Linq;
@@ -23,10 +24,49 @@ internal static class WindowsTests
 
     internal static async Task RunAsync()
     {
-        await JobAsync();
-        await WindowAsync();
-        await ClipboardAsync();
-        await PipeAsync();
+        var failures = new List<string>();
+        async Task Section(string name, Func<Task> run)
+        {
+            Console.WriteLine($"[native] Starting {name}");
+            try { await run(); }
+            catch (Exception ex)
+            {
+                failures.Add(name);
+                Console.WriteLine($"[native] FAILED {name} - {Describe(ex)}{Environment.NewLine}{ex.StackTrace}");
+            }
+        }
+
+        await Section("worker job", JobAsync);
+        await Section("window and clipboard queue", WindowAsync);
+        await Section("clipboard guard and final restore", () => ClipboardAsync(Section));
+        await Section("agent pipe sessions", PipeAsync);
+        await Section("agent pipe disconnect", DisconnectAsync);
+        Check(failures.Count == 0, "Failed native sections: " + string.Join(", ", failures));
+    }
+
+    // Only assertion messages are ours. In particular a refusal can name a foreign format.
+    private static string Describe(Exception error) => error switch
+    {
+        PasteRefusedException refusal => $"refused={refusal.Reason} cleanup={refusal.Cleanup}",
+        Win32Exception native => $"Win32 error {native.NativeErrorCode}",
+        _ when error.GetType() == typeof(Exception) => error.Message,
+        _ => error.GetType().Name
+    };
+
+    // No names or contents, and no clipboard open that could block a reader or force a render.
+    private static void Trace(ClipboardWindow window, string operation, ClipboardHost.Placed placement)
+    {
+        nint opener = NativeClipboard.OpenWindow;
+        uint process = opener == 0 ? 0 : WindowTarget.ProcessOf(opener);
+        string formats;
+        try { formats = string.Join(",", NativeClipboard.FormatIds()); }
+        catch (Win32Exception ex) { formats = Describe(ex); }
+        var state = placement is ClipboardHost.Offer offer
+            ? $"armed={offer.Armed} early={offer.ReadEarly} invalidated={offer.Invalidated}" : "";
+        Console.WriteLine($"[clipboard] {operation} {placement.GetType().Name} recorded={placement.Generation} " +
+            $"observed={NativeClipboard.Sequence} owner={NativeClipboard.Owner:X} ours={window.Handle:X} " +
+            $"gone={placement.Gone} opener={opener:X} openerPid={process} " +
+            $"formats=[{formats}] {state}");
     }
 
     private static Process StartChild(string argument)
@@ -128,12 +168,14 @@ internal static class WindowsTests
         {
             Check(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)) == "ready",
                 "the helper is ready before the offer is published");
+            Console.WriteLine($"[clipboard] Expected helper PID {child.Id}");
             var outcome = await new PasteSession(host, PasteTimings.Default, TimeProvider.System,
                 () => throw new Exception("unreleased key"))
                 .RunAsync(prior, Text("Draupnir test: pasted"), true, new ReadingTarget(child), true, DateTimeOffset.MaxValue, default);
+            Console.WriteLine($"[clipboard] Hosted outcome {outcome.Status} delivery={outcome.Delivery}");
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             Check(child.ExitCode == 0 && outcome is { Status: "restored", Delivery: "delivered" },
-                "the helper read the sensitive offer and its render advanced the expected generation");
+                "the helper read the sensitive offer and the host recognized its rendered generation");
         }
         finally { if (!child.HasExited) child.Kill(); }
     }
@@ -166,97 +208,167 @@ internal static class WindowsTests
         Check(Volatile.Read(ref owner.Renders) == 0, "explicit Copy never materializes the previous delayed text");
     }
 
-    private static async Task ClipboardAsync()
+    private static async Task ClipboardAsync(Func<string, Func<Task>, Task> section)
     {
         var failures = new ConcurrentQueue<Exception>();
-        var problems = new Problems(TimeProvider.System);
-        ClipboardHost Host() => new(new ClipboardWindow(failures.Enqueue), problems, TimeProvider.System, failures.Enqueue, () => false);
-        using var host = Host();
-        using var reader = Host();
-        var original = await host.SnapshotAsync(Budget, default);
-        if (original.Unrestorable is { } reason)
+        ClipboardHost Host()
+        {
+            var window = new ClipboardWindow(failures.Enqueue);
+            return new(window, new Problems(TimeProvider.System), TimeProvider.System, failures.Enqueue, () => false)
+            {
+                Trace = (operation, placement) => Trace(window, operation, placement)
+            };
+        }
+
+        // Give each section independent owners, pending cleanups and synthetic inputs.
+        // A failed offer must never become the next section's prior clipboard.
+        Task Test(string name, Func<ClipboardHost, ClipboardHost, Task> test) => section(name, async () =>
+        {
+            using var host = Host();
+            using var reader = Host();
+            await test(host, reader);
+        });
+
+        using var guard = Host();
+        var original = await guard.SnapshotAsync(Budget, default);
+        if (original.Unrestorable != null)
         {
             original.Data.Wipe();
-            throw new InvalidOperationException($"The clipboard could not be put back afterwards ({reason}), so the real-clipboard tests did not touch it.");
+            throw new Exception("Cannot restore this clipboard. Skipping real-clipboard tests without writing.");
         }
         try
         {
-            await ReplaceDelayedAsync(host, failures);
-            await Reject<PasteRefusedException>(() => host.CopyAsync(Text("expired"), true, null, default, DateTimeOffset.UtcNow));
-            await Reject<OperationCanceledException>(() => host.CopyAsync(Text("cancelled"), false, null, new CancellationToken(true)));
-            var prior = await host.SnapshotAsync(Budget, default);
-            Check(prior.Unrestorable == null && Unicode(prior.Data) == "Draupnir test: previous clipboard", "a plain copy is restorable");
-
-            await HostedPasteAsync(host, prior);
-            var after = await host.SnapshotAsync(Budget, default);
-            Check(Unicode(after.Data) == "Draupnir test: previous clipboard", "the previous clipboard is back");
-            Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
-            await reader.LockedAsync(() =>
+            await Test("copy over a delayed owner", async (host, _) =>
             {
-                foreach (uint flag in new[] { NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud, NativeClipboard.Protection.Exclude })
-                    Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
-                return true;
-            }, Budget, default);
-            await EarlyAndBusyAsync(host, reader, after);
-            await host.CopyAsync(Text("Draupnir test: concealed"), true, null, default);
-            var read = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
-            var timed = await host.SnapshotAsync(Budget, default);
-            Check(timed.ConcealedUntil != null && Unicode(timed.Data) == "Draupnir test: concealed", "owned concealment survives a snapshot");
-            var stale = host.Prepare(timed, Text("stale"), true);
-            try
-            {
-                await reader.CopyAsync(Text("newer"), false, null, default);
-                await Reject<PasteRefusedException>(() => host.PublishAsync(stale, DateTimeOffset.MaxValue, default));
-                Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "newer", "a different clipboard owner wins");
-            }
-            finally { stale.Release(); }
-            await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[2048]),
-                (NativeClipboard.MimePng, new byte[64])]), false, null, default);
-            var alternatives = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(alternatives is { Clip.Kind: "png", Clip.Data.Length: >= 64 and <= 1024, Failures: 1 },
-                "reserve GlobalSize before copying and try the other PNG encoding");
-            await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[64]),
-                (NativeClipboard.MimePng, new byte[2048])]), false, null, default);
-            var primary = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 },
-                "an oversized optional alternative leaves the primary successful");
-            await host.CopyAsync(new ClipboardData([(NativeClipboard.Html, "broken header"u8.ToArray()),
-                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
-            var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
-            foreach (uint value in new uint[] { 0, 1, 2 })
-            {
-                await host.CopyAsync(new ClipboardData([(NativeClipboard.Protection.History, BitConverter.GetBytes(value)),
-                    (ClipboardFormats.Unicode, Content.Utf16.GetBytes("flagged\0"))]), false, null, default);
-                var captured = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-                var snapshot = await reader.SnapshotAsync(Budget, default);
-                Check((captured.Clip != null) == (value == 1) && (snapshot.Unrestorable == null) == (value == 1),
-                    "capture and snapshot share the same opt-in rule for a foreign copy");
-                snapshot.Data.Wipe();
-            }
-            await host.CopyAsync(Text(""), false, null, default);
-            var empty = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(empty is { Clip: null, Skipped: null, Failures: 0 }, "empty Unicode text has no unsupported-format warning");
-            await host.CopyAsync(Text(new string('a', Content.MaxText + 100)), false, null, default);
-            var oversized = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(oversized is { Clip: null, Skipped: not null, Failures: 0 }, "oversized text is skipped only once");
-            await host.CopyAsync(new ClipboardData([(NativeClipboard.Rtf, "broken"u8.ToArray()),
-                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
-            var malformed = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
-            Check(malformed is { Clip.Kind: "text", Clip.Text: "plain", Failures: 1 }, "invalid RTF preserves plain text");
+                await ReplaceDelayedAsync(host, failures);
+                await Reject<PasteRefusedException>(() => host.CopyAsync(Text("expired"), true, null, default, DateTimeOffset.UtcNow));
+                await Reject<OperationCanceledException>(() => host.CopyAsync(Text("cancelled"), false, null, new CancellationToken(true)));
+                var prior = await host.SnapshotAsync(Budget, default);
+                Check(prior.Unrestorable == null && Unicode(prior.Data) == "Draupnir test: previous clipboard", "a plain copy is restorable");
+            });
+            await Test("hosted paste and protected restore", HostedRestoreAsync);
+            await Test("delayed bitmap", BitmapAsync);
+            await Test("early reader", EarlyAsync);
+            await Test("late reader", LateAsync);
+            await Test("held reader and pending cleanup", HeldAsync);
+            await Test("fallback and session lock", FallbackAsync);
+            await Test("concealed copy and supersession", ConcealedAsync);
+            await Test("capture image budgets", CaptureImageAsync);
+            await Test("capture protection", CaptureProtectionAsync);
+            await Test("capture text formats", CaptureTextAsync);
         }
         finally
         {
-            await host.CopyAsync(original.Data, concealed: false, null, default);
-            original.Data.Wipe();
+            try { await guard.CopyAsync(original.Data, concealed: false, null, default); }
+            finally { original.Data.Wipe(); }
         }
-        Check(failures.Count == 0, "no clipboard failures: " + string.Join("; ", failures.Select(failure => failure.Message)));
+        Check(failures.IsEmpty, "clipboard window errors: " + string.Join(", ", failures.Select(Describe)));
     }
 
-    private static async Task EarlyAndBusyAsync(ClipboardHost host, ClipboardHost reader, ClipboardSnapshot previous)
+    private static async Task<ClipboardSnapshot> PreviousAsync(ClipboardHost host)
     {
-        var offer = host.Prepare(previous, Text("never release this offer"), true);
+        await host.CopyAsync(Text("Draupnir test: previous clipboard"), false, null, default);
+        var prior = await host.SnapshotAsync(Budget, default);
+        Check(prior.Unrestorable == null && prior.Sequence == host.Sequence, "the copied clipboard has a stable generation");
+        return prior;
+    }
+
+    private static async Task HostedRestoreAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        var prior = await PreviousAsync(host);
+        await HostedPasteAsync(host, prior);
+        var after = await host.SnapshotAsync(Budget, default);
+        Check(Unicode(after.Data) == "Draupnir test: previous clipboard", "the previous clipboard is back");
+        Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
+        await reader.LockedAsync(() =>
+        {
+            foreach (uint flag in new[] { NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud, NativeClipboard.Protection.Exclude })
+                Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
+            return true;
+        }, Budget, default);
+    }
+
+    private static async Task BitmapAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        byte[] bitmap = Dib.V5(1, 1, [1, 2, 3, 255]);
+        var offer = host.Prepare(await PreviousAsync(host), new([(ClipboardFormats.DibV5, bitmap)]), true);
+        try
+        {
+            await host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await host.ArmAsync(offer, default) && host.Current(offer), "the delayed bitmap arms after synthesis");
+            var read = await reader.LockedAsync(() => NativeClipboard.Read(ClipboardFormats.DibV5, 4096L), Budget, default);
+            Check(read.Status == ReadStatus.Data && read.Data.AsSpan().StartsWith(bitmap), "the reader received the offered bitmap");
+            Check(await host.SettleAsync(offer, Settlement.Restore, Budget) == SettleResult.Done, "bitmap paste restores");
+        }
+        finally { offer.Release(); }
+    }
+
+    private static async Task ConcealedAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        await host.CopyAsync(Text("Draupnir test: concealed"), true, null, default);
+        var read = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
+        var timed = await host.SnapshotAsync(Budget, default);
+        Check(timed.ConcealedUntil != null && Unicode(timed.Data) == "Draupnir test: concealed", "owned concealment survives a snapshot");
+        var stale = host.Prepare(timed, Text("stale"), true);
+        try
+        {
+            await reader.CopyAsync(Text("newer"), false, null, default);
+            await Reject<PasteRefusedException>(() => host.PublishAsync(stale, DateTimeOffset.MaxValue, default));
+            Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "newer", "a different clipboard owner wins");
+        }
+        finally { stale.Release(); }
+    }
+
+    private static async Task CaptureImageAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[2048]),
+            (NativeClipboard.MimePng, new byte[64])]), false, null, default);
+        var alternatives = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(alternatives is { Clip.Kind: "png", Clip.Data.Length: >= 64 and <= 1024, Failures: 1 },
+            "reserve GlobalSize before copying and try the other PNG encoding");
+        await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[64]),
+            (NativeClipboard.MimePng, new byte[2048])]), false, null, default);
+        var primary = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 },
+            "an oversized optional alternative leaves the primary successful");
+    }
+
+    private static async Task CaptureProtectionAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        foreach (uint value in new uint[] { 0, 1, 2 })
+        {
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Protection.History, BitConverter.GetBytes(value)),
+                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("flagged\0"))]), false, null, default);
+            var captured = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            var snapshot = await reader.SnapshotAsync(Budget, default);
+            Check((captured.Clip != null) == (value == 1) && (snapshot.Unrestorable == null) == (value == 1),
+                "capture and snapshot share the same opt-in rule for a foreign copy");
+            snapshot.Data.Wipe();
+        }
+    }
+
+    private static async Task CaptureTextAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        await host.CopyAsync(new ClipboardData([(NativeClipboard.Html, "broken header"u8.ToArray()),
+            (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
+        var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
+        await host.CopyAsync(Text(""), false, null, default);
+        var empty = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(empty is { Clip: null, Skipped: null, Failures: 0 }, "empty Unicode text has no unsupported-format warning");
+        await host.CopyAsync(Text(new string('a', Content.MaxText + 100)), false, null, default);
+        var oversized = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(oversized is { Clip: null, Skipped: not null, Failures: 0 }, "oversized text is skipped only once");
+        await host.CopyAsync(new ClipboardData([(NativeClipboard.Rtf, "broken"u8.ToArray()),
+            (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
+        var malformed = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+        Check(malformed is { Clip.Kind: "text", Clip.Text: "plain", Failures: 1 }, "invalid RTF preserves plain text");
+    }
+
+    private static async Task EarlyAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        var offer = host.Prepare(await PreviousAsync(host), Text("never release this offer"), true);
         try
         {
             await host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
@@ -266,8 +378,11 @@ internal static class WindowsTests
             Check(await host.SettleAsync(offer, Settlement.Restore, Budget) == SettleResult.Done, "early refusal restores");
         }
         finally { offer.Release(); }
+    }
 
-        var prior = await host.SnapshotAsync(Budget, default);
+    private static async Task LateAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        var prior = await PreviousAsync(host);
         var late = host.Prepare(prior, Text("late"), true);
         try
         {
@@ -278,13 +393,17 @@ internal static class WindowsTests
             Check(await host.SettleAsync(late, Settlement.Restore, Budget) == SettleResult.Done, "timeout restores");
         }
         finally { late.Release(); }
-        var held = host.Prepare(await host.SnapshotAsync(Budget, default), Text("held"), true);
+    }
+
+    private static async Task HeldAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        var held = host.Prepare(await PreviousAsync(host), Text("held"), true);
         using var release = new ManualResetEventSlim();
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             await host.PublishAsync(held, DateTimeOffset.MaxValue, default);
-            Check(await host.ArmAsync(held, default), "the second offer arms normally");
+            Check(await host.ArmAsync(held, default), "the held-reader offer arms normally");
             var reading = reader.LockedAsync(() =>
             {
                 var value = NativeClipboard.Read(ClipboardFormats.Unicode, 4096L);
@@ -304,7 +423,10 @@ internal static class WindowsTests
         finally { release.Set(); held.Release(); }
         Check(Unicode((await host.SnapshotAsync(Budget, default)).Data) == "Draupnir test: previous clipboard",
             "the first free open resolves pending cleanup after the session released its buffers");
+    }
 
+    private static async Task FallbackAsync(ClipboardHost host, ClipboardHost reader)
+    {
         uint old = host.Sequence;
         await reader.CopyAsync(Text("human copy"), false, null, default);
         await Reject<PasteRefusedException>(() => host.CopyAsync(Text("stale fallback"), true, old, default));
@@ -355,7 +477,12 @@ internal static class WindowsTests
             await Held(server.BeginShutdown);
         }
         Check(calls == 2 && problems.Current.Count == 0, "only fresh connections dispatch and session changes cause no problem");
+    }
 
+    private static async Task DisconnectAsync()
+    {
+        var problems = new Problems(TimeProvider.System);
+        string name = "Draupnir.Tests." + Guid.NewGuid().ToString("N");
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var audited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
