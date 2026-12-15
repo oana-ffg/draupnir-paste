@@ -3480,6 +3480,36 @@ fn relay_advance_and_sweep(relay: &Relay) {
 }
 
 #[test]
+fn detached_edits_do_not_block_expiry_and_merge_on_rejoin() -> Result<()> {
+    let first = Relay::new();
+    let a = Node::first(&first, "Desk");
+    let b = Node::joined(&first, &a, "Laptop");
+    let id = a.capture(text("detached pin"));
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.sync()?;
+    a.call("forgetAccount", json!({}))?;
+    let second = Relay::new();
+    let c = Node::first(&second, "Phone");
+    let mut a = Rc::try_unwrap(a).ok().unwrap();
+    a.relay = second.clone();
+    a.join(s(&c.call("pair", json!({}))?, "code"))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.execute_sql("UPDATE clips SET created=0,grace=0", []);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id));
+    a.sync()?;
+    assert!(second.row(&id).is_none());
+    a.call("forgetAccount", json!({}))?;
+    a.relay = first.clone();
+    a.join(s(&b.call("pair", json!({}))?, "code"))?;
+    a.sync()?;
+    b.sync()?;
+    assert!(!b.query::<bool>("SELECT pinned FROM clips"));
+    Ok(())
+}
+
+#[test]
 fn declassified_history_archives_locally_without_sync_or_when_detached() -> Result<()> {
     // Case A: Local-only (sync off) with archive configured.
     let (root, mut store) = test_store();
@@ -3531,13 +3561,30 @@ fn declassified_history_archives_locally_without_sync_or_when_detached() -> Resu
     a.native("declassify", json!({"id":id}))?;
     a.sync()?;
 
-    a.execute_sql("UPDATE clips SET created=0", []);
-    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
-
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
     assert!(!a.has(&id));
-    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
-    let archived = a.query::<String>("SELECT id FROM archives");
+    let archived = a.query::<String>("SELECT id FROM clips");
     assert_ne!(archived, id);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM pending WHERE op='put'"),
+        0
+    );
+    assert_eq!(
+        a.query::<i64>(
+            "SELECT count(*) FROM parked JOIN detached USING(id,account) WHERE op='put'"
+        ),
+        1
+    );
+    // Detached history follows the local deadline, even during the extra
+    // hold that applies to items the current account might still upload.
+    a.execute_sql("UPDATE clips SET created=?", [now() - 31 * DAY]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&archived));
+    assert_eq!(a.query::<String>("SELECT id FROM archives"), archived);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM parked WHERE op='put'"),
+        0
+    );
     a.sync()?;
     assert!(second.row(&archived).is_none());
     a.store(|s| s.archive_restore(&archived, archive::Reader::Owner))?;

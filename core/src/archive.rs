@@ -720,6 +720,11 @@ pub(super) fn remove_clip(
             "DELETE FROM pending WHERE id=? AND op!='delete' AND expired_created IS NULL",
             [id],
         )?;
+        db.execute(
+            "DELETE FROM parked WHERE id=?1 AND op='put' AND expired_created IS NULL
+             AND account=(SELECT account FROM detached WHERE id=?1)",
+            [id],
+        )?;
         if publish && syncable {
             store::queue_delete(db, id)?;
         }
@@ -981,6 +986,7 @@ fn write_copy(
 const DUE: &str = "NOT EXISTS(SELECT 1 FROM settings WHERE k='clockSkew')
     AND checked>=0 AND created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
     AND (NOT syncable OR NOT :sync
+      OR EXISTS(SELECT 1 FROM detached d WHERE d.id=clips.id)
       OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
       OR (created<=:hold AND grace<=:grace_hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
 

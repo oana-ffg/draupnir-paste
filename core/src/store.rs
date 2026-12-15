@@ -1427,11 +1427,28 @@ pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     {
         return Ok(());
     }
+    // A forgotten account owns this intent, even if a different account
+    // is currently syncing. Preserve any earlier deletion and its nonce.
+    let nonce = uuid::Uuid::new_v4().to_string();
+    if let Some(account) = db
+        .query_row("SELECT account FROM detached WHERE id=?", [id], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+    {
+        db.execute(
+            "INSERT INTO parked(account,id,op,nonce,edits) VALUES(?,?,'put',?,?)
+             ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,edits=edits|excluded.edits
+             WHERE parked.op='put'",
+            params![account, id, nonce, edits],
+        )?;
+        return Ok(());
+    }
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
          ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
            edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
-        params![id, uuid::Uuid::new_v4().to_string(), edits],
+        params![id, nonce, edits],
     )?;
     Ok(())
 }

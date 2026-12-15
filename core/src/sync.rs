@@ -832,12 +832,14 @@ impl Store {
         Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         // The signed delete for the old ID must still go out.
         tx.execute("UPDATE clips SET hoardable=1 WHERE id=?", [&new_id])?;
-        tx.execute(
+        let detached = tx.execute(
             "INSERT INTO detached SELECT ?,account FROM detached WHERE id=?",
             params![new_id, id],
-        )?;
+        )? != 0;
         tx.execute("DELETE FROM withdrawals WHERE id=?", [id])?;
-        store::queue_put(&tx, &new_id, store::EDIT_ALL)?;
+        // A detached replacement has never had a relay version. Park a
+        // full publication while live, with no edit to retain after expiry.
+        store::queue_put(&tx, &new_id, if detached { 0 } else { store::EDIT_ALL })?;
         tx.commit()?;
         self.grants.remove(id);
         Ok(())
