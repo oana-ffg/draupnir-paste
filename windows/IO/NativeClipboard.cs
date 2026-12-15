@@ -16,7 +16,8 @@ internal static class NativeClipboard
     private const int EncodedLimit = 64 * 1024 * 1024, BitmapLimit = 256 * 1024 * 1024 + 128;
     internal static readonly uint Html = Register("HTML Format"), Rtf = Register("Rich Text Format"),
         Png = Register("PNG"), MimePng = Register("image/png"), Webp = Register("image/webp"),
-        Jfif = Register("JFIF"), MimeJpeg = Register("image/jpeg"),
+        Jfif = Register("JFIF"), MimeJpeg = Register("image/jpeg"), MimeTiff = Register("image/tiff"),
+        Heic = Register("HEIC"), MimeHeic = Register("image/heic"), MimeHeif = Register("image/heif"),
         Exclude = Register(ClipboardFormats.ExcludeName), History = Register(ClipboardFormats.HistoryName),
         Cloud = Register(ClipboardFormats.CloudName), Injected = Register(ClipboardFormats.InjectedName),
         ViewerIgnore = Register(ClipboardFormats.ViewerIgnoreName);
@@ -239,7 +240,8 @@ internal static class NativeClipboard
     {
         if (Formats().Count == 0) return new(null, null);
         var image = CapturePolicy.Images([(Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
-            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib")], IsClipboardFormatAvailable,
+            (ClipboardFormats.Tiff, "tiff"), (MimeTiff, "tiff"), (MimeHeic, "heic"),
+            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib"), (Heic, "heic"), (MimeHeif, "heic")], IsClipboardFormatAvailable,
             format => Read(format, format is ClipboardFormats.DibV5 or ClipboardFormats.Dib ? BitmapLimit : EncodedLimit, images), images);
         return image with { Failures = image.Failures + failures };
     }

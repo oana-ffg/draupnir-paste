@@ -67,10 +67,17 @@ Check(single.Read(21, () => throw new Exception("allocated too early")).Status =
 Check(single.Read(20, () => null).Status == ReadStatus.Unreadable, "a failed lock returns its reservation");
 Throws<IOException>(() => single.Read(20, () => throw new IOException()), "failed allocation");
 Check(single.Read(20, () => new byte[20]).Status == ReadStatus.Data && !single.TryTake(long.MaxValue), "claims survive successful reads");
-var still = await ImagePolicy.StillAsync(false, jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [1, 2]));
+foreach (var input in new[] { "heic", "tiff" })
+{
+    string kind = ImagePolicy.InputKind(ImagePolicy.KindCode(input));
+    var image = await ImagePolicy.StillAsync(kind, jpeg => Task.FromResult<byte[]>(jpeg ? [1] : [2]));
+    Check(kind == input && (input == "heic" ? image is (4, [1]) : image is (2, [2])),
+        "Worker routes HEIC to a JPEG still and TIFF to PNG");
+}
+var still = await ImagePolicy.StillAsync("png", jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [1, 2]));
 Check(still is (2, [1, 2]), "a still is built from the primary frame encoder");
-Check(await ImagePolicy.StillAsync(false, jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [])) is (4, [9]), "oversized PNG becomes JPEG");
-await Reject<InvalidDataException>(() => ImagePolicy.StillAsync(true, _ => Task.FromResult(Array.Empty<byte>())));
+Check(await ImagePolicy.StillAsync("png", jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [])) is (4, [9]), "oversized PNG becomes JPEG");
+await Reject<InvalidDataException>(() => ImagePolicy.StillAsync("jpeg", _ => Task.FromResult(Array.Empty<byte>())));
 using (var oversized = new MemoryStream(new byte[Content.MaxBlob + 1]))
 {
     var fallback = new ConvertedImage(ImagePolicy.OptionalPng(oversized), Dib.V5(1, 1, new byte[4]));
