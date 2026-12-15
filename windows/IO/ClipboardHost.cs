@@ -337,7 +337,9 @@ internal sealed class ClipboardHost : IDisposable
     // that cannot be replaced is cleared instead. Pending: even clearing failed.
     private SettleResult Replace(Offer offer, Settlement settlement)
     {
-        // Our own concealed copy that would have expired meanwhile is not put back.
+        // Clearing an expired timed copy counts as a successful restore. Only the original
+        // destructive choice needs a distinct outcome for the drawer.
+        var success = settlement == Settlement.Clear ? SettleResult.Cleared : SettleResult.Done;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (settlement == Settlement.Restore && offer.Prior.ConcealedUntil is { } until &&
@@ -354,7 +356,7 @@ internal sealed class ClipboardHost : IDisposable
             {
                 Write(formats, next);
                 if (next is Copied { Expires: { } expires } copy) _ = ExpireAsync(copy, expires);
-                return SettleResult.Done;
+                return success;
             }
             catch (ClipboardWriteException ex)
             {
@@ -365,6 +367,7 @@ internal sealed class ClipboardHost : IDisposable
         try
         {
             Write([], null);
+            if (settlement == Settlement.Clear) return success;
             problems.Report(RestoreProblem, CoreCode.Error,
                 "Draupnir could not put your previous clipboard back after the write failed, so it emptied the clipboard.",
                 problems.Dismiss(RestoreProblem));

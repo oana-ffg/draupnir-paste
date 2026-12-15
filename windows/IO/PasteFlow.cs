@@ -15,10 +15,9 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
     // administrator, and the clip was copied instead because the clipboard had not changed since
     // the paste began. Otherwise the outcome of the paste.
     //
-    // Refusals (PasteRefusedException) leave the clipboard as it was and copy nothing, so a newer
-    // copy is never replaced: Unrestorable asks for a confirmation bound to the clipboard it
-    // describes (pass its Sequence as consent to paste anyway); every other reason lets the drawer
-    // offer an explicit Copy.
+    // Unrestorable asks for a confirmation bound to this clipboard (pass its Sequence as
+    // consent to paste anyway). If input then fails, remove the offer and report the clear.
+    // Leave newer copies untouched. The drawer can offer explicit Copy after a refusal.
     internal async Task<PasteOutcome?> PasteAsync(IPasteTarget? target, ClipboardData payload, bool sensitive, uint? consent, uint expected,
         Func<Task> dismiss, CancellationToken stop)
     {
@@ -65,8 +64,8 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
 
     // An agent paste-once into the target, which must already be in front; it is never activated.
     // Every agent paste is offered as sensitive content, whatever the core's classification: it is
-    // never served to a request before the keystroke, never kept in clipboard history and never
-    // left on the clipboard. Takes ownership of payload.
+    // withheld before arming, marked for exclusion from clipboard history and removed during
+    // settlement. Takes ownership of payload.
     internal async Task<PasteOutcome> AgentPasteAsync(IPasteTarget target, ClipboardData payload, uint expected, DateTimeOffset deadline, CancellationToken token)
     {
         bool handedOver = false;

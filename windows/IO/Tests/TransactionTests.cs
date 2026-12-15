@@ -15,7 +15,7 @@ internal static class TransactionTests
 
     private sealed class Target(MemoryClipboard board) : IPasteTarget
     {
-        internal Action? Focus, Prepared, VerifyAction, AfterSend;
+        internal Action? Focus, Prepared, VerifyAction, BeforeSend, AfterSend;
         internal bool Higher, Sent;
         internal bool Released = true;
         internal uint? Reader = FrameProcess;
@@ -27,6 +27,7 @@ internal static class TransactionTests
         public void Verify() => VerifyAction?.Invoke();
         public bool SendPaste()
         {
+            BeforeSend?.Invoke();
             Sent = true;
             if (Reader is { } process) Received = board.Request(process);
             AfterSend?.Invoke();
@@ -71,6 +72,7 @@ internal static class TransactionTests
         await Rendering();
         await Cleanup();
         await Fallback();
+        await DestructivePaste();
     }
 
     private static async Task Generations()
@@ -393,6 +395,84 @@ internal static class TransactionTests
         try { await denied.Run(); throw new Exception("expected a refusal"); }
         catch (PasteRefusedException ex) { Check(ex.CleanupFailed, "refusal and failed cleanup are both reported"); }
         Check(denied.Board.Request(42) == null, "deferred cleanup stops serving requests immediately");
+    }
+
+    private static async Task DestructivePaste()
+    {
+        foreach (bool sensitive in new[] { false, true })
+        {
+            using var f = new Fixture();
+            f.Board.Excluded = true;
+            Task<PasteOutcome?> Confirmed(CancellationToken token = default) =>
+                f.Flow.PasteAsync(f.Target, Payload(), sensitive, f.Board.Sequence, f.Board.Sequence, () => Task.CompletedTask, token);
+
+            var blocked = new PasteRefusedException(PasteRefusal.InputBlocked, "Blocked input.");
+            f.Target.BeforeSend = () => throw blocked;
+            try { await Confirmed(); throw new Exception("expected input refusal"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(!f.Target.Sent && f.Board.Data.Count == 0 && ex.Reason == PasteRefusal.InputBlocked &&
+                    !ex.CleanupFailed && ex.Cleanup == SettleResult.Cleared && ex.Message != blocked.Message,
+                    "an aborted destructive paste clears its offer and tells the user the clipboard was emptied");
+            }
+
+            f.Board.Foreign(3);
+            f.Target.BeforeSend = () => { f.Board.Foreign(7); throw blocked; };
+            try { await Confirmed(); throw new Exception("expected input refusal after replacement"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(f.Board.Text == 7 && ex.Cleanup == SettleResult.Superseded && ex.Message == blocked.Message,
+                    "a newer copy survives and the refusal does not claim the clipboard was emptied");
+            }
+
+            f.Target.BeforeSend = () =>
+            {
+                int failures = 2;
+                f.Board.Fail = (_, format) => format == 0 && failures-- > 0;
+                throw blocked;
+            };
+            try { await Confirmed(); throw new Exception("expected input refusal with a retried clear"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(ex.Cleanup == SettleResult.Cleared && f.Board.Data.Count == 0,
+                    "the last successful clear is reported even after two failures");
+            }
+
+            f.Board.Foreign(6);
+            f.Target.BeforeSend = () =>
+            {
+                f.Board.Fail = (_, format) => format == 0;
+                throw blocked;
+            };
+            try { await Confirmed(); throw new Exception("expected input refusal with a blocked clear"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(ex.CleanupFailed && ex.Cleanup == SettleResult.Pending && ex.Message == blocked.Message,
+                    "a pending cleanup never claims the clipboard is empty");
+            }
+            f.Board.Fail = null;
+            await f.Snapshot();
+            Check(f.Board.Data.Count == 0, "delayed cleanup removes the aborted offer");
+
+            f.Board.Foreign(5);
+            f.Target.BeforeSend = null;
+            using var cancel = new CancellationTokenSource();
+            f.Target.VerifyAction = cancel.Cancel;
+            try { await Confirmed(cancel.Token); throw new Exception("expected cancelled paste"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(!f.Target.Sent && f.Board.Data.Count == 0 &&
+                    ex is { Reason: PasteRefusal.Cancelled, Cleanup: SettleResult.Cleared },
+                    "cancellation after replacing unrestorable data also surfaces the empty clipboard");
+            }
+
+            f.Target.VerifyAction = null;
+            f.Board.Foreign(4);
+            var outcome = await f.Run(sensitive);
+            Check(f.Target.Sent && f.Target.Received == 2 &&
+                (sensitive ? outcome.Status == "cleared" && f.Board.Data.Count == 0 : outcome.Status == "kept" && f.Board.Text == 2),
+                "after input, only the ordinary confirmed clip remains as a copy");
+        }
     }
 
     private static async Task Fallback()
