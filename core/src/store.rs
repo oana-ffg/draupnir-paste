@@ -709,11 +709,17 @@ impl Store {
                 &[&encrypt(&self.key, &clip.data, &id)?],
             )?;
         }
+        // An import keeps its original date for display and ordering, but its
+        // retention counts from now, so an old import never expires at once.
+        let grace = match self.days()? {
+            days if days > 0 && !clip.import.is_empty() => now() + days * DAY,
+            _ => 0,
+        };
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest,declassified)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 id,
                 clip.kind,
@@ -734,7 +740,8 @@ impl Store {
                 private,
                 digest,
                 // A rescue is the user's "Not a secret" for a vault entry.
-                origin == Origin::Rescue
+                origin == Origin::Rescue,
+                grace
             ],
         )?;
         if blob {
@@ -1244,6 +1251,32 @@ mod tests {
             3
         );
         assert!(!db.db.prepare("SELECT 1 FROM pending")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn old_imports_are_kept_for_a_full_retention_period() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let old = now() - 40 * DAY;
+        let import = |id: &str, text: &str| json!({"kind":"text","source":"Pesty","text":text,"importId":id,"created":old});
+        let private = db.native("capture", &import("p1", TEST_SECRET))?;
+        assert_eq!(private["class"], "private");
+        let ordinary = db.native("capture", &import("o1", "imported note"))?;
+        for sync in [false, true] {
+            db.maintain(&json!({"syncEnabled":sync}))?;
+        }
+        for clip in [&private, &ordinary] {
+            let item = db.native("get", &json!({"id":clip["id"]}))?;
+            assert_eq!(item["item"]["created"], old);
+        }
+        assert_eq!(
+            db.native("capture", &import("p1", TEST_SECRET))?,
+            json!({"class":"private","duplicate":true})
+        );
+        // Retention runs from the import.
+        db.db.execute("UPDATE clips SET grace=?", [now() - 1])?;
+        db.maintain(&json!({"syncEnabled":false}))?;
+        assert_eq!(db.count("SELECT count(*) FROM clips")?, 0);
         Ok(())
     }
 
