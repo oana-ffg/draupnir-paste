@@ -655,27 +655,17 @@ internal sealed class App : Application
         public void DeleteProviderKey(Guid id) => DeleteHelloKey(id);
     }
 
-    internal static bool StorageKnown { get; private set; }
+    private static readonly StorageReader storage = new();
+    internal static bool StorageKnown => storage.Known;
 
     internal static async Task<bool> ReadStorageAsync()
     {
-        StorageKnown = false;
-        try
-        {
-            var paths = await StoragePaths.ReadAsync();
-            StorageKnown = true;
-            Account.SetStorage(paths);
-            Problems.Clear("storage-read");
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Problems.Report("storage-read", CoreCode.StorageUnavailable,
-                (StorageKnown ? "Active folders were read, but saving preferences failed. " : "The committed folders could not be confirmed. ") +
-                ex.Message, new("Check folders again", async () => { await ReadStorageAsync(); }));
-            return false;
-        }
-        finally { SettingsWindow.RefreshStorage(); }
+        var failure = await storage.RefreshAsync(StoragePaths.ReadAsync, Account.SetStorage);
+        if (failure == null) Problems.Clear("storage-read");
+        else Problems.Report("storage-read", CoreCode.StorageUnavailable, failure,
+            new("Check folders again", async () => { await ReadStorageAsync(); }));
+        SettingsWindow.RefreshStorage();
+        return failure == null;
     }
 
     private static void StartServices()

@@ -12,7 +12,7 @@ $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-
 
 See [Desktop design](../docs/desktop.md#drawer-windows) for drawer controls, shortcut recovery, capture limits and sync behavior.
 
-Velopack writes the installer, portable build and update feed to `windows/bin/releases`. The app and `draupnir.exe` ship together. The app uses the shared x64 .NET 10 Desktop Runtime to reduce memory usage and download size. Portable installs require that runtime and the x64 Visual C++ 14.x runtime. The installer checks for both prerequisites and can install missing runtimes, which may require elevation. Update checks and cloud sync each default to off.
+Velopack writes the installer, portable build and update feed to `windows/bin/releases`. The app and `draupnir.exe` ship together. The app uses the shared x64 .NET 10 Desktop Runtime to reduce memory usage and download size. Portable installs require that runtime and the x64 Visual C++ 14.x runtime. The installer checks for both prerequisites and can install missing runtimes, which may require elevation. Update checks and cloud sync each default to off. Run Draupnir as your ordinary desktop user. Running the clipboard manager elevated is unsupported. Storage destinations must support Windows permissions.
 
 ## Resident memory
 

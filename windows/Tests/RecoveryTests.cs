@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using static Draupnir.Bridge.Checks;
 
 namespace Draupnir.Bridge;
@@ -62,8 +63,19 @@ internal static class RecoveryTests
         finally { preferences.Delete(true); }
     }
 
-    internal static void Run()
+    internal static async Task RunAsync()
     {
+        var reader = new StorageReader();
+        var first = new TaskCompletionSource<StoragePaths>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<StoragePaths>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var confirmed = reader.RefreshAsync(() => first.Task, _ => { });
+        var failed = reader.RefreshAsync(() => second.Task, _ => { });
+        first.SetResult(new("/first", null));
+        Require(await confirmed == null, "First read succeeded");
+        second.SetException(new IOException("Synthetic read fault"));
+        Require(await failed != null && !reader.Known, "Failed concurrent read cannot inherit earlier confirmation");
+        Require(await reader.RefreshAsync(() => first.Task, _ => throw new IOException("Synthetic save fault")) != null &&
+            reader.Known, "Preference failure keeps confirmed paths visible");
         const string folder = @"C:\Tools";
         static bool BrokenPath() => PathList.Contains("\"unclosed", folder, s => s);
         var lookup = PathList.Lookup(() => false, BrokenPath);

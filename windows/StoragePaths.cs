@@ -29,6 +29,31 @@ internal sealed record StoragePaths(string Blobs, string? Archive)
     }
 }
 
+internal sealed class StorageReader
+{
+    private readonly SemaphoreSlim queue = new(1, 1);
+    internal bool Known { get; private set; }
+
+    internal async Task<string?> RefreshAsync(Func<Task<StoragePaths>> read, Action<StoragePaths> save)
+    {
+        await queue.WaitAsync();
+        Known = false;
+        try
+        {
+            var paths = await read();
+            Known = true;
+            save(paths);
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return (Known ? "Active folders were read, but saving preferences failed. " :
+                "The committed folders could not be confirmed. ") + ex.Message;
+        }
+        finally { queue.Release(); }
+    }
+}
+
 internal sealed record StorageMove(StoragePaths Before, StoragePaths After)
 {
     internal bool ImagesChanged => !StorageFolder.Same(Before.Blobs, After.Blobs);

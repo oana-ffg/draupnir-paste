@@ -32,7 +32,7 @@ internal static class SecureFolder
     {
         string resolved = StorageFolder.Local(path);
         if (!StorageFolder.Same(path, resolved) || Shared(resolved) || Directory.EnumerateFileSystemEntries(resolved).Any())
-            throw new IOException("This destination is shared or nonempty. Choose another parent folder.");
+            throw new IOException("Choose an empty private folder owned by your Windows user on a drive that supports Windows permissions.");
     }
 
     // Create a folder that only the current user and SYSTEM can open. An existing folder keeps
@@ -44,6 +44,7 @@ internal static class SecureFolder
         using var user = WindowsIdentity.GetCurrent();
         var inherit = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
         var security = new DirectorySecurity();
+        security.SetOwner(user.User!);
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(new FileSystemAccessRule(user.User!, FileSystemRights.FullControl, inherit,
             PropagationFlags.None, AccessControlType.Allow));
