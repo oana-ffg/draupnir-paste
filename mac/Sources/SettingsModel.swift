@@ -34,12 +34,16 @@ struct Shortcut: Equatable {
     init?(saved: [String: Any]?) {
         guard let key = saved?["key"] as? Int, let modifiers = saved?["modifiers"] as? Int, (0..<128).contains(key) else { return nil }
         self.init(keyCode: key, modifiers: modifiers)
+        if !valid { return nil }
     }
 
     var saved: [String: Any] { ["key": keyCode, "modifiers": modifiers] }
 
     /// Typing alone never triggers it: it needs ⌘, ⌃ or ⌥.
-    var valid: Bool { modifiers & (cmdKey | controlKey | optionKey) != 0 }
+    var valid: Bool {
+        let required = cmdKey | controlKey | optionKey
+        return (0..<128).contains(keyCode) && modifiers & required != 0 && modifiers & ~(required | shiftKey) == 0
+    }
 
     /// "⌃⌥⇧⌘" order, then what the key types (`character`) or its name.
     func title(character: (Int) -> String?) -> String {

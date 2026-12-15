@@ -146,6 +146,37 @@ func verifyDrawerKeys(_ workspace: URL) throws {
         drawer.sendEvent(event)
     }
 
+    guard let search = descendants(content).compactMap({ $0 as? NSSearchField }).first,
+          drawer.makeFirstResponder(search), let editor = search.currentEditor() as? SearchEditor else {
+        throw Failure("Missing search field editor")
+    }
+    var sent: [String?] = [], completed: ((Bool) -> Void)?
+    editor.copying = { sent.append($0); completed = $1 }
+    editor.string = "swift"
+    editor.setSelectedRange(NSRange(location: 1, length: 0))
+    editor.cut(nil)
+    try expect(sent.isEmpty && editor.string == "swift")
+    editor.copy(nil)
+    try expect(sent.count == 1 && sent[0] == nil)
+    let selected = NSRange(location: 1, length: 2)
+    editor.setSelectedRange(selected)
+    editor.cut(nil)
+    try expect(sent.last == "wi" && editor.string == "swift")
+    completed?(false)
+    try expect(editor.string == "swift")
+    editor.cut(nil)
+    editor.insertText("WI", replacementRange: selected)
+    editor.insertText("wi", replacementRange: selected)
+    editor.setSelectedRange(selected)
+    completed?(true)
+    try expect(editor.string == "swift")
+    editor.cut(nil)
+    completed?(true)
+    try expect(editor.string == "sft")
+    try command("\u{7f}", 51)
+    try expect(app.deletions.pending == nil)
+    drawer.makeFirstResponder(nil)
+
     // ⌘[ and ⌘] move through the tabs and wrap; each tab shows its own controls.
     try expect(!visible("New Prefill…") && !visible("Revoke Agent Access"))
     try command("]", 30)

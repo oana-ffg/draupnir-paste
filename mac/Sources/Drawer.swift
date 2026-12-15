@@ -105,7 +105,22 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         search.sendsSearchStringImmediately = true
         search.setContentHuggingPriority(.defaultLow, for: .horizontal)
         editor.isFieldEditor = true
-        editor.copying = { [weak self] in self?.copySelection() }
+        editor.allowsUndo = true
+        editor.copying = { [weak self] text, done in
+            guard let self else { return done(false) }
+            guard let text else {
+                if self.pastes, let current = self.current { self.copy(current) }
+                return done(false)
+            }
+            self.app.io.copy(item: ["kind": "text", "text": text], concealed: false) { [weak self] result in
+                switch result {
+                case .success: done(true)
+                case .failure(let error):
+                    self?.footer.stringValue = error.localizedDescription
+                    done(false)
+                }
+            }
+        }
         let settings = ActionButton("Settings", symbol: "gearshape") { [weak self] in
             guard let self else { return }; self.hide(); self.app.showSettings()
         }
@@ -541,18 +556,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// ⌘C: the selected search text, otherwise the selected clip. Both go
     /// through Draupnir's own copy, so the watcher does not record a search.
     @objc private func copySelection() {
-        if let text = editorSelection {
-            app.io.copy(item: ["kind": "text", "text": text], concealed: false) { [weak self] result in
-                if case .failure(let error) = result { self?.footer.stringValue = error.localizedDescription }
-            }
-        } else if pastes, let current {
-            copy(current)
-        }
-    }
-
-    private var editorSelection: String? {
-        guard search.currentEditor() === editor, editor.selectedRange().length > 0 else { return nil }
-        return (editor.string as NSString).substring(with: editor.selectedRange())
+        if search.currentEditor() === editor { editor.copy(nil) }
+        else if pastes, let current { copy(current) }
     }
 
     private func copy(_ clip: JSON) {
@@ -839,7 +844,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(copySelection): editorSelection != nil || (pastes && current != nil)
+        case #selector(copySelection): (search.currentEditor() === editor && editor.selectedRange().length > 0) || (pastes && current != nil)
         case #selector(deleteSelection): current != nil && selectedTab != .activity && !locked
         case #selector(undoDeletion): app.deletions.pending != nil
         case #selector(loadArrivals): arrived > 0
@@ -853,6 +858,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
+            if firstResponder === editor && editor.owns(event) {
+                super.sendEvent(event)
+                return
+            }
             if event.modifierFlags.contains(.command), commands.performKeyEquivalent(with: event) { return }
             switch event.keyCode {
             case 53: hide(); return
@@ -869,11 +878,45 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 /// The search field's editor. Copy and Cut go through the drawer, which
 /// copies with Draupnir's own copy, or the selected clip when no text is selected.
 final class SearchEditor: NSTextView {
-    var copying: () -> Void = {}
-    override func copy(_ sender: Any?) { copying() }
+    var copying: (String?, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
+    private var revision = 0
+
+    override func didChangeText() {
+        revision += 1
+        super.didChangeText()
+    }
+
+    func owns(_ event: NSEvent) -> Bool {
+        if hasMarkedText() { return true }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let selected = selectedRange().length > 0
+        switch event.keyCode {
+        case 51, 117: return true
+        case 123...126: return selected || !modifiers.isEmpty
+        case 36, 76: return !modifiers.isEmpty
+        default:
+            if modifiers.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "z" {
+                return selected || !string.isEmpty || undoManager?.canUndo == true
+            }
+            return false
+        }
+    }
+
+    override func copy(_ sender: Any?) {
+        let selection = selectedRange()
+        copying(selection.length > 0 ? (string as NSString).substring(with: selection) : nil) { _ in }
+    }
+
     override func cut(_ sender: Any?) {
-        copying()
-        if selectedRange().length > 0 { delete(sender) }
+        let selection = selectedRange(), version = revision, original = string
+        guard selection.length > 0, !hasMarkedText() else { return }
+        copying((original as NSString).substring(with: selection)) { [weak self] success in
+            guard success, let self, self.revision == version, self.string == original, !self.hasMarkedText(),
+                  self.selectedRange() == selection, self.window?.firstResponder === self,
+                  self.shouldChangeText(in: selection, replacementString: "") else { return }
+            self.replaceCharacters(in: selection, with: "")
+            self.didChangeText()
+        }
     }
 }
 

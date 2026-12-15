@@ -8,6 +8,31 @@ func verifyShortcutsAndLogin() throws {
     try expect(recorded == Shortcut(keyCode: kVK_ANSI_K, modifiers: controlKey | optionKey) && recorded.valid)
     try expect(!Shortcut(keyCode: UInt16(kVK_ANSI_K), flags: [.shift]).valid)
     try expect(Shortcut(saved: recorded.saved) == recorded)
+    for mask in [-1, Int.max, shiftKey, cmdKey | (1 << 40)] {
+        try expect(Shortcut(saved: ["key": 12, "modifiers": mask]) == nil)
+    }
+    var installs = 0, removals = 0, failRemoval = false
+    let key = HotKey(register: { shortcut in
+        if shortcut.keyCode != recorded.keyCode { throw Failure("conflict") }
+        installs += 1
+        return try requireReference(installs)
+    }, unregister: { _ in
+        if failRemoval { throw Failure("held") }
+        removals += 1
+    })
+    func requireReference(_ value: Int) throws -> EventHotKeyRef {
+        guard let ref = EventHotKeyRef(bitPattern: value) else { throw Failure("Invalid reference") }
+        return ref
+    }
+    try key.install(recorded, title: "initial")
+    try key.install(recorded, title: "layout")
+    try expect(failure { try key.install(Shortcut(keyCode: 0, modifiers: cmdKey), title: "A") } is Failure)
+    try expect(key.registered == "layout" && installs == 1 && removals == 0)
+    failRemoval = true
+    try expect(failure { try key.suspend() } is Failure && key.registered == "layout")
+    failRemoval = false
+    try expect(try key.suspend() && !key.suspend() && removals == 1)
+    try expect(key.registered == nil)
     try expect(Shortcut(saved: nil) == nil && Shortcut(saved: ["key": 300, "modifiers": cmdKey]) == nil)
     try expect(recorded.title { $0 == kVK_ANSI_K ? "k" : nil } == "⌃⌥K")
     try expect(Shortcut(keyCode: kVK_F5, modifiers: cmdKey | shiftKey).title { _ in "?" } == "⇧⌘F5")

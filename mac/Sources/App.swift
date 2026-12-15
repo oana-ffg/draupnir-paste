@@ -5,32 +5,43 @@ import LocalAuthentication
 import Sparkle
 
 final class HotKey {
-    private var reference: EventHotKeyRef?
-    /// The registered shortcut's title, for agents' `config`.
+    private let register: (Shortcut) throws -> EventHotKeyRef
+    private let unregister: (EventHotKeyRef) throws -> Void
+    private var current: (shortcut: Shortcut, reference: EventHotKeyRef)?
     private(set) var registered: String?
-    /// Register `shortcut`, replacing the current one only when that works.
+
     func install(_ shortcut: Shortcut, title: String) throws {
         guard shortcut.valid else { throw Failure("A shortcut needs ⌘, ⌃ or ⌥.") }
-        var key: EventHotKeyRef?
-        let id = EventHotKeyID(signature: 0x44524155, id: 1)
-        guard RegisterEventHotKey(UInt32(shortcut.keyCode), UInt32(shortcut.modifiers), id, GetApplicationEventTarget(), 0, &key) == noErr else {
-            throw Failure("Shortcut \(title) is unavailable. Quit competing clipboard apps or choose another shortcut.")
+        if current?.shortcut == shortcut { registered = title; return }
+        let key = try register(shortcut)
+        do {
+            _ = try suspend()
+        } catch {
+            let original = error
+            do { try unregister(key) }
+            catch { throw Failure("Two shortcuts may be active. Reopen Draupnir. " + error.localizedDescription) }
+            throw original
         }
-        suspend()
-        reference = key
+        current = (shortcut, key)
         registered = title
     }
 
-    /// No shortcut, while a new one is recorded.
-    func suspend() {
-        if let reference { UnregisterEventHotKey(reference) }
-        reference = nil
+    func suspend() throws -> Bool {
+        guard let current else { return false }
+        try unregister(current.reference)
+        self.current = nil
         registered = nil
+        return true
     }
 
-    init() {
+    init(register: @escaping (Shortcut) throws -> EventHotKeyRef, unregister: @escaping (EventHotKeyRef) throws -> Void) {
+        self.register = register
+        self.unregister = unregister
+    }
+
+    convenience init() {
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+        let handler = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var id = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                     nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
@@ -38,6 +49,17 @@ final class HotKey {
             DispatchQueue.main.async { (NSApp.delegate as? App)?.toggleDrawer() }
             return noErr
         }, 1, &event, nil, nil)
+        self.init(register: { shortcut in
+            guard handler == noErr else { throw Failure("Cannot receive drawer shortcuts (\(handler)). Reopen Draupnir.") }
+            var key: EventHotKeyRef?
+            let id = EventHotKeyID(signature: 0x44524155, id: 1)
+            let result = RegisterEventHotKey(UInt32(shortcut.keyCode), UInt32(shortcut.modifiers), id, GetApplicationEventTarget(), 0, &key)
+            guard result == noErr, let key else { throw Failure("Shortcut unavailable (\(result)). Choose another shortcut.") }
+            return key
+        }, unregister: { key in
+            let result = UnregisterEventHotKey(key)
+            guard result == noErr else { throw Failure("Cannot release the drawer shortcut (\(result)).") }
+        })
     }
 }
 
@@ -286,6 +308,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         ready = true
         registerShortcut()
+        NotificationCenter.default.addObserver(self, selector: #selector(layoutChanged),
+            name: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil)
         if let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
            Data(base64Encoded: key)?.count == 32 {
             // The probe loads the updater but never lets it reach the network.
@@ -336,6 +360,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func lock() {
         locks += 1
+        settingsWindow?.cancelRecording()
         cloud.pairingPanel?.withdraw()
         if !io.clearConcealed() { status("Clearing the concealed copy as soon as the current clipboard operation ends.") }
         drawer?.hide()
@@ -477,15 +502,21 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Use and save a new drawer shortcut; the old one stays when it cannot be registered.
-    func installShortcut(_ new: Shortcut) throws {
+    func installShortcut(_ new: Shortcut, preset: Int? = nil) throws {
         try hotkey.install(new, title: title(of: new))
-        preferences.set(new.saved, .hotkey)
-        preferences.set(nil, .shortcut)
+        preferences.set(preset == nil ? new.saved : nil, .hotkey)
+        preferences.set(preset, .shortcut)
         problems.clear(.shortcut)
     }
 
     /// While Settings records a shortcut, the current one must not open the drawer.
-    func suspendShortcut() { hotkey.suspend() }
+    func suspendShortcut() throws -> Bool { try hotkey.suspend() }
+
+    @objc private func layoutChanged() {
+        settingsWindow?.cancelRecording()
+        registerShortcut()
+        settingsWindow?.showShortcut()
+    }
 
     func title(of shortcut: Shortcut) -> String {
         shortcut.title { KeyLayout.character(of: CGKeyCode($0)) }

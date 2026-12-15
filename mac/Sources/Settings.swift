@@ -13,6 +13,7 @@ final class SettingsWindow: NSWindow {
     private lazy var record = ActionButton("Record Shortcut…") { [weak self] in self?.recordShortcut() }
     private let shortcutNote = note()
     private var recorder: Any?
+    private var suspended = false
     private lazy var remote = checkbox("Ignore Universal Clipboard") { [weak self] in self?.capture(.ignoreRemote, $0) }
     private lazy var fullscreen = checkbox("Pause in full screen apps") { [weak self] in self?.capture(.fullscreen, $0) }
     private lazy var login = checkbox("Launch at login") { [weak self] in self?.launchAtLogin($0) }
@@ -172,7 +173,11 @@ final class SettingsWindow: NSWindow {
 
     // MARK: General
 
-    private func showShortcut() {
+    override func resignKey() { cancelRecording(); super.resignKey() }
+    override func close() { cancelRecording(); super.close() }
+    override func becomeKey() { super.becomeKey(); showLogin() }
+
+    func showShortcut() {
         let current = app.shortcut
         let presets = Shortcut.presets.indices.map(Shortcut.preset)
         shortcut.removeAllItems()
@@ -188,16 +193,17 @@ final class SettingsWindow: NSWindow {
     @objc private func choosePreset() {
         let index = shortcut.indexOfSelectedItem
         guard Shortcut.presets.indices.contains(index) else { return }
-        use(Shortcut.preset(index))
+        cancelRecording()
+        use(Shortcut.preset(index), preset: index)
     }
 
-    private func use(_ new: Shortcut) {
+    private func use(_ new: Shortcut, preset: Int? = nil) {
         do {
-            try app.installShortcut(new)
+            try app.installShortcut(new, preset: preset)
             shortcutNote.stringValue = ""
         } catch {
             shortcutNote.stringValue = error.localizedDescription
-            app.registerShortcut()
+            if suspended { app.registerShortcut() }
         }
         showShortcut()
     }
@@ -205,26 +211,40 @@ final class SettingsWindow: NSWindow {
     /// The next key press with ⌘, ⌃ or ⌥ becomes the shortcut; Escape cancels.
     private func recordShortcut() {
         guard recorder == nil else { return }
-        app.suspendShortcut()
+        do { suspended = try app.suspendShortcut() }
+        catch { shortcutNote.stringValue = error.localizedDescription; return }
         record.title = "Type the Shortcut…"
         shortcutNote.stringValue = "Press the keys together, with ⌘, ⌃ or ⌥. Esc cancels."
         recorder = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            self?.recorded(event)
+            guard let self, event.window === self, self.isKeyWindow else {
+                self?.cancelRecording()
+                return event
+            }
+            self.finishRecording(event)
             return nil
+        }
+        if recorder == nil {
+            finishRecording(nil)
+            shortcutNote.stringValue = "Cannot start shortcut recording."
         }
     }
 
-    private func recorded(_ event: NSEvent) {
+    func cancelRecording() {
+        if recorder != nil { finishRecording(nil) }
+    }
+
+    private func finishRecording(_ event: NSEvent?) {
         if let recorder { NSEvent.removeMonitor(recorder) }
         recorder = nil
+        defer { suspended = false }
         record.title = "Record Shortcut…"
-        let new = Shortcut(keyCode: event.keyCode, flags: event.modifierFlags)
-        guard Int(event.keyCode) != kVK_Escape, new.valid else {
-            shortcutNote.stringValue = Int(event.keyCode) == kVK_Escape ? "" : "A shortcut needs ⌘, ⌃ or ⌥."
-            app.registerShortcut()
-            return
+        shortcutNote.stringValue = ""
+        if let event, Int(event.keyCode) != kVK_Escape {
+            let new = Shortcut(keyCode: event.keyCode, flags: event.modifierFlags)
+            if new.valid { return use(new) }
+            shortcutNote.stringValue = "A shortcut needs ⌘, ⌃ or ⌥."
         }
-        use(new)
+        if suspended { app.registerShortcut() }
     }
 
     private func capture(_ key: Preferences.Key, _ on: Bool) {
