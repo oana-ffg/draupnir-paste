@@ -14,6 +14,7 @@ internal static class CoreCode
 {
     internal const string Error = "error";
     internal const string Invalid = "invalid";
+    internal const string TooLarge = "too_large";
     internal const string NotFound = "not_found";
     internal const string Refused = "refused";
     internal const string Expired = "expired";
@@ -127,5 +128,5 @@ internal static class Core
     public static bool Flag(this JsonElement item, string field) =>
         item.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.True;
     public static long Number(this JsonElement item, string field) =>
-        item.TryGetProperty(field, out var value) && value.TryGetInt64(out long number) ? number : 0;
+        item.TryGetProperty(field, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out long number) ? number : 0;
 }

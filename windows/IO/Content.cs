@@ -53,7 +53,8 @@ internal sealed record Content(string Kind, string Text, byte[]? Data = null)
         int start = Offset("StartFragment:"), end = Offset("EndFragment:");
         if (start < 0 || start >= end || end > bytes.Length)
             throw new InvalidDataException("Invalid HTML fragment bounds.");
-        Utf8.GetCharCount(bytes, start, end - start);
+        try { Utf8.GetCharCount(bytes, start, end - start); }
+        catch (DecoderFallbackException) { throw new InvalidDataException("The HTML fragment is not UTF-8."); }
         return bytes[start..end];
     }
 

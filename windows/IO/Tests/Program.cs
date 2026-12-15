@@ -6,13 +6,6 @@ using Draupnir;
 
 using static Draupnir.Tests.Expect;
 
-var stamp = new ClipboardStamp(27, 432);
-Check(stamp.Matches(new(27, 432)), "untouched clipboard is restorable");
-Check(!stamp.Matches(new(28, 432)), "newer copy takes precedence");
-Check(!stamp.Matches(new(27, 433)), "different owner takes precedence");
-Check(!new ClipboardStamp(0, 432).Matches(new(0, 432)), "unknown sequence fails closed");
-Check(!new ClipboardStamp(27, 0).Matches(new(27, 0)), "unknown owner fails closed");
-
 var fragment = Content.Utf8.GetBytes("<b>Æ Ω 𐐷</b>");
 var full = Content.HtmlClipboard(fragment);
 Check(Content.HtmlFragment(full).AsSpan().SequenceEqual(fragment), "HTML byte offsets");
@@ -22,6 +15,9 @@ Check(Content.Classify("file:///example") == "text", "file URLs stay inert");
 Check(Content.DecodeText(Content.Utf16.GetBytes("å𐐷\0trailing")) == "å𐐷", "UTF-16 alignment");
 await Reject<InvalidDataException>(() => Task.FromResult(Content.DecodeText([1, 0, 0])));
 await Reject<InvalidDataException>(() => Task.FromResult(Content.HtmlFragment(full[..40])));
+var invalid = (byte[])full.Clone();
+invalid[Array.IndexOf(full, (byte)0xC3)] = 0xFF; // the "Æ" lead byte becomes invalid UTF-8
+await Reject<InvalidDataException>(() => Task.FromResult(Content.HtmlFragment(invalid)));
 
 var dib = new byte[44];
 dib[0] = 40;
@@ -40,7 +36,12 @@ await Reject<InvalidDataException>(() => Parse(Content.Utf8.GetBytes(maximum + "
 await Reject<InvalidDataException>(() => Parse("{}\n{}\n"u8.ToArray()));
 await Reject<DecoderFallbackException>(() => Parse([0xff, 10]));
 await Reject<EndOfStreamException>(() => Parse("{}"u8.ToArray()));
+Check(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>("""{"deadline":"soon"}""").Number("deadline") == 0,
+    "a non-numeric field reads as absent");
+await Draupnir.Tests.PasteTests.RunAsync();
+if (OperatingSystem.IsWindows()) await Draupnir.Tests.WindowsTests.RunAsync();
 Draupnir.Tests.ProblemsTests.Run();
 Draupnir.Tests.ProfileStoreTests.Run();
 Draupnir.Tests.ShelfTests.Run();
-Console.WriteLine("Windows clipboard formats, agent framing, problems, profile files, shelf, placement and shortcuts passed.");
+Console.WriteLine((OperatingSystem.IsWindows() ? "The real clipboard and agent pipe, " : "") +
+    "Windows clipboard formats, paste sessions, agent replies, framing, problems, profile files, shelf, placement and shortcuts passed.");

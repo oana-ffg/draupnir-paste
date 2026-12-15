@@ -346,12 +346,6 @@ internal sealed class App : Application
         else tray?.Balloon(message, warning: false);
     });
 
-    public static void Report(string message) => Current.Dispatcher.InvokeAsync(() =>
-    {
-        drawer.Status.Text = message;
-        tray?.Balloon(message, warning: true);
-    });
-
     private static void PowerChanged(object sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Resume) Current.Dispatcher.InvokeAsync(() => ScheduleSync(1));

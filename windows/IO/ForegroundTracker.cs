@@ -44,7 +44,7 @@ internal sealed class ForegroundTracker
     {
         nint foreground = GetForegroundWindow();
         nint chosen = Eligible(foreground) ? foreground : last;
-        return chosen != 0 && IsWindow(chosen) ? WindowTarget.Inspect(chosen) : null;
+        return chosen != 0 && IsWindow(chosen) ? WindowTarget.Find(chosen) : null;
     }
 
     private static bool Eligible(nint window)

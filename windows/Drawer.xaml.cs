@@ -19,7 +19,7 @@ namespace Draupnir;
 internal partial class Drawer : Window
 {
     private enum Pane { History, Pinned, Staged, Board, Private, Vault, Slots, Activity }
-    private const string HotkeyProblem = "hotkey", OldHotkeyProblem = "hotkey-old";
+    private const string HotkeyProblem = "hotkey", OldHotkeyProblem = "hotkey-old", DesktopProblem = "desktop";
     private const int MaxThumbnailSide = 512;
     private static readonly Brush[] Dots = [Brushes.SkyBlue, Brushes.MediumAquamarine, Brushes.Plum, Brushes.SandyBrown, Brushes.LightPink];
     private readonly ShelfList shelf = new();
@@ -96,7 +96,25 @@ internal partial class Drawer : Window
                 App.Problems.Dismiss(OldHotkeyProblem));
     }
 
-    internal void Start() => io = new DesktopIO(handle);
+    // Start capture, paste and the agent endpoint. A failure stays listed with a way to retry.
+    internal void Start()
+    {
+        try
+        {
+            io = new DesktopIO();
+            App.Problems.Clear(DesktopProblem);
+        }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException)
+        {
+            App.Problems.Report(DesktopProblem, ProblemCode.CaptureUnavailable,
+                "Draupnir cannot use the clipboard, so copies are not saved and pasting does not work. " + ex.Message,
+                new("Try again", () =>
+                {
+                    Start();
+                    return Task.CompletedTask;
+                }));
+        }
+    }
 
     internal void Stop()
     {
@@ -144,15 +162,8 @@ internal partial class Drawer : Window
         await LoadAsync();
     }
 
-    private WindowTarget? PasteTarget()
-    {
-        try { return foreground != null ? foreground.Target() : WindowTarget.Foreground(); }
-        catch (InvalidOperationException)
-        {
-            // No window that can be verified; a paste then falls back to Copy and says so.
-            return null;
-        }
-    }
+    // Null when no window can be verified; a paste then falls back to Copy and says so.
+    private WindowTarget? PasteTarget() => foreground != null ? foreground.Target() : WindowTarget.Foreground();
 
     private void Place(PixelRect bounds)
     {
@@ -717,7 +728,9 @@ internal partial class Drawer : Window
             {
                 // Asked inline, never in a modal: Enter on the same card confirms.
                 confirmUnrestorable = item.Id;
-                Status.Text = ex.Message + " Press Enter again to paste anyway.";
+                Status.Text = ex.Message + (concealed
+                    ? " Press Enter again to paste anyway; the clipboard is left empty afterwards."
+                    : " Press Enter again to paste and keep this clip on the clipboard.");
             }
         }
         finally

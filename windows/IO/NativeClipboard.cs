@@ -1,208 +1,290 @@
 using System;
 using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Threading;
+using System.Text;
 
 namespace Draupnir;
 
+// A copy read from the clipboard: the clip, or why it was not kept. Both null: excluded by its app.
+internal sealed record ClipboardRead(Content? Clip, string? Skipped);
+
+// Win32 clipboard calls. Except where noted, call them on the clipboard thread while it has the
+// clipboard open (ClipboardHost.LockedAsync). No OLE deserialization.
 internal static class NativeClipboard
 {
-    private const uint Unicode = 13, Files = 15, Dib = 8, DibV5 = 17;
-    private static readonly uint Html = Register("HTML Format"), Rtf = Register("Rich Text Format"),
+    private const int SnapshotBudget = 64 * 1024 * 1024, ImageLimit = 64 * 1024 * 1024 + 128;
+    private static readonly TimeSpan SnapshotTime = TimeSpan.FromSeconds(1);
+    internal static readonly uint Html = Register("HTML Format"), Rtf = Register("Rich Text Format"),
         Png = Register("PNG"), MimePng = Register("image/png"), Webp = Register("image/webp"),
         Exclude = Register("ExcludeClipboardContentFromMonitorProcessing"),
         History = Register("CanIncludeInClipboardHistory"), Cloud = Register("CanUploadToCloudClipboard"),
-        Injected = Register("agent-injected");
-    internal static readonly uint[] Ignore =
-        [Exclude, Injected, Register("Clipboard Viewer Ignore"), Register("Password")];
+        Injected = Register("agent-injected"), ViewerIgnore = Register("Clipboard Viewer Ignore");
 
     private static uint Register(string name)
     {
         uint format = RegisterClipboardFormatW(name);
-        return format != 0 ? format : throw new InvalidOperationException("Clipboard format registration failed.");
+        return format != 0 ? format : throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
-    // Always perform reads, comparisons and writes under the same native lock.
-    // No OLE deserialization, no awaits while a thread holds the clipboard.
-    internal static T Locked<T>(nint hwnd, Func<T> body, CancellationToken token = default)
+    // One attempt; ClipboardHost retries without blocking the clipboard thread.
+    internal static bool TryOpen(nint window) => OpenClipboard(window);
+
+    internal static bool Close() => CloseClipboard();
+
+    // Any thread.
+    internal static bool InUse => GetOpenClipboardWindow() != 0;
+    internal static nint Owner => GetClipboardOwner();
+    internal static uint Sequence => GetClipboardSequenceNumber();
+
+    // The process of the window that has the clipboard open, or 0 when it was opened without one.
+    internal static uint Requester()
     {
-        for (int retry = 0; ; retry++)
-        {
-            token.ThrowIfCancellationRequested();
-            if (OpenClipboard(hwnd)) break;
-            if (retry >= 20) throw new IOException("Clipboard is busy.");
-            Thread.Sleep(20);
-        }
-        try { return body(); }
-        finally
-        {
-            if (!CloseClipboard()) App.Report("Windows failed to release the clipboard.");
-        }
+        nint window = GetOpenClipboardWindow();
+        return window != 0 && GetWindowThreadProcessId(window, out uint process) != 0 ? process : 0;
     }
 
-    private static byte[] Read(uint format, int max)
+    private static string Label(uint format) => Name(format) ?? $"clipboard format {format}";
+
+    private static string? Name(uint format)
     {
-        nint handle = GetClipboardData(format);
-        nuint size = GlobalSize(handle);
-        if (handle == 0 || size == 0 || size > (nuint)max)
-            throw new InvalidDataException("Unavailable or oversized clipboard data.");
-        nint ptr = GlobalLock(handle);
-        if (ptr == 0) throw new IOException("Cannot lock clipboard memory.");
+        if (format < 0xC000) return null;
+        var name = new StringBuilder(256);
+        return GetClipboardFormatNameW(format, name, name.Capacity) > 0 ? name.ToString() : null;
+    }
+
+    // The bytes of an HGLOBAL, or null when it cannot be locked.
+    private static byte[]? Copy(nint handle, int size)
+    {
+        nint pointer = GlobalLock(handle);
+        if (pointer == 0) return null;
         try
         {
-            var bytes = new byte[(int)size];
-            Marshal.Copy(ptr, bytes, 0, bytes.Length);
+            var bytes = new byte[size];
+            Marshal.Copy(pointer, bytes, 0, size);
             return bytes;
         }
         finally { GlobalUnlock(handle); }
     }
 
+    // A format's bytes for capture: null when absent, larger than max, or unreadable.
+    private static byte[]? Read(uint format, int max)
+    {
+        nint handle = GetClipboardData(format);
+        if (handle == 0) return null;
+        nuint size = GlobalSize(handle);
+        return size == 0 || size > (nuint)max ? null : Copy(handle, (int)size);
+    }
+
+    // Copy every restorable format of the current clipboard (review appendix B). The result is
+    // unrestorable when a promised format cannot be read or the copy exceeds 64 MiB or 1 s.
+    internal static ClipboardSnapshot Snapshot()
+    {
+        var listed = new List<(uint, string?)>();
+        for (uint format = EnumClipboardFormats(0); format != 0; format = EnumClipboardFormats(format))
+            listed.Add((format, Name(format)));
+        int error = Marshal.GetLastPInvokeError();
+        if (error != 0) throw new Win32Exception(error);
+        var copy = ClipboardFormats.Plan(listed);
+        var data = new ClipboardData([]);
+        long total = 0;
+        var clock = Stopwatch.StartNew();
+        ClipboardSnapshot Unrestorable(string reason)
+        {
+            data.Wipe();
+            return new(data, reason);
+        }
+        const string TooLarge = "The clipboard holds more than Draupnir can put back after pasting.";
+        foreach (uint format in copy)
+        {
+            string unreadable = $"The clipboard holds something that cannot be put back ({Label(format)}).";
+            nint handle = GetClipboardData(format);
+            if (handle == 0) return Unrestorable(unreadable);
+            byte[]? bytes;
+            if (format == ClipboardFormats.EnhancedMetafile)
+            {
+                uint size = GetEnhMetaFileBits(handle, 0, null);
+                if (size == 0) return Unrestorable(unreadable);
+                if (total + size > SnapshotBudget) return Unrestorable(TooLarge);
+                bytes = new byte[size];
+                if (GetEnhMetaFileBits(handle, size, bytes) != size) bytes = null;
+            }
+            else
+            {
+                nuint size = GlobalSize(handle);
+                // An empty placeholder, such as Office's "Embed Source": nothing to put back.
+                if (size == 0) continue;
+                if ((ulong)total + size > SnapshotBudget) return Unrestorable(TooLarge);
+                bytes = Copy(handle, (int)size);
+            }
+            if (bytes == null) return Unrestorable(unreadable);
+            total += bytes.Length;
+            data.Formats.Add((format, bytes));
+            if (clock.Elapsed > SnapshotTime) return Unrestorable("The clipboard took too long to read, so it could not be put back after pasting.");
+        }
+        return new(data, null);
+    }
+
+    // Empty the clipboard and put formats on it, in order. A null Data is offered with delayed
+    // rendering: the owner window renders it on request.
+    internal static void Write(IEnumerable<(uint Format, byte[]? Data)> formats)
+    {
+        if (!EmptyClipboard()) throw new Win32Exception(Marshal.GetLastWin32Error());
+        foreach (var (format, data) in formats) Set(format, data);
+    }
+
+    // Put one format on the clipboard. Also answers WM_RENDERFORMAT, where the requesting app
+    // already has the clipboard open.
+    internal static void Set(uint format, byte[]? data)
+    {
+        if (data == null)
+        {
+            if (SetClipboardData(format, 0) == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            return;
+        }
+        if (format == ClipboardFormats.EnhancedMetafile)
+        {
+            nint metafile = SetEnhMetaFileBits((uint)data.Length, data);
+            if (metafile == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            if (SetClipboardData(format, metafile) != 0) return;
+            int error = Marshal.GetLastWin32Error();
+            DeleteEnhMetaFile(metafile);
+            throw new Win32Exception(error);
+        }
+        nint block = GlobalAlloc(0x0002, (nuint)Math.Max(1, data.Length)); // GMEM_MOVEABLE
+        if (block == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try
+        {
+            nint pointer = GlobalLock(block);
+            if (pointer == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try { Marshal.Copy(data, 0, pointer, data.Length); }
+            finally { GlobalUnlock(block); }
+            if (SetClipboardData(format, block) == 0) throw new Win32Exception(Marshal.GetLastWin32Error());
+            block = 0; // The clipboard owns the memory now.
+        }
+        finally { if (block != 0) GlobalFree(block); }
+    }
+
+    // Markers that keep a transient or concealed clip out of Windows clipboard history, Cloud
+    // Clipboard and other clipboard tools. Injected marks a paste offer, which is never a real copy.
+    internal static List<(uint, byte[]?)> Markers(bool injected)
+    {
+        var markers = new List<(uint, byte[]?)> { (Exclude, new byte[4]), (History, new byte[4]), (Cloud, new byte[4]) };
+        if (injected) markers.Add((Injected, BitConverter.GetBytes(1)));
+        return markers;
+    }
+
+    // A restored clipboard is not a new copy: it must not reach Windows clipboard history or Cloud
+    // Clipboard again. Every other format, other apps' markers included, is put back as it was.
+    internal static IEnumerable<(uint, byte[]?)> Restoring(ClipboardData prior) =>
+        prior.Formats.Count == 0 ? [] : prior.Formats
+            .Where(entry => entry.Format != History && entry.Format != Cloud)
+            .Select(entry => (entry.Format, (byte[]?)entry.Data))
+            .Concat([(History, new byte[4]), (Cloud, new byte[4])]);
+
+    // The clipboard formats of a clip. An image arrives converted to PNG and CF_DIBV5.
+    internal static ClipboardData Formats(Content clip, ConvertedImage? image)
+    {
+        if (image != null) return new([(Png, image.Png), (ClipboardFormats.DibV5, image.Dib)]);
+        var formats = new List<(uint, byte[])>();
+        if (clip.Data is { Length: > 0 } data)
+        {
+            if (clip.Kind == "html") formats.Add((Html, Content.HtmlClipboard(data)));
+            else if (clip.Kind == "rtf") formats.Add((Rtf, [.. data, 0]));
+        }
+        if (clip.Text.Contains('\0')) throw new InvalidDataException("The text contains a NUL character.");
+        if (clip.Text.Length != 0) formats.Add((ClipboardFormats.Unicode, Content.Utf16.GetBytes(clip.Text + "\0")));
+        if (formats.Count == 0) throw new InvalidDataException("There is nothing to paste.");
+        return new(formats);
+    }
+
+    // Formats with which apps ask clipboard tools to leave a copy alone: password managers, and
+    // Draupnir's own transient pastes and restores.
     private static bool Excluded()
     {
-        if (Ignore.Any(IsClipboardFormatAvailable)) return true;
+        if (new[] { Exclude, Injected, ViewerIgnore }.Any(IsClipboardFormatAvailable)) return true;
         foreach (var flag in new[] { History, Cloud })
         {
             if (!IsClipboardFormatAvailable(flag)) continue;
             var bytes = Read(flag, 16);
-            if (bytes.Length < 4 || BitConverter.ToUInt32(bytes) != 1) return true;
+            if (bytes is not { Length: >= 4 } || BitConverter.ToUInt32(bytes) != 1) return true;
         }
         return false;
     }
 
-    internal static Content? Capture()
+    // Read a new copy for the history. A rich format that cannot be read keeps the plain text.
+    internal static ClipboardRead Capture()
     {
-        if (Excluded()) return null;
-        if (IsClipboardFormatAvailable(Files))
+        if (Excluded()) return new(null, null);
+        if (IsClipboardFormatAvailable(ClipboardFormats.Files))
         {
             // DROPFILES + NUL-separated paths. Never stat or open the files.
-            var drop = Read(Files, Content.MaxText * 2 + 64);
-            if (drop.Length < 20 || BitConverter.ToInt32(drop, 16) == 0)
-                throw new InvalidDataException("Unsupported file list.");
+            var drop = Read(ClipboardFormats.Files, Content.MaxText * 2 + 64);
+            if (drop == null || drop.Length < 20 || BitConverter.ToInt32(drop, 16) == 0) return new(null, "an unsupported file list");
             int offset = BitConverter.ToInt32(drop);
-            if (offset < 20 || offset >= drop.Length)
-                throw new InvalidDataException("Invalid file list.");
+            if (offset < 20 || offset >= drop.Length) return new(null, "an unsupported file list");
             string paths = Content.Utf16.GetString(drop, offset, (drop.Length - offset) & ~1);
             int end = paths.IndexOf("\0\0", StringComparison.Ordinal);
-            if (end <= 0) throw new InvalidDataException("Incomplete file list.");
-            return new("file", paths[..end].Replace("\0", "\r\n"));
+            return end <= 0 ? new(null, "an unsupported file list") : new(new("file", paths[..end].Replace("\0", "\r\n")), null);
         }
-        if (IsClipboardFormatAvailable(Unicode))
+        if (IsClipboardFormatAvailable(ClipboardFormats.Unicode))
         {
-            var text = Content.DecodeText(Read(Unicode, Content.MaxText * 2 + 16));
-            if (IsClipboardFormatAvailable(Html))
-                return new("html", text, Content.HtmlFragment(Read(Html, Content.MaxBlob)));
-            if (IsClipboardFormatAvailable(Rtf))
+            var raw = Read(ClipboardFormats.Unicode, Content.MaxText * 2 + 16);
+            if (raw == null) return new(null, "text over 1 MiB");
+            string text;
+            try { text = Content.DecodeText(raw); }
+            catch (InvalidDataException) { return new(null, "text without an end"); }
+            if (text.Length != 0)
             {
-                var rtf = Read(Rtf, Content.MaxBlob);
-                int end = Array.IndexOf(rtf, (byte)0);
-                return new("rtf", text, end < 0 ? rtf : rtf[..end]);
+                if (IsClipboardFormatAvailable(Html) && Read(Html, Content.MaxBlob) is { } html)
+                {
+                    try { return new(new("html", text, Content.HtmlFragment(html)), null); }
+                    catch (InvalidDataException)
+                    {
+                        // A malformed HTML header or fragment: the plain text below is still the copy.
+                    }
+                }
+                else if (IsClipboardFormatAvailable(Rtf) && Read(Rtf, Content.MaxBlob) is { } rtf)
+                {
+                    int end = Array.IndexOf(rtf, (byte)0);
+                    return new(new("rtf", text, end < 0 ? rtf : rtf[..end]), null);
+                }
+                return new(new(Content.Classify(text), text), null);
             }
-            if (text.Length != 0) return new(Content.Classify(text), text);
         }
-        foreach (var format in new[] { Png, MimePng, Webp, Dib, DibV5 })
+        foreach (var (format, kind) in new[] { (Png, "png"), (MimePng, "png"), (Webp, "webp"), (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib") })
         {
             if (!IsClipboardFormatAvailable(format)) continue;
-            bool bitmap = format is Dib or DibV5;
-            return new(bitmap ? "dib" : format == Webp ? "webp" : "png", "",
-                Read(format, bitmap ? 64 * 1024 * 1024 + 128 : Content.MaxBlob));
+            var bytes = Read(format, kind == "dib" ? ImageLimit : Content.MaxBlob);
+            return bytes == null ? new(null, "an image over the size limit") : new(new(kind, "", bytes), null);
         }
-        return null;
+        return new(null, null);
     }
 
-    internal static Dictionary<uint, byte[]> Snapshot(nint hwnd)
-    {
-        const string error = "Cannot restore the current clipboard safely. Use Copy for manual paste.";
-        if (GetClipboardSequenceNumber() == 0 || (GetClipboardOwner() != hwnd && Excluded()))
-            throw new InvalidOperationException(error);
-
-        // Only known HGLOBAL formats can be round-tripped. Do not fetch any
-        // contents if even one advertised format is private or unsupported.
-        var formats = new List<uint>();
-        uint f = 0;
-        while ((f = EnumClipboardFormats(f)) != 0)
-        {
-            if (!(f is 1 or 7 or Unicode or 16 || f == Html || f == Rtf || f == History ||
-                f == Cloud || f == Exclude || f == Injected || f == Png || f == MimePng || f == Webp))
-                throw new InvalidOperationException(error);
-            formats.Add(f);
-        }
-        if (Marshal.GetLastPInvokeError() != 0) throw new InvalidOperationException(error);
-        uint before = GetClipboardSequenceNumber();
-        int remaining = Content.MaxBlob;
-        Dictionary<uint, byte[]> prior = [];
-        foreach (var format in formats)
-        {
-            var data = Read(format, remaining);
-            remaining -= data.Length;
-            prior.Add(format, data);
-        }
-        // Delayed rendering may advance the sequence while materializing.
-        if (before != GetClipboardSequenceNumber()) throw new InvalidOperationException(error);
-        return prior;
-    }
-
-    internal static Dictionary<uint, byte[]> Prepare(Content clip)
-    {
-        var formats = new Dictionary<uint, byte[]>
-        {
-            [Exclude] = new byte[4], [History] = new byte[4], [Cloud] = new byte[4],
-            [Injected] = BitConverter.GetBytes(1)
-        };
-        if (clip.Data is { Length: > 0 } data)
-        {
-            switch (clip.Kind)
-            {
-                case "png": formats.Add(Png, data); break;
-                case "webp": formats.Add(Webp, data); break;
-                case "html": formats.Add(Html, Content.HtmlClipboard(data)); break;
-                case "rtf": formats.Add(Rtf, [.. data, 0]); break;
-            }
-        }
-        if (clip.Text.Contains('\0')) throw new InvalidDataException("Text contains a NUL character.");
-        if (clip.Text.Length != 0) formats.Add(Unicode, Content.Utf16.GetBytes(clip.Text + "\0"));
-        if (formats.Count == 4) throw new InvalidDataException("No pasteable content.");
-        return formats;
-    }
-
-    internal static void Replace(Dictionary<uint, byte[]> formats)
-    {
-        if (!EmptyClipboard()) throw new IOException("Cannot clear the clipboard.");
-        foreach (var (format, bytes) in formats)
-        {
-            nint block = GlobalAlloc(0x42, (nuint)bytes.Length); // GMEM_MOVEABLE | GMEM_ZEROINIT
-            if (block == 0) throw new OutOfMemoryException();
-            try
-            {
-                var ptr = GlobalLock(block);
-                if (ptr == 0) throw new IOException("Cannot allocate clipboard memory.");
-                try { Marshal.Copy(bytes, 0, ptr, bytes.Length); }
-                finally { GlobalUnlock(block); }
-                if (SetClipboardData(format, block) == 0)
-                    throw new IOException("Clipboard update failed.");
-                block = 0; // ownership transferred to Windows
-            }
-            finally { if (block != 0) GlobalFree(block); }
-        }
-    }
-
-    [DllImport("user32")] internal static extern uint GetClipboardSequenceNumber();
-    [DllImport("user32")] internal static extern nint GetClipboardOwner();
-    [DllImport("user32")] internal static extern bool AddClipboardFormatListener(nint hwnd);
-    [DllImport("user32")] internal static extern bool RemoveClipboardFormatListener(nint hwnd);
-    [DllImport("user32")] private static extern bool OpenClipboard(nint hwnd);
-    [DllImport("user32")] private static extern bool CloseClipboard();
-    [DllImport("user32")] private static extern bool EmptyClipboard();
+    [DllImport("user32")] private static extern nint GetClipboardOwner();
+    [DllImport("user32")] private static extern nint GetOpenClipboardWindow();
+    [DllImport("user32")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32")] private static extern uint GetWindowThreadProcessId(nint window, out uint process);
+    [DllImport("user32", SetLastError = true)] private static extern bool OpenClipboard(nint window);
+    [DllImport("user32", SetLastError = true)] private static extern bool CloseClipboard();
+    [DllImport("user32", SetLastError = true)] private static extern bool EmptyClipboard();
     [DllImport("user32", SetLastError = true)] private static extern uint EnumClipboardFormats(uint previous);
-    [DllImport("user32", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [DllImport("user32", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
     private static extern uint RegisterClipboardFormatW(string name);
+    [DllImport("user32", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClipboardFormatNameW(uint format, StringBuilder name, int capacity);
     [DllImport("user32")] private static extern bool IsClipboardFormatAvailable(uint format);
     [DllImport("user32")] private static extern nint GetClipboardData(uint format);
-    [DllImport("user32")] private static extern nint SetClipboardData(uint format, nint handle);
-    [DllImport("kernel32")] private static extern nint GlobalAlloc(uint flags, nuint bytes);
+    [DllImport("user32", SetLastError = true)] private static extern nint SetClipboardData(uint format, nint handle);
+    [DllImport("gdi32")] private static extern uint GetEnhMetaFileBits(nint metafile, uint size, byte[]? data);
+    [DllImport("gdi32", SetLastError = true)] private static extern nint SetEnhMetaFileBits(uint size, byte[] data);
+    [DllImport("gdi32")] private static extern bool DeleteEnhMetaFile(nint metafile);
+    [DllImport("kernel32", SetLastError = true)] private static extern nint GlobalAlloc(uint flags, nuint bytes);
     [DllImport("kernel32")] private static extern nuint GlobalSize(nint handle);
-    [DllImport("kernel32")] private static extern nint GlobalLock(nint handle);
+    [DllImport("kernel32", SetLastError = true)] private static extern nint GlobalLock(nint handle);
     [DllImport("kernel32")] private static extern bool GlobalUnlock(nint handle);
     [DllImport("kernel32")] private static extern nint GlobalFree(nint handle);
 }

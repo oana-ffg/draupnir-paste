@@ -45,6 +45,16 @@ Use **Alt+Win+V** to open the shelf on the monitor under the pointer, or use the
 
 The shelf keeps the selected clip selected while the history changes, and shows **N new** instead of reordering the cards; select it or press F5 to show them. More cards load as you scroll. Private clips appear masked with **Show**, **Not a secret** and **Move to Vault**.
 
+## Pasting and copying
+
+Enter pastes the selected clip into the window you were using, then puts the previous clipboard back. The clip is offered with delayed rendering, Ctrl+V is typed with the key that types "v" in that window's keyboard layout, and the previous clipboard returns 150 ms after the window asks for the clip (or after 2 seconds if it never asks). Everything on the previous clipboard comes back as it was, other apps' markers included, except formats Windows re-creates by itself and OLE plumbing; the restore stays out of Windows clipboard history and Cloud Clipboard. If something on it cannot be read back, or it holds more than 64 MiB, the shelf says so, and a second Enter pastes and leaves the clip on the clipboard. Images paste as PNG and CF_DIBV5.
+
+If the window cannot take the paste (it runs as administrator, it lost focus, or Windows blocks the keystroke), the clip is copied instead and a notification says "Ready to paste: press Ctrl+V". **Copy** makes an ordinary copy. Private and Vault clips are pasted single-use and kept out of clipboard history; their Copy clears itself after 60 seconds if it is still on the clipboard, and nothing is restored over it.
+
+An agent `paste-once` never activates a window and refuses instead of copying: `refused` for an elevated or changed target or a clipboard that cannot be put back, `busy` while another app holds the clipboard, `expired` after the request deadline.
+
+Copies made in other apps are saved unless the app is excluded in Settings (common password managers are excluded by default) or marks the copy as excluded. Copies made in Draupnir's own windows are never saved. **Pause in full-screen apps** (off by default) uses the full-screen state Windows reports for games, videos and presentations. Copies that could not be saved are counted in the problems list.
+
 ## Problems
 
 Failures that need attention are listed in the tray menu, above the commands, and at the top of Settings, each with its action. The tray icon shows a badge while any exist. Each new problem raises one notification, sync failures only after six hours and storage problems after a day.

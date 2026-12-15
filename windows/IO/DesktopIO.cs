@@ -1,229 +1,160 @@
 using System;
-using System.IO;
-using System.Linq;
-using System.Text.Json;
 using System.Threading;
-using System.Threading.Channels;
 using System.Threading.Tasks;
-using System.Windows.Interop;
-using static Draupnir.NativeClipboard;
+using System.Windows;
 
 namespace Draupnir;
 
-internal sealed class DesktopIO : IDisposable
+// The desktop side of the shell: capture, paste, copy and the local agent endpoint. Paste and copy
+// run one at a time, off the UI thread.
+internal sealed class DesktopIO : IAgentDesktop, IDisposable
 {
-    private readonly HwndSource source;
-    private readonly nint hwnd;
+    private const string ClipboardProblem = "clipboard", RestoreProblem = "clipboard-restore", KeysProblem = "stuck-keys",
+        ShutdownProblem = "paste-shutdown";
+    private readonly ClipboardHost clipboard;
+    private readonly Capture capture;
+    private readonly AgentPipe agents;
+    private readonly SemaphoreSlim gate = new(1, 1);
     private readonly CancellationTokenSource stop = new();
-    private readonly SemaphoreSlim pasteGate = new(1, 1);
-    private readonly Channel<uint> notifications = Channel.CreateBounded<uint>(
-        new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest, SingleReader = true });
-    private readonly Channel<(Content Image, string Owner)> images =
-        Channel.CreateBounded<(Content, string)>(new BoundedChannelOptions(1) { SingleReader = true, SingleWriter = true });
 
-    private uint sensitiveSequence;
-
-    internal DesktopIO(nint hwnd)
+    // Throws Win32Exception when Windows refuses the clipboard window or listener.
+    internal DesktopIO()
     {
-        this.hwnd = hwnd;
-        source = HwndSource.FromHwnd(hwnd) ?? throw new InvalidOperationException("Missing clipboard listener window.");
-        if (!AddClipboardFormatListener(hwnd)) throw new IOException("Clipboard listener failed to start.");
-        source.AddHook(Watch);
-        _ = Task.Run(CaptureLoop);
-        _ = Task.Run(RecognizeLoop);
-        _ = Task.Run(() => AgentPipe.ListenAsync(this, stop.Token));
+        string pipe = AgentPipe.UserPipe();
+        clipboard = new ClipboardHost(Failed);
+        capture = new Capture(clipboard, Failed);
+        agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, token), App.Problems);
     }
 
+    private static void Failed(Exception ex) =>
+        App.Problems.Tally(ClipboardProblem, CoreCode.Error, count => count == 1
+            ? "Clipboard access failed. " + ex.Message
+            : $"Clipboard access failed {count} times. The last: {ex.Message}");
+
+    private static void Report(PasteProblem problem)
+    {
+        if (problem == PasteProblem.RestoreFailed)
+            App.Problems.Report(RestoreProblem, CoreCode.Error,
+                "Draupnir could not put your previous clipboard back after a paste. Check the clipboard before you paste again.",
+                App.Problems.Dismiss(RestoreProblem));
+        else
+            App.Problems.Report(KeysProblem, CoreCode.Error,
+                "Windows did not release Ctrl or V after a paste. If a key seems stuck, press and release Ctrl and V.",
+                App.Problems.Dismiss(KeysProblem));
+    }
+
+    private static Task OnInterface(Action action) => Application.Current.Dispatcher.InvokeAsync(action).Task;
+
+    // The clipboard formats of a clip; images are converted to PNG and CF_DIBV5 in the worker.
+    private async Task<ClipboardData> PayloadAsync(Content clip) =>
+        NativeClipboard.Formats(clip, clip.Kind is "png" or "webp" ? await OcrWorker.ConvertAsync(clip, Failed, stop.Token) : null);
+
+    // A paste from the shelf. It never refuses: when the target cannot take a paste, the clip is
+    // copied instead and the person is told to press Ctrl+V. Only an unrestorable clipboard is
+    // refused (PasteRefusal.Unrestorable) unless acceptUnrestorable, so the shelf can ask inline.
+    internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, bool acceptUnrestorable, Action dismiss) => Task.Run(async () =>
+    {
+        var payload = await PayloadAsync(content);
+        try
+        {
+            await gate.WaitAsync(stop.Token);
+            ClipboardSnapshot? prior = null;
+            try
+            {
+                if (target == null) throw new PasteRefusedException(PasteRefusal.NoTarget, "There is no window to paste into.");
+                prior = await SnapshotAsync(stop.Token);
+                if (prior.Unrestorable != null && !acceptUnrestorable) throw new PasteRefusedException(PasteRefusal.Unrestorable, prior.Unrestorable);
+                await OnInterface(dismiss);
+                var outcome = await new PasteSession(clipboard, PasteTimings.Default, Report)
+                    .RunAsync(prior, payload, concealed, target, activate: true, stop.Token);
+                if (!outcome.Delivered) App.Notice("The window did not take the paste in time. If nothing appeared, use Copy on the shelf.");
+            }
+            catch (PasteRefusedException ex) when (ex.Reason != PasteRefusal.Unrestorable)
+            {
+                await OnInterface(dismiss);
+                await clipboard.CopyAsync(payload, concealed, stop.Token);
+                string ready = ex.Reason == PasteRefusal.Elevated ? "Ready to paste: press Ctrl+V." : $"{ex.Message} Ready to paste: press Ctrl+V.";
+                App.Notice(concealed ? ready + " It clears from the clipboard in 60 seconds." : ready);
+            }
+            finally
+            {
+                gate.Release();
+                prior?.Data.Wipe();
+            }
+        }
+        finally { payload.Wipe(); }
+    });
+
+    private async Task<ClipboardSnapshot> SnapshotAsync(CancellationToken token)
+    {
+        try { return await clipboard.SnapshotAsync(TimeSpan.FromSeconds(1), token); }
+        catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
+    }
+
+    // An explicit Copy: a real copy that other clipboard tools see.
+    internal Task CopyAsync(Content content) => CopyAsync(content, false);
+
+    // A Copy of Vault, Private or other secret content: kept out of clipboard history and cleared
+    // after 60 seconds if it is still on the clipboard.
+    internal Task CopyConcealedAsync(Content content) => CopyAsync(content, true);
+
+    private Task CopyAsync(Content content, bool concealed) => Task.Run(async () =>
+    {
+        var payload = await PayloadAsync(content);
+        try
+        {
+            await gate.WaitAsync(stop.Token);
+            try { await clipboard.CopyAsync(payload, concealed, stop.Token); }
+            finally { gate.Release(); }
+        }
+        finally { payload.Wipe(); }
+    });
+
+    public string? ForegroundTarget() => WindowTarget.Foreground()?.Id;
+
+    // An agent paste-once. Unlike a shelf paste it refuses with a reason, and it never activates a
+    // window: the target must already be in front.
+    public async Task<PasteOutcome> PasteAsync(string target, string text, bool concealed, DateTimeOffset deadline, CancellationToken token)
+    {
+        var left = deadline - DateTimeOffset.UtcNow;
+        if (left <= TimeSpan.Zero) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
+        using var expiry = CancellationTokenSource.CreateLinkedTokenSource(token);
+        expiry.CancelAfter(left);
+        var window = WindowTarget.Foreground();
+        if (window == null || window.Id != target)
+            throw new PasteRefusedException(PasteRefusal.TargetChanged, "The target window is no longer in front.");
+        var payload = NativeClipboard.Formats(new Content("text", text), null);
+        try
+        {
+            await gate.WaitAsync(expiry.Token);
+            ClipboardSnapshot? prior = null;
+            try
+            {
+                prior = await SnapshotAsync(expiry.Token);
+                if (prior.Unrestorable != null) throw new PasteRefusedException(PasteRefusal.Unrestorable, prior.Unrestorable);
+                var timings = PasteTimings.Default.Within(deadline - DateTimeOffset.UtcNow);
+                return await new PasteSession(clipboard, timings, Report).RunAsync(prior, payload, concealed, window, activate: false, expiry.Token);
+            }
+            finally
+            {
+                gate.Release();
+                prior?.Data.Wipe();
+            }
+        }
+        finally { payload.Wipe(); }
+    }
+
+    // Stop listening, let a running paste finish, then clear a concealed copy and close the window.
     public void Dispose()
     {
         if (stop.IsCancellationRequested) return;
         stop.Cancel();
-        if (pasteGate.Wait(TimeSpan.FromSeconds(2)))
-        {
-            try { ClearSensitive(sensitiveSequence); }
-            finally { pasteGate.Release(); }
-        }
-        else App.Report("A paste was still running during shutdown. Check the clipboard.");
-        notifications.Writer.TryComplete();
-        images.Writer.TryComplete();
-        if (!source.IsDisposed)
-        {
-            source.RemoveHook(Watch);
-            if (!RemoveClipboardFormatListener(hwnd)) App.Report("Clipboard listener shutdown failed.");
-        }
+        agents.Dispose();
+        capture.Dispose();
+        // A paste in progress restores the clipboard within about 7 seconds.
+        if (!gate.Wait(TimeSpan.FromSeconds(7)))
+            App.Problems.Report(ShutdownProblem, CoreCode.Error, "A paste was still running while Draupnir stopped. Check the clipboard.",
+                App.Problems.Dismiss(ShutdownProblem));
+        clipboard.Dispose();
     }
-
-    private nint Watch(nint window, int message, nint w, nint l, ref bool handled)
-    {
-        if (message == 0x031d && !App.Preferences.Paused && GetClipboardOwner() != hwnd)
-            notifications.Writer.TryWrite(GetClipboardSequenceNumber());
-        return 0;
-    }
-
-    private async Task CaptureLoop()
-    {
-        uint lastRead = 0;
-        await foreach (var sequence in notifications.Reader.ReadAllAsync())
-        {
-            try
-            {
-                var prefs = App.Preferences;
-                if (prefs.Paused || (prefs.PauseFullscreen && WindowTarget.IsFullscreen())) continue;
-                var owner = GetClipboardOwner();
-                if (owner == 0 || owner == hwnd || sequence == 0 || sequence == lastRead ||
-                    sequence != GetClipboardSequenceNumber()) continue;
-                string name = WindowTarget.Inspect(owner).Name;
-                if (prefs.Denylist.Any(entry => entry.Equals(name, StringComparison.OrdinalIgnoreCase) ||
-                    entry.Equals(Path.GetFileNameWithoutExtension(name), StringComparison.OrdinalIgnoreCase))) continue;
-                Content? clip = Locked(hwnd, () =>
-                {
-                    if (sequence != GetClipboardSequenceNumber() || GetClipboardOwner() != owner) return null;
-                    var captured = Capture();
-                    lastRead = GetClipboardSequenceNumber();
-                    return captured;
-                }, stop.Token);
-                if (clip == null) continue;
-                if (clip.Kind is "png" or "webp" or "dib")
-                {
-                    if (!images.Writer.TryWrite((clip, name))) App.Report("Image skipped because OCR is busy.");
-                }
-                else await StoreAsync(clip, name, null);
-            }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-            catch (Exception ex) { App.Report($"Copy could not be saved ({ex.GetType().Name})."); }
-        }
-    }
-
-    private async Task RecognizeLoop()
-    {
-        await foreach (var (clip, owner) in images.Reader.ReadAllAsync())
-        {
-            if (stop.IsCancellationRequested) return;
-            try
-            {
-                var (image, text) = await OcrWorker.ScanAsync(clip, stop.Token);
-                await StoreAsync(image, owner, text);
-            }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-            catch (Exception ex) { App.Report($"Image not saved. Check OCR support and image limits ({ex.GetType().Name})."); }
-        }
-    }
-
-    private async Task StoreAsync(Content clip, string owner, string? ocr)
-    {
-        if (stop.IsCancellationRequested || App.Preferences.Paused) return;
-        var reply = await Core.CallAsync(new { op = "capture", kind = clip.Kind, text = clip.Text,
-            data = clip.Data, source = owner, ocr });
-        switch (reply.Text("class"))
-        {
-            case "private": App.Notice("Kept on this computer only, masked, as a possible secret."); break;
-            case "secret": App.Notice("Moved to the Sensitive Vault."); break;
-        }
-        App.Refresh();
-    }
-
-    internal async Task PasteAsync(WindowTarget? target, Content content, bool concealed, bool acceptUnrestorable, Action dismiss)
-    {
-        if (target == null) throw new PasteRefusedException(PasteRefusal.NoTarget, "No window to paste into. Use Copy instead.");
-        dismiss();
-        await PasteAsync(target, content, true, stop.Token);
-    }
-
-    internal Task CopyAsync(Content content) => CopyAsync(content, false);
-
-    internal Task CopyConcealedAsync(Content content) => CopyAsync(content, true);
-
-    private Task CopyAsync(Content clip, bool temporary) => Task.Run(async () =>
-    {
-        var next = Prepare(clip);
-        await pasteGate.WaitAsync(stop.Token);
-        try
-        {
-            Locked(hwnd, () => { Replace(next); return true; }, stop.Token);
-            sensitiveSequence = temporary ? GetClipboardSequenceNumber() : 0;
-            if (temporary) _ = ExpireAsync(sensitiveSequence);
-        }
-        finally { pasteGate.Release(); }
-    });
-
-    private async Task ExpireAsync(uint sequence)
-    {
-        try
-        {
-            await Task.Delay(TimeSpan.FromSeconds(60), stop.Token);
-            await pasteGate.WaitAsync(stop.Token);
-            try { ClearSensitive(sequence); }
-            finally { pasteGate.Release(); }
-        }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-    }
-
-    private bool Ours(uint sequence) =>
-        new ClipboardStamp(sequence, hwnd).Matches(new(GetClipboardSequenceNumber(), GetClipboardOwner()));
-
-    private void ClearSensitive(uint sequence)
-    {
-        if (sequence == 0 || sequence != sensitiveSequence) return;
-        try
-        {
-            Locked(hwnd, () =>
-            {
-                if (Ours(sequence)) Replace([]);
-                sensitiveSequence = 0;
-                return true;
-            });
-        }
-        catch (Exception) { App.Report("Cannot clear the temporary copy. Check and clear your clipboard now."); }
-    }
-
-    internal Task<string> PasteAsync(WindowTarget target, Content clip, bool activate, CancellationToken token) =>
-        Task.Run(async () =>
-        {
-            var next = Prepare(clip);
-            await pasteGate.WaitAsync(token);
-            try
-            {
-                target.Focus(activate, token);
-                var prior = Locked(hwnd, () =>
-                {
-                    if (Ours(sensitiveSequence))
-                        throw new InvalidOperationException("Temporary sensitive copy active. Wait for it to clear.");
-                    var previous = Snapshot(hwnd);
-                    target.Verify();
-                    token.ThrowIfCancellationRequested();
-                    try { Replace(next); }
-                    catch { Replace(previous); throw; }
-                    return previous;
-                }, token);
-                uint installed = GetClipboardSequenceNumber();
-                bool restored = false;
-                try
-                {
-                    if (!Ours(installed)) throw new InvalidOperationException("Clipboard changed before paste.");
-                    token.ThrowIfCancellationRequested();
-                    target.Verify();
-                    WindowTarget.SendPaste();
-                    await Task.Delay(320); // No delivery receipt from SendInput. Always attempt restoration.
-                }
-                finally
-                {
-                    try
-                    {
-                        restored = Locked(hwnd, () =>
-                        {
-                            if (!Ours(installed)) return false;
-                            Replace(prior);
-                            return true;
-                        });
-                    }
-                    catch
-                    {
-                        App.Report("Clipboard restoration failed. Check and clear the clipboard now.");
-                        throw;
-                    }
-                }
-                return restored ? "restored" : "superseded";
-            }
-            finally { pasteGate.Release(); }
-        }, token);
 }
