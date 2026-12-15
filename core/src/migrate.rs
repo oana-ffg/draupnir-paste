@@ -75,12 +75,7 @@ pub fn apply(db: &mut Connection, path: &Path, key: &[u8; 32]) -> Result<Vec<Val
         "This history was written by a newer Draupnir. Update the app.",
     )?;
     let made = if existing && version < current {
-        Some(back_up(db, path, key, version).map_err(|_| {
-            coded(
-                "storage_unavailable",
-                "Could not back up history before upgrading it. Free some disk space and restart.",
-            )
-        })?)
+        Some(back_up(db, path, key, version)?)
     } else {
         None
     };
@@ -98,6 +93,48 @@ pub fn apply(db: &mut Connection, path: &Path, key: &[u8; 32]) -> Result<Vec<Val
     Ok(prune(path, made.as_deref()))
 }
 
+// Do not forward SQLite diagnostics, paths or filenames to shell logs.
+// Reconstruct the OS diagnosis from its code without the original context.
+fn io_cause(error: &std::io::Error) -> String {
+    let kind = error.kind();
+    match error.raw_os_error() {
+        Some(code) => format!("{kind:?} ({})", std::io::Error::from_raw_os_error(code)),
+        None => format!("{kind:?}"),
+    }
+}
+
+fn backup_failure(error: anyhow::Error, cleanup: Option<std::io::Error>) -> anyhow::Error {
+    let mut cause = if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        io_cause(io)
+    } else if let Some(sql) = error.downcast_ref::<rusqlite::Error>() {
+        match sql.sqlite_error() {
+            Some(code) => format!("SQLite {:?} ({})", code.code, code.extended_code),
+            None => "SQLite could not open or verify the backup".to_owned(),
+        }
+    } else {
+        // Only static checks inside copy_aside may be shown verbatim.
+        error
+            .downcast_ref::<&'static str>()
+            .copied()
+            .unwrap_or("backup verification failed")
+            .to_owned()
+    };
+    if let Some(io) = cleanup
+        && io.kind() != std::io::ErrorKind::NotFound
+    {
+        cause.push_str(&format!(
+            ". Partial backup cleanup also failed with {}",
+            io_cause(&io)
+        ));
+    }
+    coded(
+        "storage_unavailable",
+        format!(
+            "Could not back up history before upgrading it. {cause}. Check storage access and free space, then restart."
+        ),
+    )
+}
+
 /// Copy history aside through SQLite's backup on the keyed connection, so the
 /// copy holds every committed row, whatever the journal mode. It is published
 /// under its final name only once it opens with the key at the version it
@@ -107,17 +144,16 @@ fn back_up(db: &Connection, path: &Path, key: &[u8; 32], version: i64) -> Result
     let mut partial = made.clone().into_os_string();
     partial.push(".partial");
     let partial = PathBuf::from(partial);
+    // Only clean up a file this attempt actually created.
+    fs::File::create_new(&partial).map_err(|io| backup_failure(io.into(), None))?;
     let published = copy_aside(db, &partial, key, version).and_then(|()| {
         fs::rename(&partial, &made)?;
         archive::sync_dir(&made)
     });
-    if published.is_err() {
-        // `open` fails either way. Removed now, so failed attempts on a full
-        // disk do not pile up; a copy that cannot be removed is left to the
-        // next prune, which reports it if it still cannot remove it.
-        let _left_for_prune = fs::remove_file(&partial);
+    if let Err(error) = published {
+        return Err(backup_failure(error, fs::remove_file(&partial).err()));
     }
-    published.map(|()| made)
+    Ok(made)
 }
 
 /// Write the backup to `partial`, check it and make it durable.
@@ -282,16 +318,13 @@ impl Store {
                 let class = if markup {
                     match store::read_attachment(&tx, &self.blobs, &self.key, id) {
                         Ok(data) => store::verdict(kind, text, ocr, &Zeroizing::new(data)),
-                        Err(_) => policy::Class::Private,
+                        Err(error) if code_of(&error) == sync::STORAGE => policy::Class::Private,
+                        Err(error) => return Err(error),
                     }
                 } else {
                     store::verdict(kind, text, ocr, &[])
                 };
                 if class != policy::Class::Ordinary {
-                    tx.execute(
-                        "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
-                        [id],
-                    )?;
                     Store::withdraw(&tx, self.archive.as_deref(), id)?;
                 }
                 tx.execute(
@@ -464,6 +497,33 @@ mod tests {
             let name = entry?.file_name();
             assert!(!name.to_string_lossy().ends_with(".partial"), "{name:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn backup_failure_reports_the_cause_without_a_personal_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = version_one(&path)?;
+        let dest = dir.path().join("private-owner").join("history");
+        let cause = apply(&mut db, &dest, &KEY).unwrap_err();
+        assert_eq!(code_of(&cause), "storage_unavailable");
+        let diagnostic = cause.to_string();
+        assert!(!diagnostic.contains("private-owner"));
+        assert!(diagnostic.contains("NotFound"), "{diagnostic}");
+        let sql = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL),
+            Some("private-owner/history".into()),
+        );
+        let cleanup = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "private-owner");
+        let failed = backup_failure(sql.into(), Some(cleanup));
+        let diagnostic = format!("{failed:#}");
+        assert!(
+            diagnostic.contains("DiskFull") && diagnostic.contains("PermissionDenied"),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("private-owner"));
+        assert!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))? <= 1);
         Ok(())
     }
 
