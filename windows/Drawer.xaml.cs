@@ -937,7 +937,8 @@ internal partial class Drawer : Window
     {
         var item = (await Core.CallAsync(new { op = "get", id }, token)).GetProperty("item");
         if (item.GetProperty("private").GetBoolean()) return null;
-        var preview = await ImageWorker.PreviewAsync(Draupnir.Content.FromItem(item), DesktopIO.WorkerFailed, token);
+        var preview = await ShelfView.PreviewAsync(Draupnir.Content.FromItem(item),
+            image => ImageWorker.PreviewAsync(image, DesktopIO.WorkerFailed, token));
         if (preview != null) await Core.CallAsync(new { op = "setThumbnail", id, data = preview }, token);
         return preview;
     }
@@ -1146,7 +1147,8 @@ internal partial class Drawer : Window
         UIElement body;
         if (CardText.IsImage(full.Text("kind")))
         {
-            var data = await ImageWorker.PreviewAsync(Draupnir.Content.FromItem(full), DesktopIO.WorkerFailed, request.Token);
+            var data = await ShelfView.PreviewAsync(Draupnir.Content.FromItem(full),
+                image => ImageWorker.PreviewAsync(image, DesktopIO.WorkerFailed, request.Token));
             if (data == null) throw new InvalidDataException("A protected preview could not be prepared.");
             try { body = new Image { Source = Decode(data), Stretch = Stretch.Uniform }; }
             finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(data); }
