@@ -161,11 +161,9 @@ internal sealed class Capture : IDisposable
             op = "capture", kind = clip.Kind, text = clip.Text, data = clip.Data, source = copy.Source, created = copy.Created, ocr, thumb,
             @private = privately != null
         });
-        switch (reply.Text("class"))
-        {
-            case "private": App.Notice(privately ?? "Kept on this computer only, masked, as a possible secret."); break;
-            case "secret": App.Notice("Moved to the Sensitive Vault."); break;
-        }
+        string verdict = reply.Text("class");
+        if (verdict == "private" && privately != null) App.Notice(privately);
+        else if (CardText.ClassNotice(verdict) is { } notice) App.Notice(notice);
         App.Refresh();
     }
 

@@ -26,7 +26,21 @@ internal static class ProfileStoreTests
     internal static void Run()
     {
         var protector = new FakeProtector();
-        string root = Directory.CreateTempSubdirectory("Draupnir-Profile-").FullName;
+        InFolder("Draupnir-Profile-", root => Durability(root, protector));
+        InFolder("Draupnir-Legacy-", root => Migration(root, protector));
+        InFolder("Draupnir-Aside-", root => MoveAside(root, protector));
+    }
+
+    // Each test works in a temporary folder of its own, removed afterwards.
+    private static void InFolder(string prefix, Action<string> test)
+    {
+        string root = Directory.CreateTempSubdirectory(prefix).FullName;
+        try { test(root); }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static void Durability(string root, FakeProtector protector)
+    {
         var store = new ProfileStore(root, protector);
         string keysFile = Path.Combine(root, "keys.dat");
 
@@ -71,14 +85,10 @@ internal static class ProfileStoreTests
         Check(store.LoadKeys().Value == null, "a short history key is rejected");
         File.WriteAllBytes(keysFile, protector.Protect(JsonSerializer.SerializeToUtf8Bytes(new Keys(new byte[32], new byte[32], null))));
         Check(store.LoadKeys().Value == null, "a public key without its wrapped private key is rejected");
-
-        Migration(protector);
-        MoveAside(protector);
     }
 
-    private static void Migration(FakeProtector protector)
+    private static void Migration(string root, FakeProtector protector)
     {
-        string root = Directory.CreateTempSubdirectory("Draupnir-Legacy-").FullName;
         var store = new ProfileStore(root, protector);
         Check(!store.MigrateLegacy(), "nothing to migrate");
         byte[] key = RandomNumberGenerator.GetBytes(32);
@@ -105,9 +115,8 @@ internal static class ProfileStoreTests
         Check(new Preferences().Denylist.Contains("Bitwarden.exe") && !new Preferences().PauseFullscreen, "new profiles exclude password managers and capture in fullscreen");
     }
 
-    private static void MoveAside(FakeProtector protector)
+    private static void MoveAside(string root, FakeProtector protector)
     {
-        string root = Directory.CreateTempSubdirectory("Draupnir-Aside-").FullName;
         var store = new ProfileStore(root, protector);
         File.WriteAllText(store.Database, "synthetic");
         File.WriteAllText(store.Database + "-wal", "synthetic");

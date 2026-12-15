@@ -185,6 +185,8 @@ internal static class PasteTests
         internal Exception? Failure { get; init; }
         internal (string Target, string Text, bool Concealed)? Pasted { get; private set; }
         public string? ForegroundTarget() => Foreground;
+        public string Shortcut => "Alt+Win+V";
+        public bool CapturePaused => true;
 
         public Task<PasteOutcome> PasteAsync(string target, string text, bool concealed, DateTimeOffset deadline, CancellationToken token)
         {
@@ -236,6 +238,11 @@ internal static class PasteTests
         Check(changed == 1, "staging refreshes the shelf");
         (_, _, changed, _) = await AskAsync(Request("stage"), """{"ok":false,"code":"refused","error":"no"}""", new Desktop());
         Check(changed == 0, "a refused stage changes nothing");
+        (reply, _, changed, _) = await AskAsync(Request("config"), """{"ok":true,"retentionDays":30}""", new Desktop());
+        Check(reply.Number("retentionDays") == 30 && reply.Text("shortcut") == "Alt+Win+V" && reply.Flag("capturePaused") && changed == 0,
+            "config adds the shortcut and capture state, as on macOS");
+        (_, raw, _, _) = await AskAsync(Request("config"), """{"ok":false,"code":"busy","error":"later"}""", new Desktop());
+        Check(raw == """{"ok":false,"code":"busy","error":"later"}""", "a failed config passes through");
 
         var desktop = new Desktop();
         (reply, raw, changed, _) = await AskAsync(Request("paste-once"), Inject, desktop);

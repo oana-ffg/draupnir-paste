@@ -38,8 +38,7 @@
         <TextBlock Text="Draupnir" Margin="9,0,24,0" VerticalAlignment="Center" FontSize="20" FontWeight="SemiBold"/>
         <Button DockPanel.Dock="Right" Content="Settings" Click="OpenSettings"/>
         <Button DockPanel.Dock="Right" Name="Capture" Click="TogglePause"/>
-        <Button DockPanel.Dock="Right" Content="Delete last" Click="DeleteLast"/>
-        <Border Background="#202D43" CornerRadius="8" Margin="0,0,12,0">
+        <Border Name="SearchBox" Background="#202D43" CornerRadius="8" Margin="0,0,12,0">
           <Grid Margin="12,0">
             <TextBlock x:Name="Hint" Text="Search text, labels or image text" VerticalAlignment="Center" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
             <TextBox x:Name="Search" AutomationProperties.Name="Search history" Background="Transparent"
@@ -58,6 +57,7 @@
       </Grid>
       <DockPanel Grid.Row="3" VerticalAlignment="Bottom">
         <Button Name="Newer" DockPanel.Dock="Right" Click="ShowNewer" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
+        <Button Name="Undo" DockPanel.Dock="Right" Content="Undo  ·  Ctrl+Z" Click="UndoClicked" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
         <TextBlock Name="Status" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Grid>

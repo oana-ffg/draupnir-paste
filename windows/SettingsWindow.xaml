@@ -29,15 +29,24 @@
       <TabItem Header="General">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
-            <TextBlock Text="Keyboard shortcut"/><TextBox Name="ShortcutText" MaxLength="40"/>
-            <TextBlock Text="Device label (applies after restart)"/><TextBox Name="Device" MaxLength="64"/>
-            <TextBlock Text="Ignore copies from these apps (comma-separated executable names)"/><TextBox Name="Denylist"/>
-            <CheckBox Name="Fullscreen" Content="Suspend capture in full-screen apps and games"/>
-            <CheckBox Name="Updates" Content="Check GitHub Releases daily for updates"/>
+            <CheckBox Name="StartAtSignIn" Content="Start with Windows" Click="ToggleStartup" Margin="0,4,0,0"/>
+            <TextBlock Name="StartupNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <Button Name="CliPathButton" Content="Add CLI to PATH" Click="AddCliPath" HorizontalAlignment="Left"/>
+            <TextBlock Name="CliPathNote" Foreground="#A9B6CE"/>
+            <TextBlock Text="Drawer shortcut"/>
             <WrapPanel>
-              <Button Content="Save preferences" Click="SaveGeneral"/>
-              <Button Content="Check updates now" Click="Update"/>
+              <ComboBox Name="ShortcutChoice" MinWidth="180" Padding="7" VerticalAlignment="Center" SelectionChanged="ShortcutChosen"/>
+              <Button Name="RecordButton" Content="Record shortcut…" Click="RecordShortcut" Margin="8,0,0,0"/>
             </WrapPanel>
+            <TextBlock Name="ShortcutNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <TextBlock Text="Device label (applies after restart)"/>
+            <TextBox Name="Device" MaxLength="80" LostKeyboardFocus="FieldLeft"/>
+            <TextBlock Text="Ignore copies from these apps (comma-separated executable names)"/>
+            <TextBox Name="Denylist" LostKeyboardFocus="FieldLeft"/>
+            <CheckBox Name="Fullscreen" Content="Pause capture in full-screen apps and games" Click="FullscreenClicked"/>
+            <CheckBox Name="Updates" Content="Check GitHub Releases daily for signed updates" Click="UpdatesClicked"/>
+            <TextBlock Name="UpdateNote" Foreground="#A9B6CE" Visibility="Collapsed"/>
+            <Button Name="CheckNow" Content="Check updates now" Click="Update" HorizontalAlignment="Left"/>
             <TextBlock Name="Packaging" Foreground="#A9B6CE"/>
           </StackPanel>
         </ScrollViewer>
@@ -45,41 +54,56 @@
       <TabItem Header="Storage">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
-            <TextBlock Text="History retention in days (0 keeps everything)"/><TextBox Name="Days" MaxLength="5"/>
-            <Button Content="Apply retention" Click="Retention" HorizontalAlignment="Left"/>
-            <TextBlock Text="Encrypted image folder"/><TextBox Name="Blobs"/>
-            <TextBlock Text="Encrypted archive folder (leave blank to disable)"/><TextBox Name="Archive"/>
+            <TextBlock Text="History retention in days (0 keeps everything)"/>
             <WrapPanel>
-              <Button Content="Apply folders" Click="Paths"/>
-              <Button Content="Allow CLI archive access for 15 min" Click="Grant"/>
+              <TextBox Name="Days" MaxLength="5" Width="90" VerticalAlignment="Center"/>
+              <Button Content="Apply" Click="Retention" Margin="8,0,0,0"/>
             </WrapPanel>
             <TextBlock Text="Pinning or labeling an item prevents automatic expiration. Vault items expire after 30 days regardless of these settings." Foreground="#A9B6CE"/>
+            <TextBlock Text="Encrypted image folder"/>
+            <TextBlock Name="BlobsPath" Foreground="#A9B6CE" Margin="0"/>
+            <Button Content="Change…" Click="ChooseBlobs" HorizontalAlignment="Left"/>
+            <TextBlock Text="Encrypted archive folder"/>
+            <TextBlock Name="ArchivePath" Foreground="#A9B6CE" Margin="0"/>
+            <WrapPanel>
+              <Button Content="Change…" Click="ChooseArchive"/>
+              <Button Name="ArchiveOff" Content="Turn off…" Click="TurnOffArchive"/>
+              <Button Name="GrantButton" Content="Allow CLI archive access for 15 min" Click="Grant"/>
+            </WrapPanel>
             <TextBlock Text="Sensitive Vault"/>
             <Button Name="VaultButton" Click="SetUpVault" HorizontalAlignment="Left"/>
           </StackPanel>
         </ScrollViewer>
       </TabItem>
-      <TabItem Header="Cloud Sync">
+      <TabItem Header="Sync">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
           <StackPanel>
-            <TextBlock Text="Sync encrypted history only. Other devices’ live clipboards stay unchanged. Vault items, local files and agent slots stay on this computer."/>
+            <TextBlock Text="Sync history between your devices (end-to-end encrypted). Copies from your other devices appear in this drawer. Sensitive Vault items, possible secrets, local files and agent slots never leave this device."/>
             <TextBlock Name="SyncStatus" Foreground="#FFCE73"/>
-            <TextBlock Name="SyncDevice"/>
             <StackPanel Name="NewSync">
               <TextBlock Text="Set up your first device with a self-hosted HTTPS Worker"/>
               <TextBox Name="Worker"/>
               <WrapPanel>
                 <Button Content="Create enrollment" Click="Bootstrap"/>
-                <Button Content="Join with a private code" Click="Join"/>
+                <Button Content="Join with a pairing code" Click="Join"/>
               </WrapPanel>
             </StackPanel>
-            <WrapPanel Name="Paired">
-              <Button Name="Enable" Click="ToggleSync"/>
-              <Button Name="Enrollment" Content="Enrollment fingerprint" Click="ShowEnrollment"/>
-              <Button Content="Pair another device" Click="Pair"/>
-              <Button Content="Revoke device" Click="Revoke"/>
-              <Button Content="Forget local credentials" Click="Forget"/>
-            </WrapPanel>
+            <StackPanel Name="Paired">
+              <TextBlock Name="SyncDevice"/>
+              <WrapPanel Name="PairedActions">
+                <Button Name="Enable" Click="ToggleSync"/>
+                <Button Name="Enrollment" Content="Enrollment fingerprint" Click="ShowEnrollment"/>
+                <Button Content="Pair another device" Click="Pair"/>
+              </WrapPanel>
+              <StackPanel Name="DeviceSection">
+                <DockPanel Margin="0,14,0,0">
+                  <Button DockPanel.Dock="Right" Content="Refresh" Click="RefreshDevices" Margin="0"/>
+                  <TextBlock Text="Devices" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0"/>
+                </DockPanel>
+                <StackPanel Name="Devices"/>
+              </StackPanel>
+              <Button Content="Forget pairing on this device…" Click="Forget" HorizontalAlignment="Left"/>
+            </StackPanel>
           </StackPanel>
         </ScrollViewer>
       </TabItem>
