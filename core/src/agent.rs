@@ -205,6 +205,31 @@ enum Readable {
     No(&'static str, &'static str),
 }
 
+/// Check the exact text that would be disclosed, never the truncated preview.
+pub(super) fn read_rule(
+    kind: &str,
+    text: &str,
+    private: bool,
+    declassified: bool,
+) -> std::result::Result<(), (&'static str, &'static str)> {
+    if private {
+        Err(("refused", "private clips are never shared with agents"))
+    } else if !store::READABLE.contains(&kind) {
+        Err(("refused", "only text can be shared"))
+    } else if text.is_empty() {
+        Err(("refused", "this clip has no text to share"))
+    } else if text.len() > MAX_HISTORY_TEXT as usize {
+        Err(("too_large", "text over 128 KiB cannot be shared"))
+    } else if !declassified && policy::classify(text) != Class::Ordinary {
+        Err((
+            "refused",
+            "this clip may contain a secret; mark it not a secret first",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Identity of a request apart from its delivery fields, so a retry is
 /// recognised and a reused ID with different content is not. Keyed, so a
 /// stored fingerprint cannot be tested against guessed text.
@@ -305,9 +330,13 @@ impl Store {
             Ok((_, item)) => (item.as_str(), "ok"),
             Err(e) => ("", code_of(e)),
         };
+        let paste_id = result
+            .as_ref()
+            .ok()
+            .and_then(|(reply, _)| reply["auditId"].as_str());
         self.db.execute(
-            "UPDATE audit SET item=?,outcome=? WHERE rowid=?",
-            params![item, outcome, attempt],
+            "UPDATE audit SET item=?,outcome=?,paste_id=? WHERE rowid=?",
+            params![item, outcome, paste_id, attempt],
         )?;
         result.map(|(reply, _)| reply)
     }
@@ -422,7 +451,7 @@ impl Store {
                     check(
                         class == Class::Ordinary,
                         "refused",
-                        "stage accepts ordinary text only; use a slot and paste-once for secrets",
+                        "stage accepts ordinary text only; pipe secrets straight to paste-once",
                     )?;
                     self.stages.allow(agent)?;
                     let mut capture = json!({"kind":"text","text":text.as_str(),"source":"Draupnir",
@@ -447,7 +476,7 @@ impl Store {
                     "invalid paste target",
                 )?;
                 // The shell must paste concealed text without showing or keeping it.
-                let reply = json!({"inject":true,"text":text.as_str(),"target":target,
+                let reply = json!({"inject":true,"auditId":uuid::Uuid::new_v4().to_string(),"text":text.as_str(),"target":target,
                     "concealed":class != Class::Ordinary});
                 Ok((reply, slot.into()))
             }
@@ -577,45 +606,23 @@ impl Store {
     /// The user's "Not a secret" overrides the detector; it never widens
     /// recency visibility, so such a clip reaches agents only by a grant.
     fn readable(&self, id: &str) -> Result<Readable> {
-        let Some((created, kind, size, text, private, declassified)) = self
+        let result = self
             .db
             .query_row(
-                "SELECT created,kind,length(CAST(text AS BLOB)),
-                   CASE WHEN length(CAST(text AS BLOB))<=?2 THEN text ELSE '' END,
-                   private,declassified
-                 FROM clips WHERE id=?1",
-                params![id, MAX_HISTORY_TEXT],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        Zeroizing::new(r.get::<_, String>(3)?),
-                        r.get::<_, bool>(4)?,
-                        r.get::<_, bool>(5)?,
-                    ))
+                "SELECT created,kind,text,private,declassified FROM clips WHERE id=?",
+                [id],
+                |row| {
+                    let text = row.get_ref(2)?.as_str()?;
+                    Ok(
+                        match read_rule(row.get_ref(1)?.as_str()?, text, row.get(3)?, row.get(4)?) {
+                            Ok(()) => Readable::Yes(row.get(0)?, Zeroizing::new(text.to_owned())),
+                            Err((code, message)) => Readable::No(code, message),
+                        },
+                    )
                 },
             )
-            .optional()?
-        else {
-            return Ok(Readable::No("not_found", "clip not found"));
-        };
-        Ok(if private {
-            Readable::No("refused", "private clips are never shared with agents")
-        } else if !store::READABLE.contains(&kind.as_str()) {
-            Readable::No("refused", "only text can be shared")
-        } else if size == 0 {
-            Readable::No("refused", "this clip has no text to share")
-        } else if size > MAX_HISTORY_TEXT {
-            Readable::No("too_large", "text over 128 KiB cannot be shared")
-        } else if !declassified && policy::classify(&text) != Class::Ordinary {
-            Readable::No(
-                "refused",
-                "this clip may contain a secret; mark it not a secret first",
-            )
-        } else {
-            Readable::Yes(created, text)
-        })
+            .optional()?;
+        Ok(result.unwrap_or(Readable::No("not_found", "clip not found")))
     }
 
     pub fn grant_archive(&mut self) -> Result<Value> {
@@ -630,14 +637,56 @@ impl Store {
         Ok(json!({}))
     }
 
+    /// The shell, never the agent pipe, reports the result of an approved paste.
+    pub fn audit_outcome(&self, q: &Value) -> Result<Value> {
+        let id = uuid::Uuid::parse_str(req(q, "auditId")?)
+            .map_err(|_| coded("invalid", "invalid audit ID"))?
+            .to_string();
+        let delivery = req(q, "outcome")?;
+        let code = match delivery {
+            "delivered" | "not_requested" if q.get("code").is_none() => None,
+            "refused" => {
+                let code = req(q, "code")?;
+                check(
+                    code.len() <= 64
+                        && code
+                            .bytes()
+                            .all(|c| c.is_ascii_lowercase() || c == b'_' || c.is_ascii_digit()),
+                    "invalid",
+                    "invalid refusal code",
+                )?;
+                Some(code)
+            }
+            _ => return Err(coded("invalid", "invalid paste outcome")),
+        };
+        let changed = self.db.execute(
+            "UPDATE audit SET delivery=?,refusal=? WHERE paste_id=? AND delivery IS NULL",
+            params![delivery, code, id],
+        )?;
+        if changed == 0 {
+            check(
+                self.db
+                    .prepare("SELECT 1 FROM audit WHERE paste_id=?")?
+                    .exists([id])?,
+                "not_found",
+                "paste approval not found",
+            )?;
+            return Err(coded("refused", "paste outcome already recorded"));
+        }
+        Ok(json!({}))
+    }
+
     pub fn audit_log(&self) -> Result<Value> {
         let items = self
             .db
-            .prepare("SELECT created,op,agent,purpose,item,outcome FROM audit ORDER BY rowid DESC LIMIT 100")?
+            .prepare("SELECT created,op,agent,purpose,item,outcome,delivery,refusal FROM audit ORDER BY rowid DESC LIMIT 100")?
             .query_map([], |r| {
-                Ok(json!({"created":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,
+                let mut item=json!({"created":r.get::<_,i64>(0)?,"op":r.get::<_,String>(1)?,
                     "agent":r.get::<_,String>(2)?,"purpose":r.get::<_,String>(3)?,
-                    "item":r.get::<_,String>(4)?,"outcome":r.get::<_,String>(5)?}))
+                    "item":r.get::<_,String>(4)?,"outcome":r.get::<_,String>(5)?});
+                if let Some(delivery)=r.get::<_,Option<String>>(6)? {item["delivery"]=json!(delivery);}
+                if let Some(code)=r.get::<_,Option<String>>(7)? {item["code"]=json!(code);}
+                Ok(item)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(json!({"items":items}))
@@ -789,8 +838,10 @@ mod tests {
         assert_eq!(failure(call(&mut store, read)), "not_found");
         // Piped straight to paste-once, a secret is pasted concealed.
         let paste = json!({"op":"paste-once","agent":"dev","purpose":"Deploy","text":TEST_SECRET,"target":"Terminal#7"});
+        let mut approved = call(&mut store, paste)?;
+        approved.as_object_mut().unwrap().remove("auditId");
         assert_eq!(
-            call(&mut store, paste)?,
+            approved,
             json!({"inject":true,"text":TEST_SECRET,"target":"Terminal#7","concealed":true})
         );
         let stage = json!({"op":"stage","agent":"dev","purpose":"Deploy","text":TEST_SECRET});
@@ -810,8 +861,10 @@ mod tests {
         q["target"] = json!("Editor#0");
         assert_eq!(failure(call(&mut store, q.clone())), "invalid");
         q["target"] = json!("Editor#42");
+        let mut approved = call(&mut store, q.clone())?;
+        approved.as_object_mut().unwrap().remove("auditId");
         assert_eq!(
-            call(&mut store, q.clone())?,
+            approved,
             json!({"inject":true,"text":"hello","target":"Editor#42","concealed":false})
         );
         q["text"] = json!("extra");
@@ -1222,6 +1275,82 @@ mod tests {
         );
         assert_eq!(
             failure(call(&mut store, json!({"op":"get","agent":"dev","id":id}))),
+            "not_found"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn contract_list_grantability_agrees_with_grant_on_full_text() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        for q in [
+            json!({"kind":"text","text":"read me","source":"editor"}),
+            json!({"kind":"png","data":b64(b"pixels"),"text":"caption","source":"app"}),
+            json!({"kind":"text","text":"long note ".repeat(14000),"source":"editor"}),
+            json!({"kind":"text","text":"Huginn2026!","source":"app"}),
+        ] {
+            db.native("capture", &q)?;
+        }
+        let private = db.native("list", &json!({"board":"private"}))?["items"][0]["id"].clone();
+        for declassify in [false, true] {
+            if declassify {
+                db.native("declassify", &json!({"id":private}))?;
+            }
+            let rows = db.native("list", &json!({}))?;
+            assert_eq!(rows["items"].as_array().unwrap().len(), 4);
+            for item in rows["items"].as_array().unwrap() {
+                let allowed = db.native("grant", &json!({"id":item["id"]})).is_ok();
+                assert_eq!(item["grantable"], allowed);
+                if item["id"] == private {
+                    assert_eq!(allowed, declassify);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn contract_paste_audits_approval_and_exactly_one_native_outcome() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let mut paste = request(
+            json!({"op":"paste-once","agent":"alpha","purpose":"Test","target":"Window#42","text":"clipboard body"}),
+        );
+        for (agent, delivery) in [
+            ("alpha", "delivered"),
+            ("beta", "not_requested"),
+            ("gamma", "refused"),
+        ] {
+            paste["agent"] = json!(agent);
+            let approval = db.agent(&paste)?;
+            let id = req(&approval, "auditId")?;
+            assert_eq!(audit(&db)["outcome"], "ok");
+            assert!(audit(&db).get("delivery").is_none());
+            let mut q = json!({"op":"auditOutcome","auditId":id,"outcome":delivery});
+            assert_eq!(failure(db.agent(&q)), "invalid");
+            if delivery == "refused" {
+                assert_eq!(failure(db.native("auditOutcome", &q)), "invalid");
+                q["code"] = json!("clipboard body");
+                assert_eq!(failure(db.native("auditOutcome", &q)), "invalid");
+                q["code"] = json!("target_changed");
+            }
+            assert_eq!(db.native("auditOutcome", &q)?, json!({}));
+            assert_eq!(
+                failure(db.native("auditOutcome", &json!({"auditId":id,"outcome":"delivered"}))),
+                "refused"
+            );
+            let row = audit(&db);
+            assert_eq!(row["delivery"], delivery);
+            assert_eq!(row["code"], q["code"]);
+            assert_eq!(row["outcome"], "ok");
+            assert!(
+                !row.to_string().contains("clipboard body") && !row.to_string().contains("Window")
+            );
+        }
+        assert_eq!(
+            failure(db.native(
+                "auditOutcome",
+                &json!({"auditId":uuid::Uuid::new_v4().to_string(),"outcome":"delivered"})
+            )),
             "not_found"
         );
         Ok(())
