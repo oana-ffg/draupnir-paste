@@ -484,10 +484,10 @@ impl Store {
 
     /// Write `id`'s attachment again, encrypted for `new_id`.
     fn copy_attachment(&self, id: &str, new_id: &str) -> Result<()> {
-        let bytes = store::read_attachment(&self.blobs, &self.key, id)?;
+        let bytes = store::read_attachment(&self.db, &self.blobs, &self.key, id)?;
         archive::stage(
             &self.db,
-            &self.blobs.join(new_id),
+            &store::attachment(&self.db, &self.blobs, id)?.with_file_name(new_id),
             &[&encrypt(&self.key, &bytes, new_id)?],
         )
     }
@@ -501,11 +501,11 @@ impl Store {
         new_id: &str,
         blob: bool,
     ) -> Result<()> {
-        tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
         if blob {
-            archive::retain(tx, &blobs.join(new_id))?;
-            archive::defer(tx, &blobs.join(id))?;
+            let from = store::retire_attachment(tx, blobs, id)?;
+            archive::retain(tx, &from.with_file_name(new_id))?;
         }
+        tx.execute("UPDATE clips SET id=? WHERE id=?", params![new_id, id])?;
         Ok(())
     }
 
@@ -527,8 +527,8 @@ impl Store {
         if blob {
             if exists {
                 ensure!(
-                    store::read_attachment(&self.blobs, &self.key, id)?
-                        == store::read_attachment(&self.blobs, &self.key, &new_id)?,
+                    store::read_attachment(&self.db, &self.blobs, &self.key, id)?
+                        == store::read_attachment(&self.db, &self.blobs, &self.key, &new_id)?,
                     "replacement attachment mismatch"
                 );
             } else {
@@ -554,10 +554,10 @@ impl Store {
                 )? == 1,
                 "replacement content mismatch"
             );
-            tx.execute("DELETE FROM clips WHERE id=?", [id])?;
             if blob {
-                archive::defer(&tx, &self.blobs.join(id))?;
+                store::retire_attachment(&tx, &self.blobs, id)?;
             }
+            tx.execute("DELETE FROM clips WHERE id=?", [id])?;
         } else {
             Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         }
@@ -591,9 +591,6 @@ impl Store {
             )
             .optional()?;
         if let Some(blob) = protected {
-            if blob && !self.blobs_ready() {
-                return Err(set_aside(STORAGE));
-            }
             return self.reissue(root, id, blob);
         }
         // An unsigned expiry never cancels a local manual deletion.
@@ -691,9 +688,6 @@ impl Store {
         let blob: bool = self
             .db
             .query_row("SELECT blob FROM clips WHERE id=?", [id], |r| r.get(0))?;
-        if blob && !self.blobs_ready() {
-            return Err(set_aside(STORAGE));
-        }
         let new_id = Uuid::new_v4().to_string();
         if blob {
             self.copy_attachment(id, &new_id)?;
@@ -946,7 +940,7 @@ impl Store {
             .query_row(
                 "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL THEN v.nonce END
                  FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
-                 WHERE (p.op='delete' OR ?1 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
+                 WHERE (p.op='delete' OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
                  AND (p.op='delete' OR ((c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
@@ -1328,9 +1322,6 @@ impl Store {
                 (remote_pinned, remote_label.clone(), remote_grace)
             }
         } else {
-            if data.get("data").is_some_and(|v| v != "") && !self.blobs_ready() {
-                return Err(set_aside(STORAGE));
-            }
             self.capture(&data, Origin::Remote)?;
             if !self.has_clip(id)? {
                 return Err(set_aside("invalid"));
@@ -1444,31 +1435,6 @@ impl Store {
             UNION ALL SELECT 1 FROM archives JOIN versions USING(id) WHERE receipt_after>0 AND received=0")?.exists([])? {
             problems.push(problem("attachment_unreadable","Some attachments could not be read or verified. Check storage access. Sync will retry them."));
         }
-        let mut waiting: i64 = self.db.query_row(
-            "SELECT count(*) FROM unapplied WHERE reason=?",
-            [STORAGE],
-            |r| r.get(0),
-        )?;
-        if !self.blobs_ready() {
-            // Attachment uploads, including withdrawn clips to republish.
-            waiting += self.db.query_row(
-                "SELECT count(*) FROM clips c WHERE blob AND syncable
-                 AND EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
-                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-        if self.archive.is_some() && !self.archive_ready() {
-            waiting += self.db.query_row(
-                "SELECT count(*) FROM versions JOIN archives USING(id) WHERE received=0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?;
-        }
-        if waiting > 0 {
-            problems.push(archive::storage_problem(waiting));
-        }
         let lost: i64 =
             self.db
                 .query_row("SELECT count(*) FROM archives WHERE damaged AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=archives.id)", [], |r| {
@@ -1484,6 +1450,32 @@ impl Store {
             ));
         }
         Ok(quarantined)
+    }
+
+    pub(super) fn waiting_for_storage(&self) -> Result<i64> {
+        let mut waiting: i64 = self.db.query_row(
+            "SELECT count(*) FROM unapplied WHERE reason=?",
+            [STORAGE],
+            |r| r.get(0),
+        )?;
+        if !self.blobs_ready() {
+            // Attachment uploads, including withdrawn clips to republish.
+            waiting += self.db.query_row(
+                "SELECT count(*) FROM clips c WHERE blob AND spooled=0 AND syncable
+                 AND EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
+                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+        if self.archive.is_some() && !self.archive_ready() {
+            waiting += self.db.query_row(
+                "SELECT count(*) FROM versions JOIN archives USING(id) WHERE received=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?;
+        }
+        Ok(waiting)
     }
 }
 

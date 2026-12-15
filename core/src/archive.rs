@@ -184,17 +184,26 @@ fn claimed(db: &Connection, path: &Path) -> Result<bool> {
         .exists([path_str(path)?])?)
 }
 
-/// Journal and claim a file a later step creates without the lock.
-fn reserve(db: &Connection, path: &Path) -> Result<()> {
-    let known = db
-        .prepare("SELECT 1 FROM garbage WHERE path=?")?
-        .exists([path_str(path)?])?;
-    check(!known, "busy", CLEANUP_BUSY)?;
-    db.execute(
-        "INSERT INTO garbage(path,claimed) VALUES(?,1)",
-        [path_str(path)?],
-    )?;
-    Ok(())
+/// Claim a file only after exclusive creation proves it belongs to us.
+/// Before the journal commit a crash can leave at most an empty file.
+/// Never pre-journal a batch of destinations that may already exist.
+fn reserve<S: Shared>(session: &Session<S>, path: &Path) -> Result<File> {
+    session.with(|store| {
+        let known = store
+            .db
+            .prepare("SELECT 1 FROM garbage WHERE path=?")?
+            .exists([path_str(path)?])?;
+        check(!known, "busy", CLEANUP_BUSY)
+    })?;
+    let file = create(path)?;
+    session.with(|store| {
+        store.db.execute(
+            "INSERT INTO garbage(path,claimed) VALUES(?,1)",
+            [path_str(path)?],
+        )?;
+        Ok(())
+    })?;
+    Ok(file)
 }
 
 /// Leave a claimed file to cleanup.
@@ -318,6 +327,102 @@ fn drain<S: Shared>(session: &Session<S>) -> Result<bool> {
         Ok(())
     })?;
     Ok(full && outcomes.iter().any(|(_, removed)| *removed))
+}
+
+/// Copy spooled attachments back in bounded batches. Only switch the row
+/// after authenticating the source and reading the new file back. The
+/// cleanup journal covers a crash before or after this transaction.
+fn drain_spool<S: Shared>(session: &Session<S>, files: &Files) -> Result<bool> {
+    let ids = session.with(|store| {
+        if !store.blobs_ready() {
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .db
+            .prepare(
+                "SELECT id FROM clips WHERE spooled>0 AND spool_after<=?
+            ORDER BY spool_after,rowid LIMIT ?",
+            )?
+            .query_map(params![now(), ARCHIVE_FILES as i64 + 1], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut budget = ARCHIVE_BYTES;
+    for id in ids.iter().take(ARCHIVE_FILES) {
+        if budget == 0 {
+            return Ok(true);
+        }
+        let plan = session.with(|store| {
+            let Some(size) = store
+                .db
+                .query_row(
+                    "SELECT spooled FROM clips WHERE id=? AND spooled>0",
+                    [id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+            else {
+                return Ok(None);
+            };
+            let src = store::attachment(&store.db, &store.blobs, id)?;
+            let dest = store.blobs.join(id);
+            if store
+                .db
+                .prepare("SELECT 1 FROM garbage WHERE path=?")?
+                .exists([path_str(&dest)?])?
+            {
+                store.db.execute(
+                    "UPDATE clips SET spool_after=? WHERE id=?",
+                    params![now() + 60, id],
+                )?;
+                return Ok(None);
+            }
+            Ok(Some((size, src, dest)))
+        })?;
+        let Some((size, src, dest)) = plan else {
+            continue;
+        };
+        budget = budget.saturating_sub(size as u64);
+        let mut created = false;
+        let copy = (|| -> Result<()> {
+            let target = reserve(session, &dest)?;
+            created = true;
+            let bytes = read_limited(File::open(&src)?, MAX_BLOB)?;
+            ensure!(bytes.len() as i64 == size, "wrong attachment size");
+            drop(Zeroizing::new(decrypt(&files.key, &bytes, id)?));
+            write_verified(&bytes, target, &dest)
+        })();
+        let copy = match copy {
+            Err(error) if error.downcast_ref::<rusqlite::Error>().is_some() => return Err(error),
+            outcome => outcome,
+        };
+        session.with(|store| {
+            let tx = store.db.transaction()?;
+            if copy.is_ok()
+                && tx
+                    .prepare("SELECT 1 FROM clips WHERE id=? AND spooled=?")?
+                    .exists(params![id, size])?
+            {
+                store::retire_attachment(&tx, &store.blobs, id)?;
+                tx.execute("UPDATE clips SET spooled=0,spool_after=0 WHERE id=?", [id])?;
+                retain(&tx, &dest)?;
+            } else if created {
+                release(&tx, &dest)?;
+            }
+            if copy.is_err() {
+                // Retain the source. Its row contributes to the persistent
+                // storage_unavailable problem until it can be drained.
+                tx.execute(
+                    "UPDATE clips SET spool_after=? WHERE id=?",
+                    params![now() + 60, id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+    }
+    Ok(ids.len() > ARCHIVE_FILES)
 }
 
 /// Journalled files whose removal failed.
@@ -462,7 +567,7 @@ pub(super) fn remove_clip(
         .optional()?;
     if let Some((blob, syncable)) = clip {
         if blob {
-            removed.push(blobs.join(id));
+            removed.push(store::retire_attachment(db, blobs, id)?);
         }
         if !purge && syncable {
             // Do not keep content, or a new clip that was never published.
@@ -691,15 +796,7 @@ fn preserve_planned<S: Shared>(
             (outcome, root.join(format!("{id}.replacement")))
         }
     };
-    session.with(|store| reserve(&store.db, &written))?;
-    let file = match create(&written) {
-        Ok(file) => file,
-        Err(error) => {
-            // Never journal a file this step did not create.
-            session.with(|store| retain(&store.db, &written))?;
-            return Err(error.into());
-        }
-    };
+    let file = reserve(session, &written)?;
     match write_copy(file, files, &written, id, item, blob) {
         Ok(new) => session
             .with(|store| store.commit_copy(id, hash.as_deref(), &new, item, &written, &path))
@@ -813,6 +910,7 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     })?;
     let mut work = Work::default();
     work.more |= drain(&session)?;
+    work.more |= drain_spool(&session, &files)?;
     index_archive(&session, &files, &mut work)?;
     if days > 0 {
         if files.archive.is_some() {
@@ -859,7 +957,14 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
                 .into_iter()
                 .filter(|p| p["code"] == "archive_unreadable"),
         );
-        let waiting = work.waiting + pending_removals(&store.db)?;
+        let spooled: i64 =
+            store
+                .db
+                .query_row("SELECT count(*) FROM clips WHERE spooled>0", [], |r| {
+                    r.get(0)
+                })?;
+        let waiting =
+            work.waiting + pending_removals(&store.db)? + store.waiting_for_storage()? + spooled;
         if waiting > 0 {
             problems.push(storage_problem(waiting));
         }
@@ -996,14 +1101,14 @@ fn mirror<S: Shared>(session: &Session<S>, files: &Files, work: &mut Work) -> Re
     let ids = session.with(|store| {
         let (archive, blobs) = (store.archive_ready(), store.blobs_ready());
         work.waiting += store.db.query_row(
-            &format!("SELECT count(*) {unarchived} AND NOT (?1 AND (?2 OR NOT blob))"),
+            &format!("SELECT count(*) {unarchived} AND NOT (?1 AND (?2 OR spooled>0 OR NOT blob))"),
             params![archive, blobs],
             |r| r.get::<_, i64>(0),
         )?;
         Ok(store
             .db
             .prepare(&format!(
-                "SELECT id {unarchived} AND ?1 AND (?2 OR NOT blob) AND archive_after<=?3
+                "SELECT id {unarchived} AND ?1 AND (?2 OR spooled>0 OR NOT blob) AND archive_after<=?3
                  ORDER BY created LIMIT ?4"
             ))?
             // One more than fits, so a full batch reports `more`.
@@ -1103,6 +1208,12 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         .unwrap_or_else(PoisonError::into_inner);
     let (blobs, archive) = directory_paths(q)?;
     session.with(|store| {
+        let spool = store::spool(&store.db)?;
+        check(
+            blobs != spool && archive.as_ref() != Some(&spool),
+            "invalid",
+            "The attachment spool is reserved.",
+        )?;
         // Claims of an interrupted run; this one holds the file work lock.
         store
             .db
@@ -1112,10 +1223,8 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     clean(&session)?;
     for root in std::iter::once(&blobs).chain(archive.as_ref()) {
         let probe = root.join(uuid::Uuid::new_v4().to_string());
-        session.with(|store| reserve(&store.db, &probe))?;
-        let written = create(&probe)
-            .map_err(anyhow::Error::from)
-            .and_then(|file| fill(file, &probe, &[]));
+        let file = reserve(&session, &probe)?;
+        let written = fill(file, &probe, &[]);
         session.with(|store| release(&store.db, &probe))?;
         written?;
     }
@@ -1133,9 +1242,6 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
                 store.switch(&blobs, &archive, &moves, &copied)?;
                 return Ok(None);
             }
-            for (_, dest) in &remaining {
-                reserve(&store.db, dest)?;
-            }
             Ok(Some(remaining))
         })?;
         let Some(remaining) = remaining else {
@@ -1148,14 +1254,7 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
             return Ok(json!({"problems":problems}));
         };
         for (src, dest) in remaining {
-            let file = match create(&dest) {
-                Ok(file) => file,
-                Err(error) => {
-                    // Never journal a file this move did not create.
-                    session.with(|store| retain(&store.db, &dest))?;
-                    return Err(error.into());
-                }
-            };
+            let file = reserve(&session, &dest)?;
             copy_verified(&src, file, &dest)?;
             copied.insert((src, dest));
         }
@@ -1184,9 +1283,11 @@ fn clean<S: Shared>(session: &Session<S>) -> Result<()> {
 /// Copy a file to its new name, flushed and verified on readback.
 fn copy_verified(src: &Path, file: File, dest: &Path) -> Result<()> {
     let bytes = read_limited(File::open(src)?, MAX_FILE)?;
-    fill(file, dest, &[&bytes])?;
-    let expected = digest(&bytes);
-    drop(bytes);
+    write_verified(&bytes, file, dest)
+}
+fn write_verified(bytes: &[u8], file: File, dest: &Path) -> Result<()> {
+    fill(file, dest, &[bytes])?;
+    let expected = digest(bytes);
     ensure!(
         digest(&read_limited(File::open(dest)?, MAX_FILE)?) == expected,
         "copy verification failed"
@@ -1273,7 +1374,7 @@ impl Store {
         if self.blobs != blobs {
             for id in self
                 .db
-                .prepare("SELECT id FROM clips WHERE blob")?
+                .prepare("SELECT id FROM clips WHERE blob AND spooled=0")?
                 .query_map([], |r| r.get::<_, String>(0))?
             {
                 let id = id?;
@@ -1431,7 +1532,9 @@ impl Store {
         Ok(Plan {
             hash,
             item,
-            blob: blob.then(|| self.blobs.join(id)),
+            blob: blob
+                .then(|| store::attachment(&self.db, &self.blobs, id))
+                .transpose()?,
         })
     }
 
@@ -1730,6 +1833,28 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_move_never_cleans_unvisited_destinations() -> Result<()> {
+        let (root, mut store, _) = archived_store()?;
+        store.capture(
+            &json!({"kind":"png","source":"test","data":b64(b"second")}),
+            Origin::Local,
+        )?;
+        let dest = root.path().join("moved");
+        fs::create_dir(&dest)?;
+        let moves = store.moves(&dest, store.archive.as_deref())?;
+        fs::rename(&moves[0].0, root.path().join("unreadable"))?;
+        fs::write(&moves[1].1, b"already here")?;
+        assert!(
+            store
+                .paths(&json!({"blobs":dest,"archive":store.archive}))
+                .is_err()
+        );
+        store.maintain(&json!({"syncEnabled":true}))?;
+        assert_eq!(fs::read(&moves[1].1)?, b"already here");
+        Ok(())
+    }
+
     fn archived_store() -> Result<(tempfile::TempDir, Store, String)> {
         let (root, mut store) = test_store();
         store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;

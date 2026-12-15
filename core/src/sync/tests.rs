@@ -1464,7 +1464,7 @@ fn bad_records_are_set_aside_and_the_stream_continues() -> Result<()> {
 }
 
 #[test]
-fn missing_storage_defers_attachments_but_not_text() -> Result<()> {
+fn spool_receives_attachments_and_maintenance_alone_reports_storage() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let b = Node::joined(&relay, &a, "Laptop");
@@ -1476,8 +1476,11 @@ fn missing_storage_defers_attachments_but_not_text() -> Result<()> {
     let note = a.capture(text("note"));
     a.sync()?;
     let result = b.sync()?;
-    assert!(b.has(&note) && !b.has(&image));
-    assert!(codes(&result).contains(&STORAGE.to_owned()));
+    assert!(b.has(&note) && b.has(&image));
+    assert_eq!(b.store.borrow().full(&image)?["data"], b64(b"pixels"));
+    assert!(!codes(&result).contains(&STORAGE.to_owned()));
+    let maintenance = b.store(|db| db.maintain(&json!({"syncEnabled":true})))?;
+    assert!(codes(&maintenance).contains(&STORAGE.to_owned()));
     assert_eq!(result["quarantined"], 0);
     assert_eq!(
         b.query::<String>("SELECT v FROM settings WHERE k='cursor'"),
@@ -2443,6 +2446,8 @@ fn retry_storage_failures_do_not_monopolize_the_window() -> Result<()> {
     let blobs = b.store.borrow().blobs.clone();
     let away = b.dir.path().join("unplugged");
     std::fs::rename(&blobs, &away)?;
+    let spool = b.store(|db| store::spool(&db.db))?;
+    std::fs::write(&spool, b"occupied")?;
     b.sync()?;
     assert_eq!(
         b.query::<i64>("SELECT count(*) FROM unapplied") as usize,
@@ -2657,5 +2662,66 @@ fn intent_fallback_counts_from_grace_and_rescan_restores_the_same_nonce() -> Res
     a.store(|s| s.rescan())?;
     a.sync()?;
     assert!(a.has(&id));
+    Ok(())
+}
+
+#[test]
+fn spool_local_capture_reissue_and_cleanup_work_while_offline() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let mut image = photo("frame");
+    image["created"] = json!(now() - 48 * DAY);
+    let id = a.capture(image.clone());
+    let size = a.query::<i64>("SELECT spooled FROM clips");
+    assert_eq!(size, 45);
+    assert_eq!(a.native("capture", image.clone())?["id"], id);
+    assert_eq!(a.store.borrow().full(&id)?["data"], image["data"]);
+    a.sync()?;
+    b.sync()?;
+    assert!(b.has(&id));
+    relay.advance(16 * DAY);
+    relay.sweep();
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let new_id = replacement_id(&a.root(), &id);
+    assert_eq!(a.store.borrow().full(&new_id)?["data"], image["data"]);
+    assert!(!blobs.exists());
+    std::fs::rename(&away, &blobs)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(blobs.join(&new_id).is_file());
+    assert_eq!(a.query::<i64>("SELECT spooled FROM clips"), 0);
+    assert_eq!(a.store.borrow().full(&new_id)?["data"], image["data"]);
+    Ok(())
+}
+
+#[test]
+fn spool_limit_and_drain_failure_preserve_the_only_copy() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let id = a.capture(photo("frame"));
+    a.execute_sql("UPDATE clips SET spooled=512*1024*1024", []);
+    assert_eq!(
+        code_of(a.native("capture", photo("overflow")).unwrap_err()),
+        STORAGE
+    );
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM clips"), 1);
+    a.execute_sql("UPDATE clips SET spooled=45", []);
+    std::fs::rename(&away, &blobs)?;
+    // An unexpected existing destination is never overwritten or journalled for deletion.
+    std::fs::write(blobs.join(&id), b"other")?;
+    let result = a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(codes(&result).contains(&STORAGE.to_string()));
+    assert_eq!(std::fs::read(blobs.join(&id))?, b"other");
+    assert_eq!(a.store.borrow().full(&id)?["data"], b64(b"frame"));
+    a.native("delete", json!({"id":id}))?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM garbage"), 0);
+    assert_eq!(std::fs::read(blobs.join(&id))?, b"other");
     Ok(())
 }
