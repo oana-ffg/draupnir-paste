@@ -175,6 +175,9 @@ Require(await FailureCode(() => Core.CallAsync(new { op = "grant", id = image.Te
 Require(await FailureCode(() => Core.CallAsync(new { op = "grant", id = unread.Text("id") })) == CoreCode.Refused,
     "A private clip was shared with agents");
 await Core.CallAsync(new { op = "revokeGrants" });
+var auditRows = (await Core.CallAsync(new { op = "audit" })).GetProperty("items").EnumerateArray();
+Require(ShelfItem.Activity(auditRows, false).Any(item => item.Row.Text("op") == "revokeGrants" && item.Row.Text("outcome") == "ok"),
+    "Grant revocation is visible in Activity");
 
 // Keyset paging returns every clip once.
 for (int i = 0; i < 45; i++)

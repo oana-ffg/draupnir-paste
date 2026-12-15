@@ -663,6 +663,9 @@ internal sealed class App : Application
         Account.Save(value);
     }
 
+    // Slots, deliveries and grants affect only Activity. They never wake sync.
+    public static void RefreshActivity() => Current.Dispatcher.InvokeAsync(drawer.RefreshActivity);
+
     // The history changed on this device.
     public static void Refresh() => Current.Dispatcher.InvokeAsync(() =>
     {

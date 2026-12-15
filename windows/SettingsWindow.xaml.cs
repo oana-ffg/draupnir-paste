@@ -510,6 +510,7 @@ internal partial class SettingsWindow : Window
         if (!Dialogs.Confirm(this, "Allow local agents to search and restore archived history for 15 minutes?")) return;
         await AuthenticateAsync();
         await Core.CallAsync(new { op = "grantArchive" }, command);
+        App.RefreshActivity();
         Status.Text = "Archive access granted for 15 minutes.";
     });
 

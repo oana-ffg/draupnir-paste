@@ -420,6 +420,11 @@ internal partial class Drawer : Window
     private IEnumerable<ShelfItem> VisibleItems(IEnumerable<ShelfItem> page) =>
         page.Where(item => !App.Deletions.Hidden(item.Id));
 
+    internal void RefreshActivity()
+    {
+        if (pane == Pane.Activity) Refresh();
+    }
+
     // Reconcile loaded cards without inserting new arrivals under the pointer.
     internal void Refresh()
     {
@@ -700,9 +705,11 @@ internal partial class Drawer : Window
 
     private async Task RevokeAgentsAsync()
     {
-        await Core.CallAsync(new { op = "revokeGrants" });
+        int version = revision;
+        await Core.CallAsync(new { op = "revokeGrants" }, Session);
+        if (version != revision) { RefreshActivity(); return; }
         await LoadAsync(keepSelection: true);
-        Status.Text = "Agent access revoked: shared clips and archive access ended.";
+        if (IsVisible && pane == Pane.Activity) Status.Text = "Agent access revoked. Shared clips and archive access ended.";
     }
 
     private string Hints() => pane switch
@@ -1002,7 +1009,8 @@ internal partial class Drawer : Window
             Status.Text = "This clip looks like a secret, so agents cannot be given it.";
             return;
         }
-        Status.Text = "Sent: agents can read this clip for the next 15 minutes.";
+        RefreshActivity();
+        Status.Text = "Agents can read this clip for the next 15 minutes.";
     }
 
     // Delete without asking, with Undo for five seconds. Closing the drawer, switching tabs or

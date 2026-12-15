@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -35,12 +34,10 @@ internal static class AgentBroker
 {
     // How far ahead a deadline may lie, as in the core.
     private static readonly TimeSpan MaxDeadline = TimeSpan.FromSeconds(60);
-    // Operations that can change what the shelf or Activity shows; read-only ones never refresh it.
-    private static readonly HashSet<string> Changing = ["stage", "archive.restore", "paste-once", "slot.put", "slot.delete"];
 
     // token cancels when Draupnir shuts down or the agent hangs up.
     internal static async Task<string> RespondAsync(string request, Func<string, Task<string>> core, IAgentDesktop desktop,
-        Action changed, TimeProvider clock, CancellationToken token)
+        Action changed, Action activity, TimeProvider clock, CancellationToken token)
     {
         string op;
         DateTimeOffset deadline;
@@ -88,7 +85,11 @@ internal static class AgentBroker
         {
             if (result.TryGetProperty("auditId", out _) || (op == "paste-once" && result.Flag("ok")))
                 return Failure(CoreCode.Error, "Invalid paste approval.");
-            if (result.Flag("ok") && Changing.Contains(op)) changed();
+            if (result.Flag("ok"))
+            {
+                if (op is "stage" or "archive.restore") changed();
+                else if (op is "slot.put" or "slot.delete") activity();
+            }
             return op == "config" && result.Flag("ok") ? WithShellState(reply, desktop) : reply;
         }
         if (op != "paste-once" || !result.Flag("ok") || inject.ValueKind != JsonValueKind.True)
@@ -128,7 +129,7 @@ internal static class AgentBroker
         {
             try { await desktop.AuditAsync(auditId, delivery, code); }
             catch (Exception ex) { desktop.AuditFailed(ex); }
-            changed();
+            activity();
         }
     }
 
