@@ -503,7 +503,8 @@ impl Store {
         if let Some(account) = account {
             tx.execute(
                 "INSERT OR IGNORE INTO detached
-                 SELECT id,?1 FROM versions UNION SELECT id,?1 FROM pending",
+                 SELECT id,?1 FROM versions UNION SELECT id,?1 FROM pending
+                 UNION SELECT id,?1 FROM withdrawals JOIN clips USING(id)",
                 [&account],
             )?;
             // Operations wait for the account their clip belongs to. A
@@ -586,8 +587,8 @@ impl Store {
         let new_id = replacement_id(root, id);
         // The replacement was deleted, so the capture was.
         if self.deleted_manually(&new_id)? || self.deleting(&new_id)? {
-            self.delete(id, true)?;
-            return Ok(());
+            self.delete_remote(id, true)?;
+            return self.republish_deletion(id);
         }
         let edits: Option<i64> =
             self.db
@@ -686,10 +687,9 @@ impl Store {
     /// when it is reclassified as private or moved to the vault. Uploads still
     /// queued for it are dropped. If it may have reached the relay, a signed
     /// deletion removes it there and on every peer, archives included, and the
-    /// archived copy here goes now. A clip that stays in history keeps its ID:
-    /// the echo of this device's own deletion leaves it alone, while a deletion
-    /// sent by another device still removes it. Call it before removing the
-    /// clip or after changing its class:
+    /// archived copy here goes now. Even an unacknowledged put may already
+    /// be in flight, so treat syncable history as potentially replicated.
+    /// Call it before removing the clip or after changing its class:
     /// `Store::withdraw(&tx, self.archive.as_deref(), id)`.
     pub(crate) fn withdraw(
         tx: &rusqlite::Connection,
@@ -703,7 +703,12 @@ impl Store {
                  UNION ALL SELECT 1 FROM pending WHERE id=?1",
             )?
             .exists([id])?;
-        Self::keep_local(tx, archive, id)?;
+        tx.execute("UPDATE clips SET syncable=0,hoardable=0 WHERE id=?", [id])?;
+        tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
+        if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
+            let root = archive.context("archive unconfigured")?;
+            archive::defer(tx, &archive::archive_path(root, id))?;
+        }
         if reached {
             if !tx
                 .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
@@ -711,28 +716,7 @@ impl Store {
             {
                 store::queue_delete(tx, id)?;
             }
-            tx.execute(
-                "INSERT OR REPLACE INTO withdrawals SELECT id,nonce FROM pending WHERE id=?",
-                [id],
-            )?;
-        }
-        Ok(())
-    }
-
-    /// The local half of [`Store::withdraw`]: uploads still queued for the
-    /// clip are dropped, it never uploads or archives again, and its archived
-    /// copy here goes now. Its relay copy stays, for a clip another device
-    /// captured and so owns there.
-    pub(crate) fn keep_local(
-        tx: &rusqlite::Connection,
-        archive: Option<&Path>,
-        id: &str,
-    ) -> Result<()> {
-        tx.execute("UPDATE clips SET syncable=0,hoardable=0 WHERE id=?", [id])?;
-        tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
-        if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
-            let root = archive.context("archive unconfigured")?;
-            archive::defer(tx, &archive::archive_path(root, id))?;
+            tx.execute("INSERT OR IGNORE INTO withdrawals VALUES(?)", [id])?;
         }
         Ok(())
     }
@@ -743,10 +727,8 @@ impl Store {
         Ok(self
             .db
             .prepare(
-                "SELECT id FROM pending p JOIN clips c USING(id)
-                 WHERE p.op!='delete' AND c.syncable
-                 AND EXISTS(SELECT 1 FROM tombstones t WHERE t.id=p.id AND t.manual)
-                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)",
+                "SELECT id FROM withdrawals w JOIN clips c USING(id)
+                 WHERE c.syncable AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id)",
             )?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -754,16 +736,27 @@ impl Store {
 
     /// Publish a withdrawn clip that became syncable again under a new ID.
     fn rebirth(&mut self, id: &str) -> Result<()> {
-        let blob: bool = self
+        // A shell may have deleted or demoted the row since reborn().
+        let Some(blob) = self
             .db
-            .query_row("SELECT blob FROM clips WHERE id=?", [id], |r| r.get(0))?;
+            .query_row(
+                "SELECT blob FROM clips JOIN withdrawals USING(id)
+             WHERE id=? AND syncable AND NOT private",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+        else {
+            return Ok(());
+        };
         let new_id = Uuid::new_v4().to_string();
         if blob {
             self.copy_attachment(id, &new_id)?;
         }
         let tx = self.db.transaction()?;
         Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
-        tx.execute("DELETE FROM pending WHERE id=?", [id])?;
+        // The signed delete for the old ID must still go out.
+        tx.execute("UPDATE clips SET hoardable=1 WHERE id=?", [&new_id])?;
         tx.execute("DELETE FROM withdrawals WHERE id=?", [id])?;
         store::queue_put(&tx, &new_id, store::EDIT_ALL)?;
         tx.commit()?;
@@ -847,7 +840,7 @@ impl Store {
         }
         self.db
             .execute("DELETE FROM settings WHERE k='restore'", [])?;
-        // Echoes matter only while the withdrawn clip is still here.
+        // A withdrawn ID needs a marker only while its local copy survives.
         self.db.execute(
             "DELETE FROM withdrawals WHERE NOT EXISTS(SELECT 1 FROM clips c WHERE c.id=withdrawals.id)
              AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=withdrawals.id)",
@@ -1325,17 +1318,9 @@ impl Store {
     /// A live version of an ID this account deleted came back, as after a
     /// relay restore. Delete it there again.
     fn republish_deletion(&mut self, id: &str) -> Result<()> {
-        let queued = self.deleting(id)?;
-        let tx = self.db.transaction()?;
-        if !queued {
-            store::queue_delete(&tx, id)?;
+        if !self.deleting(id)? {
+            store::queue_delete(&self.db, id)?;
         }
-        // A withdrawn clip still here must recognise this deletion as its own.
-        tx.execute(
-            "UPDATE withdrawals SET nonce=(SELECT nonce FROM pending WHERE id=?1) WHERE id=?1",
-            [id],
-        )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1350,18 +1335,10 @@ impl Store {
         if proof != deletion_proof(root, id, nonce) {
             return Err(set_aside("invalid_proof"));
         }
-        // This device's own withdrawal keeps its local copy. Proofs are keyed
-        // to the account: purge archived copies too, even when the clip
-        // already expired from history here.
-        let own = self
-            .db
-            .prepare("SELECT 1 FROM withdrawals WHERE id=? AND nonce=?")?
-            .exists(params![id, nonce])?;
-        // The deletion covers the capture's whole lineage.
+        // A relay proof is authoritative only inside sync. Each private
+        // member of the lineage stays local, regardless of who signed it.
         let members = archive::lineage(&self.db, id)?;
-        if !own {
-            self.delete_remote(id, true)?;
-        }
+        self.delete_remote(id, true)?;
         let tx = self.db.transaction()?;
         for member in std::iter::once(id).chain(members.iter().map(String::as_str)) {
             tx.execute(
@@ -1406,7 +1383,7 @@ impl Store {
             )?;
             // The capture was deleted here before its replacement arrived.
             if self.deleted_manually(previous)? || self.deleting(previous)? {
-                self.delete(id, true)?;
+                self.delete_remote(id, true)?;
                 return self.republish_deletion(id);
             }
         }
@@ -1608,8 +1585,10 @@ impl Store {
                 "Some synced attachments could not be downloaded. They will be retried.",
             ));
         }
-        if self.db.prepare("SELECT 1 FROM pending p WHERE failures>0 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-            UNION ALL SELECT 1 FROM archives JOIN versions USING(id) WHERE receipt_after>0 AND received=0")?.exists([])? {
+        if self.db.prepare("SELECT 1 FROM withdrawals w JOIN clips USING(id) WHERE syncable AND blob AND (?1 OR spooled>0)
+            AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id)
+            UNION ALL SELECT 1 FROM pending p WHERE failures>0 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
+            UNION ALL SELECT 1 FROM archives JOIN versions USING(id) WHERE receipt_after>0 AND received=0")?.exists([self.blobs_ready()])? {
             problems.push(problem("attachment_unreadable","Some attachments could not be read or verified. Check storage access. Sync will retry them."));
         }
         let lost: i64 =
@@ -1639,7 +1618,8 @@ impl Store {
             // Attachment uploads, including withdrawn clips to republish.
             waiting += self.db.query_row(
                 "SELECT count(*) FROM clips c WHERE blob AND spooled=0 AND syncable
-                 AND EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
+                 AND (EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
+                      OR EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=c.id))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)",
                 [],
                 |r| r.get::<_, i64>(0),

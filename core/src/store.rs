@@ -695,21 +695,18 @@ impl Store {
         Ok(value)
     }
     pub fn get(&self, id: &str, mode: &str) -> Result<Value> {
-        let mut value = self.full(id)?;
-        match mode {
+        let value = match mode {
             "plain" | "strip" => {
+                let (mut value, _) = self.metadata(id)?;
                 if mode == "strip" {
                     value["text"] = json!(policy::strip(s(&value, "text"))?);
                 }
                 value["kind"] = json!("text");
                 value
-                    .as_object_mut()
-                    .context("invalid clip")?
-                    .remove("data");
             }
-            "original" | "" => {}
+            "original" | "" => self.full(id)?,
             _ => return Err(coded("invalid", "invalid paste mode")),
-        }
+        };
         Ok(json!({"item":value}))
     }
     pub fn edit(&mut self, q: &Value) -> Result<Value> {
@@ -1113,7 +1110,7 @@ impl Store {
         // Agent visibility is never widened after capture. The user can still
         // share the clip with an explicit grant.
         if tx.execute(
-            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 WHERE id=?1 AND private",
+            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 AND NOT EXISTS(SELECT 1 FROM withdrawals WHERE id=?1) WHERE id=?1 AND private",
             params![id, syncable],
         )? == 1
             && syncable
@@ -1405,6 +1402,14 @@ pub(crate) const EDIT_ALL: i64 = 7;
 
 /// Queue an upload of `id`, adding `edits` to those already waiting.
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
+    // Edits of a declassified withdrawal travel with the fresh ID in
+    // rebirth. Never replace the outstanding deletion of the original.
+    if db
+        .prepare("SELECT 1 FROM withdrawals WHERE id=?")?
+        .exists([id])?
+    {
+        return Ok(());
+    }
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
          ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
@@ -1431,6 +1436,29 @@ mod tests {
         fn count(&self, sql: &str) -> Result<i64> {
             Ok(self.db.query_row(sql, [], |r| r.get(0))?)
         }
+    }
+
+    #[test]
+    fn text_modes_use_the_fallback_even_when_markup_storage_is_offline() -> Result<()> {
+        for (kind, bytes) in [("html", "<b>hello</b>"), ("rtf", r"{\rtf1 hello}")] {
+            let (root, mut db) = test_store();
+            let clip = db.native(
+                "capture",
+                &json!({"kind":kind,"text":"**hello**","source":"editor","data":b64(bytes)}),
+            )?;
+            let id = req(&clip, "id")?;
+            assert_eq!(db.get(id, "original")?["item"]["data"], b64(bytes));
+            std::fs::rename(&db.blobs, root.path().join("offline"))?;
+            assert_eq!(failure(db.get(id, "original")), "storage_unavailable");
+            for (mode, expected) in [("plain", "**hello**"), ("strip", "hello")] {
+                let item = &db.get(id, mode)?["item"];
+                assert_eq!(item["id"], id);
+                assert_eq!(item["kind"], "text");
+                assert_eq!(item["text"], expected);
+                assert!(item.get("data").is_none());
+            }
+        }
+        Ok(())
     }
 
     fn failure(result: Result<Value>) -> &'static str {
@@ -2032,7 +2060,7 @@ mod tests {
         assert_eq!(db.count("SELECT count(*) FROM archives")?, 0);
         // A signed deletion removes it from the relay and every peer.
         let (op, withdrawn): (String, bool) = db.db.query_row(
-            "SELECT op,EXISTS(SELECT 1 FROM withdrawals w WHERE w.nonce=p.nonce) FROM pending p WHERE id=?",
+            "SELECT op,EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=p.id) FROM pending p WHERE id=?",
             [&id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
