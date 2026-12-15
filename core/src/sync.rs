@@ -1624,17 +1624,6 @@ impl Store {
         if !exists && self.has_clip(&replacement_id(root, id))? {
             return Ok(());
         }
-        // Keep local pins and labels on a private copy. Remember the
-        // latest nonce so a later clearance can build on it.
-        if exists
-            && data["declassified"] != true
-            && self
-                .db
-                .prepare("SELECT 1 FROM clips WHERE id=? AND private AND NOT syncable")?
-                .exists([id])?
-        {
-            return self.record_version(id, nonce, &content);
-        }
         let remote_pinned = data["pinned"].as_bool().unwrap_or(false);
         let remote_label = s(&data, "label").to_owned();
         let remote_grace = data["grace"].as_i64().unwrap_or(0);
@@ -1642,18 +1631,14 @@ impl Store {
         // move forward here, so an older version never makes a clip expire
         // sooner, and like captures they are never in the future.
         let remote_created = data["created"].as_i64().unwrap_or(0).min(now());
-        let (pinned, label, grace) = if exists {
-            let (pinned, label, grace) = self.db.query_row(
-                "SELECT pinned,label,grace FROM clips WHERE id=?",
-                [id],
-                |r| {
-                    Ok((
-                        r.get::<_, bool>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                    ))
-                },
-            )?;
+        // Even a private import needs the metadata corresponding to the
+        // version we acknowledge. Only actual local edits override it.
+        let (pinned, label) = if exists {
+            let (pinned, label): (bool, String) =
+                self.db
+                    .query_row("SELECT pinned,label FROM clips WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
             if let Some((_, edits)) = pending {
                 // New edits override a legacy snapshot one field at a time.
                 let legacy = edits & store::EDIT_LEGACY != 0;
@@ -1668,7 +1653,7 @@ impl Store {
                 } else {
                     remote_label.clone()
                 };
-                (pinned, label, grace.max(remote_grace))
+                (pinned, label)
             } else if self.setting("restore")?.is_some() {
                 // A restored relay may hand back a version older than this
                 // device's. It never removes a pin or label; the merged state
@@ -1693,24 +1678,24 @@ impl Store {
                 if edits != 0 {
                     store::queue_put(&self.db, id, edits)?;
                 }
-                (merged.0, merged.1, grace.max(remote_grace))
+                merged
             } else {
-                (remote_pinned, remote_label.clone(), remote_grace)
+                (remote_pinned, remote_label)
             }
         } else {
             self.capture(&data, Origin::Remote)?;
             if !self.has_clip(id)? {
                 return Err(set_aside("invalid"));
             }
-            (remote_pinned, remote_label.clone(), remote_grace)
+            (remote_pinned, remote_label)
         };
         let tx = self.db.transaction()?;
         if exists && data["declassified"] == true {
             Self::apply_clearance(&tx, id, store::CLEARED_ON_PEER)?;
         }
         tx.execute(
-            "UPDATE clips SET pinned=?1,label=?2,grace=?3,created=max(created,?4) WHERE id=?5",
-            params![pinned, label, grace, remote_created, id],
+            "UPDATE clips SET pinned=?1,label=?2,grace=max(grace,?3),created=max(created,?4) WHERE id=?5",
+            params![pinned, label, remote_grace, remote_created, id],
         )?;
         tx.execute(
             "UPDATE pending SET expired_created=NULL,expired_grace=NULL WHERE id=?",
