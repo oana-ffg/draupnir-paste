@@ -167,7 +167,12 @@ pub(crate) fn read_attachment(
             "Attachment unavailable. Reconnect the drive that holds it.",
         )
     })?;
-    decrypt(key, &sealed, id)
+    decrypt(key, &sealed, id).map_err(|error| {
+        error.context(Coded {
+            code: sync::STORAGE,
+            message: "The attachment could not be verified.".into(),
+        })
+    })
 }
 /// Key a SQLCipher connection with the raw history key.
 pub(crate) fn apply_key(db: &Connection, k: &[u8; 32]) -> Result<()> {
@@ -1070,12 +1075,7 @@ impl Store {
             "clip",
         )?;
         check(blob, "invalid", "This clip has no attachment.")?;
-        let data = read_attachment(&self.db, &self.blobs, &self.key, id).map_err(|error| {
-            error.context(Coded {
-                code: "storage_unavailable",
-                message: "The attachment could not be read or verified.".into(),
-            })
-        })?;
+        let data = read_attachment(&self.db, &self.blobs, &self.key, id)?;
         Ok((json!({"id":id,"kind":kind,"private":private}), data))
     }
 

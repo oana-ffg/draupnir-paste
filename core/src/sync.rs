@@ -810,12 +810,40 @@ impl Store {
         Ok(())
     }
 
+    /// A snapshot or a rejected upload may be the only indication that
+    /// the relay retired this ID. Keep the stale version until rekeying
+    /// succeeds. In particular, never send a metadata edit against it.
+    fn retire_or_defer(&mut self, root: &[u8; 32], id: &str) -> Result<()> {
+        match self.retired(root, id) {
+            Ok(()) => {
+                self.db.execute("DELETE FROM versions WHERE id=?", [id])?;
+            }
+            Err(error) if reason(&error) == Some(STORAGE) => {
+                self.db
+                    .execute("UPDATE versions SET stale=1 WHERE id=?", [id])?;
+                if self.blobs_ready()
+                    || self
+                        .db
+                        .prepare("SELECT 1 FROM clips WHERE id=? AND spooled>0")?
+                        .exists([id])?
+                {
+                    self.defer_upload(id)?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     fn finish_snapshot(&mut self, root: &[u8; 32]) -> Result<()> {
         let restore = self.setting("restore")?.is_some();
         let gone = self
             .db
-            .prepare("SELECT id FROM versions WHERE stale")?
-            .query_map([], |r| r.get::<_, String>(0))?
+            .prepare(
+                "SELECT id FROM versions v WHERE stale AND (?1 OR NOT EXISTS(
+                SELECT 1 FROM pending p WHERE p.id=v.id AND p.retry_at>?2))",
+            )?
+            .query_map(params![restore, now()], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in gone {
             if restore {
@@ -828,15 +856,10 @@ impl Store {
                 if local {
                     store::queue_put(&self.db, &id, 0)?;
                 }
+                self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
             } else {
-                match self.retired(root, &id) {
-                    Ok(()) => {}
-                    // A reissue needs its attachment. Finish it next time.
-                    Err(error) if reason(&error) == Some(STORAGE) => continue,
-                    Err(error) => return Err(error),
-                }
+                self.retire_or_defer(root, &id)?;
             }
-            self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
         }
         self.db
             .execute("DELETE FROM settings WHERE k='restore'", [])?;
@@ -851,33 +874,31 @@ impl Store {
 
     fn finish_upload(&mut self, root: &[u8; 32], upload: &Upload, accepted: bool) -> Result<()> {
         if !accepted {
-            self.retired(root, &upload.id)?;
+            return self.retire_or_defer(root, &upload.id);
         }
         let tx = self.db.transaction()?;
         tx.execute(
             "DELETE FROM pending WHERE id=? AND nonce=?",
             params![upload.id, upload.nonce],
         )?;
-        if accepted {
-            // Whatever was set aside for this ID is older than this version.
-            tx.execute("DELETE FROM unapplied WHERE id=?", [&upload.id])?;
-            if upload.cipher.is_some() {
-                tx.execute(
-                    "INSERT INTO versions(id,nonce,content) VALUES(?1,?2,?3)
+        // Whatever was set aside for this ID is older than this version.
+        tx.execute("DELETE FROM unapplied WHERE id=?", [&upload.id])?;
+        if upload.cipher.is_some() {
+            tx.execute(
+                "INSERT INTO versions(id,nonce,content) VALUES(?1,?2,?3)
                      ON CONFLICT(id) DO UPDATE SET nonce=?2,stale=0,received=0,content=?3",
-                    params![
-                        upload.id,
-                        upload.nonce,
-                        serde_json::to_string(&upload.content)?
-                    ],
-                )?;
-            } else {
-                tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
-                    params![upload.id, now()],
-                )?;
-            }
+                params![
+                    upload.id,
+                    upload.nonce,
+                    serde_json::to_string(&upload.content)?
+                ],
+            )?;
+        } else {
+            tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
+                params![upload.id, now()],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1003,6 +1024,15 @@ impl Store {
         self.put_setting("cursor", &cursor.to_string())
     }
 
+    fn defer_upload(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE pending SET failures=failures+1,retry_at=?2+(60<<min(failures,6))
+             WHERE id=?1 AND op='put'",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
     /// The next pending operation, except those in `skip`. Uploads that keep
     /// meeting conflicts go last. Attachments wait while
     /// their storage is offline; text still syncs. Operations on the history
@@ -1019,7 +1049,7 @@ impl Store {
                  WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR ((c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
+                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND (c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",
@@ -1047,11 +1077,7 @@ impl Store {
         match self.prepare_upload(root, &id, &nonce, &op) {
             Ok(upload) => Ok(Preparation::Ready(upload)),
             Err(error) if reason(&error).is_some() => {
-                self.db.execute(
-                    "UPDATE pending SET failures=failures+1,retry_at=?2+(60<<min(failures,6))
-                     WHERE id=?1",
-                    params![id, now()],
-                )?;
+                self.defer_upload(&id)?;
                 Ok(Preparation::Deferred)
             }
             Err(error) => Err(error),

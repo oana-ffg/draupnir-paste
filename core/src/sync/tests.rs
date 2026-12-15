@@ -3038,3 +3038,54 @@ fn private_declassification_before_the_withdrawal_syncs_still_uses_a_new_id() ->
     assert!(a.has(&new_id));
     Ok(())
 }
+
+#[test]
+fn retry_a_missing_reissue_after_pruning_or_expiry_during_push() -> Result<()> {
+    for pruned in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let mut old = photo("old picture");
+        old["created"] = json!(now() - 40 * DAY);
+        let id = a.capture(old);
+        a.sync()?;
+        a.sync()?;
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        let source = a.store.borrow().blobs.join(&id);
+        let away = a.dir.path().join("unplugged");
+        std::fs::rename(&source, &away)?;
+        let other = a.capture(photo("later"));
+        let expire = {
+            let relay = relay.clone();
+            move || {
+                relay.advance(16 * DAY);
+                relay.sweep();
+                relay.state.borrow_mut().time = now();
+                if pruned {
+                    relay.prune();
+                }
+            }
+        };
+        if pruned {
+            expire();
+        } else {
+            *relay.before_push.borrow_mut() = Some(Box::new(expire));
+        }
+        let report = a.sync()?;
+        assert!(codes(&report).contains(&"attachment_unreadable".into()));
+        assert!(relay.row(&other).is_some());
+        assert_eq!(
+            a.query::<i64>("SELECT count(*) FROM pending WHERE retry_at>0"),
+            1
+        );
+        let calls = relay.routes("/v2/push");
+        a.sync()?;
+        assert_eq!(relay.routes("/v2/push"), calls);
+        std::fs::rename(&away, &source)?;
+        a.execute_sql("UPDATE pending SET retry_at=0", []);
+        a.execute_sql("UPDATE unapplied SET retry_at=0", []);
+        a.sync()?;
+        let new_id = replacement_id(&a.root(), &id);
+        assert!(a.has(&new_id) && relay.row(&new_id).unwrap().keep);
+    }
+    Ok(())
+}
