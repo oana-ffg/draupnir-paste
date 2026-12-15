@@ -39,6 +39,16 @@ internal static class ShortcutTests
         shortcut.Register("Ctrl+Alt+V");
         Require(ids.Count == 1 && shortcut.Registered == "Ctrl+Alt+V", "Rollback after a failed save");
 
+        error = 1409;
+        try { shortcut.Restore("Alt+Win+V", Deny); throw new Exception("Unavailable saved shortcut succeeded"); }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == error)
+        {
+            Require(shortcut.Registered == null && ids.Count == 0, "Restoring a blocked saved preset must release the unsaved chord");
+        }
+        error = 0;
+        shortcut.Restore("Alt+Win+V", Deny);
+        Require(shortcut.Registered == "Alt+Win+V" && ids.Count == 1, "Retry saved preset after the other app exits");
+
         var noErrorCode = new Shortcut((_, _, _) => 0, ids.Remove);
         try { noErrorCode.Register("Alt+Win+V"); throw new Exception("Failed registration without an error code appeared to succeed"); }
         catch (Win32Exception ex) { Require(ex.NativeErrorCode == 0 && noErrorCode.Registered == null, "Unknown failure remains a failure"); }

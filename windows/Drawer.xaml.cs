@@ -118,11 +118,16 @@ internal partial class Drawer : Window
     internal void RegisterShortcut()
     {
         observers.Start();
-        try { ChangeShortcut(App.Preferences.Shortcut); }
+        try
+        {
+            shortcut.Restore(App.Preferences.Shortcut, OldShortcutStuck);
+            App.Problems.Clear(HotkeyProblem);
+        }
         catch (Exception ex) when (ex is Win32Exception or FormatException)
         {
             string why = ex is Win32Exception error ? Shortcut.Reason(error) : ex.Message;
             string message = $"{Shortcut.Display(App.Preferences.Shortcut)} is unavailable. {why} Choose another shortcut in Settings › General.";
+            if (shortcut.Registered is { } live) message += $" {Shortcut.Display(live)} remains active until restart.";
             App.Problems.Report(HotkeyProblem, ProblemCode.HotkeyUnavailable, message,
                 new("Change shortcut…", () =>
                 {

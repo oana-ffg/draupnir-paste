@@ -38,6 +38,7 @@
             <TextBlock Text="Drawer shortcut"/>
             <WrapPanel>
               <ComboBox Name="ShortcutChoice" MinWidth="180" Padding="7" VerticalAlignment="Center" SelectionChanged="ShortcutChosen"/>
+              <Button Name="RetryShortcutButton" Content="Retry saved shortcut" Click="RetryShortcut" Margin="8,0,0,0"/>
               <Button Name="RecordButton" Content="Record shortcut…" Click="RecordShortcut" Margin="8,0,0,0"/>
             </WrapPanel>
             <TextBlock TextWrapping="Wrap" Name="ShortcutNote" Foreground="#A9B6CE" Visibility="Collapsed"/>

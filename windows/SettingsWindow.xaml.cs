@@ -201,9 +201,22 @@ internal partial class SettingsWindow : Window
             Shortcut.Presets.FirstOrDefault(preset => Shortcut.Display(preset) == chosen) is string chord) UseShortcut(chord);
     }
 
+    private void RetryShortcut(object sender, RoutedEventArgs e)
+    {
+        ShowShortcutNote("");
+        drawer.RegisterShortcut();
+    }
+
     // A shortcut Windows refuses leaves the saved one working and says why.
     private void UseShortcut(string name, bool suspended = false)
     {
+        if (App.Keys == null)
+        {
+            if (suspended) drawer.RegisterShortcut();
+            ShowShortcutNote("Resolve the startup problem before saving a different shortcut.");
+            ShowShortcut();
+            return;
+        }
         try { drawer.ChangeShortcut(name); }
         catch (Win32Exception ex)
         {
@@ -224,7 +237,7 @@ internal partial class SettingsWindow : Window
         if (recording) return;
         recording = true;
         recordTimeout.Start();
-        ShortcutChoice.IsEnabled = false;
+        ShortcutChoice.IsEnabled = RetryShortcutButton.IsEnabled = false;
         drawer.SuspendShortcut();
         RecordButton.Content = "Type the shortcut…";
         ShowShortcutNote("Press the keys together, with Ctrl, Alt or Win. Esc cancels.");
@@ -266,7 +279,7 @@ internal partial class SettingsWindow : Window
     {
         recording = false;
         recordTimeout.Stop();
-        ShortcutChoice.IsEnabled = true;
+        ShortcutChoice.IsEnabled = RetryShortcutButton.IsEnabled = true;
         RecordButton.Content = "Record shortcut…";
     }
 

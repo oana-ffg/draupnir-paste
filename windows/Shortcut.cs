@@ -107,6 +107,18 @@ internal sealed class Shortcut(Func<int, int, int, int?> register, Func<int, boo
         return released;
     }
 
+    internal void Restore(string saved, Action releaseFailed)
+    {
+        try { if (!Register(saved)) releaseFailed(); }
+        catch (Exception ex) when (ex is Win32Exception or FormatException)
+        {
+            // A saved preference (including a fresh profile) supersedes a
+            // tentative binding, even when the saved chord is now taken.
+            if (!Release()) releaseFailed();
+            throw;
+        }
+    }
+
     internal bool Release()
     {
         if (current != 0 && !release(current)) return false;
