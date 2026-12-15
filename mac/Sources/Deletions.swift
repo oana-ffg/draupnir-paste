@@ -69,7 +69,15 @@ final class Deletions {
         timer?.invalidate()
         timer = nil
         self.pending = nil
-        send(id: pending.id, request: pending.request) { [weak self] in self?.changed($0) }
+        send(id: pending.id, request: pending.request) { [weak self] answer in
+            if pending.request.string("op") == "delete", case .failure(let error) = answer, error.coreCode == .notFound {
+                // Already gone from history during Undo. Reload without
+                // announcing a new deletion or scheduling sync.
+                self?.changed(.success([:]))
+            } else {
+                self?.changed(answer)
+            }
+        }
     }
 
     /// Already confirmed archive deletions skip undo. All sends share the quit drain.

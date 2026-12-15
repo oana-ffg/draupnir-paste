@@ -191,9 +191,9 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     // An archive result became stale while the user confirmed deletion.
     // Bind this offscreen drawer to the same change callback as a visible one.
     let change = app.deletions.changed
-    var refusal: CoreError.Code?
+    var completion: Result<JSON, Error>?
     app.deletions.changed = { [weak drawer] answer in
-        if case .failure(let error) = answer { refusal = error.coreCode }
+        if let answer { completion = answer }
         drawer?.deletionsChanged()
     }
     let missing = UUID().uuidString
@@ -203,10 +203,21 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try expect(cards().isEmpty && app.deletions.hidden.contains(missing))
     app.deletions.finish()
     try expect(app.problems.entries[.archive]?.first?.code == "not_found" && app.deletions.hidden.isEmpty)
-    try expect(refusal == .notFound && selection() == missing)
+    try expect(failure { try completion?.get() }?.coreCode == .notFound && selection() == missing)
+    try command("]", 30)
+    try command("]", 30)
+
+    // A peer or retention can remove a history row during Undo. Only a
+    // reload is due, with no error or new deletion to sync.
+    completion = nil
+    let expiring = try Core.call(["op": "capture", "kind": "text", "text": "Expiring row", "source": "Test"]).required("id")
+    let remove: JSON = ["op": "delete", "id": expiring]
+    app.deletions.delete(id: expiring, request: remove)
+    try Core.call(remove)
+    app.deletions.finish()
+    try expect(try completion?.get().isEmpty == true && app.deletions.hidden.isEmpty)
+    try expect(app.problems.entries[.deletion] == nil)
     app.deletions.changed = change
-    try command("]", 30)
-    try command("]", 30)
 
     for name in ["Archive", "private", "Vault", "All", "all", " All "] {
         let added = try Core.call(["op": "capture", "kind": "text", "text": "Board test", "label": name, "source": "Test"])
