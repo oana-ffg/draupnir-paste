@@ -6,10 +6,17 @@ enum Pesty {
         var saved = 0, kept = 0, vault = 0
         var duplicates = 0, excluded = 0, failed = 0
         var firstFailure: String?
+        var boardConflicts = 0
+
+        mutating func reject(_ message: String) {
+            failed += 1
+            if firstFailure == nil { firstFailure = message }
+        }
         var message: String {
             var result = "\(saved) added • \(kept) kept on this Mac as possible secrets • "
                 + "\(vault) moved to the Sensitive Vault • \(duplicates) already imported • "
                 + "\(excluded) from excluded apps • \(failed) failed"
+            if boardConflicts > 0 { result += "\n\(boardConflicts) shared IDs on multiple boards. Resolve those in Pesty before importing again." }
             if let firstFailure { result += "\nFirst failure • \(firstFailure)" }
             return result
         }
@@ -26,12 +33,32 @@ enum Pesty {
     }
 
     private struct Store: Decodable {
-        let history: [Clip]
+        let history: [Entry]
         let pinboards: [Board]
     }
     private struct Board: Decodable {
         let name: String
-        let items: [Clip]
+        let items: [Entry]
+    }
+
+    /// Retain the identity of even a broken pin. Its copy in history must
+    /// never be imported with weaker retention or a different classification.
+    private struct Entry: Decodable {
+        let id: String?
+        let clip: Clip?
+
+        private enum CodingKeys: CodingKey { case id }
+
+        init(from decoder: Decoder) throws {
+            do {
+                let item = try Clip(from: decoder)
+                id = item.id
+                clip = item
+            } catch is DecodingError {
+                clip = nil
+                id = try? decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .id)
+            }
+        }
     }
     private struct Clip: Decodable {
         let id, type: String
@@ -61,7 +88,11 @@ enum Pesty {
             if let bundle = clip.sourceBundleID, denied.contains(bundle) { summary.excluded += 1; return }
             do {
                 let source = clip.sourceAppName ?? clip.sourceBundleID ?? "Pesty"
-                let created = Int(clip.createdAt.timeIntervalSince1970)
+                let seconds = clip.createdAt.timeIntervalSince1970
+                guard !clip.id.isEmpty, seconds.isFinite, (0...253_402_300_799).contains(seconds) else {
+                    throw Failure("Invalid Pesty identifier or date")
+                }
+                let created = Int(seconds)
                 var request: JSON = ["op": "capture", "created": created, "source": source, "kind": "text", "text": clip.text ?? ""]
                 switch clip.type {
                 case "image":
@@ -70,7 +101,7 @@ enum Pesty {
                     let directory = root.appending(path: "images", directoryHint: .isDirectory)
                     guard try directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true
                     else { throw Failure("Linked image directory refused") }
-                    let data = try bytes(directory.appending(path: name), max: 25 << 20)
+                    let data = try bytes(directory.appending(path: name), max: Images.maxInputBytes)
                     guard data.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
                         throw Failure("Unsupported Pesty image format")
                     }
@@ -95,17 +126,31 @@ enum Pesty {
                 request["label"] = board
                 try summary.count(capture(request))
             } catch {
-                summary.failed += 1
-                // Only our own and the core's messages, which never name files or content.
-                if summary.firstFailure == nil {
-                    summary.firstFailure = (error as? Failure)?.errorDescription
-                        ?? (error as? CoreError)?.message ?? "Cannot read source item"
-                }
+                summary.reject((error as? Failure)?.errorDescription
+                               ?? (error as? CoreError)?.message ?? "Cannot read source item")
             }
         }
-        // Import pinned copies first so a repeated history ID cannot discard the label.
-        for board in store.pinboards { for clip in board.items { autoreleasepool { save(clip, board: board.name) } } }
-        for clip in store.history.reversed() { autoreleasepool { save(clip, board: nil) } }
+        var memberships: [String: Set<String>] = [:]
+        for board in store.pinboards {
+            for entry in board.items {
+                if let id = entry.id { memberships[id, default: []].insert(board.name) }
+            }
+        }
+        for labels in memberships.values where labels.count > 1 {
+            summary.boardConflicts += 1
+            summary.reject("A pinned item belongs to multiple boards.")
+        }
+        for board in store.pinboards {
+            for entry in board.items {
+                guard let clip = entry.clip, !board.name.isEmpty else { summary.reject("Malformed Pesty pin"); continue }
+                if memberships[clip.id]?.count == 1 { autoreleasepool { save(clip, board: board.name) } }
+            }
+        }
+        for entry in store.history.reversed() {
+            guard let clip = entry.clip else { summary.reject("Malformed Pesty history item"); continue }
+            if memberships[clip.id] != nil { summary.duplicates += 1; continue }
+            autoreleasepool { save(clip, board: nil) }
+        }
         return summary
     }
 }

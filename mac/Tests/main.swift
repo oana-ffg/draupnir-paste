@@ -316,6 +316,7 @@ func verify(workspace: URL) throws {
     try verifyLock(workspace)
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
+    try verifyPestyConflicts(workspace)
     try verifyInterruptedMoves(workspace)
     try verifyStorage(workspace)
     try verifyArchiveCore()
@@ -487,4 +488,29 @@ do {
 } catch {
     print(error.localizedDescription)
     exit(1)
+}
+
+func verifyPestyConflicts(_ workspace: URL) throws {
+    let source = workspace.appending(path: "import-conflicts")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+    func clip(_ id: String, time: Double = 123) -> JSON {
+        ["id": id, "type": "text", "text": "example", "createdAt": time]
+    }
+    let history = [clip("pinned"), clip("conflict"), clip("broken"), clip("huge", time: 1e20), clip("plain")]
+    let boards: [JSON] = [
+        ["name": "First", "items": [clip("conflict"), ["id": "broken"]]],
+        ["name": "Second", "items": [clip("conflict")]],
+        ["name": String(repeating: "x", count: 129), "items": [clip("pinned")]]
+    ]
+    let store = source.appending(path: "store.json")
+    let original = try JSONSerialization.data(withJSONObject: ["history": history, "pinboards": boards])
+    try original.write(to: store)
+    var kept: [String] = []
+    let result = try Pesty.migrate(from: source, denied: [], ocr: { _ in throw Failure("No images") }) { item in
+        if item.string("label").utf8.count > 128 { throw CoreError(.invalid, "Invalid label") }
+        kept.append(item.string("importId"))
+        return ["class": "ordinary"]
+    }
+    try expect(kept == ["pesty:plain"] && result.saved == 1 && result.failed >= 4)
+    try expect(try Data(contentsOf: store) == original)
 }

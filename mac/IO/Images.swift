@@ -75,21 +75,12 @@ enum Images {
         return try encode(render(source, side: max(width, height)), as: type)
     }
 
-    /// The image as it is stored: a single-frame PNG, WebP or JPEG as it is
-    /// when it fits; HEIC as JPEG; TIFF as PNG; anything above 24 MP
-    /// downscaled. The size limit applies to the result. Text recognition and
-    /// the preview see only the primary frame, so an image with more frames
-    /// (an animation, a JPEG with embedded pictures) is stored as that frame
-    /// alone, re-encoded like TIFF or HEIC: what is kept is what was checked.
-    /// `kind` is `png`, `webp`, `jpeg`, `heic` or `tiff`.
+    /// Store only the oriented primary frame. The encoder receives a fresh
+    /// sRGB raster, never source metadata, profiles, comments or other frames.
     static func prepare(_ data: Data, kind: String) throws -> (kind: String, data: Data) {
         guard data.count <= maxInputBytes else { throw Failure.tooLarge }
         let (source, width, height) = try source(data, maxPixels: maxInputPixels)
         let pixels = width * height
-        let still = CGImageSourceGetCount(source) == 1
-        if ["png", "webp", "jpeg"].contains(kind), still, pixels <= maxPixels, data.count <= maxBytes {
-            return (kind, data)
-        }
         let photo = ["jpeg", "heic"].contains(kind)
         var side = max(width, height)
         if pixels > maxPixels {
@@ -99,8 +90,11 @@ enum Images {
         // A noisy picture can still exceed the limit: fall back to JPEG, then shrink.
         for _ in 0..<4 {
             let image = try render(source, side: side)
-            if !photo, let png = try? encode(image, as: "public.png"), png.count <= maxBytes { return ("png", png) }
-            let jpeg = try encode(image, as: "public.jpeg", quality: 0.9)
+            if !photo {
+                let png = try encode(raster(image, opaque: false), as: "public.png")
+                if png.count <= maxBytes { return ("png", png) }
+            }
+            let jpeg = try encode(raster(image, opaque: true), as: "public.jpeg", quality: 0.94)
             if jpeg.count <= maxBytes { return ("jpeg", jpeg) }
             side = side * 7 / 10
         }
@@ -114,7 +108,7 @@ enum Images {
         if png.count <= thumbnailBytes { return png }
         // Photos and detailed pictures: JPEG on white, smaller until it fits.
         for (side, quality) in [(thumbnailSide, 0.75), (thumbnailSide, 0.5), (thumbnailSide / 2, 0.5)] {
-            let jpeg = try encode(flatten(render(source, side: side)), as: "public.jpeg", quality: quality)
+            let jpeg = try encode(raster(render(source, side: side), opaque: true), as: "public.jpeg", quality: quality)
             if jpeg.count <= thumbnailBytes { return jpeg }
         }
         throw Failure.tooLarge
@@ -128,13 +122,16 @@ enum Images {
     }
 
     /// The picture on white, so transparent areas do not turn black in a JPEG.
-    private static func flatten(_ image: CGImage) throws -> CGImage {
-        guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
-                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { throw Failure.unreadable }
+    private static func raster(_ image: CGImage, opaque: Bool) throws -> CGImage {
+        let alpha: CGImageAlphaInfo = opaque ? .noneSkipLast : .premultipliedLast
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: space, bitmapInfo: alpha.rawValue) else { throw Failure.unreadable }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        context.fill(bounds)
+        if opaque {
+            context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            context.fill(bounds)
+        }
         context.draw(image, in: bounds)
         guard let flat = context.makeImage() else { throw Failure.unreadable }
         return flat

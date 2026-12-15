@@ -752,9 +752,42 @@ struct IOTests {
             throw Check(line: #line)
         } catch is OCR.Failed { /* Malformed image. */ }
 
-        // Stored formats: single-frame PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
-        try check(try Images.prepare(png, kind: "png") == ("png", png))
-        try check(try Images.prepare(webp, kind: "webp") == ("webp", webp))
+        // A single-frame PNG with both GPS and unstructured text. Confirm the
+        // source really carries both, then check the exact bytes sent to OCR.
+        let location: [CFString: Any] = [kCGImagePropertyGPSLatitude: 12.5, kCGImagePropertyGPSLatitudeRef: "N",
+            kCGImagePropertyGPSLongitude: 34.5, kCGImagePropertyGPSLongitudeRef: "E"]
+        let tagged = NSMutableData()
+        let encoder = CGImageDestinationCreateWithData(tagged, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(encoder, NSBitmapImageRep(data: png)!.cgImage!,
+                                   [kCGImagePropertyGPSDictionary: location] as CFDictionary)
+        try check(CGImageDestinationFinalize(encoder))
+        let text = Data("tEXtComment\0Synthetic private note".utf8)
+        var chunk = Data()
+        withUnsafeBytes(of: UInt32(text.count - 4).bigEndian) { chunk.append(contentsOf: $0) }
+        chunk.append(text)
+        let crc = text.withUnsafeBytes { UInt32(crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))) }
+        withUnsafeBytes(of: crc.bigEndian) { chunk.append(contentsOf: $0) }
+        var original = tagged as Data
+        original.insert(contentsOf: chunk, at: 33)
+        func located(_ data: Data) throws -> Bool {
+            let source = try Images.source(data).0
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let gps = CGImageSourceCopyMetadataAtIndex(source, 0, nil).flatMap {
+                CGImageMetadataCopyTagMatchingImageProperty($0, kCGImagePropertyGPSDictionary, kCGImagePropertyGPSLatitude)
+            }
+            return props?[kCGImagePropertyGPSDictionary] != nil || gps != nil
+        }
+        try check(try located(original) && original.range(of: text) != nil)
+        let cleaned = try Images.prepare(original, kind: "png")
+        try check(try !located(cleaned.data) && cleaned.data.range(of: text) == nil)
+        try check(try Images.prepare(original, kind: "png").data == cleaned.data)
+        var checked = Data()
+        let captured = try Clipboard.Clip("png", "", data: original).request(source: "Test", remote: false, created: 1) {
+            checked = $0
+            return ""
+        }
+        try check(captured["data"] as? String == cleaned.data.base64EncodedString() && checked == cleaned.data)
+        try check(try Images.prepare(webp, kind: "webp").kind == "png")
         let tiff = try Images.convert(png, to: "public.tiff")
         let fromTIFF = try Images.prepare(tiff, kind: "tiff")
         try check(fromTIFF.kind == "png" && (try Images.source(fromTIFF.data).1) == 256)
@@ -762,7 +795,7 @@ struct IOTests {
         let fromHEIC = try Images.prepare(heic, kind: "heic")
         try check(fromHEIC.kind == "jpeg" && fromHEIC.data.starts(with: [0xFF, 0xD8]))
         let jpeg = try Images.convert(png, to: "public.jpeg")
-        try check(try Images.prepare(jpeg, kind: "jpeg") == ("jpeg", jpeg))
+        try check(try Images.prepare(jpeg, kind: "jpeg").kind == "jpeg")
 
         // Checks see the primary frame alone, so an animation is never kept as
         // it is: only the still that was checked is stored.
