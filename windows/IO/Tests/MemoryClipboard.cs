@@ -18,10 +18,10 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal bool Busy, Excluded, Stopped;
     internal int Empties, FailedPosts;
     internal Func<int, uint, bool>? Fail;
-    internal Action? AfterPublish, Closed;
+    internal Action? AfterPublish, Closed, QueriedFormats;
     internal uint? LastReader { get; private set; }
     private int opening;
-    private bool opened;
+    private bool opened, written;
 
     public event Action? Changed;
     public IClipboardOwner? Owner { get; set; }
@@ -67,6 +67,20 @@ internal sealed class MemoryClipboard : IClipboardSystem
     public bool Close()
     {
         Check(opened, "balanced clipboard opens");
+        // Windows advertises conversions at CloseClipboard. Synthetic one-byte
+        // text stands in for all three encodings. Listing an alias is not a read.
+        if (written && Data.TryGetValue(ClipboardFormats.Unicode, out var text))
+        {
+            if (Data.TryAdd(16, BitConverter.GetBytes(0x0409))) Sequence++;
+            if (Data.TryAdd(1, text?.ToArray())) Sequence++;
+            if (Data.TryAdd(7, text?.ToArray())) Sequence++;
+        }
+        if (written && Data.TryGetValue(ClipboardFormats.DibV5, out var bitmap))
+        {
+            if (Data.TryAdd(2, null)) Sequence++;
+            if (Data.TryAdd(ClipboardFormats.Dib, bitmap?.ToArray())) Sequence++;
+        }
+        written = false;
         opened = false;
         Closed?.Invoke();
         return true;
@@ -80,6 +94,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
         Owner?.Destroyed();
         Data.Clear();
         Owned = true;
+        written = true;
         Sequence++;
     }
 
@@ -89,7 +104,16 @@ internal sealed class MemoryClipboard : IClipboardSystem
         if (Fail?.Invoke(Empties, format) == true) throw new Win32Exception(5);
         Writes.Add((opening, format));
         Data[format] = data?.ToArray();
-        if (data != null) Sequence++;
+        // An ordinary Set, even a delayed advertisement, can advance the
+        // counter. The render may or may not do so on different systems.
+        if (opened || AdvanceOnRender) Sequence++;
+    }
+
+    public uint[] FormatIds()
+    {
+        var ids = Data.Keys.ToArray();
+        QueriedFormats?.Invoke();
+        return ids;
     }
 
     public List<(uint Format, string? Name)> Formats() =>
@@ -115,6 +139,15 @@ internal sealed class MemoryClipboard : IClipboardSystem
         Data[13] = [value];
         Sequence++;
         Changed?.Invoke();
+    }
+
+    internal bool AdvanceOnRender;
+
+    internal void Amend(uint format, byte value)
+    {
+        Check(!opened, "another app cannot amend an open clipboard");
+        Data[format] = [value];
+        Sequence++;
     }
 
     internal byte? Request(uint process)
