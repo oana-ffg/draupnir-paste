@@ -141,6 +141,7 @@ func verifySyncCore(_ workspace: URL) throws {
     while listed == nil && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
     guard case .failure(let error) = listed, error.coreCode == .offline else { throw Failure("Listed devices without a relay") }
     try verifySyncTransitions(app, keychain, config: config)
+    try verifyReenable(app, keychain, config: config)
     try verifyJoinAndRevocation(app, keychain, config: config)
     // Only the revocation was urgent enough to notify, once.
     try expect(notified == ["This device was revoked, so sync has stopped."])
@@ -349,4 +350,42 @@ private func verifyJoinAndRevocation(_ app: App, _ keychain: FakeKeychain, confi
     try waitFor { !cloud.transitioning }
     try expect(cloud.state == .unpaired && keychain.items[.cloud] == nil)
     try expect(operations.suffix(2) == ["revoke", "forgetAccount"])
+}
+
+/// Re-enable while an old request is still in the Keychain. Its answer
+/// cannot change the new pairing or consume its only scheduled sync.
+private func verifyReenable(_ app: App, _ keychain: FakeKeychain, config: String) throws {
+    keychain.items[.cloud] = config
+    keychain.items[.cloudEnabled] = KeyItem.tag(of: config)
+    let gate = DispatchSemaphore(value: 0), lock = NSLock()
+    var reading = false, calls = 0, finished = false
+    var clock = Date.now.addingTimeInterval(-1)
+    let cloud = Cloud(app, now: { clock }, call: { _ in
+        lock.withLock { calls += 1 }
+        throw CoreError(.unauthorized, "Revoked")
+    })
+    cloud.restore()
+    keychain.onRead = { account in
+        guard account == .cloud, !Thread.isMainThread else { return }
+        lock.withLock { reading = true }
+        gate.wait()
+    }
+    let beforeLock = cloud.currentDecision()
+    try expect(beforeLock())
+    app.lock()
+    try expect(!beforeLock())
+    let beforeRestart = cloud.currentDecision()
+    cloud.syncNow()
+    try waitFor { lock.withLock { reading } }
+    clock = .now + 3600
+    cloud.disable()
+    cloud.enable()
+    try expect(!beforeRestart())
+    cloud.changed = { finished = true }
+    gate.signal()
+    try waitFor { finished }
+    keychain.onRead = { _ in }
+    try expect(lock.withLock { calls } == 0 && cloud.state == .on && cloud.nextSync == clock)
+    cloud.disable()
+    keychain.items[.cloud] = nil
 }

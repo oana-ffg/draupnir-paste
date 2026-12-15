@@ -142,11 +142,12 @@ final class Cloud {
             case .enrolling?, nil:
                 let enabled = try keys.read(.cloudEnabled)
                 // Keep a continuing outage's original deadline across restarts.
-                if enabled != tag && enabled != "enabled" || app.problems.entries[.sync]?.first?.action != nil {
+                let active = enabled == tag || enabled == "enabled"
+                if !active || app.problems.entries[.sync]?.first?.action != nil {
                     app.problems.clear(.sync)
                 }
                 // "enabled" is what versions before per-credential records stored.
-                set(enabled == tag || enabled == "enabled" ? .on : .off)
+                set(active ? .on : .off)
             }
         } catch {
             stop()
@@ -194,7 +195,11 @@ final class Cloud {
             guard let self else { return }
             self.syncing = false
             // Turned off, forgotten or revoked meanwhile.
-            guard started == self.epoch.current, self.state == .on else { return self.changed() }
+            guard started == self.epoch.current, self.state == .on else {
+                // A re-enable while the old request was running set "again".
+                if self.again { self.syncNow() }
+                return self.changed()
+            }
             self.synced(result)
         }
     }
@@ -300,6 +305,7 @@ final class Cloud {
             let result = Result { () throws -> JSON in
                 guard started == epoch.current else { throw Superseded() }
                 guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
+                guard started == epoch.current else { throw Superseded() }
                 var request = fields
                 request["op"] = op
                 request["config"] = config
@@ -345,19 +351,30 @@ final class Cloud {
 
     // MARK: What the user does in Settings
 
+    /// Authentication and modal alerts can run the main loop. A decision
+    /// applies only to the same pairing, while this Mac is still unlocked.
+    func currentDecision() -> () -> Bool {
+        let locks = app.locks, started = epoch.current
+        return { [weak self] in
+            guard let self else { return false }
+            return self.app.locks == locks && self.epoch.current == started && !self.transitioning
+        }
+    }
+
     /// Settings › Try Again after the sync settings could not be read.
     func tryAgain() { app.resume() }
 
     /// Create the first device of a new history on the user's own relay.
     func setUp() {
+        let current = currentDecision()
         authenticate("Set up encrypted history sync") { [weak self] _ in
-            guard let self, self.state == .unpaired, !self.transitioning else { return }
+            guard let self, current(), self.state == .unpaired else { return }
             let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
             input.placeholderString = "https://relay.example.org"
             guard confirm("Set up the first device", "Enter the HTTPS address of your own relay (see the Worker’s README).",
-                          action: "Continue", accessory: input) else { return }
+                          action: "Continue", accessory: input), current() else { return }
             let url = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard confirm("Create the first device?", "\(url)\n\nSync stays off until you turn it on.", action: "Create") else { return }
+            guard confirm("Create the first device?", "\(url)\n\nSync stays off until you turn it on.", action: "Create"), current() else { return }
             self.connect(["op": "bootstrap", "url": url]) { [weak self] in self?.presentEnrollment() }
         }
     }
@@ -366,7 +383,10 @@ final class Cloud {
     /// after authenticating. Neither is secret: enrolling also needs the
     /// credential, which stays here.
     func showEnrollment() {
-        authenticate("Show this Mac’s enrollment details") { [weak self] _ in self?.presentEnrollment() }
+        let current = currentDecision()
+        authenticate("Show this Mac’s enrollment details") { [weak self] _ in
+            if current() { self?.presentEnrollment() }
+        }
     }
 
     private func presentEnrollment() {
@@ -385,22 +405,25 @@ final class Cloud {
 
     /// Join a history with a pairing code from a paired device.
     func join() {
+        let current = currentDecision()
         authenticate("Join encrypted history sync") { [weak self] _ in
-            guard let self, self.state == .unpaired, !self.transitioning else { return }
+            guard let self, current(), self.state == .unpaired else { return }
             let input = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
             guard confirm("Enter a pairing code", "On a paired device, choose Pair Another Device in Draupnir’s sync "
                           + "settings and copy its pairing code. Bring it to this computer over a private channel you trust and "
-                          + "paste it here.", action: "Continue", accessory: input) else { return }
+                          + "paste it here.", action: "Continue", accessory: input), current() else { return }
             let code = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             input.stringValue = ""
             let endpoint: String
             do { endpoint = try Pairing.endpoint(of: code) } catch { return self.app.alert(error.localizedDescription) }
             guard confirm("Join the history at this relay?", "\(endpoint)\n\nJoin only a relay you set up yourself. "
-                          + "Sync stays off until you turn it on.", action: "Join") else { return }
+                          + "Sync stays off until you turn it on.", action: "Join"), current() else { return }
             self.connect(["op": "join", "config": code]) { [weak self] in
-                self?.devicesChanged()
-                if confirm("This Mac joined your history", "Turn sync on now?", action: "Turn On Sync", cancel: "Not Now") {
-                    self?.enable()
+                guard let self else { return }
+                let joined = self.currentDecision()
+                self.devicesChanged()
+                if confirm("This Mac joined your history", "Turn sync on now?", action: "Turn On Sync", cancel: "Not Now"), joined() {
+                    self.enable()
                 }
             }
         }
@@ -441,8 +464,8 @@ final class Cloud {
                 self.stopped(.store, error)
             case .failure(let error) where error.coreCode == .accountMismatch && !forgetFirst:
                 self.restore()
-                guard self.state == .unpaired, locks == self.app.locks,
-                      self.confirmForget(), locks == self.app.locks else { return }
+                let current = self.currentDecision()
+                guard self.state == .unpaired, locks == self.app.locks, self.confirmForget(), current() else { return }
                 self.connect(request, forgetFirst: true, then: then)
             case .failure(let error):
                 self.restore()
@@ -489,8 +512,9 @@ final class Cloud {
         guard state == .off, !transitioning else { return }
         let endpoint: String
         do { endpoint = try self.endpoint() } catch { return app.alert(error.localizedDescription) }
+        let current = currentDecision()
         authenticate("Turn on encrypted history sync") { [weak self] _ in
-            guard confirm("Turn on sync?", "\(Cloud.explanation)\n\nRelay: \(endpoint)", action: "Turn On") else { return }
+            guard current(), confirm("Turn on sync?", "\(Cloud.explanation)\n\nRelay: \(endpoint)", action: "Turn On"), current() else { return }
             self?.enable()
         }
     }
@@ -509,7 +533,9 @@ final class Cloud {
     }
 
     func turnOff() {
-        guard state == .on, confirm("Turn off sync?", "Local history and the pairing stay on this Mac.", action: "Turn Off") else { return }
+        let current = currentDecision()
+        guard state == .on, !transitioning,
+              confirm("Turn off sync?", "Local history and the pairing stay on this Mac.", action: "Turn Off"), current() else { return }
         disable()
     }
 
@@ -543,11 +569,10 @@ final class Cloud {
         guard state == .on || state == .off, !transitioning else { return }
         let endpoint: String
         do { endpoint = try self.endpoint() } catch { return app.alert(error.localizedDescription) }
-        let locks = app.locks, started = epoch.current
-        let current = { [weak self] in self?.app.locks == locks && self?.epoch.current == started }
+        let current = currentDecision(), started = epoch.current
         authenticate("Make a pairing code") { [weak self] _ in
             guard current(), confirm("Pair another device?", "Draupnir makes a one-time pairing code for \(endpoint). It works once, "
-                                     + "within 10 minutes. Anyone who has it can join your history.", action: "Make Code") else { return }
+                                     + "within 10 minutes. Anyone who has it can join your history.", action: "Make Code"), current() else { return }
             self?.request("pair", epoch: started) { result in
                 guard current() else { return }
                 self?.finished(result) { reply in
@@ -582,9 +607,9 @@ final class Cloud {
 
     /// Revoke a device, this Mac included. Revoking this Mac also forgets its pairing.
     func revoke(_ device: SyncDevice) {
-        let started = epoch.current
+        let current = currentDecision(), started = epoch.current
         authenticate("Revoke a device") { [weak self] _ in
-            guard let self, started == self.epoch.current, confirm(device.revokeTitle, device.revokeMessage, action: "Revoke")
+            guard let self, current(), confirm(device.revokeTitle, device.revokeMessage, action: "Revoke"), current()
             else { return }
             if device.current { return self.revokeThisMac(device) }
             self.request("revoke", ["deviceId": device.id], epoch: started) { [weak self] result in
@@ -624,9 +649,10 @@ final class Cloud {
 
     /// Unbind this Mac from its history so it can be paired again.
     func forget() {
+        let current = currentDecision()
         guard state != .unpaired, state != .unknown, !transitioning,
               confirm("Forget the pairing on this Mac?", "Sync stops. Clips and pending changes stay here for this account. New unpaired clips may sync to the next account. "
-                      + "Its credential stays valid on the relay until another device revokes it.", action: "Forget")
+                      + "Its credential stays valid on the relay until another device revokes it.", action: "Forget"), current()
         else { return }
         forgetPairing()
     }
