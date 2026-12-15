@@ -13,7 +13,14 @@ internal static class RecoveryTests
         public byte[] Unprotect(byte[] data) => [.. data];
     }
 
-    internal static void Run()
+    private static void Refuses(Action check, string reason)
+    {
+        try { check(); }
+        catch (FormatException) { return; }
+        throw new Exception(reason);
+    }
+
+    private static void Storage()
     {
         var old = new StoragePaths("/work/images", null);
         var move = new StorageMove(old, new("/work/elsewhere", null));
@@ -23,11 +30,42 @@ internal static class RecoveryTests
             && !archive.MayDisable(new([], [(CoreCode.StorageUnavailable, "offline")])) && archive.MayDisable(new([], [])),
             "Only a verified empty archive can be disabled");
         foreach (var invalid in new[] { "/work/images/inside", "/work/IMAGES", "/work", "/profile/data" })
-        {
-            try { new StorageMove(old, new(old.Blobs, invalid)).Validate("/profile"); throw new Exception("Overlapping move allowed"); }
-            catch (FormatException) { Require(invalid.Length > 0, "Overlapping folders refused"); }
-        }
+            Refuses(() => new StorageMove(old, new(old.Blobs, invalid)).Validate("/profile"), "Overlapping move allowed");
         move.Validate("/profile");
+        var committed = new StoragePaths(@"\\?\C:\Users\Runner Account\Images", null);
+        string resolved = StorageFolder.LocalName(@"C:\Users\RUNNER~1\Images", committed.Blobs,
+            path => path.Replace("RUNNER~1", "Runner Account", StringComparison.Ordinal));
+        Require(StorageFolder.Display(resolved) == @"C:\Users\Runner Account\Images" && StorageFolder.Same(committed.Blobs, resolved),
+            "Use the final long name from the selected directory handle");
+        Require(StorageFolder.Display(@"\\?\UNC\server\folder") == @"\\server\folder" &&
+            StorageFolder.Display(@"\\?\Volume{abc}\dir") == @"\\?\Volume{abc}\dir", "Display UNC and preserve volume namespaces");
+        foreach (var invalid in new[] { @"\\?\D:\data", @"\\?\UNC\server\folder", @"\\?\S:\elsewhere" })
+            Refuses(() => StorageFolder.LocalName(@"S:\data", invalid, path => path), "Redirected drive allowed");
+        var direct = new StoragePaths(@"C:\Users\Runner Account\images\", null);
+        Require(committed.SameFolders(direct) && !new StorageMove(committed, direct).ImagesChanged, "Verbatim and direct names identify the same image folder");
+        foreach (var nested in new[] { @"C:\Users\Runner Account\Images\archive", @"C:\Profile\inside" })
+            Refuses(() => new StorageMove(committed, committed with { Archive = nested }).Validate(@"\\?\C:\Profile"),
+                "Verbatim parent allowed a nested archive");
+        new StorageMove(committed, committed with { Archive = @"C:\Users\Runner Account\Images2" }).Validate(@"C:\Profile");
+        var preferences = Directory.CreateTempSubdirectory("Storage-");
+        try
+        {
+            var profile = new ProfileStore(preferences.FullName, new AccountTests.Protector());
+            var active = new AccountCoordinator(profile, _ => throw new Exception("relay contact"), TimeProvider.System);
+            var saved = new StoragePaths(profile.Images, null);
+            var hint = new StoragePaths(profile.Images + Path.DirectorySeparatorChar, null);
+            Require(hint.SameFolders(saved), "Equivalent storage hint");
+            active.SetStorage(hint);
+            active.SetStorage(saved);
+            Require(profile.LoadSettings().Value.Blobs == saved.Blobs, "Persist the exact core name even for an equivalent hint");
+        }
+        finally { preferences.Delete(true); }
+    }
+
+    internal static void Run()
+    {
+        Storage();
+        var moved = new StoragePaths("/work/elsewhere", null);
         string[] names = ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm", "keys.dat.bak",
             "settings.dat", "profile.dat", "accounts.dat", "history.sqlite.spool", "images"];
         for (int stop = 1; stop <= names.Length; stop++)
@@ -69,8 +107,8 @@ internal static class RecoveryTests
                 Require(!fresh.Active && fresh.Value.SyncConfig == null && fresh.Value.Paused && fresh.Review && !restart.HasHistory &&
                     restart.ResumeMove() == null, "Old account stays parked after interrupted recovery");
                 Directory.CreateDirectory(Path.Combine(store.Root, "settings.dat"));
-                try { fresh.SetStorage(move.After); throw new Exception("Could not simulate failed preferences write"); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Require(fresh.Value.Blobs == move.After.Blobs, "Display reflects committed folders on preference failure"); }
+                try { fresh.SetStorage(moved); throw new Exception("Could not simulate failed preferences write"); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Require(fresh.Value.Blobs == moved.Blobs, "Display reflects committed folders on preference failure"); }
                 File.WriteAllText(restart.Database + "-wal", "orphan");
                 Require(restart.HasHistory && restart.MissingDatabase, "Orphan sidecars block fresh history creation");
             }

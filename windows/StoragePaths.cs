@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -9,6 +8,12 @@ namespace Draupnir;
 // The database owns both paths after the first open. Later open arguments are hints only.
 internal sealed record StoragePaths(string Blobs, string? Archive)
 {
+    internal string ImagesText => StorageFolder.Display(Blobs);
+    internal string? ArchiveText => Archive == null ? null : StorageFolder.Display(Archive);
+
+    internal bool SameFolders(StoragePaths other) =>
+        StorageFolder.Same(Blobs, other.Blobs) && StorageFolder.Same(Archive, other.Archive);
+
     internal static async Task<StoragePaths> ReadAsync()
     {
         var reply = await Core.CallAsync(new { op = "storage" });
@@ -26,24 +31,16 @@ internal sealed record StoragePaths(string Blobs, string? Archive)
 
 internal sealed record StorageMove(StoragePaths Before, StoragePaths After)
 {
-    internal bool ImagesChanged => !Same(Before.Blobs, After.Blobs);
+    internal bool ImagesChanged => !StorageFolder.Same(Before.Blobs, After.Blobs);
     internal bool Disabling => Before.Archive != null && After.Archive == null;
     internal bool MayDisable(ArchivePage page) => Disabling && page.Items.Count == 0 && page.Problems.Count == 0;
 
-    private static bool Same(string? left, string? right) => string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
-    private static bool Overlap(string left, string right)
-    {
-        static string Folder(string path) => Path.TrimEndingDirectorySeparator(path) + Path.DirectorySeparatorChar;
-        return Folder(left).StartsWith(Folder(right), StringComparison.OrdinalIgnoreCase) ||
-               Folder(right).StartsWith(Folder(left), StringComparison.OrdinalIgnoreCase);
-    }
-
     internal void Validate(string profile)
     {
-        if (After.Archive != null && Overlap(After.Blobs, After.Archive) ||
-            ImagesChanged && (Overlap(After.Blobs, Before.Blobs) || Overlap(After.Blobs, profile)) ||
-            After.Archive is { } archive && !Same(Before.Archive, archive) &&
-            (Overlap(archive, profile) || Before.Archive != null && Overlap(archive, Before.Archive)))
+        if (After.Archive != null && StorageFolder.Overlap(After.Blobs, After.Archive) ||
+            ImagesChanged && (StorageFolder.Overlap(After.Blobs, Before.Blobs) || StorageFolder.Overlap(After.Blobs, profile)) ||
+            After.Archive is { } archive && !StorageFolder.Same(Before.Archive, archive) &&
+            (StorageFolder.Overlap(archive, profile) || Before.Archive != null && StorageFolder.Overlap(archive, Before.Archive)))
             throw new FormatException("Choose separate folders outside the profile and the current storage folders.");
     }
 }
