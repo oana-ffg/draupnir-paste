@@ -148,6 +148,15 @@ final class HistoryModel: ObservableObject {
             // Nil: history was already open and nothing was checked again.
             if let opened = try await core.open() { problems.set(.history, opened) }
             ready = true
+        } catch is HistoryKeyMissing where services.system.protectedDataAvailable {
+            problems.set(.history, [Problems.Entry(code: "history_key_missing",
+                message: "The key for this encrypted history is missing. Try opening it again before starting fresh.",
+                actions: [.setHistoryAside])])
+            return
+        } catch where SyncSchedule.code(of: error) == .newerSchema {
+            problems.set(.history, [Problems.Entry(code: CoreError.Code.newerSchema.rawValue,
+                message: "A newer Draupnir wrote this history. Update the app to open it.")])
+            return
         } catch {
             problems.set(.history, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                    message: "History could not be opened. " + Self.describe(error))])
@@ -158,6 +167,15 @@ final class HistoryModel: ObservableObject {
         await load()
         if userInitiated { schedule.reset(); stopped = nil }
         scheduleSync(in: 0)
+    }
+
+    func setHistoryAside() async {
+        guard !ready, active, services.system.protectedDataAvailable,
+              problems.all.contains(where: { $0.actions.contains(.setHistoryAside) }) else { return }
+        do {
+            try await core.setHistoryAside()
+            await refresh(userInitiated: true)
+        } catch { failure = "Could not move history aside. " + Self.describe(error) }
     }
 
     private func loadAccount() async {

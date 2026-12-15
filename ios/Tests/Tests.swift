@@ -34,6 +34,7 @@ struct Tests {
         let directory = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
         try await privacy(directory)
         try packaging()
+        try await recovery(directory)
         try outbox(directory.appending(path: "outbox"))
         try await input(directory.appending(path: "input"))
         try await providers(directory.appending(path: "providers"))

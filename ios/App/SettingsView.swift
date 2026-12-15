@@ -5,6 +5,7 @@ import VisionKit
 struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: HistoryModel
+    @State private var movingHistory = false
     @State private var scanning = false
     @State private var manual = ""
     @State private var pending: HistoryModel.Change?
@@ -66,6 +67,12 @@ struct SettingsView: View {
             } message: { change in
                 Text(confirmation(change))
             }
+            .alert("Move the old database aside and start fresh?", isPresented: $movingHistory) {
+                Button("Move aside and start fresh", role: .destructive) { Task { await model.setHistoryAside() } }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("The encrypted history and images stay together on this device. They cannot be read without their old key. Draupnir starts a new history and keeps your sync settings.")
+            }
             .alert("Discard shares?", isPresented: Binding(get: { discarding != nil }, set: { if !$0 { discarding = nil } }),
                    presenting: discarding) { ids in
                 Button("Discard", role: .destructive) { Task { await model.discard(ids) } }
@@ -80,6 +87,8 @@ struct SettingsView: View {
     @ViewBuilder
     private func action(_ action: Problems.Action) -> some View {
         switch action {
+        case .setHistoryAside:
+            Button("Move history aside…") { movingHistory = true }.buttonStyle(.borderless)
         case .retryImports:
             Button("Retry import") { Task { await model.retryImports() } }.buttonStyle(.borderless)
         case .syncNow:

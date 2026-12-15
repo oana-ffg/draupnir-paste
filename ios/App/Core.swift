@@ -231,13 +231,13 @@ actor Core {
     private let preferences: any Preferences
     private let pairing: any PairingStore
     private let outbox: @Sendable () throws -> Outbox
-    private let history: @Sendable () throws -> History
+    private let history: HistoryStore
     private let recognize: @Sendable (CGImage) throws -> String
     private var opened = false
 
     init(bridge: Bridge, preferences: any Preferences, pairing: any PairingStore,
          outbox: @escaping @Sendable () throws -> Outbox,
-         history: @escaping @Sendable () throws -> History,
+         history: HistoryStore,
          recognize: @escaping @Sendable (CGImage) throws -> String) {
         self.bridge = bridge
         self.preferences = preferences
@@ -256,7 +256,7 @@ actor Core {
     /// as private clips.
     func open() throws -> [CoreProblem]? {
         if opened { return nil }
-        let history = try history()
+        let history = try history.open()
         struct Opened: Decodable { let problems: [CoreProblem]? }
         let reply = try bridge.call("open", [
             "db": history.directory.appending(path: "history.db").path,
@@ -265,6 +265,11 @@ actor Core {
         ], as: Opened.self)
         opened = true
         return reply.problems ?? []
+    }
+
+    func setHistoryAside() throws {
+        guard !opened else { throw Problem("History is already open.") }
+        try history.moveAside()
     }
 
     /// One keyset page, newest first, older than `cursor`.

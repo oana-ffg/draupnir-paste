@@ -10,11 +10,8 @@ extension Services {
         pairing: KeychainPairing(),
         clock: SystemTime(),
         outbox: { try Storage.outbox(initialize: true) },
-        history: {
-            let directory = try Storage.folder(.applicationSupportDirectory, name: "Draupnir")
-            let empty = try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
-            return History(directory: directory, key: try Secret.history.key(create: empty))
-        },
+        history: HistoryStore(directory: { try Storage.folder(.applicationSupportDirectory, name: "Draupnir") },
+                              read: { try Secret.history.read() }, create: { try Secret.history.key(create: true) }),
         recognize: ImageCapture.recognize,
         authenticator: { DeviceOwner() },
         pasteboard: GeneralPasteboard(),

@@ -110,11 +110,12 @@ final class ModelRig {
         try outbox.ensureGeneration()
         history = History(directory: directory, key: Data(count: 32))
     }
-    func model() -> HistoryModel {
+    func model(storage: HistoryStore? = nil) -> HistoryModel {
         let (outbox, history, phone) = (outbox, history, phone)
         return HistoryModel(services: Services(
             bridge: calls.bridge, preferences: preferences, pairing: pairing, clock: clock,
-            outbox: { outbox }, history: { history }, recognize: { _ in "" },
+            outbox: { outbox }, history: storage ?? HistoryStore(directory: { history.directory },
+                read: { history.key }, create: { fatalError("Unexpected key creation") }), recognize: { _ in "" },
             authenticator: { phone }, pasteboard: phone, system: phone))
     }
 

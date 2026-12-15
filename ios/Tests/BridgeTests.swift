@@ -30,7 +30,8 @@ extension Tests {
         let preferences = MemoryPreferences()
         let core = Core(bridge: faults.bridge, preferences: preferences, pairing: MemoryPairing(),
                         outbox: { outbox },
-                        history: { History(directory: directory, key: key) },
+                        history: HistoryStore(directory: { directory }, read: { key },
+                                              create: { fatalError("Unexpected key creation") }),
                         recognize: { try recognition.recognize($0) })
         let rig = Rig(core: core, outbox: outbox, recognition: recognition, faults: faults,
                       preferences: preferences, database: directory.appending(path: "history.db"), key: key)

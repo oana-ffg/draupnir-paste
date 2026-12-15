@@ -11,7 +11,7 @@ struct Services {
     /// The shared outbox. The app initializes it; the extension never does.
     let outbox: @Sendable () throws -> Outbox
     /// The history folder and its key.
-    let history: @Sendable () throws -> History
+    let history: HistoryStore
     let recognize: @Sendable (CGImage) throws -> String
     /// A new authentication context for each attempt.
     let authenticator: @MainActor () -> any Authenticator
@@ -82,4 +82,43 @@ protocol System {
     var protectedDataAvailable: Bool { get }
     /// Ask iOS for a background refresh. iOS declining by design is not an error.
     func scheduleRefresh() async throws
+}
+
+/// A positive Keychain "not found" for a populated database is distinct
+/// from missing access, an invalid key, or a temporarily locked phone.
+struct HistoryKeyMissing: Error {}
+
+struct HistoryStore: Sendable {
+    let directory: @Sendable () throws -> URL
+    let read: @Sendable () throws -> Data?
+    let create: @Sendable () throws -> Data
+
+    func open() throws -> History {
+        let folder = try directory()
+        if let key = try read() {
+            guard key.count == 32 else { throw Problem("Invalid history key. Data was preserved.") }
+            return History(directory: folder, key: key)
+        }
+        let contents = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        if contents.isEmpty { return History(directory: folder, key: try create()) }
+        if contents.contains("history.db"), try hasDatabase(folder) { throw HistoryKeyMissing() }
+        throw Problem("History storage is incomplete. Data was preserved.")
+    }
+
+    private func hasDatabase(_ folder: URL) throws -> Bool {
+        let attributes = try FileManager.default.attributesOfItem(atPath: folder.appending(path: "history.db").path)
+        return attributes[.type] as? FileAttributeType == .typeRegular
+            && (attributes[.size] as? NSNumber)?.uint64Value ?? 0 > 0
+    }
+
+    /// Recheck both the directory and key after confirmation, without
+    /// creating any key or opening a database. Keep sidecars and blobs together.
+    func moveAside() throws {
+        let source = try directory()
+        guard try read() == nil, try hasDatabase(source) else {
+            throw Problem("History changed. Try opening it again.")
+        }
+        let destination = source.deletingLastPathComponent().appending(path: "Draupnir-preserved-\(UUID())")
+        try FileManager.default.moveItem(at: source, to: destination)
+    }
 }
