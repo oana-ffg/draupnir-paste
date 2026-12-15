@@ -216,6 +216,16 @@ impl State {
                 status(204)
             }
             "/v2/policy" => {
+                if let Some(current) = &self.policy
+                    && current != &body
+                    && (current["at"].as_i64(), s(current, "nonce"))
+                        >= (body["at"].as_i64(), s(&body, "nonce"))
+                {
+                    return Reply {
+                        status: 409,
+                        ..reply(current.clone())
+                    };
+                }
                 self.policy = Some(body);
                 status(204)
             }
@@ -1680,6 +1690,9 @@ fn only_an_authenticated_newer_policy_is_adopted() -> Result<()> {
     relay.state.borrow_mut().policy = Some(forged);
     b.sync()?;
     assert_eq!(b.store.borrow().days()?, 7);
+    // Observe the authenticated repair before editing it. Without this
+    // pull the two writes are concurrent and the nonce breaks their tie.
+    a.sync()?;
     // ...nor hand back an older one a device of the account set.
     a.native("retention", json!({"days":90}))?;
     a.sync()?;
@@ -3690,5 +3703,31 @@ fn lost_object_repairs_only_from_an_already_applied_version() -> Result<()> {
     a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
     a.sync()?;
     assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn rejected_policy_write_adopts_only_the_authenticated_winner() -> Result<()> {
+    for forged in [false, true] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        a.sync()?;
+        let nonce = Uuid::new_v4().to_string();
+        let at = now() + 100;
+        let mac = policy_mac(&a.root(), if forged { 1 } else { 0 }, at, &nonce);
+        relay.state.borrow_mut().policy = Some(json!({"days":0,"at":at,"nonce":nonce,"mac":mac}));
+        a.native("retention", json!({"days":1}))?;
+        let result = a.sync_once();
+        if forged {
+            assert!(result.is_err());
+            assert_eq!(a.store.borrow().days()?, 1);
+            assert!(a.store.borrow().setting("policyDirty")?.is_some());
+        } else {
+            result?;
+            assert_eq!(a.store.borrow().days()?, 0);
+            assert_eq!(relay.state.borrow().days(), Some(0));
+            assert!(a.store.borrow().setting("policyDirty")?.is_none());
+        }
+    }
     Ok(())
 }

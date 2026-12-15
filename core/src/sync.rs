@@ -103,6 +103,18 @@ fn policy_mac(root: &[u8; 32], days: i64, at: i64, nonce: &str) -> String {
     )
     .as_bytes())
 }
+impl Policy {
+    fn authentic(&self, root: &[u8; 32]) -> bool {
+        (0..=36500).contains(&self.days)
+            && (0..=9_007_199_254_740_991).contains(&self.at)
+            && self.mac == policy_mac(root, self.days, self.at, &self.nonce)
+    }
+
+    fn order(&self) -> (i64, &str) {
+        (self.at, &self.nonce)
+    }
+}
+
 /// Lets a joining device check its account key against the relay.
 fn key_check(root: &[u8; 32]) -> String {
     b64(blake3::keyed_hash(root, b"draupnir/keycheck/v1").as_bytes())
@@ -1036,15 +1048,13 @@ impl Store {
     ) -> Result<Option<Policy>> {
         let adopted: i64 = self.setting("policyAt")?.map_or(Ok(0), |at| at.parse())?;
         let dirty = self.setting("policyDirty")?.is_some();
+        let adopted_nonce = self.setting("policy")?;
         if let Some(policy) = remote
             && !dirty
-            && policy.mac == policy_mac(root, policy.days, policy.at, &policy.nonce)
-            && (0..=36500).contains(&policy.days)
-            && policy.at >= adopted
+            && policy.authentic(root)
+            && policy.order() >= (adopted, adopted_nonce.as_deref().unwrap_or_default())
         {
-            if policy.at > adopted
-                || self.setting("policy")?.as_deref() != Some(policy.nonce.as_str())
-            {
+            if policy.at > adopted || adopted_nonce.as_deref() != Some(policy.nonce.as_str()) {
                 self.set_days(policy.days, false)?;
                 self.policy_sent(policy)?;
             }
@@ -2067,8 +2077,23 @@ impl<'h, H: Host> Session<'h, H> {
             .host
             .store(|db| db.reconcile_policy(root, page.policy.as_ref()))?;
         if let Some(policy) = policy {
-            self.client.policy(&policy)?;
-            self.host.store(|db| db.policy_sent(&policy))?;
+            let winner = self.client.policy(&policy)?;
+            self.host.store(|db| {
+                if let Some(current) = winner {
+                    check(
+                        current.authentic(root) && current.order() > policy.order(),
+                        "error",
+                        "The relay returned an invalid retention policy.",
+                    )?;
+                    // Preserve a second local edit made while this was in flight.
+                    if db.days()? == policy.days {
+                        db.set_days(current.days, false)?;
+                    }
+                    db.policy_sent(&current)
+                } else {
+                    db.policy_sent(&policy)
+                }
+            })?;
         }
         if self.host.store(|db| db.check_epoch(&page.epoch))? {
             return Ok(true);

@@ -632,11 +632,19 @@ impl Client {
         self.empty("receipt", json!({"items":items}))
     }
 
-    pub fn policy(&self, policy: &Policy) -> Result<()> {
-        self.empty(
+    pub fn policy(&self, policy: &Policy) -> Result<Option<Policy>> {
+        let reply = self.post(
             "policy",
-            json!({"days":policy.days,"at":policy.at,"nonce":policy.nonce,"mac":policy.mac}),
-        )
+            &json!({"days":policy.days,"at":policy.at,"nonce":policy.nonce,"mac":policy.mac}),
+            JSON_LIMIT,
+        )?;
+        if reply.status == 409 {
+            return serde_json::from_slice(&reply.body)
+                .map(Some)
+                .map_err(|_| invalid_response());
+        }
+        checked(reply)?;
+        Ok(None)
     }
 
     /// Store the account key check unless one exists. Returns the stored one.
