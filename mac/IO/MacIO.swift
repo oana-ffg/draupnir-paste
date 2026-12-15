@@ -1,14 +1,16 @@
 import AppKit
 
 /// The Mac side of Draupnir's clipboard: capture, paste, copy and the agent
-/// socket. Every access to the general pasteboard happens on one queue.
+/// socket. Every access to the pasteboard happens on one queue.
 final class MacIO {
+    /// The general pasteboard, except in the footprint probe.
+    private let board: NSPasteboard
     private let agent: (Data) -> Data
     private let agentProblem: (String) -> Void
     private var server: AgentSocket?
     private var timer: DispatchSourceTimer?
     private let boardQueue = DispatchQueue(label: "Draupnir.pasteboard", qos: .userInitiated)
-    private lazy var watcher = ClipboardWatcher(board: .general, queue: boardQueue, origin: {
+    private lazy var watcher = ClipboardWatcher(board: board, queue: boardQueue, origin: {
         let app = NSWorkspace.shared.frontmostApplication
         return .init(bundle: app?.bundleIdentifier, name: app?.localizedName)
     }, fullscreen: { PasteTarget.current()?.fullscreen == true }, ocr: OCR.text(in:), deliver: capture)
@@ -17,8 +19,9 @@ final class MacIO {
 
     /// `capture` receives capture requests on a background queue, in copy
     /// order, and skips and access changes on the pasteboard queue.
-    init(agent: @escaping (Data) -> Data, capture: @escaping (ClipboardWatcher.Event) -> Void,
+    init(board: NSPasteboard, agent: @escaping (Data) -> Data, capture: @escaping (ClipboardWatcher.Event) -> Void,
          agentProblem: @escaping (String) -> Void) {
+        self.board = board
         self.agent = agent
         self.capture = capture
         self.agentProblem = agentProblem
@@ -57,7 +60,7 @@ final class MacIO {
     /// is still up, so an unrestorable clipboard can be explained inline.
     func preflight(completion: @escaping (ClipboardSnapshot) -> Void) {
         boardQueue.async {
-            let snapshot = ClipboardSnapshot.take(.general)
+            let snapshot = ClipboardSnapshot.take(self.board)
             DispatchQueue.main.async { completion(snapshot) }
         }
     }
@@ -67,11 +70,11 @@ final class MacIO {
     func copy(item: [String: Any], concealed: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
         boardQueue.async {
             let result = Result {
-                let count = try Paste.copy(PasteContent(item), concealed: concealed, to: .general)
+                let count = try Paste.copy(PasteContent(item), concealed: concealed, to: self.board)
                 self.watcher.own(count)
                 guard concealed else { return }
                 self.boardQueue.asyncAfter(deadline: .now() + MacIO.concealedSeconds) {
-                    if let cleared = Paste.clear(.general, ifStill: count) { self.watcher.own(cleared) }
+                    if let cleared = Paste.clear(self.board, ifStill: count) { self.watcher.own(cleared) }
                 }
             }
             DispatchQueue.main.async { completion(result) }
@@ -82,7 +85,7 @@ final class MacIO {
     /// hid. `allowUnrestorable` is the user's confirmation after the preflight.
     func paste(item: [String: Any], target: String, concealed: Bool, prepared: ClipboardSnapshot?,
                allowUnrestorable: Bool, completion: @escaping (Result<Paste.Outcome, Error>) -> Void) {
-        let key = PasteKey.current()
+        let key = KeyLayout.pasteKey()
         let deadline = DispatchTime.now() + 5
         boardQueue.async {
             let result = Result {
@@ -108,7 +111,7 @@ final class MacIO {
         else { throw Paste.Abort(.error, "Could not prepare the paste keystroke.") }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        return try Paste.transaction(.general, content: content, concealed: concealed, prepared: prepared,
+        return try Paste.transaction(board, content: content, concealed: concealed, prepared: prepared,
                                      allowUnrestorable: allowUnrestorable, deadline: deadline,
                                      connected: connected, verify: {
             guard let current = PasteTarget.current() else { return false }
@@ -141,7 +144,7 @@ final class MacIO {
                 DispatchTime.now() + .milliseconds(Int($0.int64Value - Int64(Date().timeIntervalSince1970 * 1000)))
             }
             // Text Input Sources answer only on the main thread, which never waits on this queue.
-            let key = DispatchQueue.main.sync { PasteKey.current() }
+            let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }
             let outcome = try boardQueue.sync {
                 try inject(PasteContent(["kind": "text", "text": text]), target: target,
                            concealed: reply["concealed"] as? Bool == true, prepared: nil, allowUnrestorable: false,

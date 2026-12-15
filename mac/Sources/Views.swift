@@ -66,7 +66,7 @@ final class ActionItem: NSMenuItem {
 
 @discardableResult
 func confirm(_ title: String, _ body: String, action: String? = nil, cancel: String = "Cancel",
-             accessory: NSView? = nil) -> Bool {
+             accessory: NSView? = nil, focus: NSView? = nil) -> Bool {
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = body
@@ -74,24 +74,29 @@ func confirm(_ title: String, _ body: String, action: String? = nil, cancel: Str
     alert.window.sharingType = .none
     alert.addButton(withTitle: action ?? "OK")
     if action != nil { alert.addButton(withTitle: cancel).keyEquivalent = "\u{1b}" }
-    if let field = accessory as? NSTextField { alert.window.initialFirstResponder = field }
+    if let field = focus ?? accessory as? NSTextField { alert.window.initialFirstResponder = field }
     return alert.runModal() == .alertFirstButtonReturn
 }
 
-func authenticate(_ reason: String, completion: @escaping (LAContext) -> Void) {
+/// Ask for the login password or Touch ID. `cancelled` runs when the user
+/// does not authenticate, after any failure was shown.
+func authenticate(_ reason: String, cancelled: @escaping () -> Void = {}, completion: @escaping (LAContext) -> Void) {
     let context = LAContext()
     context.localizedReason = reason
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
         DispatchQueue.main.async {
-            if success { completion(context) }
-            else if ![LAError.userCancel, .systemCancel, .appCancel].contains((error as? LAError)?.code ?? .authenticationFailed) {
+            if success { return completion(context) }
+            if ![LAError.userCancel, .systemCancel, .appCancel].contains((error as? LAError)?.code ?? .authenticationFailed) {
                 confirm("Authentication failed", error?.localizedDescription ?? "Access denied.")
             }
+            cancelled()
         }
     }
 }
 
 final class Card: NSView {
+    /// History clips, vault entries (never shown) or archived items (no previews).
+    enum Style { case history, vault, archive }
     static let imageKinds: Set<String> = ["png", "webp", "jpeg"]
     /// The preview's longest side: the content area's width at 2× scale.
     static let previewSide = 392
@@ -114,7 +119,8 @@ final class Card: NSView {
     private let preview: NSImageView?
     private var requested = false
 
-    init(_ clip: JSON, number: Int?, locked: Bool, thumbnails: Thumbnails, activate: @escaping () -> Void) {
+    init(_ clip: JSON, number: Int?, style: Style, thumbnails: Thumbnails, activate: @escaping () -> Void) {
+        let locked = style == .vault
         self.clip = clip
         self.number = number
         self.thumbnails = thumbnails
@@ -129,7 +135,7 @@ final class Card: NSView {
         self.detail = detail
         metadata = [clip.string("label"), clip.string("agent"), clip.string("purpose") == detail ? "" : clip.string("purpose")]
             .filter { !$0.isEmpty }.joined(separator: " • ")
-        if !locked && Card.imageKinds.contains(kind) {
+        if style == .history && Card.imageKinds.contains(kind) {
             let image = NSImageView()
             image.imageScaling = .scaleProportionallyDown
             image.image = NSImage(systemSymbolName: "photo", accessibilityDescription: "Image")
