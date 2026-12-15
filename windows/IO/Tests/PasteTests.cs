@@ -92,7 +92,7 @@ internal static class PasteTests
         public void AuditFailed(Exception error) => Reported = error is IOException;
         public uint ClipboardSequence => 1;
         public CancellationToken Session { get; set; }
-        public long ForegroundGeneration { get; set; }
+        public long? ForegroundGeneration { get; set; } = 0;
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
         internal (string Target, string Text)? Pasted { get; private set; }
@@ -156,7 +156,14 @@ internal static class PasteTests
             Check(reply.Text("code") == CoreCode.Expired && calls == 0, "an expired envelope cannot reach the desktop or core");
         }
         (reply, _, _, _) = await AskAsync(Request("target"), "unused", new Desktop { Foreground = null });
-        Check(reply.Text("code") == CoreCode.NotFound, "no foreground window");
+        Check(reply.Text("code") == PasteCode.TargetMismatch && !reply.Flag("ok"), "an unknown foreground cannot be targeted");
+        var untracked = new Desktop { ForegroundGeneration = null };
+        (reply, _, _, calls) = await AskAsync(Request("target"), "unused", untracked);
+        Check(!reply.Flag("ok") && reply.Text("code") == PasteCode.TargetMismatch && !reply.TryGetProperty("target", out _) && calls == 0,
+            "a live foreground HWND cannot be advertised without a working hook");
+        (reply, _, _, _) = await AskAsync(Request("paste-once"), Inject, untracked);
+        Check(untracked.Attempts == 0 && reply.Text("code") == PasteCode.TargetMismatch &&
+            untracked.Reports.Single() == (Audit, "refused", PasteCode.TargetMismatch), "untracked paste fails with the same code");
         (reply, _, _, calls) = await AskAsync("{", "unused", new Desktop());
         Check(reply.Text("code") == CoreCode.Invalid && calls == 0, "malformed JSON is invalid");
         (reply, _, _, _) = await AskAsync("[1]", "unused", new Desktop());

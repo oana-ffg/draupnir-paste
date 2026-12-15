@@ -12,7 +12,8 @@ internal interface IAgentDesktop
 {
     // "<executable>#<decimal HWND>" of the foreground window, or null when it cannot take a paste.
     string? ForegroundTarget();
-    long ForegroundGeneration { get; }
+    // Null when Windows refused the foreground hook.
+    long? ForegroundGeneration { get; }
     uint ClipboardSequence { get; }
     CancellationToken Session { get; }
     Task AuditAsync(Guid id, string outcome, string? code);
@@ -56,15 +57,17 @@ internal static class AgentBroker
         catch (JsonException) { return Failure(CoreCode.Invalid, "The request is not valid JSON."); }
         if (op == "target")
         {
+            if (desktop.ForegroundGeneration == null)
+                return Failure(PasteCode.TargetMismatch, "Foreground tracking is unavailable. Restart Draupnir before targeting a window.");
             return desktop.ForegroundTarget() is { } target
                 ? JsonSerializer.Serialize(new { ok = true, target })
-                : Failure(CoreCode.NotFound, "No window that can take a paste is in the foreground.");
+                : Failure(PasteCode.TargetMismatch, "No window that can take a paste is in the foreground.");
         }
 
         // Lock, disconnect and suspend can leave the same HWND in front on resume.
         // Capture the session before dispatch so a late approval cannot cross that boundary.
         var session = op == "paste-once" ? desktop.Session : default;
-        long generation = desktop.ForegroundGeneration;
+        var generation = desktop.ForegroundGeneration;
         uint sequence = op == "paste-once" ? desktop.ClipboardSequence : 0;
         // The core checks the deadline again when it gets the store lock. Never start a
         // desktop action from a late reply, even if the core completed successfully.
@@ -103,11 +106,11 @@ internal static class AgentBroker
             token.ThrowIfCancellationRequested();
             if (deadline <= clock.GetUtcNow())
                 throw new PasteRefusedException(PasteRefusal.Expired, "The request expired during approval.");
-            if (generation != desktop.ForegroundGeneration)
+            if (generation == null || generation != desktop.ForegroundGeneration)
                 throw new PasteRefusedException(PasteRefusal.TargetChanged, "The foreground changed during approval.");
             using var requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(token, session);
             requestLifetime.Token.ThrowIfCancellationRequested();
-            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, sequence, deadline, requestLifetime.Token);
+            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation.Value, sequence, deadline, requestLifetime.Token);
             delivery = outcome.Delivery;
             code = null;
             return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery });
