@@ -693,6 +693,9 @@ internal sealed class App : Application
     // Clear temporary copies and unregister the icon while the shelf still owns its HWND.
     private static void StopDesktop()
     {
+        account?.SetDesktopStopped(true);
+        syncTimer.Stop();
+        maintenanceTimer.Stop();
         drawer?.Stop();
         Deletions.DrainAsync().GetAwaiter().GetResult();
         tray?.Dispose();
@@ -767,7 +770,7 @@ internal sealed class App : Application
         finally
         {
             maintenanceTimer.Interval = next;
-            maintenanceTimer.Start();
+            if (!Account.DesktopStopped) maintenanceTimer.Start();
         }
     }
 
@@ -780,7 +783,7 @@ internal sealed class App : Application
 
     private static void Arm(TimeSpan? delay)
     {
-        if (delay is not { } wait) return;
+        if (!SyncActive || delay is not { } wait) return;
         syncTimer.Stop();
         syncTimer.Interval = wake.Request(wait, Account.NotBefore);
         syncTimer.Start();
@@ -900,19 +903,36 @@ internal sealed class App : Application
                 ReportUpdate(UpdatePackageProblem, ex);
                 return;
             }
-            StopDesktop();
             try
             {
+                StopDesktop();
                 await Task.Run(() => source.VerifyStaged(update.TargetFullRelease, package));
                 manager.ApplyUpdatesAndRestart(update);
             }
             catch (Exception ex)
             {
-                tray = new TrayIcon(drawer);
+                ReportUpdate(UpdatePackageProblem, ex);
+                account?.SetDesktopStopped(false);
+                if (servicesStarted)
+                {
+                    maintenanceTimer.Start();
+                    RequestSync(SyncTrigger.Now);
+                }
+                try { tray ??= new TrayIcon(drawer); }
+                catch (Exception trayError)
+                {
+                    Problems.Report("tray", CoreCode.Error, "Restart Draupnir to restore the tray icon. " + trayError.Message);
+                    Dialogs.Attention("The update stopped. Restart Draupnir to restore the tray icon.");
+                }
                 drawer.RegisterShortcut();
                 if (servicesStarted) drawer.Start();
-                ReportUpdate(UpdatePackageProblem, ex);
             }
+        }
+        catch (Exception ex)
+        {
+            Problems.Report("update-recovery", CoreCode.Error,
+                "Update interrupted. Restart Draupnir to restore desktop services. " + ex.Message,
+                Problems.Dismiss("update-recovery"));
         }
         finally { updating = false; }
     }

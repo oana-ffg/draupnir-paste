@@ -39,7 +39,16 @@ internal sealed class AccountCoordinator
     internal bool Revoked => credential != null && ledger.Revoked.Contains(credential);
     internal bool Enrolling => Value.EnrollmentDigest != null && credential != ledger.Accepted && !Revoked;
     internal bool Interrupted => ledger.Pending != null;
-    internal bool MaintenanceAllowed => !Review && !Interrupted && !closing;
+    internal bool DesktopStopped { get; private set; }
+
+    internal void SetDesktopStopped(bool stopped)
+    {
+        if (DesktopStopped == stopped) return;
+        DesktopStopped = stopped;
+        Generation++;
+    }
+
+    internal bool MaintenanceAllowed => !DesktopStopped && !Review && !Interrupted && !closing;
     internal bool Active => MaintenanceAllowed && !Revoked && Value.SyncEnabled && credential != null;
     internal bool PreservePending => Value.SyncEnabled || Revoked;
     internal DateTimeOffset NotBefore => account == null ? default : ledger.Retry.GetValueOrDefault(account);

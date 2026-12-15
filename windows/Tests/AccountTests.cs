@@ -100,6 +100,13 @@ internal static class AccountTests
         int dispatched = 0;
         Task<JsonElement> Send(object request) { dispatched++; return hold.Task; }
         var state = new AccountCoordinator(profile, Send, clock);
+        var beforeUpdate = state.Generation;
+        state.SetDesktopStopped(true);
+        Require(!state.MaintenanceAllowed && !state.Active &&
+            await FailureCode(() => state.RequestAsync("sync", state.Generation)) == CoreCode.Refused && dispatched == 0,
+            "No new work while verifying a staged update");
+        state.SetDesktopStopped(false);
+        Require(state.MaintenanceAllowed && state.Active && state.Generation != beforeUpdate, "Failed update resumes with fresh admission");
         var stale = state.Generation;
         var started = state.RequestAsync("sync", stale);
         var devices = state.RequestAsync("devices", stale);
