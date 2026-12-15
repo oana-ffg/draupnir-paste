@@ -36,6 +36,15 @@ internal static class ArchiveBridge
         Require(await ArchiveClient.RestoreAsync(note) == "ordinary", "Archive restore class");
         var restored = (await Core.CallAsync(new { op = "list", query = "archived note" })).GetProperty("items");
         Require(restored.GetArrayLength() == 1, "Restored clip back in history");
+        Require(restored[0].Text("id") != note && (await ArchiveClient.DeleteAsync(note)).Count == 0 &&
+            (await Core.CallAsync(new { op = "list", query = "archived note" })).GetProperty("items").GetArrayLength() == 1,
+            "An independently restored clip has its own ID");
+        string active = (await Core.CallAsync(new { op = "capture", kind = "text", text = "Synthetic active clip", source = "Synthetic" })).Text("id");
+        await Core.CallAsync(new { op = "maintain", syncEnabled = false });
+        Require((await ArchiveClient.SearchAsync("Synthetic active", 40, null)).Items.Any(item => item.Id == active) &&
+            (await ArchiveClient.DeleteAsync(active)).Count == 0 &&
+            (await Core.CallAsync(new { op = "list", query = "Synthetic active" })).GetProperty("items").GetArrayLength() == 0,
+            "Delete everywhere removes the matching active ID");
         Require((await ArchiveClient.DeleteAsync(draft)).Count == 0, "Archive delete");
         Require((await ArchiveClient.SearchAsync("archived draft", 40, null)).Items.Count == 0, "Deleted clip still archived");
         Require(await FailureCode(() => ArchiveClient.DeleteAsync(draft)) == CoreCode.NotFound, "Deleting twice");

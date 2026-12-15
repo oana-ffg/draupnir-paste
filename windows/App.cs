@@ -35,6 +35,7 @@ internal sealed class App : Application
     private static FileStream? profileLock;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
+    internal static Deletions Deletions { get; } = new(item => item.ApplyAsync(), Problems);
     private static readonly Preferences defaults = new();
     private static readonly SyncWake wake = new(TimeProvider.System);
     private static AccountCoordinator? account;
@@ -608,6 +609,7 @@ internal sealed class App : Application
     private static void StopDesktop()
     {
         drawer?.Stop();
+        Deletions.DrainAsync().GetAwaiter().GetResult();
         tray?.Dispose();
         tray = null;
     }

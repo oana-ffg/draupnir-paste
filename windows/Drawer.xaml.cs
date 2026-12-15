@@ -44,14 +44,13 @@ internal partial class Drawer : Window
     private int revision => view.Revision;
     private object? cursor;
     private int refresh;
-    private bool copying;
+    private bool copying, refreshAfterLoad;
     private string? board;
     private (UnrestorableChoice Choice, string Warning)? confirmUnrestorable;
     private string query = "", archiveState = "";
     private Pane pane;
     private VaultKey? vaultKey;
     private WindowTarget? target;
-    private (ShelfItem Item, string Operation)? pendingDelete;
     private bool pasting, openAfterPaste, loadingMore, exhausted, excluded;
     private Brush Gold => (Brush)Resources["Gold"];
     private Brush Muted => (Brush)Resources["Muted"];
@@ -359,10 +358,19 @@ internal partial class Drawer : Window
             return;
         }
         var row = list[0];
+        string id = row.Text("id");
+        if (App.Deletions.Hidden(id)) { Tell("The newest clip is already being deleted."); return; }
+        var token = Session;
         if (!Dialogs.Confirm(null, $"Delete the newest {row.Text("kind")} item, from {row.Text("source")}?", "Delete", "Cancel")) return;
-        var reply = await Core.CallAsync(new { op = "delete", id = row.Text("id") });
+        var newest = (await Core.CallAsync(new { op = "list", limit = 1 }, token)).GetProperty("items");
+        if (newest.GetArrayLength() == 0 || newest[0].Text("id") != id || token.IsCancellationRequested)
+        {
+            Tell("The newest clip changed. Nothing was deleted.");
+            return;
+        }
+        bool success = await App.Deletions.Now(new(id, "delete"));
         App.Refresh();
-        Tell(reply.Problems() is [var problem, ..] ? problem.Message : "Deleted the newest item.");
+        Tell(success ? "Deleted the newest item." : "Delete failed. Check Problems in Settings.");
     });
 
     private void SearchChanged(object sender, TextChangedEventArgs e)
@@ -398,12 +406,13 @@ internal partial class Drawer : Window
         shelf.Items.Any(row => ReferenceEquals(row, item));
 
     private IEnumerable<ShelfItem> VisibleItems(IEnumerable<ShelfItem> page) =>
-        page.Where(item => item.Id != pendingDelete?.Item.Id);
+        page.Where(item => !App.Deletions.Hidden(item.Id));
 
     // Reconcile loaded cards without inserting new arrivals under the pointer.
     internal void Refresh()
     {
-        if (!IsVisible || App.Keys == null || !view.Ready) return;
+        if (!IsVisible || App.Keys == null) return;
+        if (!view.Ready) { refreshAfterLoad = true; return; }
         Run(async () =>
         {
             if (pane == Pane.Activity) { await LoadAsync(keepSelection: true); return; }
@@ -586,6 +595,11 @@ internal partial class Drawer : Window
             if (!keepSelection && pane == Pane.Vault && session.Generated is { } generated)
                 shelf.Select(shelf.Items.ToList().FindIndex(item => item.Id == generated));
             Highlight(scroll: keepSelection || pane == Pane.Vault);
+            if (refreshAfterLoad)
+            {
+                refreshAfterLoad = false;
+                Refresh();
+            }
             await ThumbnailsAsync(version);
         }
         catch (OperationCanceledException) when (version != revision) { return; }
@@ -681,7 +695,7 @@ internal partial class Drawer : Window
         Pane.Vault => "Local only  •  Expires after 30 days  •  Enter pastes  •  Ctrl+C copies, clearing in 60 seconds",
         Pane.Private => "Possible secrets, kept on this computer only  •  Enter pastes  •  Ctrl+Y shows  •  Shift+F10 keeps or moves to the Vault",
         Pane.Pinned or Pane.Board => "Enter  Paste   Ctrl+1–9  Quick paste   Ctrl+C  Copy   Del  Delete   Ctrl+N  New prefill   Shift+F10  Actions",
-        Pane.Archive => "Expired clips  •  Shift+F10 restores or deletes",
+        Pane.Archive => "Archived and active clips  •  Shift+F10 restores or deletes everywhere",
         Pane.Activity => "Agent slots, kept in memory only, and agent requests",
         _ => "← →  Select   Enter  Paste   Ctrl+1–9  Quick paste   Ctrl+C  Copy   Del  Delete   Ctrl+PgUp/PgDn  Tabs   Shift+F10  Actions"
     };
@@ -901,7 +915,7 @@ internal partial class Drawer : Window
         if (pane == Pane.Archive)
         {
             Add("Restore to history", () => RestoreAsync(item));
-            Add("Delete from archive…", () => DeleteArchivedAsync(item), "Del");
+            Add("Delete everywhere…", () => DeleteArchivedAsync(item), "Del");
             return menu;
         }
         Add("Paste here", () => PasteAsync(item), "Enter");
@@ -951,46 +965,63 @@ internal partial class Drawer : Window
 
     // Delete without asking, with Undo for five seconds. Closing the drawer, switching tabs or
     // another delete makes it final at once.
-    private Task DeleteAsync(ShelfItem item)
+    private async Task DeleteAsync(ShelfItem item)
     {
+        int version = revision;
         confirmUnrestorable = null;
+        if (!Current(item, version) || App.Deletions.Hidden(item.Id)) return;
+        if (pane != Pane.Vault)
+        {
+            var current = await Core.CallAsync(new { op = "privacy", id = item.Id }, view.Token);
+            if (!Current(item, version) || App.Deletions.Hidden(item.Id)) return;
+            if (current.GetProperty("private").GetBoolean() != item.Row.Flag("private")) { Refresh(); return; }
+        }
+        else if (!session.UseVault()) { LockVault(); return; }
         CommitDelete();
-        pendingDelete = (item, pane == Pane.Vault ? "forget" : "delete");
+        App.Deletions.Stage(new(item.Id, pane == Pane.Vault ? "forget" : "delete"));
         shelf.Remove(item.Id);
         Render();
         Highlight(scroll: true);
         Empty.Text = shelf.Items.Count == 0 ? "No items here" : "";
-        Status.Text = "Deleted.";
+        Status.Text = "Undo for 5 seconds. Closing, switching tabs or deleting another item commits now.";
         Undo.Visibility = Visibility.Visible;
         undoTimer.Start();
-        return Task.CompletedTask;
     }
 
     private void CommitDelete()
     {
         undoTimer.Stop();
         Undo.Visibility = Visibility.Collapsed;
-        if (pendingDelete is not { } pending) return;
-        pendingDelete = null;
-        var (item, operation) = pending;
+        if (App.Deletions.Pending is not { } item) return;
+        var task = App.Deletions.Commit();
+        int version = revision;
         Run(async () =>
         {
-            var reply = await Core.CallAsync(new { op = operation, id = item.Id });
-            App.Refresh();
-            // Files that cannot be removed yet, for example on an unplugged drive.
-            if (reply.Problems() is [var problem, ..]) Tell(problem.Message);
+            bool success = await task;
+            if (success) App.Refresh();
+            else
+            {
+                if (version == revision && IsVisible) await RestoreSelectionAsync(item.Id);
+                else Refresh();
+                Tell("Delete failed. Check Problems in Settings.");
+            }
         });
+    }
+
+    private async Task RestoreSelectionAsync(string id)
+    {
+        await LoadAsync(keepSelection: true);
+        if (view.Ready && shelf.Items.Any(item => item.Id == id)) SelectId(id);
     }
 
     private void UndoDelete()
     {
         undoTimer.Stop();
         Undo.Visibility = Visibility.Collapsed;
-        if (pendingDelete == null) return;
-        pendingDelete = null;
+        if (App.Deletions.Undo() is not { } item) return;
         Run(async () =>
         {
-            await LoadAsync(keepSelection: true);
+            await RestoreSelectionAsync(item.Id);
             Status.Text = "Kept.";
         });
     }
@@ -1012,10 +1043,25 @@ internal partial class Drawer : Window
 
     private async Task DeleteArchivedAsync(ShelfItem item)
     {
-        if (!Dialogs.Confirm(this, "Delete this clip from the archive for good? It cannot be restored afterwards.", "Delete", "Cancel")) return;
-        var problems = await ArchiveClient.DeleteAsync(item.Id);
-        await LoadAsync(keepSelection: true);
-        if (problems is [var problem, ..]) Status.Text = problem.Message;
+        int version = revision;
+        var token = Session;
+        var time = DateTimeOffset.FromUnixTimeSeconds(item.Created).LocalDateTime;
+        if (!Current(item, version) || !Dialogs.Confirm(this,
+            $"Permanently delete this {item.Row.Text("kind")} clip from {item.Row.Text("source")} on {item.Row.Text("device")} ({time:g})?\n\n" +
+            $"Clip ID {item.Id}\n\nThis permanently removes the archive and active history entry for this ID and sends the deletion to every synced device. Separately restored copies have their own IDs and remain.",
+            "Delete everywhere", "Cancel")) return;
+        if (token.IsCancellationRequested || !Current(item, version)) return;
+        var deletion = App.Deletions.Now(new(item.Id, "archiveDelete"));
+        shelf.Remove(item.Id);
+        Render();
+        bool success = await deletion;
+        App.Refresh();
+        if (version == revision && IsVisible)
+        {
+            if (success) await LoadAsync(keepSelection: true);
+            else await RestoreSelectionAsync(item.Id);
+        }
+        if (!success) Tell("Delete failed. Check Problems in Settings.");
     }
 
     private Task ToggleRevealAsync(ShelfItem item) => revealed.Contains(item.Id) ? HideAsync(item) : RevealAsync(item);
@@ -1187,7 +1233,7 @@ internal partial class Drawer : Window
         if (key == Key.Escape) Dismiss();
         else if (key == Key.F5 || (key == Key.R && control)) Run(() => LoadAsync(keepSelection: true));
         else if (key is Key.PageUp or Key.PageDown && control) StepTab(key == Key.PageDown ? 1 : -1);
-        else if (key == Key.Z && control && pendingDelete != null &&
+        else if (key == Key.Z && control && App.Deletions.Pending != null &&
             ShelfView.HandlesUndo(Search.IsKeyboardFocusWithin, editing || Search.CanUndo)) UndoDelete();
         else if (Keyboard.FocusedElement is ButtonBase && key == Key.Enter) return;
         else if (key is Key.Left or Key.Right && !editing && modifiers == ModifierKeys.None) Step(key == Key.Right ? 1 : -1);

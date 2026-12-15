@@ -7,7 +7,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Core.cs;../VaultTransition.cs;../ProfileStore.cs;../AccountCoordinator.cs;../SyncAccount.cs;../SyncSchedule.cs;../Problems.cs;../Shortcut.cs;../Disclosure.cs;../SessionBoundary.cs;../DurableFile.cs;../KeyStore.cs;../HistoryCheck.cs;../ShelfList.cs;../ShelfView.cs;../Archive.cs;../CardText.cs;../StoragePaths.cs"/>
+    <Compile Include="../Core.cs;../VaultTransition.cs;../ProfileStore.cs;../AccountCoordinator.cs;../SyncAccount.cs;../SyncSchedule.cs;../Problems.cs;../Shortcut.cs;../Disclosure.cs;../SessionBoundary.cs;../DurableFile.cs;../KeyStore.cs;../HistoryCheck.cs;../ShelfList.cs;../ShelfView.cs;../Deletions.cs;../Archive.cs;../CardText.cs;../StoragePaths.cs"/>
     <None Include="../../target/release/*draupnir_paste_core.dll;../../target/release/*draupnir_paste_core.dylib;../../target/release/*draupnir_paste_core.so"
           Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
   </ItemGroup>
