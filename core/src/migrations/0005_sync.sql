@@ -31,7 +31,11 @@ CREATE TABLE parked(
 
 -- Once withdrawn, this ID never syncs again. Explicitly declassified
 -- copies get a new ID even when the withdrawal is still in flight.
-CREATE TABLE withdrawals(id TEXT PRIMARY KEY);
+CREATE TABLE withdrawals(
+    id TEXT PRIMARY KEY,
+    failures INTEGER NOT NULL DEFAULT 0,
+    retry_at INTEGER NOT NULL DEFAULT 0
+);
 
 -- Retry only the failed operation or version. Keep attempts across restarts.
 ALTER TABLE pending ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;
@@ -39,3 +43,4 @@ ALTER TABLE pending ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE unapplied ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE unapplied ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE archives ADD COLUMN receipt_after INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE archives ADD COLUMN receipt_failures INTEGER NOT NULL DEFAULT 0;

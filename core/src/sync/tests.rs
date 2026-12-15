@@ -2592,6 +2592,8 @@ fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
     a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
     let due = a.store.borrow().receipts_due()?;
     let id = &due[0].0;
+    a.execute_sql("UPDATE archives SET receipt_after=1 WHERE id=?", [id]);
+    assert_eq!(a.store.borrow().receipts_due()?[0].0, due[1].0);
     std::fs::rename(
         archive.join(format!("{id}.clip")),
         a.dir.path().join("lost"),
@@ -2604,6 +2606,10 @@ fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
     assert!(!codes(&result).is_empty());
     assert!(relay.row(&due[1].0).unwrap().preserved);
     assert!(!relay.row(id).unwrap().preserved);
+    let start = now();
+    a.execute_sql("UPDATE archives SET receipt_after=0", []);
+    a.sync()?;
+    assert!(a.query::<i64>("SELECT max(receipt_after) FROM archives") >= start + 120);
     Ok(())
 }
 
@@ -3755,5 +3761,35 @@ fn receipt_repair_defers_while_storage_is_being_copied() -> Result<()> {
     a.sync()?;
     assert!(relay.row(&id).unwrap().preserved);
     assert_ne!(std::fs::read(file)?, b"damaged");
+    Ok(())
+}
+
+#[test]
+fn retry_rekeys_are_bounded_and_back_off_individually() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.sync()?;
+    for n in 0..=UPLOADS {
+        let mut item = photo(&format!("piece {n}"));
+        let id = a.capture(item.clone());
+        item["private"] = json!(true);
+        a.native("capture", item)?;
+        a.native("declassify", json!({"id":id}))?;
+        std::fs::rename(a.store.borrow().blobs.join(&id), a.dir.path().join(&id))?;
+    }
+    let (batch, more) = a.store.borrow().reborn(false)?;
+    assert!(more);
+    assert_eq!(batch.len(), UPLOADS);
+    for id in &batch {
+        a.store(|s| s.try_rebirth(id))?;
+    }
+    let (remaining, more) = a.store.borrow().reborn(true)?;
+    assert!(!more);
+    assert_eq!(remaining.len(), 1);
+    assert!(!batch.contains(&remaining[0]));
+    let start = now();
+    a.execute_sql("UPDATE withdrawals SET retry_at=1", []);
+    a.store(|s| s.try_rebirth(&batch[0]))?;
+    assert!(a.query::<i64>("SELECT max(retry_at) FROM withdrawals") >= start + 120);
     Ok(())
 }

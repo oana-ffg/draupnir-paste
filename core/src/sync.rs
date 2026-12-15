@@ -765,7 +765,7 @@ impl Store {
             }
             if reached {
                 store::ensure_deletion(tx, member)?;
-                tx.execute("INSERT OR IGNORE INTO withdrawals VALUES(?)", [member])?;
+                tx.execute("INSERT OR IGNORE INTO withdrawals(id) VALUES(?)", [member])?;
             }
         }
         Ok(paths)
@@ -773,23 +773,38 @@ impl Store {
 
     /// Withdrawn clips that became syncable again. Their old ID is deleted on
     /// the relay, so they need a new one.
-    pub(super) fn reborn(&self, local: bool) -> Result<Vec<String>> {
-        Ok(self
+    pub(super) fn reborn(&self, local: bool) -> Result<(Vec<String>, bool)> {
+        let mut due = self
             .db
             .prepare(
                 "SELECT id FROM withdrawals w JOIN clips c USING(id)
-                 WHERE c.syncable AND (? OR NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id))",
+                 WHERE c.syncable AND NOT c.private AND w.retry_at<=?1
+                 AND (?2 OR NOT c.blob OR c.spooled>0)
+                 AND (?3 OR NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id))
+                 ORDER BY w.retry_at,w.rowid LIMIT ?4",
             )?
-            .query_map([local], |r| r.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .query_map(
+                params![now(), self.blobs_ready(), local, UPLOADS as i64 + 1],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = due.len() > UPLOADS;
+        due.truncate(UPLOADS);
+        Ok((due, more))
     }
 
     /// Local archiving needs the new ID even when sync is disabled.
     /// Keep a detached clip and its outstanding delete on the same account.
-    pub(super) fn try_rebirth(&mut self, id: &str) -> Result<bool> {
+    pub(super) fn try_rebirth(&mut self, id: &str) -> Result<()> {
         match self.rebirth(id) {
-            Ok(()) => Ok(true),
-            Err(error) if reason(&error) == Some(STORAGE) => Ok(false),
+            Ok(()) => Ok(()),
+            Err(error) if reason(&error) == Some(STORAGE) => {
+                self.db.execute(
+                    "UPDATE withdrawals SET retry_at=?1+(60<<min(failures,6)),failures=failures+1 WHERE id=?2",
+                    params![now(),id],
+                )?;
+                Ok(())
+            }
             Err(error) => Err(error),
         }
     }
@@ -1667,7 +1682,7 @@ impl Store {
 
     /// Archived versions awaiting a receipt. Each is verified before sending.
     fn receipts_due(&self) -> Result<Vec<(String, String)>> {
-        if self.archive.is_none() {
+        if !self.archive_ready() {
             return Ok(Vec::new());
         }
         Ok(self
@@ -1678,7 +1693,7 @@ impl Store {
                  AND NOT EXISTS(SELECT 1 FROM clips c WHERE c.id=v.id AND c.private)
                  AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=v.id)
                  AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=v.id)
-                 LIMIT ?",
+                 ORDER BY receipt_after,archives.rowid LIMIT ?",
             )?
             .query_map([now(), RECEIPTS as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -1727,7 +1742,7 @@ impl Store {
                 "Some synced attachments could not be downloaded. They will be retried.",
             ));
         }
-        if self.db.prepare("SELECT 1 FROM withdrawals w JOIN clips USING(id) WHERE syncable AND blob AND (?1 OR spooled>0)
+        if self.db.prepare("SELECT 1 FROM withdrawals w JOIN clips USING(id) WHERE syncable AND w.failures>0 AND blob AND (?1 OR spooled>0)
             AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=w.id)
             UNION ALL SELECT 1 FROM pending p WHERE failures>0 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
             UNION ALL SELECT 1 FROM archives JOIN versions USING(id) WHERE receipt_after>0 AND received=0")?.exists([self.blobs_ready()])? {
@@ -1765,9 +1780,9 @@ impl Store {
             // Attachment uploads, including withdrawn clips to republish.
             waiting += self.db.query_row(
                 "SELECT count(*) FROM clips c WHERE blob AND spooled=0 AND syncable
-                 AND (EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
-                      OR EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=c.id))
-                 AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)",
+                 AND (EXISTS(SELECT 1 FROM withdrawals w WHERE w.id=c.id)
+                      OR (EXISTS(SELECT 1 FROM pending p WHERE p.id=c.id AND p.op!='delete')
+                          AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=c.id)))",
                 [],
                 |r| r.get::<_, i64>(0),
             )?;
@@ -2126,7 +2141,9 @@ impl<'h, H: Host> Session<'h, H> {
                 .label(&seal_label(root, &self.config.device, &name)?)?;
             self.host.store(|db| db.put_setting("labelSent", &name))?;
         }
-        for id in self.host.store(|db| db.reborn(false))? {
+        let (rekeys, more_rekeys) = self.host.store(|db| db.reborn(false))?;
+        more |= more_rekeys;
+        for id in rekeys {
             // Failed rekeys are reported by sync_problems.
             self.host.store(|db| db.try_rebirth(&id))?;
         }
@@ -2217,15 +2234,17 @@ impl<'h, H: Host> Session<'h, H> {
                     Err(error) if reason(&error).is_some() => Preserved::Unavailable,
                     Err(error) => return Err(error),
                 };
-                let retry = if matches!(status, Preserved::Unavailable) && db.archive_ready() {
-                    now() + 60
+                if matches!(status, Preserved::Unavailable) {
+                    if db.archive_ready() {
+                        db.db.execute(
+                            "UPDATE archives SET receipt_after=?1+(60<<min(receipt_failures,6)),
+                             receipt_failures=receipt_failures+1 WHERE id=?2",
+                            params![now(),id],
+                        )?;
+                    }
                 } else {
-                    0
-                };
-                db.db.execute(
-                    "UPDATE archives SET receipt_after=? WHERE id=?",
-                    params![retry, id],
-                )?;
+                    db.db.execute("UPDATE archives SET receipt_after=0,receipt_failures=0 WHERE id=? AND receipt_failures>0",[id])?;
+                }
                 Ok(status)
             })?;
             match preserved {

@@ -1033,11 +1033,19 @@ fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
     index_archive(&session, &files, &mut work)?;
     if days > 0 {
         if files.archive.is_some() {
-            for id in session.with(|store| store.reborn(true))? {
-                if !session.with(|store| store.try_rebirth(&id))? {
-                    work.waiting += 1;
-                }
+            let (rekeys, more) = session.with(|store| store.reborn(true))?;
+            work.more |= more;
+            for id in rekeys {
+                session.with(|store| store.try_rebirth(&id))?;
             }
+            work.waiting += session.with(|store| {
+                Ok(store.db.query_row(
+                    "SELECT count(*) FROM withdrawals w JOIN clips c USING(id)
+                 WHERE c.syncable AND w.failures>0 AND (? OR c.spooled>0)",
+                    [store.blobs_ready()],
+                    |r| r.get::<_, i64>(0),
+                )?)
+            })?;
             mirror(&session, &files, &mut work)?;
         }
         let due = Due::new(time - days * DAY, time, sync_enabled);
