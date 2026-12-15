@@ -34,13 +34,14 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
 
 ## History
 
-- `capture {kind, text?, data?, source, ocr?, importId?, label?, pinned?, created?, thumb?}` → `{id?, class, duplicate?}`.
+- `capture {kind, text?, data?, source, ocr?, importId?, label?, pinned?, created?, thumb?, private?}` → `{id?, class, duplicate?}`.
   - `kind` is `text`, `url`, `color`, `file`, `png`, `webp`, `jpeg`, `html` or `rtf`. `text` is the plain fallback or local path(s); `data` holds image, HTML or RTF bytes. Supply OCR with the capture. Shells handle excluded apps, concealed markers, debounce and the capture pause.
   - Limits, identical to what peers accept: `data` up to 25 MiB; `text` plus `ocr` up to 1 MiB; `label` up to 128 bytes and not credential-like (`refused`), and not a built-in board name (`all`, `pinned`, `staged`, `private`, `vault`, `archive`, `activity`, any case; `invalid`); `created` from 0 to 9999-12-31, later dates are clamped to now; `source` required. Images need `data`; only images, HTML and RTF carry `data`.
   - `class` is `ordinary` (regular history), `private` (possible secret: kept on this device, masked, never synced, archived or shown to agents) or `secret` (stored in the vault; `id` is the vault ID). A secret becomes `private` instead when the vault is unavailable, or when the capture is labelled, pinned or older than the vault's 30 days. Nothing is dropped.
   - `importId` makes an import idempotent: a repeat replies `{class, duplicate:true}` without `id`. Imports keep their `label`, `pinned` and `created`.
   - A capture identical in kind, text and data to an existing clip of the same class inserts nothing and replies `{id:<existing>, class, duplicate:true}`. The existing clip moves to the top (and syncs again) unless it is pinned or labelled. A labelled or pinned capture always creates its own clip.
   - `thumb` is a Base64 PNG or JPEG preview of at most 96 KiB and 512 px per side. It is stored encrypted in the database, never synced, and deleted with its clip.
+  - `private: true` stores the capture as at least `private`, for example an image whose OCR failed, so its text was never checked. It never lowers a verdict.
 - `list {query?, board?, limit?, before?}` → `{items:[{id, kind, text, device, source, created, pinned, label, agent, purpose, remote, private, thumb}]}`, newest first, previews up to 512 characters, `limit` 1–200 (default 50). `board` is `all` (default), `pinned`, `staged`, `private` or a label. For the next page pass `before:{created, id}` of the last item; if that item was deleted meanwhile, the page restarts at its second, so drop items already shown. Private clips appear only on the `private` board and in `all` without a query; show them masked with **Not a secret** and **Move to Vault**.
 - `boards {}` → `{labels:[string]}` (labels of non-private clips).
 - `get {id, mode?}` → `{item:{...list fields, full text, ocr, visible, data?}}`. `visible` tells whether agents may read the clip while it is recent. `mode` is `original` (default), `plain` or `strip`. Fetch full images only when needed.

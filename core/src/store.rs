@@ -239,6 +239,9 @@ struct Clip<'a> {
     /// archived. Archives written before this was recorded count as not visible.
     visible_before: bool,
     thumb: Option<Vec<u8>>,
+    /// The shell asks to keep a native capture private, for example an image whose text could
+    /// not be read. It only ever raises the verdict.
+    private: bool,
     /// The ID and device a remote clip already has.
     remote: Option<(String, &'a str)>,
 }
@@ -260,6 +263,13 @@ impl<'a> Clip<'a> {
             Some(pinned) => pinned
                 .as_bool()
                 .ok_or_else(|| coded("invalid", "invalid pin state"))?,
+        };
+        let private = match (origin, q.get("private")) {
+            (_, None | Some(Value::Null)) => false,
+            (Origin::Native, Some(private)) => private
+                .as_bool()
+                .ok_or_else(|| coded("invalid", "invalid private flag"))?,
+            _ => false,
         };
         let thumb = match (origin, q["thumb"].as_str()) {
             (Origin::Native, Some(encoded)) => {
@@ -294,6 +304,7 @@ impl<'a> Clip<'a> {
             universal: q["remote"].as_bool().unwrap_or(false),
             visible_before: origin == Origin::Restore && q["visible"] == true,
             thumb,
+            private,
             remote,
         };
         validate(
@@ -323,9 +334,15 @@ impl<'a> Clip<'a> {
                 } else {
                     Class::Ordinary
                 };
+                let requested = if self.private {
+                    Class::Private
+                } else {
+                    Class::Ordinary
+                };
                 policy::classify(self.text)
                     .max(policy::classify(self.ocr))
                     .max(markup)
+                    .max(requested)
             }
         }
     }
@@ -1226,6 +1243,31 @@ mod tests {
         assert!(db.full(req(&future, "id")?)?["created"].as_i64() <= Some(now()));
         assert_eq!(db.full(req(&past, "id")?)?["created"], 1000);
         assert!(db.full(req(&local, "id")?)?["created"].as_i64() > Some(1000));
+        Ok(())
+    }
+
+    #[test]
+    fn a_native_capture_marked_private_stays_private() -> Result<()> {
+        let (_t, mut db) = test_store();
+        let photo = db.capture(
+            &json!({"kind":"jpeg","source":"camera","data":b64(jpeg(8, 8)),"private":true}),
+            Origin::Native,
+        )?;
+        assert_eq!(photo["class"], "private");
+        assert_eq!(db.full(req(&photo, "id")?)?["private"], true);
+        // Only the native shell may ask, and only with a boolean.
+        let staged = db.capture(
+            &json!({"kind":"text","text":"staged words","source":"agent","private":true}),
+            Origin::Local,
+        )?;
+        assert_eq!(staged["class"], "ordinary");
+        assert_eq!(
+            failure(db.capture(
+                &json!({"kind":"text","text":"note","source":"editor","private":"yes"}),
+                Origin::Native,
+            )),
+            "invalid"
+        );
         Ok(())
     }
 
