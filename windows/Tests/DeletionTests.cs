@@ -9,8 +9,29 @@ namespace Draupnir.Bridge;
 
 internal static class DeletionTests
 {
+    private static async Task HistoryGoneBeforeCommitAsync()
+    {
+        int calls = 0;
+        var problems = new Problems(TimeProvider.System);
+        var queue = new Deletions(item =>
+        {
+            calls++;
+            throw new CoreException(item.Id == "blocked" ? CoreCode.Refused : CoreCode.NotFound, "Synthetic failure");
+        }, problems);
+        queue.Stage(new("expired", "delete"));
+        Require(await queue.Commit(), "An item that expired during Undo must take the drawer refresh path");
+        Require(await queue.Now(new("peer", "delete")), "A peer deletion can also beat an immediate history deletion");
+        await queue.DrainAsync();
+        Require(calls == 2 && !queue.Hidden("expired") && !queue.Hidden("peer") && problems.Current.Count == 0,
+            "An absent history row needs no retry or incident");
+        Require(!await queue.Now(new("archived", "archiveDelete")) && problems.Current.Single().Code == CoreCode.NotFound,
+            "Archive failures still count");
+        Require(!await queue.Now(new("blocked", "delete")), "Other history errors still count");
+    }
+
     internal static async Task RunAsync()
     {
+        await HistoryGoneBeforeCommitAsync();
         var first = new TaskCompletionSource<List<(string, string)>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var second = new TaskCompletionSource<List<(string, string)>>(TaskCreationOptions.RunContinuationsAsynchronously);
         var problems = new Problems(TimeProvider.System);

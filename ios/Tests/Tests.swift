@@ -35,6 +35,7 @@ struct Tests {
         try await damagedJournal(directory)
         try await interruptedActivation(directory)
         try await lostSharingKey(directory)
+        try await historyGoneBeforeDelete(directory)
         try await deferredDeletion(directory)
         try await textFiles(directory)
         try await backgroundOpen(directory)
