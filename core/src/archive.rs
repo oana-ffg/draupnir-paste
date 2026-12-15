@@ -12,6 +12,8 @@ const ARCHIVE_FILES: usize = 16;
 /// history lock, so a slow drive must not keep it long. The first file of a
 /// call always runs, so one larger attachment still makes progress.
 const ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
+/// Archive headers one maintenance call reads to index them.
+const INDEX_FILES: usize = 64;
 
 pub(super) fn storage_problem(waiting: i64) -> Value {
     problem(
@@ -44,6 +46,24 @@ pub(super) enum Preserved {
     Unavailable,
     /// Damaged, and history no longer holds the item.
     Lost,
+}
+
+/// Archive files without a database row, found by listing the archive folder
+/// once per launch and after the archive moves.
+#[derive(Default)]
+pub(crate) struct Scan {
+    /// Files still to index, or None before the folder was listed.
+    unknown: Option<Vec<String>>,
+    /// Files listed this launch that could not be read.
+    unreadable: usize,
+}
+
+/// Who reads archive search results. Agents get visible text only, and their
+/// queries never match OCR.
+#[derive(PartialEq, Clone, Copy)]
+pub(crate) enum Reader {
+    Owner,
+    Agent,
 }
 
 fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
@@ -130,6 +150,73 @@ fn digest(bytes: &[u8]) -> String {
 
 fn archive_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.clip"))
+}
+
+// Framing: encrypted JSON header length, encrypted JSON, optional encrypted
+// blob. The authenticated header binds the blob hash so search skips images.
+// Without an expected header digest, authentication alone vouches for a file.
+fn read_archive(
+    root: &Path,
+    key: &[u8; 32],
+    id: &str,
+    expected: Option<&str>,
+    mode: ReadMode,
+) -> Result<(Value, String)> {
+    let mut file = File::open(archive_path(root, id))?;
+    let mut size = [0; 4];
+    file.read_exact(&mut size)?;
+    let size = u32::from_le_bytes(size) as usize;
+    ensure!(size <= MAX_HEADER, "oversized archive header");
+    let mut bytes = vec![0; size];
+    file.read_exact(&mut bytes)?;
+    let hash = digest(&bytes);
+    ensure!(
+        expected.is_none_or(|expected| expected == hash),
+        "archive header mismatch"
+    );
+    let mut item: Value =
+        serde_json::from_slice(&decrypt(key, &bytes, &format!("archive-v1:{id}"))?)?;
+    ensure!(s(&item, "id") == id, "archive identity mismatch");
+    if mode != ReadMode::Header {
+        let blob = read_limited(file, MAX_BLOB)?;
+        ensure!(
+            digest(&blob) == req(&item, "blobDigest")?,
+            "archive payload mismatch"
+        );
+        if !blob.is_empty() {
+            let plain = decrypt(key, &blob, id)?;
+            if mode == ReadMode::Restore {
+                item["data"] = Value::String(b64(plain));
+            }
+        }
+    }
+    Ok((item, hash))
+}
+
+/// Record the searchable fields of an archive file, unless its row now
+/// describes a different file.
+fn index(db: &Connection, id: &str, hash: &str, item: &Value) -> Result<()> {
+    db.execute(
+        "INSERT INTO archives(id,digest,created,indexed,kind,device,source,label,purpose,text,ocr)
+         VALUES(?1,?2,?3,1,?4,?5,?6,?7,?8,?9,?10)
+         ON CONFLICT(id) DO UPDATE SET created=excluded.created,indexed=1,
+           kind=excluded.kind,device=excluded.device,source=excluded.source,
+           label=excluded.label,purpose=excluded.purpose,text=excluded.text,ocr=excluded.ocr
+         WHERE digest=excluded.digest",
+        params![
+            id,
+            hash,
+            item["created"].as_i64(),
+            s(item, "kind"),
+            s(item, "device"),
+            s(item, "source"),
+            s(item, "label"),
+            s(item, "purpose"),
+            s(item, "text"),
+            s(item, "ocr"),
+        ],
+    )?;
+    Ok(())
 }
 
 fn forget_archive(db: &Connection, root: Option<&Path>, id: &str) -> Result<bool> {
@@ -285,6 +372,9 @@ impl Store {
         }
         tx.commit()?;
         self.blobs = blobs;
+        if self.archive != archive {
+            self.scan = Scan::default();
+        }
         self.archive = archive;
         let mut result = json!({});
         if let Err(e) = cleanup(&self.db) {
@@ -372,6 +462,7 @@ impl Store {
         tx.commit()?;
         drain(&self.db)?;
         let mut work = Work::default();
+        self.index_archive(&mut work)?;
         let days = self.days()?;
         if days > 0 {
             if self.archive.is_some() {
@@ -398,6 +489,12 @@ impl Store {
         if work.repaired > 0 {
             problems.push(repaired_problem(work.repaired));
         }
+        // Progress of indexing shows as `more`; only unreadable files are a problem.
+        problems.extend(
+            self.index_problems()?
+                .into_iter()
+                .filter(|p| p["code"] == "archive_unreadable"),
+        );
         let pending = drain(&self.db)? as i64;
         if work.waiting + pending > 0 {
             problems.push(storage_problem(work.waiting + pending));
@@ -487,37 +584,9 @@ impl Store {
         Ok(text.unsigned_abs() + attachment)
     }
 
-    // Framing: encrypted JSON header length, encrypted JSON, optional encrypted
-    // blob. The authenticated header binds the blob hash so search skips images.
-    fn read_archive(&self, id: &str, expected: &str, mode: ReadMode) -> Result<Value> {
-        let mut file = File::open(archive_path(
-            self.archive.as_deref().context("archive unconfigured")?,
-            id,
-        ))?;
-        let mut size = [0; 4];
-        file.read_exact(&mut size)?;
-        let size = u32::from_le_bytes(size) as usize;
-        ensure!(size <= MAX_HEADER, "oversized archive header");
-        let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes)?;
-        ensure!(digest(&bytes) == expected, "archive header mismatch");
-        let mut item: Value =
-            serde_json::from_slice(&decrypt(&self.key, &bytes, &format!("archive-v1:{id}"))?)?;
-        ensure!(s(&item, "id") == id, "archive identity mismatch");
-        if mode != ReadMode::Header {
-            let blob = read_limited(file, MAX_BLOB)?;
-            ensure!(
-                digest(&blob) == req(&item, "blobDigest")?,
-                "archive payload mismatch"
-            );
-            if !blob.is_empty() {
-                let plain = decrypt(&self.key, &blob, id)?;
-                if mode == ReadMode::Restore {
-                    item["data"] = Value::String(b64(plain));
-                }
-            }
-        }
-        Ok(item)
+    fn read_own(&self, id: &str, expected: &str, mode: ReadMode) -> Result<Value> {
+        let root = self.archive.as_deref().context("archive unconfigured")?;
+        Ok(read_archive(root, &self.key, id, Some(expected), mode)?.0)
     }
 
     /// Preserve an active clip, or verify its preserved copy. A damaged or
@@ -537,7 +606,7 @@ impl Store {
             })
             .optional()?
         {
-            match self.read_archive(id, &hash, ReadMode::Verify) {
+            match self.read_own(id, &hash, ReadMode::Verify) {
                 Ok(_) => return Ok(Archived::Verified),
                 Err(_) if !self.archive_ready() => {
                     return Err(coded(sync::STORAGE, "Archive storage is unavailable."));
@@ -573,12 +642,9 @@ impl Store {
             &[&(header.len() as u32).to_le_bytes(), &header, &blob],
         )?;
         drop(blob);
-        self.read_archive(id, &hash, ReadMode::Verify)?;
+        self.read_own(id, &hash, ReadMode::Verify)?;
         let tx = self.db.transaction()?;
-        tx.execute(
-            "INSERT INTO archives VALUES(?,?,?)",
-            params![id, hash, value["created"].as_i64()],
-        )?;
+        index(&tx, id, &hash, &value)?;
         retain(&tx, &path)?;
         tx.commit()?;
         Ok(outcome)
@@ -604,7 +670,7 @@ impl Store {
         let hash: String =
             self.db
                 .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0))?;
-        Ok(match self.read_archive(id, &hash, ReadMode::Verify) {
+        Ok(match self.read_own(id, &hash, ReadMode::Verify) {
             Ok(_) => Preserved::Verified,
             Err(_) if !self.archive_ready() => Preserved::Unavailable,
             // Reported as a persistent problem by sync.
@@ -612,43 +678,250 @@ impl Store {
         })
     }
 
-    pub fn archive_search(&self, q: &Value) -> Result<Value> {
-        let query = s(q, "query").to_lowercase();
-        let limit = q["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+    /// Search the archive index, newest first, never opening archive files.
+    /// Items the detector flags today are left out.
+    pub fn archive_search(&self, q: &Value, reader: Reader) -> Result<Value> {
+        let query = s(q, "query");
+        let (limit, fields, columns) = match reader {
+            Reader::Owner => (
+                q["limit"].as_i64().unwrap_or(50).clamp(1, 200),
+                "text||ocr||label||purpose",
+                "",
+            ),
+            Reader::Agent => (50, "text||label||purpose", "{text label purpose} : "),
+        };
+        let (filter, term) = match store::phrase(query) {
+            Some(phrase) => (
+                "rowid IN (SELECT rowid FROM archive_search WHERE archive_search MATCH ?1)".into(),
+                format!("{columns}{phrase}"),
+            ),
+            None => (
+                format!("(?1='' OR instr(lower({fields}),lower(?1))>0)"),
+                query.to_owned(),
+            ),
+        };
+        let (created, anchor) = store::before(q)?;
+        let mut statement = self.db.prepare(&format!(
+            "SELECT id,kind,text,ocr,created,device,source,label FROM archives
+             WHERE indexed=1 AND {filter}
+             AND (created,rowid) < (?2, coalesce((SELECT rowid FROM archives WHERE id=?3), 9223372036854775807))
+             ORDER BY created DESC,rowid DESC"
+        ))?;
+        let mut rows = statement.query(params![term, created, anchor])?;
         let mut items = Vec::new();
-        let mut statement = self
-            .db
-            .prepare("SELECT id,digest,created FROM archives ORDER BY created DESC,rowid DESC")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let item = self.read_archive(&id, &row.get::<_, String>(1)?, ReadMode::Header)?;
-            if policy::classify(s(&item, "text")) == policy::Class::Ordinary
-                && policy::classify(s(&item, "ocr")) == policy::Class::Ordinary
-                && ["text", "label", "purpose"]
-                    .iter()
-                    .any(|field| s(&item, field).to_lowercase().contains(&query))
+        while items.len() < limit as usize
+            && let Some(row) = rows.next()?
+        {
+            let (text, ocr): (String, String) = (row.get(2)?, row.get(3)?);
+            if policy::classify(&text) != policy::Class::Ordinary
+                || policy::classify(&ocr) != policy::Class::Ordinary
             {
-                let preview = policy::visible(s(&item, "text"))
-                    .chars()
-                    .take(512)
-                    .collect::<String>();
-                items.push(json!({"id":id,"created":row.get::<_,i64>(2)?,"text":preview}));
-                if items.len() == limit {
-                    break;
+                continue;
+            }
+            let id: String = row.get(0)?;
+            let created: i64 = row.get(4)?;
+            items.push(match reader {
+                Reader::Owner => json!({
+                    "id": id,
+                    "kind": row.get::<_, String>(1)?,
+                    "text": text.chars().take(512).collect::<String>(),
+                    "created": created,
+                    "device": row.get::<_, String>(5)?,
+                    "source": row.get::<_, String>(6)?,
+                    "label": row.get::<_, String>(7)?,
+                }),
+                Reader::Agent => json!({
+                    "id": id,
+                    "created": created,
+                    "text": policy::visible(&text).chars().take(512).collect::<String>(),
+                }),
+            });
+        }
+        if reader == Reader::Agent {
+            return Ok(json!({"items":items}));
+        }
+        let mut problems = self.index_problems()?;
+        if self.archive.is_some() && !self.archive_ready() {
+            problems.push(problem(
+                sync::STORAGE,
+                "Archive storage is not connected. Search works; restoring waits for it.",
+            ));
+        }
+        Ok(json!({"items":items,"problems":problems}))
+    }
+
+    /// Unsearchable archive files, as problems.
+    fn index_problems(&self) -> Result<Vec<Value>> {
+        let (waiting, unreadable): (i64, i64) = self.db.query_row(
+            "SELECT count(*) FILTER (WHERE indexed=0),count(*) FILTER (WHERE indexed<0) FROM archives",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let unreadable = unreadable + self.scan.unreadable as i64;
+        let mut problems = Vec::new();
+        if waiting > 0 {
+            problems.push(problem(
+                "archive_indexing",
+                format!("{waiting} archived items are not searchable yet. Maintenance indexes them while archive storage is connected."),
+            ));
+        }
+        if unreadable > 0 {
+            problems.push(problem(
+                "archive_unreadable",
+                format!("{unreadable} archive files cannot be read and are skipped. Check the archive drive."),
+            ));
+        }
+        Ok(problems)
+    }
+
+    /// Index archive files that search cannot find yet: items archived before
+    /// the index existed and files without a row, such as those of a database
+    /// restored from an older copy. Unreadable files are counted and skipped.
+    fn index_archive(&mut self, work: &mut Work) -> Result<()> {
+        let Some(root) = self.archive.clone().filter(|root| root.is_dir()) else {
+            return Ok(());
+        };
+        if self.scan.unknown.is_none() {
+            self.db
+                .execute("UPDATE archives SET indexed=0 WHERE indexed<0", [])?;
+            let unknown = match self.unknown_files(&root) {
+                Err(_) if !root.is_dir() => return Ok(()),
+                listed => listed.map_err(|_| {
+                    coded(
+                        sync::STORAGE,
+                        "The archive folder cannot be listed. Check access to it.",
+                    )
+                })?,
+            };
+            self.scan = Scan {
+                unknown: Some(unknown),
+                unreadable: 0,
+            };
+        }
+        let mut budget = INDEX_FILES;
+        let waiting = self
+            .db
+            .prepare("SELECT id,digest FROM archives WHERE indexed=0 LIMIT ?")?
+            .query_map([INDEX_FILES as i64 + 1], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (id, hash) in waiting {
+            if budget == 0 {
+                work.more = true;
+                return Ok(());
+            }
+            budget -= 1;
+            match read_archive(&root, &self.key, &id, Some(&hash), ReadMode::Header) {
+                Ok((item, _)) => index(&self.db, &id, &hash, &item)?,
+                Err(_) if !root.is_dir() => return Ok(()),
+                Err(_) => {
+                    self.db.execute(
+                        "UPDATE archives SET indexed=-1 WHERE id=? AND digest=?",
+                        [&id, &hash],
+                    )?;
                 }
             }
         }
-        Ok(json!({"items":items}))
+        let unknown = self.scan.unknown.as_mut().context("archive not listed")?;
+        let batch = unknown.split_off(unknown.len().saturating_sub(budget));
+        work.more |= !unknown.is_empty();
+        for id in batch {
+            if !self.adopt(&root, &id)? {
+                // Storage left mid-batch: list the folder again next time.
+                self.scan.unknown = None;
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
-    pub fn archive_restore(&mut self, q: &Value) -> Result<Value> {
-        let id = req(q, "id")?;
-        let hash: String =
+    /// Archive files in `root` without a row.
+    fn unknown_files(&self, root: &Path) -> Result<Vec<String>> {
+        let mut known = self.db.prepare("SELECT 1 FROM archives WHERE id=?")?;
+        let mut ids = Vec::new();
+        for entry in fs::read_dir(root)? {
+            let name = entry?.file_name();
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".clip")) else {
+                continue;
+            };
+            if uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+                && !known.exists([id])?
+            {
+                ids.push(id.to_owned());
+            }
+        }
+        Ok(ids)
+    }
+
+    /// Index an archive file without a row, or remove it when its item was
+    /// deleted by hand. False when storage left meanwhile.
+    fn adopt(&mut self, root: &Path, id: &str) -> Result<bool> {
+        let path = archive_path(root, id);
+        // Rows appear while archiving, and files awaiting removal are gone.
+        if self
+            .db
+            .prepare("SELECT 1 FROM archives WHERE id=?")?
+            .exists([id])?
+            || self
+                .db
+                .prepare("SELECT 1 FROM garbage WHERE path=?")?
+                .exists([path_str(&path)?])?
+        {
+            return Ok(true);
+        }
+        if self
+            .db
+            .prepare("SELECT 1 FROM tombstones WHERE id=? AND manual")?
+            .exists([id])?
+        {
+            defer(&self.db, &path)?;
+            return Ok(true);
+        }
+        match read_archive(root, &self.key, id, None, ReadMode::Header) {
+            Ok((item, hash)) => index(&self.db, id, &hash, &item)?,
+            Err(_) if !root.is_dir() => return Ok(false),
+            Err(_) => self.scan.unreadable += 1,
+        }
+        Ok(true)
+    }
+
+    /// Restore an archived item into history. It keeps the agent visibility
+    /// it was archived with. Replies like `capture`.
+    pub fn archive_restore(&mut self, id: &str) -> Result<Value> {
+        let hash: String = store::found(
             self.db
-                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0))?;
-        let item = self.read_archive(id, &hash, ReadMode::Restore)?;
-        self.capture(&item, Origin::Restore)
+                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0)),
+            "archived item",
+        )?;
+        let mut item = self.read_own(id, &hash, ReadMode::Restore).map_err(|_| {
+            if self.archive_ready() {
+                coded(
+                    "error",
+                    "The archived copy is damaged and cannot be restored.",
+                )
+            } else {
+                coded(
+                    sync::STORAGE,
+                    "Archive storage is not connected. Reconnect it.",
+                )
+            }
+        })?;
+        let restored = self.capture(&item, Origin::Restore);
+        wipe(&mut item);
+        restored
+    }
+
+    /// Delete an archived item here and, by signed deletion, on every device.
+    pub fn archive_delete(&mut self, id: &str) -> Result<Value> {
+        check(
+            self.db
+                .prepare("SELECT 1 FROM archives WHERE id=?")?
+                .exists([id])?,
+            "not_found",
+            "archived item not found",
+        )?;
+        self.delete(id, true)
     }
 }
 
@@ -666,6 +939,11 @@ mod tests {
         Ok(store
             .db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?)
+    }
+    impl Store {
+        fn native_search(&self, q: &Value) -> Result<Value> {
+            self.archive_search(q, Reader::Owner)
+        }
     }
     fn unsynced() -> Value {
         json!({"syncEnabled":false})
@@ -701,9 +979,13 @@ mod tests {
             matches,
             json!({"items":[{"id":id,"created":0,"text":"picture"}]})
         );
+        // The owner's search matches OCR text too; an agent's never does.
+        let ocr = json!({"op":"archive.search","agent":"test","query":"landscape"});
+        assert_eq!(store.agent(&agent::request(ocr))?, json!({"items":[]}));
         assert_eq!(
-            store.archive_search(&json!({"query":"landscape"}))?,
-            json!({"items":[]})
+            store.native("archiveSearch", &json!({"query":"landscape"}))?,
+            json!({"items":[{"id":id,"kind":"png","text":"pic\u{202e}ture","created":0,
+                "device":"test","source":"test","label":""}],"problems":[]})
         );
         let capture = store.agent(&agent::request(
             json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}),
@@ -711,7 +993,12 @@ mod tests {
         let restored = req(&capture, "id")?;
         assert_ne!(id, restored);
         assert_eq!(store.full(restored)?["data"], b64(b"image contents"));
-        assert_eq!(store.delete(&id, true)?, json!({"problems":[]}));
+        // The item left history, yet deleting it from the archive still
+        // deletes it on every device.
+        assert_eq!(
+            store.native("archiveDelete", &json!({"id":id}))?,
+            json!({"problems":[]})
+        );
         assert!(!file.exists());
         assert_eq!(count(&store, "archives")?, 0);
         assert!(
@@ -720,6 +1007,10 @@ mod tests {
                 .prepare("SELECT 1 FROM pending WHERE op='delete' AND id=?")?
                 .exists([&id])?
         );
+        for op in ["archiveDelete", "archiveRestore"] {
+            let missing = store.native(op, &json!({"id":id})).unwrap_err();
+            assert_eq!(code_of(&missing), "not_found");
+        }
         Ok(())
     }
     #[test]
@@ -739,13 +1030,17 @@ mod tests {
         assert_eq!(codes(&store.maintain(&unsynced())?), ["archive_repaired"]);
         assert_eq!(count(&store, "clips")?, 0);
         assert_eq!(count(&store, "archives")?, 2);
-        store.archive_restore(&json!({"id":id}))?;
-        // Once history no longer holds it, damage blocks restore.
+        store.archive_restore(&id)?;
+        // Once history no longer holds it, damage blocks restore, but neither
+        // search nor other items.
         let mut bytes = fs::read(&file)?;
         bytes[4] ^= 1;
         fs::write(&file, bytes)?;
-        assert!(store.archive_restore(&json!({"id":id})).is_err());
-        assert!(store.archive_search(&json!({"query":"pic"})).is_err());
+        assert_eq!(code_of(&store.archive_restore(&id).unwrap_err()), "error");
+        let found = store.archive_search(&json!({"query":"pic"}), Reader::Owner)?;
+        assert_eq!(found["items"][0]["id"], id);
+        let healthy = store.archive_search(&json!({"query":"healthy"}), Reader::Owner)?;
+        store.archive_restore(req(&healthy["items"][0], "id")?)?;
         store.delete_remote(&id, true)?;
         assert_eq!(count(&store, "archives")?, 1);
         assert!(
@@ -783,7 +1078,7 @@ mod tests {
             (store.blobs.clone(), store.archive.clone())
         );
         assert!(store.full(&id).is_ok());
-        store.archive_restore(&json!({"id":id}))?;
+        store.archive_restore(&id)?;
         Ok(())
     }
 
@@ -870,6 +1165,234 @@ mod tests {
         assert_eq!(count(&store, "archives")?, 3 + ARCHIVE_FILES as i64);
         assert_eq!(store.maintain(&unsynced())?["more"], false);
         assert_eq!(count(&store, "archives")?, 4 + ARCHIVE_FILES as i64);
+        Ok(())
+    }
+
+    fn reopen(root: &tempfile::TempDir, store: Store) -> Result<Store> {
+        let blobs = store.blobs.clone();
+        drop(store);
+        let q =
+            json!({"db":root.path().join("db"),"blobs":blobs,"device":"test","key":b64([42;32])});
+        Ok(Store::open(&q)?.0)
+    }
+    fn ids(reply: &Value) -> Vec<&str> {
+        reply["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["id"].as_str().unwrap())
+            .collect()
+    }
+    fn note(store: &mut Store, text: &str, label: &str, created: i64) -> Result<String> {
+        let capture = store.capture(
+            &json!({"kind":"text","text":text,"label":label,"source":"editor"}),
+            Origin::Local,
+        )?;
+        let id = req(&capture, "id")?.to_owned();
+        store.db.execute(
+            "UPDATE clips SET created=? WHERE id=?",
+            params![created, id],
+        )?;
+        Ok(id)
+    }
+
+    #[test]
+    fn search_reads_only_the_index_newest_first_in_pages() -> Result<()> {
+        let (root, mut store, image) = archived_store()?;
+        let first = note(&mut store, "first note", "", 1)?;
+        let second = note(&mut store, "second note", "board", 2)?;
+        let short = note(&mut store, "ab", "", 3)?;
+        for id in [&image, &first, &second, &short] {
+            store.archive_one(id)?;
+        }
+        // Unplugged storage shows that no query opens a file.
+        let archive = store.archive.clone().unwrap();
+        fs::rename(&archive, root.path().join("unplugged"))?;
+        let search = |store: &Store, q: Value| store.native_search(&q);
+        let all = search(&store, json!({}))?;
+        assert_eq!(ids(&all), [&short, &second, &first, &image]);
+        assert_eq!(codes(&all), [sync::STORAGE]);
+        let page = search(&store, json!({"limit":2}))?;
+        assert_eq!(ids(&page), [&short, &second]);
+        let next = search(
+            &store,
+            json!({"limit":2,"before":{"created":2,"id":second}}),
+        )?;
+        assert_eq!(ids(&next), [&first, &image]);
+        assert_eq!(
+            ids(&search(&store, json!({"query":"NOTE"}))?),
+            [&second, &first]
+        );
+        assert_eq!(ids(&search(&store, json!({"query":"ab"}))?), [&short]);
+        assert_eq!(ids(&search(&store, json!({"query":"boa"}))?), [&second]);
+        assert_eq!(
+            ids(&search(&store, json!({"query":"landscape"}))?),
+            [&image]
+        );
+        assert_eq!(
+            search(&store, json!({"query":"second"}))?["items"][0],
+            json!({"id":second,"kind":"text","text":"second note","created":2,
+                "device":"test","source":"editor","label":"board"})
+        );
+        let error = store.archive_restore(&first).unwrap_err();
+        assert_eq!(code_of(&error), sync::STORAGE);
+        fs::rename(root.path().join("unplugged"), &archive)?;
+        assert_eq!(codes(&search(&store, json!({}))?), Vec::<&str>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn items_flagged_today_never_leave_the_archive_index() -> Result<()> {
+        let (_root, mut store, image) = archived_store()?;
+        let note = note(&mut store, "plain note", "", 0)?;
+        store.maintain(&unsynced())?;
+        store.native("grantArchive", &json!({}))?;
+        store.db.execute(
+            "UPDATE archives SET text=? WHERE id=?",
+            params![TEST_SECRET, image],
+        )?;
+        store.db.execute(
+            "UPDATE archives SET ocr=? WHERE id=?",
+            params![TEST_SECRET, note],
+        )?;
+        for query in ["", "PRIVATE KEY", "note", "pic"] {
+            let found = store.archive_search(&json!({"query":query}), Reader::Owner)?;
+            assert_eq!(found["items"], json!([]), "{query}");
+        }
+        let agent = json!({"op":"archive.search","agent":"test","query":"PRIVATE KEY"});
+        assert_eq!(store.agent(&agent::request(agent))?, json!({"items":[]}));
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_files_are_skipped_and_counted() -> Result<()> {
+        let (_root, mut store, image) = archived_store()?;
+        let note = note(&mut store, "kept note", "", 0)?;
+        store.maintain(&unsynced())?;
+        assert_eq!(count(&store, "clips")?, 0);
+        let file = archive_path(store.archive.as_ref().unwrap(), &image);
+        let mut bytes = fs::read(&file)?;
+        bytes[4] ^= 1;
+        fs::write(&file, bytes)?;
+        // Indexed before the damage: found, but only the other one restores.
+        let both_found = store.native_search(&json!({}))?;
+        let mut found = ids(&both_found);
+        found.sort_unstable();
+        let mut both = [image.as_str(), note.as_str()];
+        both.sort_unstable();
+        assert_eq!(found, both);
+        assert_eq!(
+            code_of(&store.archive_restore(&image).unwrap_err()),
+            "error"
+        );
+        // Indexing again, as after an upgrade, skips and counts it.
+        store.db.execute("UPDATE archives SET indexed=0", [])?;
+        let result = store.maintain(&unsynced())?;
+        assert_eq!(codes(&result), ["archive_unreadable"]);
+        assert_eq!(result["more"], false);
+        let found = store.native_search(&json!({}))?;
+        assert_eq!(ids(&found), [&note]);
+        assert_eq!(codes(&found), ["archive_unreadable"]);
+        store.archive_restore(&note)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_index_is_rebuilt_from_archive_files() -> Result<()> {
+        let (root, mut store, image) = archived_store()?;
+        let deleted = note(&mut store, "deleted elsewhere", "", 0)?;
+        store.maintain(&unsynced())?;
+        let archive = store.archive.clone().unwrap();
+        // A file this installation cannot read is never adopted.
+        fs::write(
+            archive_path(&archive, &uuid::Uuid::new_v4().to_string()),
+            b"not an archive",
+        )?;
+        // The rows are lost, and another device deleted one item by hand.
+        store.db.execute("DELETE FROM archives", [])?;
+        store
+            .db
+            .execute("INSERT INTO tombstones VALUES(?,1,0)", [&deleted])?;
+        let mut store = reopen(&root, store)?;
+        let result = store.maintain(&unsynced())?;
+        assert_eq!(codes(&result), ["archive_unreadable"]);
+        assert_eq!(ids(&store.native_search(&json!({}))?), [&image]);
+        assert!(!archive_path(&archive, &deleted).exists());
+        let restored = store.archive_restore(&image)?;
+        assert_eq!(
+            store.full(req(&restored, "id")?)?["data"],
+            b64(b"image contents")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_version_three_archive_is_searchable_after_upgrade() -> Result<()> {
+        // Archive files and rows as version 3 wrote them.
+        let (root, mut store, image) = archived_store()?;
+        store.maintain(&unsynced())?;
+        let rows = store
+            .db
+            .prepare("SELECT id,digest,created FROM archives")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let (blobs, archive) = (store.blobs.clone(), store.archive.clone().unwrap());
+        drop(store);
+        let path = root.path().join("v3");
+        let key = b64([42; 32]);
+        let (db, _) = Store::connect(
+            &json!({"db":path,"key":key}),
+            rusqlite::OpenFlags::default(),
+        )?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute_batch(include_str!("migrations/0002_local.sql"))?;
+        db.execute_batch(include_str!("migrations/0003_sync.sql"))?;
+        db.pragma_update(None, "user_version", 3)?;
+        for (id, hash, created) in rows {
+            db.execute(
+                "INSERT INTO archives VALUES(?,?,?)",
+                params![id, hash, created],
+            )?;
+        }
+        db.execute(
+            "INSERT INTO settings VALUES('paths',?)",
+            [serde_json::to_string(&(&blobs, Some(&archive)))?],
+        )?;
+        drop(db);
+        // The archive drive is absent during the upgrade.
+        let unplugged = root.path().join("unplugged");
+        fs::rename(&archive, &unplugged)?;
+        let q = json!({"db":path,"blobs":blobs,"device":"test","key":key});
+        let (mut store, _) = Store::open(&q)?;
+        assert_eq!(
+            store.maintain(&unsynced())?,
+            json!({"problems":[],"more":false})
+        );
+        let waiting = store.native_search(&json!({}))?;
+        assert_eq!(waiting["items"], json!([]));
+        assert_eq!(codes(&waiting), ["archive_indexing", sync::STORAGE]);
+        fs::rename(&unplugged, &archive)?;
+        assert_eq!(
+            store.maintain(&unsynced())?,
+            json!({"problems":[],"more":false})
+        );
+        let found = store.native_search(&json!({"query":"landscape"}))?;
+        assert_eq!(
+            found,
+            json!({"items":[{"id":image,"kind":"png","text":"pic\u{202e}ture","created":0,
+                "device":"test","source":"test","label":""}],"problems":[]})
+        );
+        let restored = store.archive_restore(&image)?;
+        assert_eq!(
+            store.full(req(&restored, "id")?)?["data"],
+            b64(b"image contents")
+        );
         Ok(())
     }
 

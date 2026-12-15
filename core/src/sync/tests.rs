@@ -729,7 +729,10 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
     db.receive(&root, tombstone(&id, Payload::Expired))?;
     db.maintain(&json!({"syncEnabled":true}))?;
     assert!(!source.exists());
-    assert_eq!(db.archive_search(&json!({}))?["items"][0]["id"], id);
+    assert_eq!(
+        db.archive_search(&json!({}), archive::Reader::Owner)?["items"][0]["id"],
+        id
+    );
     assert_eq!(db.full(&new_id)?["data"], image);
     assert!(
         db.db
@@ -752,7 +755,10 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
             ..tombstone(&id, Payload::Expired)
         },
     )?;
-    assert_eq!(db.archive_search(&json!({}))?["items"], json!([]));
+    assert_eq!(
+        db.archive_search(&json!({}), archive::Reader::Owner)?["items"],
+        json!([])
+    );
     assert!(db.has_clip(&new_id)?);
     Ok(())
 }
@@ -1613,7 +1619,7 @@ fn receipts_verify_the_archive_and_repair_it_from_history() -> Result<()> {
         a.query::<i64>(&format!("SELECT received FROM versions WHERE id='{lost}'")),
         -1
     );
-    let restored = a.store.borrow_mut().archive_restore(&json!({"id":damaged}));
+    let restored = a.store.borrow_mut().archive_restore(&damaged);
     assert!(restored.is_ok());
     Ok(())
 }
