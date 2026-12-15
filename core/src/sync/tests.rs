@@ -2047,6 +2047,49 @@ fn a_restored_relay_never_resurrects_a_manual_deletion() -> Result<()> {
 }
 
 #[test]
+fn restore_on_a_private_import_keeps_protection_without_claiming_peer_edits() -> Result<()> {
+    for repeat in [false, true] {
+        let (relay, a, b, id) = private_import()?;
+        let backup = relay.row(&id).unwrap();
+        a.native("edit", json!({"id":id,"pinned":true,"label":"Old"}))?;
+        a.sync()?;
+        if repeat {
+            b.native("capture", text("Huginn2026!"))?;
+        }
+        b.sync()?;
+        let before = b.query::<i64>("SELECT coalesce(sum(edits),0) FROM pending");
+        assert_eq!(before, if repeat { store::EDIT_DATE } else { 0 });
+        restore_relay(&relay, &id, backup);
+        b.sync()?;
+        assert!(b.query::<bool>("SELECT private AND pinned AND label='Old' FROM clips"));
+        assert!(!relay.row(&id).unwrap().keep);
+        assert_eq!(
+            b.query::<i64>("SELECT count(*) FROM pending"),
+            i64::from(repeat)
+        );
+        assert_eq!(
+            b.query::<i64>("SELECT coalesce(sum(edits),0) FROM pending"),
+            before
+        );
+        // The publishing peer recovers its own protection, then changes it.
+        a.sync()?;
+        a.native("edit", json!({"id":id,"pinned":false,"label":"New"}))?;
+        a.sync()?;
+        b.sync()?;
+        assert!(b.query::<bool>("SELECT private AND NOT pinned AND label='New' FROM clips"));
+        b.native("declassify", json!({"id":id}))?;
+        b.sync()?;
+        a.sync()?;
+        for node in [&a, &b] {
+            assert!(
+                node.query::<bool>("SELECT declassified AND NOT pinned AND label='New' FROM clips")
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn restore_republishes_clearance_from_either_device_without_other_edits() -> Result<()> {
     for cleared_here in [true, false] {
         let (relay, a, b, id) = private_import()?;

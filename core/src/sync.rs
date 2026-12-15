@@ -963,6 +963,19 @@ impl Store {
         Ok(())
     }
 
+    /// Only a syncable copy can repair a relay backup. An import flagged
+    /// private keeps local protection without claiming peer fields as edits.
+    /// Storage masks retain sync intent until the source verifies.
+    fn queue_restore(db: &rusqlite::Connection, id: &str, edits: i64) -> Result<()> {
+        if db
+            .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
+            .exists([id])?
+        {
+            store::queue_put(db, id, edits)?;
+        }
+        Ok(())
+    }
+
     fn finish_snapshot(&mut self, root: &[u8; 32]) -> Result<()> {
         let restore = self.setting("restore")?.is_some();
         let gone = self
@@ -977,13 +990,7 @@ impl Store {
             if restore {
                 // Upload what the restored relay lost. Without an edit it is
                 // never reissued under a new ID, so it cannot revive a deletion.
-                let local = self
-                    .db
-                    .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
-                    .exists([&id])?;
-                if local {
-                    store::queue_put(&self.db, &id, 0)?;
-                }
+                Self::queue_restore(&self.db, &id, 0)?;
                 self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
             } else {
                 self.retire_or_defer(root, &id)?;
@@ -1682,11 +1689,11 @@ impl Store {
             (remote_pinned, remote_label)
         };
         let tx = self.db.transaction()?;
+        if restore_edits != 0 {
+            Self::queue_restore(&tx, id, restore_edits)?;
+        }
         if exists && data["declassified"] == true {
             Self::apply_clearance(&tx, id, store::CLEARED_ON_PEER)?;
-        }
-        if restore_edits != 0 {
-            store::queue_put(&tx, id, restore_edits)?;
         }
         tx.execute(
             "UPDATE clips SET pinned=?1,label=?2,grace=max(grace,?3),created=max(created,?4) WHERE id=?5",
