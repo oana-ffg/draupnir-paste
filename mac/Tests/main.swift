@@ -273,6 +273,8 @@ func verify(workspace: URL) throws {
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
     try verifyArchiveCore()
+    try verifyCommandLineTool(workspace)
+    try verifySettingsWindow(workspace)
 }
 
 /// Previews with the real core: a clip without a thumbnail (as from sync)
@@ -400,8 +402,9 @@ do {
     try verifyPairing()
     try verifyDrawerModel()
     try verifyVaultSession()
+    try verifyShortcutsAndLogin()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
-    print("Synthetic startup, probe profile, problems, sync replies and core calls, Pesty, SQLCipher, vault, IPC restrictions, thumbnails, drawer, keyboard, vault session and archive checks passed.")
+    print("Synthetic startup, probe profile, problems, sync replies and core calls, Pesty, SQLCipher, vault, IPC restrictions, thumbnails, drawer, keyboard, vault session, archive, shortcut, login item, command line tool and Settings checks passed.")
 } catch {
     print(error.localizedDescription)
     exit(1)

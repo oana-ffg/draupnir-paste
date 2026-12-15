@@ -64,6 +64,16 @@ The export is only read. Pinboards are imported first, so a clip keeps its board
 
 Background failures go to a persistent list in the menu-bar menu, never to a modal dialog; the menu-bar icon carries an orange dot while the list is not empty. Each source (history, vault, shortcut, agents, capture, a failed sync, the last sync's report, maintenance, notifications) replaces its own entries when it reports again and clears them when the condition is gone. A system notification is shown once per new problem for `unauthorized`, `vault_unavailable` and `archive_overdue`, for `storage_unavailable` after 24 hours and for sync failing for 6 hours; when they were first seen and notified survives restarts. Failures of something the user just did are shown in a dialog.
 
+## Settings (Mac)
+
+- The Problems list sits above the tabs (General, Storage, Sync) with each problem's code, message and action.
+- Every control applies when it changes. Retention has its own Apply and asks first only when it shortens retention.
+- **Drawer shortcut:** five presets, named by the character their key types in the current layout (⌘⌥V, ⌘⇧V, ⌃⌥V, ⌘⌥C, ⌃⇧V), or Record Shortcut…: the next key press with ⌘, ⌃ or ⌥ (Escape cancels; the current shortcut is off while recording). Saved as key code and modifiers; the preset number earlier versions saved still works. A shortcut that cannot be registered keeps the old one and says why.
+- **Launch at login** shows `SMAppService` status: on, waiting for approval, not registered, or not found, with Open Login Items….
+- **Install Command Line Tool** links `Contents/Helpers/draupnir` as `draupnir` into `/usr/local/bin` when it exists and is writable, otherwise `~/.local/bin` (created). Only a symlink there is replaced. It says when the folder is not in `/etc/paths`, `/etc/paths.d` or the app's `PATH`. Builds without the helper disable it and say why.
+- **Updates:** without an update key the controls are disabled with the reason shown.
+- **Storage** shows the image and archive folders last applied with `paths` (the core has no operation to read its own back yet); `paths` problems show under the buttons.
+
 ## Sync (Mac)
 
 - **Schedule.** While sync is on: when the drawer opens, when the Mac wakes, about 2 s after a local change, and 60 s after the last sync. Again after 2 s while the reply says `more` or history changed during the sync; never before `retryAfter`. Sync requests run one at a time on their own queue, so a request from Settings waits for a running sync. A failed sync is retried after 30 s, doubling to 15 minutes.

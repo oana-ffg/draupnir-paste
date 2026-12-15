@@ -85,7 +85,7 @@ final class MacIO {
     /// hid. `allowUnrestorable` is the user's confirmation after the preflight.
     func paste(item: [String: Any], target: String, concealed: Bool, prepared: ClipboardSnapshot?,
                allowUnrestorable: Bool, completion: @escaping (Result<Paste.Outcome, Error>) -> Void) {
-        let key = PasteKey.current()
+        let key = KeyLayout.pasteKey()
         let deadline = DispatchTime.now() + 5
         boardQueue.async {
             let result = Result {
@@ -144,7 +144,7 @@ final class MacIO {
                 DispatchTime.now() + .milliseconds(Int($0.int64Value - Int64(Date().timeIntervalSince1970 * 1000)))
             }
             // Text Input Sources answer only on the main thread, which never waits on this queue.
-            let key = DispatchQueue.main.sync { PasteKey.current() }
+            let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }
             let outcome = try boardQueue.sync {
                 try inject(PasteContent(["kind": "text", "text": text]), target: target,
                            concealed: reply["concealed"] as? Bool == true, prepared: nil, allowUnrestorable: false,

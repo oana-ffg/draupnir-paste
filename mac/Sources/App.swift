@@ -5,24 +5,27 @@ import Sparkle
 import UserNotifications
 
 final class HotKey {
-    static let options: [(String, Int, Int)] = [
-        ("⌘⌥V", kVK_ANSI_V, cmdKey | optionKey), ("⌘⇧V", kVK_ANSI_V, cmdKey | shiftKey),
-        ("⌃⌥V", kVK_ANSI_V, controlKey | optionKey), ("⌘⌥C", kVK_ANSI_C, cmdKey | optionKey),
-        ("⌃⇧V", kVK_ANSI_V, controlKey | shiftKey)
-    ]
     private var reference: EventHotKeyRef?
+    /// The registered shortcut's title, for agents' `config`.
     private(set) var registered: String?
-    func install(_ index: Int) throws {
-        guard Self.options.indices.contains(index) else { throw Failure("Unknown shortcut") }
-        let choice = Self.options[index]
+    /// Register `shortcut`, replacing the current one only when that works.
+    func install(_ shortcut: Shortcut, title: String) throws {
+        guard shortcut.valid else { throw Failure("A shortcut needs ⌘, ⌃ or ⌥.") }
         var key: EventHotKeyRef?
         let id = EventHotKeyID(signature: 0x44524155, id: 1)
-        guard RegisterEventHotKey(UInt32(choice.1), UInt32(choice.2), id, GetApplicationEventTarget(), 0, &key) == noErr else {
-            throw Failure("Shortcut \(choice.0) is unavailable. Quit competing clipboard apps or choose another shortcut.")
+        guard RegisterEventHotKey(UInt32(shortcut.keyCode), UInt32(shortcut.modifiers), id, GetApplicationEventTarget(), 0, &key) == noErr else {
+            throw Failure("Shortcut \(title) is unavailable. Quit competing clipboard apps or choose another shortcut.")
         }
-        if let reference { UnregisterEventHotKey(reference) }
+        suspend()
         reference = key
-        registered = choice.0
+        registered = title
+    }
+
+    /// No shortcut, while a new one is recorded.
+    func suspend() {
+        if let reference { UnregisterEventHotKey(reference) }
+        reference = nil
+        registered = nil
     }
 
     init() {
@@ -54,7 +57,7 @@ final class App: NSObject, NSApplicationDelegate {
                                 notify: { [weak self] in self?.notify($0) })
         problems.changed = { [weak self] in
             self?.refreshMenu()
-            self?.settingsWindow?.syncChanged()
+            self?.settingsWindow?.problemsChanged()
         }
         return problems
     }()
@@ -384,17 +387,34 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Register the saved drawer shortcut. A failure stays in the Problems list until a shortcut works.
-    private func registerShortcut() {
-        do { try installShortcut(preferences.integer(.shortcut) ?? 0) } catch {
-            problems.report(.shortcut, code: "error", error.localizedDescription,
-                            action: .init(title: "Choose Another Shortcut…") { [weak self] in self?.showSettings() })
-        }
+    /// The saved drawer shortcut; a preset number from earlier versions, or the first preset.
+    var shortcut: Shortcut {
+        Shortcut(saved: preferences.dictionary(.hotkey)) ?? Shortcut.preset(preferences.integer(.shortcut) ?? 0)
     }
 
-    func installShortcut(_ index: Int) throws {
-        try hotkey.install(index)
+    /// Register the saved drawer shortcut. A failure stays in the Problems list until a shortcut works.
+    func registerShortcut() {
+        do { try hotkey.install(shortcut, title: title(of: shortcut)) } catch {
+            problems.report(.shortcut, code: "error", error.localizedDescription,
+                            action: .init(title: "Choose Another Shortcut…") { [weak self] in self?.showSettings() })
+            return
+        }
         problems.clear(.shortcut)
+    }
+
+    /// Use and save a new drawer shortcut; the old one stays when it cannot be registered.
+    func installShortcut(_ new: Shortcut) throws {
+        try hotkey.install(new, title: title(of: new))
+        preferences.set(new.saved, .hotkey)
+        preferences.set(nil, .shortcut)
+        problems.clear(.shortcut)
+    }
+
+    /// While Settings records a shortcut, the current one must not open the drawer.
+    func suspendShortcut() { hotkey.suspend() }
+
+    func title(of shortcut: Shortcut) -> String {
+        shortcut.title { KeyLayout.character(of: CGKeyCode($0)) }
     }
 
     func configureIO() {

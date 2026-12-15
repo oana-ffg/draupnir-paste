@@ -38,7 +38,7 @@ The installers do not do this yet. The CLI ships inside the app:
 | macOS | `/Applications/Draupnir.app/Contents/Helpers/draupnir` |
 | Windows | `%LOCALAPPDATA%\Draupnir.Paste\current\draupnir.exe` |
 
-On macOS, link it into a directory on your `PATH`, for example:
+On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, replaces only an earlier link, and says when the folder is not on `PATH`. By hand:
 
 ```sh
 mkdir -p ~/.local/bin

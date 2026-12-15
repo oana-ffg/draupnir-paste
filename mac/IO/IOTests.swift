@@ -352,10 +352,14 @@ struct IOTests {
                   let source = list.first else { throw Check(line: #line) }
             return source
         }
-        try check(PasteKey.keyCode(typing: "v", in: try layout("com.apple.keylayout.US")) == CGKeyCode(kVK_ANSI_V))
+        try check(KeyLayout.keyCode(typing: "v", in: try layout("com.apple.keylayout.US")) == CGKeyCode(kVK_ANSI_V))
         // Dvorak types "v" on the ANSI "." key; "Dvorak – QWERTY ⌘" keeps ⌘V on the QWERTY key.
-        try check(PasteKey.keyCode(typing: "v", in: try layout("com.apple.keylayout.Dvorak")) == CGKeyCode(kVK_ANSI_Period))
-        try check(PasteKey.keyCode(typing: "v", in: try layout("com.apple.keylayout.DVORAK-QWERTYCMD")) == CGKeyCode(kVK_ANSI_V))
+        try check(KeyLayout.keyCode(typing: "v", in: try layout("com.apple.keylayout.Dvorak")) == CGKeyCode(kVK_ANSI_Period))
+        try check(KeyLayout.keyCode(typing: "v", in: try layout("com.apple.keylayout.DVORAK-QWERTYCMD")) == CGKeyCode(kVK_ANSI_V))
+        // A shortcut shows what its key types without modifiers.
+        try check(KeyLayout.character(of: CGKeyCode(kVK_ANSI_Period), in: try layout("com.apple.keylayout.Dvorak"), command: false) == "v")
+        try check(KeyLayout.character(of: CGKeyCode(kVK_ANSI_C), in: try layout("com.apple.keylayout.French"), command: false) == "c")
+        try check(KeyLayout.keyCode(typing: "c", in: try layout("com.apple.keylayout.French")) == CGKeyCode(kVK_ANSI_C))
     }
 
     private static func targetTests() throws {

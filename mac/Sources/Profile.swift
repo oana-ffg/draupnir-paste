@@ -39,7 +39,8 @@ struct Profile {
 /// history; the core's committed paths win afterwards (docs/storage.md).
 final class Preferences {
     enum Key: String {
-        case shortcut, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems
+        /// `shortcut` is the preset number earlier versions saved; `hotkey` replaces it.
+        case shortcut, hotkey, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems
     }
 
     private let read: (String) -> Any?
