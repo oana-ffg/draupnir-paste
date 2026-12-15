@@ -290,7 +290,7 @@ struct SettingsView: View {
 private struct Scanner: UIViewControllerRepresentable {
     let finish: @MainActor (Result<String, Problem>) -> Void
 
-    func makeCoordinator() -> Coordinator { Coordinator(finish) }
+    func makeCoordinator() -> ScannerSession { ScannerSession(finish) }
     func makeUIViewController(context: Context) -> DataScannerViewController {
         let scanner = DataScannerViewController(recognizedDataTypes: [.barcode(symbologies: [.qr])],
                                                 recognizesMultipleItems: false)
@@ -299,33 +299,28 @@ private struct Scanner: UIViewControllerRepresentable {
     }
     /// Start once the scanner is in the view hierarchy.
     func updateUIViewController(_ controller: DataScannerViewController, context: Context) {
-        guard !context.coordinator.started else { return }
-        context.coordinator.started = true
-        do { try controller.startScanning() }
-        catch { finish(.failure(Problem("Unable to start the QR scanner."))) }
+        context.coordinator.start { try controller.startScanning() }
     }
-    static func dismantleUIViewController(_ controller: DataScannerViewController, coordinator: Coordinator) {
+
+    static func dismantleUIViewController(_ controller: DataScannerViewController, coordinator: ScannerSession) {
+        coordinator.cancel()
         controller.stopScanning()
     }
+}
 
-    @MainActor
-    final class Coordinator: DataScannerViewControllerDelegate {
-        let finish: @MainActor (Result<String, Problem>) -> Void
-        var started = false
-        init(_ finish: @escaping @MainActor (Result<String, Problem>) -> Void) { self.finish = finish }
-        func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
-            for case .barcode(let barcode) in addedItems {
-                if let code = barcode.payloadStringValue {
-                    scanner.stopScanning()
-                    finish(.success(code))
-                    return
-                }
+extension ScannerSession: DataScannerViewControllerDelegate {
+    func dataScanner(_ scanner: DataScannerViewController, didAdd addedItems: [RecognizedItem], allItems: [RecognizedItem]) {
+        for case .barcode(let barcode) in addedItems {
+            if let code = barcode.payloadStringValue {
+                scanner.stopScanning()
+                finish(.success(code))
+                return
             }
         }
+    }
 
-        func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
-            finish(.failure(Problem("The QR scanner became unavailable.")))
-        }
+    func dataScanner(_ scanner: DataScannerViewController, becameUnavailableWithError error: DataScannerViewController.ScanningUnavailable) {
+        finish(.failure(Problem("The QR scanner became unavailable.")))
     }
 }
 

@@ -134,3 +134,28 @@ extension Tests {
         expect(model.clips.isEmpty && model.labels.isEmpty)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func scannerDelivery(_ root: URL) async throws {
+        var delivered = 0
+        let results = AsyncStream<Result<String, Problem>>.makeStream()
+        let scanner = ScannerSession {
+            delivered += 1
+            results.continuation.yield($0)
+        }
+        scanner.start { throw Problem("Camera busy") }
+        expect(delivered == 0, "Scanner changed the sheet during the view update")
+        scanner.start { fatalError("Started twice") }
+        var events = results.stream.makeAsyncIterator()
+        guard case .failure = await events.next() else { fatalError("Expected scanner failure") }
+        scanner.finish(.success("late"))
+        let dismissed = ScannerSession { _ in fatalError("Delivered after dismissal") }
+        dismissed.start { throw Problem("Camera busy") }
+        dismissed.cancel()
+        let next = ScannerSession { results.continuation.yield($0) }
+        next.finish(.success("next"))
+        guard case .success("next") = await events.next() else { fatalError("Duplicate scanner reply") }
+        expect(delivered == 1)
+    }
+}

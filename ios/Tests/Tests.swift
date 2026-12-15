@@ -42,6 +42,7 @@ struct Tests {
         try await boundedRelayPause(directory)
         try await firstSharingKey(directory)
         try await cleanupAfterKeep(directory)
+        try await scannerDelivery(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)
