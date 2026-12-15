@@ -191,6 +191,38 @@ final class App: NSObject, NSApplicationDelegate {
         refreshMenu()
     }
 
+    /// The latest event worth a line: a paste that went wrong, a copy kept as a
+    /// possible secret. Shown in the menu and, for two minutes, in the drawer. Never modal.
+    private var latest: (text: String, time: Date)?
+    var recentStatus: String? {
+        guard let latest, latest.time.timeIntervalSinceNow > -120 else { return nil }
+        return latest.text
+    }
+
+    func status(_ text: String) {
+        latest = (text, .now)
+        message = text
+        refreshMenu()
+    }
+
+    func pasted(_ result: Result<Paste.Outcome, Error>) {
+        do {
+            let outcome = try result.get()
+            switch outcome.status {
+            case .restored where outcome.delivered == false:
+                status("Pasted, but the app did not ask for the content. Check the destination.")
+            case .superseded where outcome.delivered == false:
+                status("The clipboard changed during the paste. Check the destination.")
+            case .restored, .superseded: break
+            case .restoreFailed: status("Pasted, but the previous clipboard could not be put back.")
+            case .kept: status("Pasted. The clip stays on the clipboard.")
+            case .cleared: status("Pasted. The clipboard was cleared, because its previous content could not be put back.")
+            }
+        } catch {
+            status(error.localizedDescription)
+        }
+    }
+
     func report(_ value: String, alert: Bool = false) {
         message = value
         refreshMenu()

@@ -2,6 +2,7 @@ import AppKit
 
 extension NSPasteboard.PasteboardType {
     static let webp = Self("org.webmproject.webp")
+    static let jpeg = Self("public.jpeg")
     static let remote = Self("com.apple.is-remote-clipboard")
     static let transaction = Self("org.draupnir.transaction")
     static let injected = Self("org.draupnir.agent-injected")
@@ -21,8 +22,8 @@ enum Clipboard {
         let data: Data?
 
         init(_ kind: String, _ text: String = "", data: Data? = nil) throws {
-            guard text.utf8.count <= 1024 * 1024, (data?.count ?? 0) <= ImageCapture.maxBytes else {
-                throw Paste.Aborted("Clipboard item exceeds the size limit.")
+            guard text.utf8.count <= 1024 * 1024, (data?.count ?? 0) <= Images.maxInputBytes else {
+                throw Images.Failure.tooLarge
             }
             self.kind = kind
             self.text = text
@@ -33,15 +34,14 @@ enum Clipboard {
             var request: [String: Any] = ["op": "capture", "kind": kind, "text": text,
                                           "source": source, "remote": remote]
             if let data {
-                let bytes: Data
-                switch kind {
-                case "tiff": bytes = try ImageCapture.png(fromTIFF: data)
-                case "archive": bytes = try ImageCapture.archivedPNG(data)
-                default: bytes = data
-                }
+                var bytes = data
                 if kind != "html" && kind != "rtf" {
-                    request["kind"] = kind == "webp" ? "webp" : "png"
-                    request["ocr"] = try MacIO.ocr(bytes)
+                    let image = try Images.prepare(kind == "archive" ? Images.archivedPNG(data) : data,
+                                                   kind: kind == "archive" ? "png" : kind)
+                    bytes = image.data
+                    request["kind"] = image.kind
+                    request["thumb"] = try Images.thumbnail(bytes).base64EncodedString()
+                    request["ocr"] = try OCR.text(in: bytes)
                 }
                 request["data"] = bytes.base64EncodedString()
             }

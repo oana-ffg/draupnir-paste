@@ -21,6 +21,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var canAdvance = false
     private var vaultContext: LAContext?
     private var modal = false
+    /// The clip the user was told cannot be pasted without losing the clipboard.
+    private var unrestorableConfirmed: String?
     private var timeout: Timer?
     private var searchTask: DispatchWorkItem?
     private lazy var pause = ActionButton("Pause") { [weak self] in self?.app.togglePause() }
@@ -217,7 +219,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         for (index, item) in items.enumerated() {
             let card = Card(item, index: index, locked: protected) { [weak self] in
                 self?.select(index)
-                self?.paste(index)
+                self?.paste(item)
             }
             if !activity { card.menu = menu(for: item, index: index) }
             strip.addArrangedSubview(card)
@@ -230,7 +232,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         else if !AXIsProcessTrusted() {
             hint = protected ? "Enable Accessibility in Settings to paste secrets" : "⌘C  Copy     Enable Accessibility in Settings for direct paste"
         } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     Right-click for actions" }
-        footer.stringValue = "Page \(anchors.count + 1)     \(hint)     esc  Close"
+        let recent = app.recentStatus.map { "\($0)     " } ?? ""
+        footer.stringValue = "\(recent)Page \(anchors.count + 1)     \(hint)     esc  Close"
     }
 
     @objc private func loadImages() { cards.forEach { $0.updateImage() } }
@@ -242,31 +245,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         if views.indices.contains(index) { strip.scrollToVisible(views[index].frame) }
     }
 
-    private func copyRegular(_ index: Int) {
-        guard !activity, !protected, clips.indices.contains(index) else { return }
-        let id = clips[index].string("id"), version = generation
-        Core.background({ try Core.call(["op": "get", "id": id]).item() }) { [weak self] result in
-            guard let self, self.isVisible, self.generation == version else { return }
-            do {
-                self.app.io.copy(item: try result.get()) { [weak self] copied in
-                    switch copied {
-                    case .success: self?.hide()
-                    case .failure(let error): self?.footer.stringValue = error.localizedDescription
-                    }
-                }
-            } catch { self.footer.stringValue = error.localizedDescription }
-        }
-    }
-
-    private func paste(_ index: Int, mode: String = "original") {
-        guard !activity, clips.indices.contains(index) else { return }
-        guard let destination = targetWindow else {
-            footer.stringValue = "No target window. Focus a text field and reopen Draupnir."
-            return
-        }
-        let id = clips[index].string("id"), context = vaultContext, version = generation
-        let concealed = context != nil || clips[index]["private"] as? Bool == true
-        guard !modal, !protected || context != nil else { return }
+    /// Fetch a clip's content: the vault entry for the Vault tab, otherwise the history item.
+    private func content(of clip: JSON, mode: String, then: @escaping (JSON) -> Void) {
+        let id = clip.string("id"), context = vaultContext, version = generation
         // A Secure Enclave prompt may temporarily take focus from the drawer.
         if context != nil { modal = true }
         Core.background({
@@ -275,13 +256,59 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }) { [weak self] result in
             guard let self, version == self.generation, self.isVisible else { return }
             self.modal = false
-            do {
-                let item = try result.get()
-                self.hide()
-                self.app.io.paste(item: item, target: destination, sensitive: concealed) { [weak app = self.app] status in
-                    app?.report(status, alert: !status.hasPrefix("Paste sent"))
+            do { then(try result.get()) } catch { self.footer.stringValue = error.localizedDescription }
+        }
+    }
+
+    /// Vault entries and possible secrets are copied concealed and cleared after a minute.
+    private func concealed(_ clip: JSON) -> Bool { protected || clip["private"] as? Bool == true }
+
+    private func copy(_ clip: JSON) {
+        guard !activity, !modal, !protected || vaultContext != nil else { return }
+        let concealed = concealed(clip)
+        content(of: clip, mode: "original") { [weak self] item in
+            self?.app.io.copy(item: item, concealed: concealed) { [weak self] copied in
+                switch copied {
+                case .success:
+                    if concealed { self?.app.status("Copied. The clipboard clears in a minute.") }
+                    self?.hide()
+                case .failure(let error): self?.footer.stringValue = error.localizedDescription
                 }
-            } catch { self.footer.stringValue = error.localizedDescription }
+            }
+        }
+    }
+
+    /// Paste into the window that was in front when the drawer opened. The
+    /// clipboard is checked first, while the drawer is still up: when it holds
+    /// something that cannot be put back, the drawer says so and a second ↩
+    /// pastes anyway. Nothing in this path is modal, because a modal window
+    /// would take the focus from the target.
+    private func paste(_ clip: JSON, mode: String = "original") {
+        guard !activity, !modal, !protected || vaultContext != nil else { return }
+        guard let destination = targetWindow else {
+            footer.stringValue = "No target window. Focus a text field and reopen Draupnir."
+            return
+        }
+        let id = clip.string("id"), version = generation, concealed = concealed(clip)
+        let confirmed = unrestorableConfirmed == id
+        app.io.preflight { [weak self] snapshot in
+            guard let self, version == self.generation, self.isVisible else { return }
+            if let reason = snapshot.unrestorable, !confirmed {
+                self.unrestorableConfirmed = id
+                self.footer.stringValue = "The clipboard holds \(reason.explanation), which cannot be put back. "
+                    + (concealed ? "Press ↩ again to paste; the clipboard is cleared afterwards."
+                                 : "Press ↩ again to paste and keep this clip on the clipboard.")
+                return
+            }
+            self.unrestorableConfirmed = nil
+            self.content(of: clip, mode: mode) { [weak self] item in
+                guard let self else { return }
+                self.hide()
+                self.app.io.paste(item: item, target: destination, concealed: concealed, prepared: snapshot,
+                                  allowUnrestorable: snapshot.unrestorable != nil) { [weak app = self.app] result in
+                    app?.pasted(result)
+                }
+            }
         }
     }
 
@@ -292,8 +319,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     private func menu(for item: JSON, index: Int) -> NSMenu {
         let menu = NSMenu(), id = item.string("id")
-        menu.addItem(ActionItem(protected ? "Paste here" : "Paste original") { [weak self] in self?.paste(index) })
+        menu.addItem(ActionItem(protected ? "Paste here" : "Paste original") { [weak self] in self?.paste(item) })
         if protected {
+            menu.addItem(ActionItem("Copy, clear after a minute    ⌘C") { [weak self] in self?.copy(item) })
             if item.string("kind") != "password" {
                 menu.addItem(ActionItem("Not a secret → Move to history…") { [weak self] in
                     guard let self, let context = self.vaultContext else { return }
@@ -309,9 +337,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 })
             }
         } else {
-            menu.addItem(ActionItem("Copy to this Mac    ⌘C") { [weak self] in self?.copyRegular(index) })
-            menu.addItem(ActionItem("Paste literal plain text") { [weak self] in self?.paste(index, mode: "plain") })
-            menu.addItem(ActionItem("Strip Markdown / HTML") { [weak self] in self?.paste(index, mode: "strip") })
+            menu.addItem(ActionItem("Copy to this Mac    ⌘C") { [weak self] in self?.copy(item) })
+            menu.addItem(ActionItem("Paste literal plain text") { [weak self] in self?.paste(item, mode: "plain") })
+            menu.addItem(ActionItem("Strip Markdown / HTML") { [weak self] in self?.paste(item, mode: "strip") })
             menu.addItem(.separator())
             menu.addItem(ActionItem("Pin or label…") { [weak self] in self?.edit(item) })
             menu.addItem(ActionItem("Send to agent for 15 minutes") { [weak self] in
@@ -361,16 +389,25 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
             let command = event.modifierFlags.contains(.command)
-            if command, event.keyCode == 8, !protected, !activity {
-                if let editor = search.currentEditor(), editor.selectedRange.length > 0 {
-                    editor.copy(nil)
-                } else { copyRegular(selected) }
+            if command, event.keyCode == 8, !activity {
+                if let editor = search.currentEditor() as? NSTextView, editor.selectedRange.length > 0 {
+                    // Through Draupnir's own copy, so the watcher does not capture the search term.
+                    let text = (editor.string as NSString).substring(with: editor.selectedRange)
+                    app.io.copy(item: ["kind": "text", "text": text], concealed: false) { [weak self] result in
+                        if case .failure(let error) = result { self?.footer.stringValue = error.localizedDescription }
+                    }
+                } else if clips.indices.contains(selected) { copy(clips[selected]) }
                 return
             }
-            if command, let digit = Int(event.charactersIgnoringModifiers ?? ""), digit > 0 { paste(digit-1); return }
+            if command, let digit = Int(event.charactersIgnoringModifiers ?? ""), digit > 0 {
+                if clips.indices.contains(digit - 1) { paste(clips[digit - 1]) }
+                return
+            }
             switch event.keyCode {
             case 53: hide(); return
-            case 36, 76: paste(selected); return
+            case 36, 76:
+                if clips.indices.contains(selected) { paste(clips[selected]) }
+                return
             case 123: select(selected-1); return
             case 124: select(selected+1); return
             case 51 where command && clips.indices.contains(selected) && !activity: delete(clips[selected]); return

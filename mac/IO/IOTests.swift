@@ -1,108 +1,456 @@
 #if DRAUPNIR_IO_TESTS
 import AppKit
+import Carbon
+import zlib
 
+/// Pasteboard, paste, image and IPC tests. They use uniquely named pasteboards
+/// and helper processes started from this binary only; never the general
+/// pasteboard, real apps or the app's data.
 @main
 struct IOTests {
-    private struct Check: Error { let line: Int }
+    private struct Check: Error, CustomStringConvertible {
+        let line: Int
+        var description: String { "check failed at IOTests.swift:\(line)" }
+    }
     private static func check(_ condition: Bool, line: Int = #line) throws {
         if !condition { throw Check(line: line) }
     }
-
-    private final class Promise: NSObject, NSPasteboardItemDataProvider {
-        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-            // Simulate an owner that disappeared without supplying data.
+    private static func expect(_ code: Paste.Abort.Code, line: Int = #line, _ work: () throws -> Any) throws {
+        do {
+            _ = try work()
+            throw Check(line: line)
+        } catch let abort as Paste.Abort {
+            try check(abort.code == code, line: line)
         }
     }
 
-    private static func clipboardTests() throws {
+    // MARK: Fixtures
+
+    private static func board() -> NSPasteboard {
         let board = NSPasteboard.withUniqueName()
-        defer { board.releaseGlobally() }
-        let copied = try Paste.copy(["kind":"text", "text":"explicit local copy"], to: board)
-        try check(board.changeCount == copied && board.string(forType: .string) == "explicit local copy")
-        try check(board.types?.contains(.transaction) == true)
+        boards.append(board)
+        return board
+    }
+    private static var boards: [NSPasteboard] = []
 
-        func replace(_ item: NSPasteboardItem) throws {
-            let count = board.prepareForNewContents(with: [.currentHostOnly])
-            try check(board.writeObjects([item]))
-            try check(board.changeCount == count)
+    private typealias Item = [(String, Data)]
+    private static func write(_ board: NSPasteboard, _ items: [Item]) throws {
+        let count = board.prepareForNewContents(with: [])
+        let objects = items.map { flavors -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            for (type, data) in flavors { item.setData(data, forType: .init(type)) }
+            return item
         }
-        let plain = NSPasteboardItem()
-        plain.setString("ordinary text", forType: .string)
-        try replace(plain)
-        try check(try Clipboard.read(board)?.text == "ordinary text")
-        let snapshot = try Paste.snapshot(board)
-        let temporary = try Paste.makeItem(["text": "transient"], sensitive: true)
-        try check(temporary.types.contains(.concealed) && temporary.types.contains(.transient))
-        try replace(temporary)
-        try check(try Clipboard.read(board) == nil)
-        do {
-            _ = try Paste.snapshot(board)
-            throw Check(line: #line)
-        } catch is Paste.Aborted { /* Unsafe formats must be rejected. */ }
-        try replace(snapshot[0])
-        try check(board.string(forType: .string) == "ordinary text")
+        try check(board.writeObjects(objects) && board.changeCount == count)
+    }
+    private static func text(_ value: String) -> Data { Data(value.utf8) }
+    private static let chromium: Item = [
+        ("public.utf8-plain-text", text("chromium text")), ("public.html", text("<b>chromium text</b>")),
+        ("org.chromium.source-url", text("https://example.org/")),
+        ("org.chromium.internal.source-rfh-token", Data([1, 2, 3, 4]))
+    ]
 
-        func transaction(verify: () -> Bool, send: () -> Void) throws -> String {
-            try Paste.transaction(board, item: Paste.makeItem(["text": "test"], sensitive: true),
-                                  deadline: .now() + 5, connected: { true }, verify: verify, send: send,
-                                  restored: { precondition(board.changeCount == $0) })
+    /// An app's lazy provider: supplies its data, or never does (the app quit).
+    private final class Provider: NSObject, NSPasteboardItemDataProvider {
+        let value: String?
+        init(_ value: String?) { self.value = value }
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            if let value { item.setString(value, forType: type) }
         }
-        let restored = try transaction(verify: { true }, send: {
-            precondition(board.string(forType: .string) == "test")
-        })
-        try check(restored == "restored" && board.string(forType: .string) == "ordinary text")
-        var valid = true
-        do {
-            _ = try transaction(verify: { defer { valid = false }; return valid },
-                                send: { fatalError("Changed target received a paste.") })
-            throw Check(line: #line)
-        } catch is Paste.Aborted {
-            try check(board.string(forType: .string) == "ordinary text")
+    }
+    private static func lazy(_ board: NSPasteboard, _ provider: Provider) throws {
+        let item = NSPasteboardItem()
+        try check(item.setDataProvider(provider, forTypes: [.string]))
+        board.clearContents()
+        try check(board.writeObjects([item]))
+    }
+
+    private final class Promise: NSObject, NSFilePromiseProviderDelegate {
+        func filePromiseProvider(_ provider: NSFilePromiseProvider, fileNameForType fileType: String) -> String { "note.txt" }
+        func filePromiseProvider(_ provider: NSFilePromiseProvider, writePromiseTo url: URL,
+                                 completionHandler: @escaping (Error?) -> Void) {
+            fatalError("A snapshot must never make the source write a promised file.")
         }
-        let superseded = try transaction(verify: { true }, send: {
-            board.clearContents()
-            board.setString("new copy", forType: .string)
-        })
-        try check(superseded == "superseded" && board.string(forType: .string) == "new copy")
+    }
+
+    private static func contents(_ board: NSPasteboard) -> [[String: Data]] {
+        (board.pasteboardItems ?? []).map { item in
+            Dictionary(uniqueKeysWithValues: item.types.compactMap { type in item.data(forType: type).map { (type.rawValue, $0) } })
+        }
+    }
+
+    /// The flavours a reader of the restored clipboard sees, minus the ones macOS translates.
+    private static func restored(_ snapshot: ClipboardSnapshot) throws -> [[String: Data]] {
+        guard case .success(let items) = snapshot.contents else { throw Check(line: #line) }
+        let copy = board()
+        try check(ClipboardSnapshot.write(items, to: copy) == copy.changeCount)
+        return contents(copy)
+    }
+
+    // MARK: Snapshots
+
+    private static func snapshotTests() throws {
+        let board = board()
+        // Real-world shapes that the old type allowlist refused: all restorable, verbatim.
+        let fixtures: [[Item]] = [
+            [chromium],
+            [[("public.rtf", text("{\\rtf1 rich}")), ("com.apple.flat-rtfd", Data([0, 1, 2])),
+              ("public.utf8-plain-text", text("rich"))]],
+            [[("public.utf8-plain-text", text("hunter2")), ("org.nspasteboard.ConcealedType", Data())]],
+            [[("public.utf8-plain-text", text("from the phone")), ("com.apple.is-remote-clipboard", Data())]],
+            [[("public.utf8-plain-text", text("first"))], [("public.utf8-plain-text", text("second"))]]
+        ]
+        for fixture in fixtures {
+            try write(board, fixture)
+            let snapshot = ClipboardSnapshot.take(board, access: .allowed)
+            try check(snapshot.unrestorable == nil && snapshot.changeCount == board.changeCount)
+            let copy = try restored(snapshot)
+            try check(copy.count == fixture.count)
+            for (item, flavors) in zip(copy, fixture) {
+                for (type, data) in flavors { try check(item[type] == data) }
+            }
+        }
+
+        // Draupnir's own explicit copy is a real copy and can be put back.
+        let copied = try Paste.copy(PasteContent(["kind": "text", "text": "explicit copy"]), concealed: false, to: board)
+        try check(board.changeCount == copied && board.string(forType: .string) == "explicit copy")
+        let types = Set(board.types ?? [])
+        try check(types.contains(.transaction) && !types.contains(.transient) && !types.contains(.injected)
+                  && !types.contains(.concealed))
+        try check(try restored(ClipboardSnapshot.take(board, access: .allowed))[0]["public.utf8-plain-text"] == text("explicit copy"))
+        _ = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
+        try check(board.types?.contains(.concealed) == true)
+        let concealed = board.changeCount
+        try write(board, [[("public.utf8-plain-text", text("newer"))]])
+        try check(Paste.clear(board, ifStill: concealed) == nil && board.string(forType: .string) == "newer")
+        try check(Paste.clear(board, ifStill: board.changeCount) != nil && board.string(forType: .string) == nil)
+
+        // An app's lazy provider counts only by whether it still answers.
+        let answering = Provider("lazy text")
+        try lazy(board, answering)
+        try check(try restored(ClipboardSnapshot.take(board, access: .allowed))[0]["public.utf8-plain-text"] == text("lazy text"))
+        let gone = Provider(nil)
+        try lazy(board, gone)
+        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .providerGone)
 
         let promise = Promise()
-        let lazy = NSPasteboardItem()
-        lazy.setDataProvider(promise, forTypes: [.string])
-        try replace(lazy)
-        do {
-            _ = try Paste.snapshot(board)
-            throw Check(line: #line)
-        } catch is Paste.Aborted { /* Unresolved lazy data must block the swap. */ }
+        board.clearContents()
+        try check(board.writeObjects([NSFilePromiseProvider(fileType: "public.plain-text", delegate: promise)]))
+        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == .promise)
+
+        try write(board, [[("public.utf8-plain-text", Data(count: 4096))]])
+        try check(ClipboardSnapshot.take(board, access: .allowed, byteBudget: 1024).unrestorable == .tooLarge)
+        try check(ClipboardSnapshot.take(board, access: .ask).unrestorable == .noAccess)
+        try check(ClipboardSnapshot.take(board, access: .denied).unrestorable == .noAccess)
+        try check(ClipboardSnapshot.take(board, access: .allowed).unrestorable == nil)
     }
 
-    private static func imageTests() throws {
-        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 256, pixelsHigh: 256,
+    // MARK: Paste transactions
+
+    /// No reader is coming: give up quickly.
+    private static let unread = PasteDelivery.Timing(request: .milliseconds(300), quiet: .milliseconds(50), reading: .milliseconds(500))
+    /// A reader process is starting: allow for its launch.
+    private static let read = PasteDelivery.Timing(request: .seconds(10), quiet: .milliseconds(150), reading: .seconds(1))
+
+    /// Run `work` off the main thread while the main run loop serves pasteboard providers.
+    private static func offMain<T>(_ work: @escaping () throws -> T) throws -> T {
+        var result: Result<T, Error>?
+        DispatchQueue.global().async {
+            let outcome = Result { try work() }
+            DispatchQueue.main.async { result = outcome }
+        }
+        while result == nil { RunLoop.main.run(mode: .default, before: .now + 0.01) }
+        guard let result else { throw Check(line: #line) }
+        return try result.get()
+    }
+
+    /// Another process reading the board, as a paste target does on ⌘V.
+    private final class Reader {
+        private let process = Process()
+        private let output = Pipe()
+        init(_ board: NSPasteboard) throws {
+            process.executableURL = Bundle.main.executableURL
+            process.arguments = [IOTests.readerArgument, board.name.rawValue]
+            process.standardOutput = output
+            try process.run()
+        }
+        func text() throws -> String {
+            process.waitUntilExit()
+            return String(data: try output.fileHandleForReading.readToEnd() ?? Data(), encoding: .utf8) ?? ""
+        }
+    }
+    fileprivate static let readerArgument = "--draupnir-test-read-pasteboard"
+
+    private static func readerIfNeeded() {
+        guard CommandLine.arguments.count == 3, CommandLine.arguments[1] == readerArgument else { return }
+        let board = NSPasteboard(name: .init(CommandLine.arguments[2]))
+        FileHandle.standardOutput.write(Data((board.string(forType: .string) ?? "<nothing>").utf8))
+        exit(0)
+    }
+
+    private static func transaction(_ board: NSPasteboard, text: String = "pasted", concealed: Bool = false,
+                                    prepared: ClipboardSnapshot? = nil, allowUnrestorable: Bool = false,
+                                    timing: PasteDelivery.Timing = unread,
+                                    deadline: DispatchTime = .now() + 5, connected: @escaping () -> Bool = { true },
+                                    verify: @escaping () -> Bool = { true },
+                                    send: @escaping () -> Void) throws -> Paste.Outcome {
+        try offMain {
+            try Paste.transaction(board, content: PasteContent(["kind": "text", "text": text]), concealed: concealed,
+                                  prepared: prepared, allowUnrestorable: allowUnrestorable, deadline: deadline,
+                                  timing: timing, connected: connected, verify: verify, send: send,
+                                  restored: { precondition(board.changeCount >= $0) })
+        }
+    }
+
+    private static func pasteTests() throws {
+        let board = board()
+        let original: [Item] = [chromium]
+        func intact() throws {
+            try check(board.string(forType: .string) == "chromium text"
+                      && board.data(forType: .init("org.chromium.source-url")) == text("https://example.org/"))
+        }
+
+        // The target's request is the delivery signal; the old clipboard comes back after it.
+        try write(board, original)
+        var reader: Reader?
+        var outcome = try transaction(board, timing: read) { reader = try? Reader(board) }
+        try check(outcome == Paste.Outcome(status: .restored, delivered: true))
+        try check(try reader?.text() == "pasted")
+        try intact()
+        try check(!(board.types ?? []).contains(.transient))
+
+        // No request: restored after the wait, reported as not requested.
+        outcome = try transaction(board) {}
+        try check(outcome == Paste.Outcome(status: .restored, delivered: false))
+        try intact()
+
+        // A copy made meanwhile is left alone.
+        outcome = try transaction(board) {
+            board.clearContents()
+            board.setString("new copy", forType: .string)
+        }
+        try check(outcome.status == .superseded && board.string(forType: .string) == "new copy")
+
+        // A concealed paste is marked concealed while it is on the clipboard.
+        try write(board, original)
+        var marked = false
+        outcome = try transaction(board, concealed: true, timing: read) {
+            marked = board.types?.contains(.concealed) == true && board.types?.contains(.transient) == true
+            reader = try? Reader(board)
+        }
+        try check(marked && outcome == Paste.Outcome(status: .restored, delivered: true))
+        try check(try reader?.text() == "pasted")
+        try intact()
+
+        // Refusals before anything is sent leave the clipboard as it was.
+        try expect(.targetMismatch) { try transaction(board, verify: { false }) { fatalError("Sent to a changed target.") } }
+        try intact()
+        var checks = 0
+        try expect(.targetMismatch) {
+            try transaction(board, verify: { checks += 1; return checks == 1 }) { fatalError("Sent after the target changed.") }
+        }
+        try intact()
+        try expect(.expired) { try transaction(board, deadline: .now() - .seconds(1)) { fatalError("Sent after the deadline.") } }
+        try expect(.disconnected) { try transaction(board, connected: { false }) { fatalError("Sent to a departed agent.") } }
+        try expect(.clipboardChanged) {
+            try transaction(board, verify: {
+                if board.string(forType: .string) == "chromium text" {
+                    board.clearContents()
+                    board.setString("racing copy", forType: .string)
+                }
+                return true
+            }) { fatalError("Sent over a newer copy.") }
+        }
+        try write(board, original)
+
+        // An unrestorable clipboard: agents are refused, a confirmed human paste goes ahead.
+        // Snapshots of this process's own provider are taken here on the main
+        // thread, as the drawer's preflight does.
+        let gone = Provider(nil)
+        try lazy(board, gone)
+        var snapshot = ClipboardSnapshot.take(board, access: .allowed)
+        try check(snapshot.unrestorable == .providerGone)
+        try expect(.unrestorable) { try transaction(board, prepared: snapshot) { fatalError("Sent over an unrestorable clipboard.") } }
+        outcome = try transaction(board, prepared: snapshot, allowUnrestorable: true) {}
+        try check(outcome == Paste.Outcome(status: .kept, delivered: nil))
+        try check(board.string(forType: .string) == "pasted" && board.types?.contains(.transient) == false)
+        try lazy(board, gone)
+        snapshot = ClipboardSnapshot.take(board, access: .allowed)
+        outcome = try transaction(board, concealed: true, prepared: snapshot, allowUnrestorable: true, timing: read) {
+            reader = try? Reader(board)
+        }
+        try check(outcome == Paste.Outcome(status: .cleared, delivered: true))
+        try check(try reader?.text() == "pasted" && board.pasteboardItems?.isEmpty == true)
+        try expect(.permissionRequired) {
+            try transaction(board, prepared: ClipboardSnapshot.take(board, access: .denied)) { fatalError("Sent without access.") }
+        }
+
+        // A failed restore after sending is reported, never as a refusal, and a
+        // concealed paste is not left behind.
+        let broken = { ClipboardSnapshot(changeCount: board.changeCount,
+                                         contents: .success([[.init(type: .init(""), data: Data([1]))]])) }
+        try write(board, original)
+        outcome = try transaction(board, prepared: broken(), timing: read) { reader = try? Reader(board) }
+        try check(outcome == Paste.Outcome(status: .restoreFailed, delivered: true) && (try reader?.text()) == "pasted")
+        try write(board, original)
+        outcome = try transaction(board, concealed: true, prepared: broken()) {}
+        try check(outcome.status == .restoreFailed && board.string(forType: .string) == nil)
+    }
+
+    // MARK: Content, keys and targets
+
+    private static func picture(width: Int = 256, height: Int = 256, words: String = "HELLO") -> Data {
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
             bytesPerRow: 0, bitsPerPixel: 0)!
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
         NSColor.white.setFill()
-        NSRect(x: 0, y: 0, width: 256, height: 256).fill()
-        ("HELLO" as NSString).draw(at: NSPoint(x: 20, y: 110), withAttributes: [
+        NSRect(x: 0, y: 0, width: width, height: height).fill()
+        (words as NSString).draw(at: NSPoint(x: 20, y: height / 2 - 30), withAttributes: [
             .font: NSFont.systemFont(ofSize: 54), .foregroundColor: NSColor.black
         ])
         NSGraphicsContext.restoreGraphicsState()
-        let png = bitmap.representation(using: .png, properties: [:])!
+        return bitmap.representation(using: .png, properties: [:])!
+    }
+
+    /// A 1×1 lossless WebP. ImageIO reads WebP but cannot write it.
+    private static let webp = Data(base64Encoded: "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")!
+
+    private static func contentTests() throws {
+        let png = picture()
+        func content(_ kind: String, _ data: Data) throws -> PasteContent {
+            try PasteContent(["kind": kind, "data": data.base64EncodedString()])
+        }
+        func types(_ item: [String: Any]) throws -> [String] { try PasteContent(item).flavors.map(\.type.rawValue) }
+        try check(try content("png", png).flavors.map(\.type.rawValue) == ["public.png", "public.tiff"])
+        try check(try types(["kind": "url", "text": "https://example.org"]) == ["public.url", "public.utf8-plain-text"])
+        try check(try types(["kind": "html", "text": "a", "data": Data("<b>a</b>".utf8).base64EncodedString()])
+                  == ["public.html", "public.utf8-plain-text"])
+        try expect(.invalid) { try PasteContent(["kind": "text", "text": ""]) }
+        try expect(.invalid) { try PasteContent(["kind": "gif", "data": png.base64EncodedString()]) }
+        // Apps that cannot read the original get a readable picture of the same size.
+        let tiff = try content("png", png).flavors[1]
+        try check(tiff.type == .tiff)
+        guard let tiffData = tiff.data() else { throw Check(line: #line) }
+        let (_, tiffWidth, tiffHeight) = try Images.source(tiffData)
+        try check(tiffWidth == 256 && tiffHeight == 256)
+        let fromWebP = try content("webp", webp)
+        try check(fromWebP.flavors.map(\.type.rawValue) == ["org.webmproject.webp", "public.png", "public.tiff"])
+        guard let converted = fromWebP.flavors[1].data() else { throw Check(line: #line) }
+        try check(converted.starts(with: [137, 80, 78, 71]) && (try Images.source(converted).1) == 1)
+        // Copy writes every flavour at once; nothing lazy outlives Draupnir.
+        let board = board()
+        _ = try Paste.copy(content("webp", webp), concealed: false, to: board)
+        try check(board.data(forType: .png).map { (try? Images.source($0).1) == 1 } == true)
+    }
+
+    private static func keyTests() throws {
+        func layout(_ id: String) throws -> TISInputSource {
+            let filter = [kTISPropertyInputSourceID as String: id] as CFDictionary
+            guard let list = TISCreateInputSourceList(filter, true)?.takeRetainedValue() as? [TISInputSource],
+                  let source = list.first else { throw Check(line: #line) }
+            return source
+        }
+        try check(PasteKey.keyCode(typing: "v", in: try layout("com.apple.keylayout.US")) == CGKeyCode(kVK_ANSI_V))
+        // Dvorak types "v" on the ANSI "." key; "Dvorak – QWERTY ⌘" keeps ⌘V on the QWERTY key.
+        try check(PasteKey.keyCode(typing: "v", in: try layout("com.apple.keylayout.Dvorak")) == CGKeyCode(kVK_ANSI_Period))
+        try check(PasteKey.keyCode(typing: "v", in: try layout("com.apple.keylayout.DVORAK-QWERTYCMD")) == CGKeyCode(kVK_ANSI_V))
+    }
+
+    private static func targetTests() throws {
+        typealias Window = PasteTarget.Window
+        let panel = Window(id: 7, bounds: CGRect(x: 100, y: 80, width: 300, height: 200), layer: 3)
+        let main = Window(id: 3, bounds: CGRect(x: 0, y: 25, width: 1200, height: 800), layer: 0)
+        let twin = Window(id: 4, bounds: main.bounds, layer: 0)
+        // The focused panel wins over the app's normal window.
+        try check(PasteTarget.choose(focused: CGRect(x: 100, y: 80.4, width: 300, height: 200), among: [main, panel]) == panel)
+        // Identical frames: the frontmost one.
+        try check(PasteTarget.choose(focused: main.bounds, among: [twin, main]) == twin)
+        // A focused window the window list does not show is no target.
+        try check(PasteTarget.choose(focused: CGRect(x: 5, y: 5, width: 10, height: 10), among: [main]) == nil)
+        // Without Accessibility: the frontmost normal window.
+        try check(PasteTarget.choose(focused: nil, among: [panel, main]) == main)
+        try check(PasteTarget.choose(focused: nil, among: [panel]) == nil)
+    }
+
+    // MARK: Images
+
+    /// An RGBA picture of random pixels: the worst case for compression.
+    private static func noise(side: Int) -> Data {
+        var generator = SystemRandomNumberGenerator()
+        var pixels = [UInt8](repeating: 0, count: side * side * 4)
+        for index in pixels.indices { pixels[index] = UInt8.random(in: 0...255, using: &generator) }
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: side, pixelsHigh: side,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: side * 4, bitsPerPixel: 32)!
+        pixels.withUnsafeBufferPointer { bitmap.bitmapData!.update(from: $0.baseAddress!, count: $0.count) }
+        return bitmap.representation(using: .png, properties: [:])!
+    }
+
+    /// A PNG claiming other dimensions, with a valid header checksum. Nothing is decoded.
+    private static func claiming(_ png: Data, width: UInt32, height: UInt32) -> Data {
+        var header = Data("IHDR".utf8)
+        for value in [width, height] { withUnsafeBytes(of: value.bigEndian) { header.append(contentsOf: $0) } }
+        header.append(png[24..<29])
+        var data = png
+        data.replaceSubrange(12..<29, with: header)
+        let crc = header.withUnsafeBytes { UInt32(crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))) }
+        withUnsafeBytes(of: crc.bigEndian) { data.replaceSubrange(29..<33, with: $0) }
+        return data
+    }
+
+    private static func imageTests() throws {
+        let png = picture()
         func archive(_ values: [Data]) throws -> Data {
             try PropertyListSerialization.data(fromPropertyList: ["$archiver": "NSKeyedArchiver", "$objects": values],
                                                format: .binary, options: 0)
         }
-        try check(try ImageCapture.archivedPNG(archive([png])) == png)
+        try check(try Images.archivedPNG(archive([png])) == png)
         do {
-            _ = try ImageCapture.archivedPNG(archive([png, png]))
+            _ = try Images.archivedPNG(archive([png, png]))
             throw Check(line: #line)
-        } catch is Paste.Aborted { /* Ambiguous payload. */ }
-        try check(try MacIO.ocr(png).uppercased().contains("HELLO"))
+        } catch Images.Failure.unreadable { /* Ambiguous payload. */ }
+        try check(try OCR.text(in: png).uppercased().contains("HELLO"))
         do {
-            _ = try MacIO.ocr(Data("not an image".utf8))
+            _ = try OCR.text(in: Data("not an image".utf8))
             throw Check(line: #line)
-        } catch is Paste.Aborted { /* Malformed image. */ }
+        } catch is OCR.Failed { /* Malformed image. */ }
+
+        // Stored formats: PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
+        try check(try Images.prepare(png, kind: "png") == ("png", png))
+        try check(try Images.prepare(webp, kind: "webp") == ("webp", webp))
+        let tiff = try Images.convert(png, to: "public.tiff")
+        let fromTIFF = try Images.prepare(tiff, kind: "tiff")
+        try check(fromTIFF.kind == "png" && (try Images.source(fromTIFF.data).1) == 256)
+        let heic = try Images.convert(png, to: "public.heic")
+        let fromHEIC = try Images.prepare(heic, kind: "heic")
+        try check(fromHEIC.kind == "jpeg" && fromHEIC.data.starts(with: [0xFF, 0xD8]))
+        let jpeg = try Images.convert(png, to: "public.jpeg")
+        try check(try Images.prepare(jpeg, kind: "jpeg") == ("jpeg", jpeg))
+
+        // Above 24 MP: downscaled to fit.
+        let stored = try Images.prepare(picture(width: 6000, height: 4100, words: ""), kind: "png")
+        let (_, width, height) = try Images.source(stored.data)
+        try check(stored.kind == "png" && width * height <= Images.maxPixels && width >= 5900 && height >= 4000)
+
+        // Dimensions come from the header; an oversized claim is refused before decoding.
+        do {
+            _ = try Images.prepare(claiming(png, width: 40_000, height: 100), kind: "png")
+            throw Check(line: #line)
+        } catch Images.Failure.tooLarge {}
+        try check(try Images.source(claiming(png, width: 300, height: 200)).1 == 300)
+
+        // Thumbnails fit what the core accepts, even for the hardest pictures.
+        for picture in [png, noise(side: 1500)] {
+            let thumbnail = try Images.thumbnail(picture)
+            let (_, width, height) = try Images.source(thumbnail)
+            try check(thumbnail.count <= Images.thumbnailBytes && max(width, height) <= Images.thumbnailSide)
+        }
+        try check(try Images.thumbnail(png).starts(with: [137, 80, 78, 71]))
     }
+
+    // MARK: IPC
 
     private static func socketTests(_ root: URL) throws {
         let directory = root.appendingPathComponent("io-\(getpid())")
@@ -117,16 +465,16 @@ struct IOTests {
                 defer { board.releaseGlobally() }
                 board.clearContents()
                 board.setString("original", forType: .string)
-                let item = try Paste.makeItem(["text": "test"], sensitive: true)
                 do {
-                    _ = try Paste.transaction(board, item: item, deadline: deadline, connected: connected, verify: {
-                        if board.string(forType: .string) == "test" {
+                    _ = try Paste.transaction(board, content: PasteContent(["text": "test"]), concealed: true,
+                                              allowUnrestorable: false, deadline: deadline, connected: connected, verify: {
+                        if board.types?.contains(.injected) == true {
                             swapped.signal()
                             precondition(disconnected.wait(timeout: deadline) == .success)
                         }
                         return true
                     }, send: { fatalError("Disconnected peer triggered a paste.") }, restored: { _ in })
-                } catch is Paste.Aborted {
+                } catch let abort as Paste.Abort where abort.code == .disconnected {
                     try check(board.string(forType: .string) == "original")
                     aborted.signal()
                 }
@@ -170,14 +518,20 @@ struct IOTests {
     }
 
     static func main() {
-        MacIO.runHelperIfNeeded()
+        OCR.runHelperIfNeeded()
+        readerIfNeeded()
+        defer { boards.forEach { $0.releaseGlobally() } }
         do {
-            try clipboardTests()
+            try snapshotTests()
+            try pasteTests()
+            try contentTests()
+            try keyTests()
+            try targetTests()
             try imageTests()
             try socketTests(URL(fileURLWithPath: CommandLine.arguments[1]))
-            print("Private pasteboard, format guards, image extraction, OCR helper and IPC passed.")
+            print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper and IPC passed.")
         } catch {
-            print("IO test failed", error)
+            print("IO test failed:", error)
             exit(1)
         }
     }

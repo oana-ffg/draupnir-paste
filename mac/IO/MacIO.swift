@@ -10,6 +10,7 @@ final class MacIO {
     private let transfers = DispatchQueue(label: "Draupnir.remote", qos: .utility)
     private let processing = DispatchQueue(label: "Draupnir.capture", qos: .utility)
     private let available = DispatchSemaphore(value: 3)
+    static let concealedSeconds: TimeInterval = 60
 
     // Access only on boardQueue. All writes, including agent pastes, share this queue.
     private var paused = true
@@ -55,32 +56,72 @@ final class MacIO {
         boardQueue.sync { paused = true }
     }
 
-    func target() -> String? { Foreground.current()?.target }
+    func target() -> String? { PasteTarget.current()?.name }
 
-    func copy(item: [String: Any], completion: @escaping (Result<Void, Error>) -> Void) {
+    /// Take a snapshot of the clipboard before a human paste, while the drawer
+    /// is still up, so an unrestorable clipboard can be explained inline.
+    func preflight(completion: @escaping (ClipboardSnapshot) -> Void) {
         boardQueue.async {
-            let result = Result { self.lastChange = try Paste.copy(item, to: .general) }
+            let snapshot = ClipboardSnapshot.take(.general)
+            DispatchQueue.main.async { completion(snapshot) }
+        }
+    }
+
+    /// An explicit copy from the drawer. Concealed content is cleared after
+    /// 60 seconds if it is still on the clipboard.
+    func copy(item: [String: Any], concealed: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
+        boardQueue.async {
+            let result = Result {
+                let count = try Paste.copy(PasteContent(item), concealed: concealed, to: .general)
+                self.lastChange = count
+                guard concealed else { return }
+                self.boardQueue.asyncAfter(deadline: .now() + MacIO.concealedSeconds) {
+                    if let cleared = Paste.clear(.general, ifStill: count) { self.lastChange = cleared }
+                }
+            }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    func paste(item: [String: Any], target: String, sensitive: Bool, completion: @escaping (String) -> Void) {
+    /// A paste chosen in the drawer. Call on the main thread, after the drawer
+    /// hid. `allowUnrestorable` is the user's confirmation after the preflight.
+    func paste(item: [String: Any], target: String, concealed: Bool, prepared: ClipboardSnapshot?,
+               allowUnrestorable: Bool, completion: @escaping (Result<Paste.Outcome, Error>) -> Void) {
+        let key = PasteKey.current()
         let deadline = DispatchTime.now() + 5
         boardQueue.async {
-            let result: String
-            do {
-                let status = try self.inject(item, target: target, sensitive: sensitive, deadline: deadline)
-                result = "Paste sent • clipboard \(status) • delivery unverified"
-            } catch { result = error.localizedDescription }
+            let result = Result {
+                try self.inject(PasteContent(item), target: target, concealed: concealed, prepared: prepared,
+                                allowUnrestorable: allowUnrestorable, key: key, deadline: deadline)
+            }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    private func inject(_ item: [String: Any], target: String, sensitive: Bool, deadline: DispatchTime,
-                        connected: () -> Bool = { true }) throws -> String {
-        guard connected() else { throw AgentSocket.Failure.connection }
-        let transient = try Paste.makeItem(item, sensitive: sensitive)
-        return try Paste.swap(.general, item: transient, target: target, deadline: deadline, connected: connected) { self.lastChange = $0 }
+    /// Call on the pasteboard queue.
+    private func inject(_ content: PasteContent, target: String, concealed: Bool, prepared: ClipboardSnapshot?,
+                        allowUnrestorable: Bool, key: CGKeyCode, deadline: DispatchTime,
+                        connected: () -> Bool = { true }) throws -> Paste.Outcome {
+        guard AXIsProcessTrusted() else {
+            throw Paste.Abort(.permissionRequired, "Allow Accessibility access for Draupnir to paste.")
+        }
+        guard let before = PasteTarget.current(), before.name == target else {
+            throw Paste.Abort(.targetMismatch, "The target window is no longer in front. Nothing was pasted.")
+        }
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: false)
+        else { throw Paste.Abort(.error, "Could not prepare the paste keystroke.") }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        return try Paste.transaction(.general, content: content, concealed: concealed, prepared: prepared,
+                                     allowUnrestorable: allowUnrestorable, deadline: deadline,
+                                     connected: connected, verify: {
+            guard let current = PasteTarget.current() else { return false }
+            return current.name == target && current.pid == before.pid
+        }, send: {
+            down.postToPid(before.pid)
+            up.postToPid(before.pid)
+        }, restored: { self.lastChange = $0 })
     }
 
     private func handle(_ data: Data, deadline: DispatchTime, connected: () -> Bool) throws -> Data {
@@ -89,7 +130,7 @@ final class MacIO {
         }
         if request["op"] as? String == "target" {
             if let target = target() { return try JSONSerialization.data(withJSONObject: ["ok": true, "target": target]) }
-            return Data(#"{"ok":false,"error":"No unambiguous foreground window."}"#.utf8)
+            return Data(#"{"ok":false,"error":"No unambiguous foreground window.","code":"not_found"}"#.utf8)
         }
         let response = agent(data)
         guard let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any]
@@ -99,13 +140,23 @@ final class MacIO {
         do {
             guard reply["ok"] as? Bool == true, reply["inject"] as? Bool == true,
                   let target = reply["target"] as? String, let text = reply["text"] as? String
-            else { throw Paste.Aborted("Invalid paste request.") }
-            let status = try boardQueue.sync {
-                try inject(["text": text], target: target, sensitive: true, deadline: deadline, connected: connected)
+            else { throw Paste.Abort(.invalid, "Invalid paste request.") }
+            // The agent's own deadline, when it is sooner than the connection's.
+            let requested = (request["deadline"] as? NSNumber).map {
+                DispatchTime.now() + .milliseconds(Int($0.int64Value - Int64(Date().timeIntervalSince1970 * 1000)))
             }
-            result = ["ok": true, "status": status, "delivery": "delivery_unverified"]
-        } catch {
-            result = ["ok": false, "status": "aborted", "error": error.localizedDescription]
+            // Text Input Sources answer only on the main thread, which never waits on this queue.
+            let key = DispatchQueue.main.sync { PasteKey.current() }
+            let outcome = try boardQueue.sync {
+                try inject(PasteContent(["kind": "text", "text": text]), target: target,
+                           concealed: reply["concealed"] as? Bool == true, prepared: nil, allowUnrestorable: false,
+                           key: key, deadline: min(deadline, requested ?? deadline), connected: connected)
+            }
+            result = ["ok": true, "status": outcome.status.rawValue,
+                      "delivery": outcome.delivered == true ? "delivered" : "not_requested"]
+        } catch let abort as Paste.Abort {
+            if abort.code == .disconnected { throw AgentSocket.Failure.connection }
+            result = ["ok": false, "status": "aborted", "code": abort.code.rawValue, "error": abort.message]
         }
         return try JSONSerialization.data(withJSONObject: result)
     }
@@ -124,7 +175,7 @@ final class MacIO {
         let app = NSWorkspace.shared.frontmostApplication
         let bundle = app?.bundleIdentifier ?? ""
         guard deniedBundles.isEmpty || (!bundle.isEmpty && !deniedBundles.contains(bundle)),
-              !suspendFullscreen || Foreground.current()?.fullscreen == false,
+              !suspendFullscreen || PasteTarget.current()?.fullscreen != true,
               let types = board.types, Clipboard.excluded.isDisjoint(with: types) else { return }
         let remote = types.contains(.remote)
         guard !remote || !ignoreRemote else { return }
@@ -178,7 +229,7 @@ final class MacIO {
             defer { self.available.signal() }
             autoreleasepool {
                 do { self.capture(try clip.request(source: source, remote: remote)) }
-                catch let error as Paste.Aborted { self.report(error.localizedDescription) }
+                catch let error as Images.Failure { self.report(error.localizedDescription) }
                 catch { self.report("Could not process clipboard item.") }
             }
         }

@@ -95,7 +95,7 @@ final class AgentSocket {
                 } catch Failure.connection {
                     return // Client disconnected. Never log the body.
                 } catch {
-                    reply = Data(#"{"ok":false,"error":"Agent request failed or exceeded limits."}"#.utf8)
+                    reply = Data(#"{"ok":false,"error":"Agent request failed or exceeded limits.","code":"error"}"#.utf8)
                 }
                 (reply + [10]).withUnsafeBytes { bytes in
                     var offset = 0

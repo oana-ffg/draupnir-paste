@@ -162,7 +162,7 @@ final class SettingsWindow: NSWindow {
         importing = true
         progress.stringValue = "Importing and checking images…"
         DispatchQueue.global(qos: .utility).async {
-            let result = Result { try Pesty.migrate(from: root, denied: denied, ocr: MacIO.ocr, capture: Core.call) }
+            let result = Result { try Pesty.migrate(from: root, denied: denied, ocr: OCR.text(in:), capture: Core.call) }
             DispatchQueue.main.async {
                 self.importing = false
                 do {
