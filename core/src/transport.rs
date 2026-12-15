@@ -19,6 +19,8 @@ const MIN_RATE: u64 = 32 * 1024;
 const BASE_BUDGET: u64 = 60;
 const STALL: Duration = Duration::from_secs(30);
 const DEFAULT_RETRY: u64 = 30;
+/// A shell may persist this delay as a deadline, including for revocation.
+const MAX_RETRY: u64 = 3600;
 
 /// Whole-request time limit: a fixed allowance plus the transfer at MIN_RATE.
 fn budget(bytes: usize) -> Duration {
@@ -138,8 +140,11 @@ fn checked(reply: Reply) -> Result<Vec<u8>> {
             "unauthorized",
             "This device is no longer authorized to sync. It may have been revoked.",
         )),
-        429 => Err(coded("rate_limited", "The sync relay asked to slow down.")
-            .context(Throttled(reply.retry_after.unwrap_or(DEFAULT_RETRY)))),
+        429 => Err(
+            coded("rate_limited", "The sync relay asked to slow down.").context(Throttled(
+                reply.retry_after.unwrap_or(DEFAULT_RETRY).min(MAX_RETRY),
+            )),
+        ),
         500..=599 => Err(coded(
             "offline",
             format!("The sync relay is unavailable (HTTP {}).", reply.status),

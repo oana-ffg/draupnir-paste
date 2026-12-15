@@ -102,7 +102,7 @@ struct State {
     policy: Option<Value>,
     keycheck: Option<String>,
     routes: Vec<String>,
-    throttle: bool,
+    throttle: Option<u64>,
     blob_status: Option<u16>,
 }
 
@@ -141,9 +141,9 @@ impl State {
     }
 
     fn handle(&mut self, route: &str, request: &Request<'_>) -> Reply {
-        if std::mem::take(&mut self.throttle) {
+        if let Some(seconds) = self.throttle.take() {
             return Reply {
-                retry_after: Some(7),
+                retry_after: Some(seconds),
                 ..status(429)
             };
         }
@@ -2309,10 +2309,21 @@ fn earlier_credentials_and_account_binding_still_work() -> Result<()> {
 }
 
 #[test]
+fn throttling_never_asks_a_shell_to_wait_longer_than_an_hour() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    for (delay, expected) in [(7, 7), (3600, 3600), (3601, 3600), (u64::MAX, 3600)] {
+        relay.state.borrow_mut().throttle = Some(delay);
+        assert_eq!(a.sync_once()?["retryAfter"], expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn throttling_and_clock_skew_are_reported_without_failing() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
-    relay.state.borrow_mut().throttle = true;
+    relay.state.borrow_mut().throttle = Some(7);
     let throttled = a.sync_once()?;
     assert_eq!(
         (throttled["more"].clone(), throttled["retryAfter"].clone()),
@@ -2623,7 +2634,7 @@ fn health_overdue_survives_throttled_and_incomplete_polls_until_confirmed_clear(
     relay.advance(35 * DAY);
     let late = a.sync()?;
     assert!(codes(&late).contains(&"archive_overdue".into()));
-    relay.state.borrow_mut().throttle = true;
+    relay.state.borrow_mut().throttle = Some(7);
     let throttled = a.sync_once()?;
     assert_eq!(throttled["overdueSince"], late["overdueSince"]);
     assert!(codes(&throttled).contains(&"archive_overdue".into()));
@@ -2681,7 +2692,7 @@ fn health_skew_pauses_both_maintenance_and_incoming_expiry_until_corrected() -> 
     relay.advance(16 * DAY);
     relay.sweep();
     assert!(codes(&a.sync()?).contains(&"clock_skew".into()));
-    relay.state.borrow_mut().throttle = true;
+    relay.state.borrow_mut().throttle = Some(7);
     assert!(codes(&a.sync_once()?).contains(&"clock_skew".into()));
     a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
     assert!(a.has(&id) && a.has(&local));
