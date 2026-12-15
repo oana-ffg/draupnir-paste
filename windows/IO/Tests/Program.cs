@@ -68,8 +68,9 @@ Check(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
     "a non-numeric field reads as absent");
 await Draupnir.Tests.PasteTests.RunAsync();
 // The real-clipboard tests briefly replace this machine's clipboard before putting it back, so
-// they run only on CI runners (GitHub Actions sets CI=true), never on someone's desktop.
-bool realClipboard = Environment.GetEnvironmentVariable("CI") == "true";
+// they run only where DRAUPNIR_DISPOSABLE_RUNNER=1 marks a throwaway CI machine; CI=true alone
+// is not enough, as self-hosted runners and local tools can set it too.
+bool realClipboard = Environment.GetEnvironmentVariable("DRAUPNIR_DISPOSABLE_RUNNER") == "1";
 if (OperatingSystem.IsWindows() && realClipboard) await Draupnir.Tests.WindowsTests.RunAsync();
 Draupnir.Tests.ProblemsTests.Run();
 Draupnir.Tests.ProfileStoreTests.Run();
