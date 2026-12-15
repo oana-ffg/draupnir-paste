@@ -4,6 +4,9 @@
 -- concurrent remote version the others take the remote value. NULL for
 -- uploads queued before: they merge without dropping a pin or label.
 ALTER TABLE pending ADD COLUMN edits INTEGER;
+-- Version conflicts this upload met in a row: the second rescans, from the
+-- third it waits behind every other upload.
+ALTER TABLE pending ADD COLUMN conflicts INTEGER NOT NULL DEFAULT 0;
 
 -- A replacement published after the relay expired the capture it replaces.
 -- Both are one capture: a manual deletion of either deletes both.

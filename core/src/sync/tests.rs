@@ -699,7 +699,7 @@ fn text(body: &str) -> Value {
 
 /// An upload as the relay would deliver it, for engine-level tests.
 fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
-    let u = store.next_upload(root, None)?.context("missing upload")?;
+    let u = store.next_upload(root, &[])?.context("missing upload")?;
     let payload = match u.cipher {
         Some(cipher) => Payload::Data(cipher),
         None => Payload::Deleted(deletion_proof(root, &u.id, &u.nonce)),
@@ -805,12 +805,12 @@ fn expired_offline_pin_is_rekeyed_once_and_a_signed_delete_purges_the_whole_capt
             .prepare("SELECT 1 FROM imports WHERE origin='item'")?
             .exists([])?
     );
-    let recovered = db.next_upload(&root, None)?.unwrap();
+    let recovered = db.next_upload(&root, &[])?.unwrap();
     assert_eq!(recovered.id, new_id);
     assert_eq!(recovered.expected, None);
     assert!(recovered.retention.0, "a pinned clip is kept");
     db.finish_upload(&root, &recovered, true)?;
-    assert!(db.next_upload(&root, None)?.is_none());
+    assert!(db.next_upload(&root, &[])?.is_none());
     // A signed deletion of the old ID reaches its archived copy and the
     // replacement: both are one capture.
     let nonce = Uuid::new_v4().to_string();
@@ -846,7 +846,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     for db in [&mut left, &mut right] {
         db.native("edit", &json!({"id":id,"pinned":false,"label":"Board"}))?;
     }
-    let upload = left.next_upload(&root, None)?.unwrap();
+    let upload = left.next_upload(&root, &[])?.unwrap();
     left.finish_upload(&root, &upload, false)?;
     left.finish_upload(&root, &upload, false)?;
     let elected = next(&left, &root)?;
@@ -855,7 +855,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     right.receive(&root, elected)?;
     right.finish_snapshot(&root)?;
     right.finish_snapshot(&root)?;
-    let merged = right.next_upload(&root, None)?.unwrap();
+    let merged = right.next_upload(&root, &[])?.unwrap();
     assert_eq!(merged.expected, Some(nonce));
     assert_eq!(merged.id, new_id);
     assert!(merged.retention.0, "a labelled clip is kept");
@@ -887,7 +887,7 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
         2
     );
     assert!(a.vault("rescue", &local).is_err());
-    assert!(a.next_upload(&[1; 32], None)?.is_none());
+    assert!(a.next_upload(&[1; 32], &[])?.is_none());
     assert!(b.vault("vault", &local).is_err());
     assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
     Ok(())
@@ -1211,10 +1211,10 @@ fn a_policy_change_uploads_no_clip_and_cannot_unpin_an_offline_edit() -> Result<
     let id = ids(&a)[0].clone();
     b.receive(&root, next(&a, &root)?)?;
     b.set_days(10, true)?;
-    assert!(b.next_upload(&root, None)?.is_none());
+    assert!(b.next_upload(&root, &[])?.is_none());
     a.native("edit", &json!({"id":id,"pinned":true,"label":"Board"}))?;
     b.receive(&root, next(&a, &root)?)?;
-    assert!(b.next_upload(&root, None)?.is_none());
+    assert!(b.next_upload(&root, &[])?.is_none());
     assert_eq!(
         b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
         true
@@ -1228,7 +1228,7 @@ fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
     a.capture(&text("rounded"), Origin::Local)?;
     let created: i64 =
         a.db.query_row("SELECT created FROM clips", [], |r| r.get(0))?;
-    let (keep, anchor, grace) = a.next_upload(&[1; 32], None)?.unwrap().retention;
+    let (keep, anchor, grace) = a.next_upload(&[1; 32], &[])?.unwrap().retention;
     assert!(!keep);
     assert_eq!(anchor % DAY, 0);
     assert!((created..created + DAY).contains(&anchor));
@@ -1237,19 +1237,58 @@ fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
 }
 
 #[test]
-fn repeated_conflicts_rescan_once_then_report() -> Result<()> {
+fn repeated_conflicts_rescan_once_then_wait_per_upload() -> Result<()> {
     let (_a, a) = test_store();
     a.db.execute("UPDATE settings SET v='9' WHERE k='cursor'", [])?;
     a.db.execute("INSERT INTO versions(id,nonce) VALUES('x','y')", [])?;
-    assert_eq!(a.conflict("n")?, Conflict::First);
-    assert_eq!(a.conflict("n")?, Conflict::Rescan);
+    a.db.execute_batch("INSERT INTO pending(id,op,nonce) VALUES('x','put','n'),('z','put','m')")?;
+    assert_eq!(a.conflict("x", "n")?, Conflict::First);
+    // Another upload's conflicts never reset this one's.
+    assert_eq!(a.conflict("z", "m")?, Conflict::First);
+    assert_eq!(a.conflict("x", "n")?, Conflict::Rescan);
     assert_eq!(a.cursor()?, 0);
     assert!(
         a.db.prepare("SELECT 1 FROM versions WHERE stale")?
             .exists([])?
     );
-    assert_eq!(a.conflict("n")?, Conflict::Stuck);
-    assert_eq!(a.conflict("other")?, Conflict::First);
+    assert_eq!(a.conflict("x", "n")?, Conflict::Stuck);
+    assert_eq!(a.conflict("z", "m")?, Conflict::Rescan);
+    Ok(())
+}
+
+#[test]
+fn uploads_that_keep_conflicting_never_starve_the_rest() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let first = a.capture(text("first"));
+    let second = a.capture(text("second"));
+    let third = a.capture(text("last"));
+    // The relay holds the first two nonces for other IDs: every push of them
+    // conflicts, and pulling cannot help.
+    for id in [&first, &second] {
+        let nonce: String = a.query(&format!("SELECT nonce FROM pending WHERE id='{id}'"));
+        relay
+            .state
+            .borrow_mut()
+            .operations
+            .insert(nonce, Uuid::new_v4().to_string());
+    }
+    let mut last = json!({});
+    for _ in 0..12 {
+        last = a.sync_once()?;
+        if last["more"] == false {
+            break;
+        }
+    }
+    assert_eq!(last["more"], false);
+    assert!(relay.row(&third).is_some());
+    assert_eq!(
+        codes(&last)
+            .iter()
+            .filter(|code| *code == "conflict")
+            .count(),
+        1
+    );
     Ok(())
 }
 
@@ -1649,7 +1688,7 @@ fn a_lost_push_response_reapplies_the_version_that_replaced_it() -> Result<()> {
     a.sync()?;
     b.sync()?;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
-    let item = a.store.borrow().next_upload(&a.root(), None)?.unwrap();
+    let item = a.store.borrow().next_upload(&a.root(), &[])?.unwrap();
     let session = Session::open(&*a, Config::parse(a.config.borrow().as_ref().unwrap())?)?;
     let pushed = session.client.push(
         &id,

@@ -419,7 +419,7 @@ impl Store {
             tx.execute("DELETE FROM pending", [])?;
         }
         tx.execute(
-            "DELETE FROM settings WHERE k IN ('account','epoch','labelSent','conflict',
+            "DELETE FROM settings WHERE k IN ('account','epoch','labelSent',
              'restore','keyFor','policy','policyAt','policyDirty')",
             [],
         )?;
@@ -697,7 +697,7 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute("INSERT OR REPLACE INTO settings VALUES('epoch',?)", [epoch])?;
         tx.execute("INSERT OR REPLACE INTO settings VALUES('restore','1')", [])?;
-        tx.execute("DELETE FROM settings WHERE k='conflict'", [])?;
+        tx.execute("UPDATE pending SET conflicts=0", [])?;
         tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
         tx.execute("UPDATE versions SET stale=1,received=0", [])?;
         tx.commit()?;
@@ -796,25 +796,25 @@ impl Store {
         Ok(())
     }
 
-    /// The second conflict on the same upload rescans the relay. A third
-    /// means pulling cannot resolve it.
-    fn conflict(&self, nonce: &str) -> Result<Conflict> {
-        let seen = self.setting("conflict")?;
-        let stuck = format!("{nonce}!");
-        let outcome = match seen.as_deref() {
-            Some(seen) if seen == nonce => Conflict::Rescan,
-            Some(seen) if seen == stuck => Conflict::Stuck,
-            _ => Conflict::First,
-        };
-        match outcome {
-            Conflict::First => self.put_setting("conflict", nonce)?,
-            Conflict::Rescan => {
-                self.put_setting("conflict", &stuck)?;
+    /// The second conflict of an upload rescans. From the third, pulling
+    /// cannot resolve it: it waits behind every other upload.
+    fn conflict(&self, id: &str, nonce: &str) -> Result<Conflict> {
+        let count: Option<i64> = self
+            .db
+            .query_row(
+                "UPDATE pending SET conflicts=conflicts+1 WHERE id=? AND nonce=? RETURNING conflicts",
+                params![id, nonce],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match count {
+            Some(2) => {
                 self.rescan()?;
+                Conflict::Rescan
             }
-            Conflict::Stuck => {}
-        }
-        Ok(outcome)
+            Some(count) if count > 2 => Conflict::Stuck,
+            _ => Conflict::First,
+        })
     }
 
     pub fn days(&self) -> Result<i64> {
@@ -893,23 +893,26 @@ impl Store {
         self.put_setting("cursor", &cursor.to_string())
     }
 
-    /// The next pending operation, except `skip`. Attachments wait while
+    /// The next pending operation, except those in `skip`. Uploads that keep
+    /// meeting conflicts go last. Attachments wait while
     /// their storage is offline; text still syncs. Operations on the history
     /// of a forgotten account wait until it is joined again. A clip that stopped being
     /// syncable after it was queued is never sent. An edit waits while the
     /// relay's current version of its clip is unread here, so it never
     /// replaces a version nobody on this device has seen; a deletion does not.
-    fn next_upload(&self, root: &[u8; 32], skip: Option<&str>) -> Result<Option<Upload>> {
+    fn next_upload(&self, root: &[u8; 32], skip: &[String]) -> Result<Option<Upload>> {
         let row = self
             .db
             .query_row(
                 "SELECT p.id,p.nonce,p.op FROM pending p LEFT JOIN clips c USING(id)
-                 WHERE (?1 OR NOT coalesce(c.blob,0)) AND p.nonce IS NOT ?2
+                 WHERE (?1 OR NOT coalesce(c.blob,0))
+                 AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
                  AND (p.op='delete' OR (c.syncable
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
-                 ORDER BY p.op='delete' DESC,coalesce(c.blob,0),p.rowid LIMIT 1",
-                params![self.blobs_ready(), skip],
+                 ORDER BY p.op='delete' DESC,p.conflicts>2,coalesce(c.blob,0),p.conflicts,p.rowid
+                 LIMIT 1",
+                params![self.blobs_ready(), serde_json::to_string(skip)?],
                 |r| {
                     Ok((
                         r.get::<_, String>(0)?,
@@ -1763,12 +1766,9 @@ impl<'h, H: Host> Session<'h, H> {
 
     fn upload(&self, report: &mut Report) -> Result<bool> {
         let root = &*self.root;
-        let mut stuck = None;
+        let mut stuck = Vec::new();
         for _ in 0..UPLOADS {
-            let Some(upload) = self
-                .host
-                .store(|db| db.next_upload(root, stuck.as_deref()))?
-            else {
+            let Some(upload) = self.host.store(|db| db.next_upload(root, &stuck))? else {
                 return Ok(false);
             };
             let proof = upload
@@ -1795,16 +1795,21 @@ impl<'h, H: Host> Session<'h, H> {
                 }
                 // Someone else wrote first: pull it, merge, then retry.
                 Push::Conflict => {
-                    if self.host.store(|db| db.conflict(&upload.nonce))? != Conflict::Stuck {
+                    let conflict = self
+                        .host
+                        .store(|db| db.conflict(&upload.id, &upload.nonce))?;
+                    if conflict != Conflict::Stuck {
                         return Ok(true);
                     }
                     // Pulling cannot resolve it. Let the rest of the queue pass.
-                    report.problems.push(problem(
-                        "conflict",
-                        "A change could not be uploaded because the relay keeps \
-                         reporting a newer version. It is retried with each sync.",
-                    ));
-                    stuck = Some(upload.nonce.clone());
+                    if stuck.is_empty() {
+                        report.problems.push(problem(
+                            "conflict",
+                            "A change could not be uploaded because the relay keeps \
+                             reporting a newer version. It is retried with each sync.",
+                        ));
+                    }
+                    stuck.push(upload.nonce.clone());
                     continue;
                 }
             };
