@@ -13,8 +13,12 @@ actor SyncCoordinator {
     enum Trigger { case automatic, background, user }
     enum Outcome { case skipped, succeeded, failed }
 
+    enum StorageAccess { case unavailable, damagedJournal, loaded }
+
     struct Status: Sendable {
-        var loaded = false
+        var access = StorageAccess.unavailable
+        var loaded: Bool { access == .loaded }
+        var canForget: Bool { access != .unavailable }
         var account: Account?
         var enabled = false
         var unreadable: String?
@@ -45,8 +49,7 @@ actor SyncCoordinator {
     private var schedule = SyncSchedule()
     private var locked = false
     private var queue: [CheckedContinuation<Void, Never>] = []
-    private var loaded = false
-    private var damagedJournal = false
+    private var access = StorageAccess.unavailable
     private var needsSave = false
     private var now: Date { services.clock.now }
 
@@ -57,7 +60,7 @@ actor SyncCoordinator {
 
     func current() -> Status {
         var snapshot = status
-        snapshot.loaded = loaded
+        snapshot.access = needsSave ? .unavailable : access
         snapshot.enabled = state.enabled && available
         snapshot.notBefore = state.notBefore
         snapshot.retryAt = schedule.retryAt
@@ -68,7 +71,7 @@ actor SyncCoordinator {
     }
 
     private var available: Bool {
-        loaded && !needsSave && status.unreadable == nil && state.pending == nil && connection != nil
+        access == .loaded && !needsSave && status.unreadable == nil && state.pending == nil && connection != nil
     }
 
     func due() -> Bool {
@@ -91,20 +94,31 @@ actor SyncCoordinator {
             do {
                 if needsSave { try save() }
                 let previousID = state.device
-                loaded = false
-                damagedJournal = false
-                let saved = try services.journal.load()
-                loaded = true
+                access = .unavailable
+                let saved: SyncJournal.State?
+                do { saved = try services.journal.load() }
+                catch let error as DecodingError {
+                    // Confirmed replacement is safe only for malformed data,
+                    // never for an I/O failure or an inaccessible Keychain.
+                    _ = try services.pairing.read()
+                    access = .damagedJournal
+                    throw error
+                }
                 state = saved ?? SyncJournal.State(enabled: services.preferences.bool(forKey: "CloudSyncEnabled"))
                 try restorePause()
                 status.unreadable = nil
                 // A verified, previously requested local deletion can be
                 // retried even when a damaged credential cannot be parsed.
                 if state.pending?.change == .forgetting {
+                    access = .loaded
                     try await forgetLocally()
                     return
                 }
-                let savedConnection = try services.pairing.read().map { try JSONDecoder().decode(Connection.self, from: $0) }
+                // A failed read can hide a healthy pairing. A successful read
+                // of damaged bytes still permits explicit local recovery.
+                let credential = try services.pairing.read()
+                access = .loaded
+                let savedConnection = try credential.map { try JSONDecoder().decode(Connection.self, from: $0) }
                 let identity = savedConnection?.deviceID.lowercased()
                 let account = try savedConnection?.validated()
                 if saved == nil {
@@ -141,9 +155,6 @@ actor SyncCoordinator {
                 status.account = account
                 status.pendingFailure = nil
             } catch {
-                // Only malformed JSON permits a confirmed replacement.
-                // A failed read could be a locked or unavailable container.
-                damagedJournal = !loaded && error is DecodingError
                 connection = nil
                 status.account = nil
                 status.devices = nil
@@ -311,7 +322,7 @@ actor SyncCoordinator {
 
     func join(_ code: Pairing) async throws {
         try await exclusive {
-            guard loaded, !needsSave, connection == nil, status.unreadable == nil,
+            guard access == .loaded, !needsSave, connection == nil, status.unreadable == nil,
                   state.pending == nil, state.stop == nil else {
                 throw Problem("Check the existing pairing before joining.")
             }
@@ -395,18 +406,18 @@ actor SyncCoordinator {
 
     func forget() async throws {
         try await exclusive {
-            guard loaded || damagedJournal, !needsSave else {
+            guard current().canForget else {
                 throw Problem("Read the sync state again before forgetting the pairing.")
             }
-            if damagedJournal {
+            if access == .damagedJournal {
                 // Commit the user's decision before changing keys or bindings.
                 state = SyncJournal.State()
             }
             if state.pending?.change != .forgetting {
                 try await begin(.init(change: .forgetting, device: state.device))
             }
-            loaded = true
-            damagedJournal = false
+            access = .loaded
+            status.unreadable = nil
             do { try await forgetLocally() }
             catch {
                 status.pendingFailure = "Forgetting the pairing did not finish. " + readable(error)

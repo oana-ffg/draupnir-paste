@@ -184,3 +184,57 @@ extension Tests {
         expect(model.unlockRevision != resumed && !model.listVisible)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func supersededFirstLoad(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        let boards = rig.calls.hold("boards")
+        let startup = Task { await model.activate() }
+        await boards.entered()
+        let list = rig.calls.hold("list")
+        model.query = "filter"
+        let search = Task {
+            // Start the replacement read on this main-actor turn, before
+            // the suspended startup can publish its results.
+            boards.release()
+            await model.load()
+        }
+        await list.entered()
+        await startup.value
+        expect(!model.listVisible && model.clips.isEmpty)
+        model.becameInactive()
+        list.release()
+        await search.value
+        await model.activate()
+        expect(model.listVisible, "Superseded startup did not resume")
+        let calls = rig.calls.operations
+        model.becameInactive()
+        await model.activate()
+        expect(rig.calls.operations == calls, "A completed visit restarted on a transient interruption")
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func dismissedFirstLoad(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        rig.calls.fail("list", .storageUnavailable)
+        await model.activate()
+        expect(model.failure != nil)
+        model.failure = nil // Dismissed in History or Settings
+        expect(model.phase == .loadFailed, "Dismissing the banner hid Retry history")
+        let retry = rig.calls.hold("list")
+        let task = Task { await model.load() }
+        await retry.entered()
+        expect(model.phase == .loading)
+        retry.release()
+        await task.value
+        expect(model.listVisible)
+        rig.calls.fail("boards", .storageUnavailable)
+        await model.load()
+        expect(model.listVisible && model.failure != nil, "A later failure must keep the previous page")
+    }
+}

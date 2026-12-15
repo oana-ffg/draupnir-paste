@@ -11,10 +11,19 @@ final class HistoryModel: ObservableObject {
     }
     @Published private(set) var labels: [String] = []
     @Published private(set) var clips: [Clip] = []
-    @Published private(set) var ready = false
+    /// A visit is complete only once its first page has been published.
+    /// Once the store and sync state are ready, retries need only the page.
+    enum Phase { case closed, opening, openFailed, loading, loadFailed, visible }
+    @Published private(set) var phase: Phase = .closed
+    var ready: Bool {
+        switch phase {
+        case .closed, .opening, .openFailed: false
+        case .loading, .loadFailed, .visible: true
+        }
+    }
+    var listVisible: Bool { phase == .visible }
     @Published private(set) var unlockRevision = 0
     @Published private(set) var hasMore = false
-    @Published private(set) var listVisible = false
     @Published private(set) var sync = SyncCoordinator.Status()
     @Published private(set) var syncing = false
     @Published private(set) var configuring = false
@@ -47,7 +56,6 @@ final class HistoryModel: ObservableObject {
     private var deletionRevision = 0
     private var nextMaintenance = Date.distantPast
     private var active = false
-    private var startupComplete = false
     private var copying = false
     private var inspecting = false
     private let gate: PrivacyGate
@@ -65,11 +73,9 @@ final class HistoryModel: ObservableObject {
     func activate() async {
         guard services.system.protectedDataAvailable else { endVisit(); return }
         active = true
-        if gate.becameActive() || !startupComplete {
-            startupComplete = false
-            await refresh(userInitiated: true)
-            if active && !Task.isCancelled { startupComplete = true }
-        }
+        gate.becameActive()
+        if !ready { await refresh(userInitiated: true) }
+        else if !listVisible { await load() }
     }
 
     func run() async {
@@ -100,8 +106,7 @@ final class HistoryModel: ObservableObject {
         // Discard both the displayed page and the pager's copy. Invalidate
         // a read suspended over lock, even if its query hasn't changed.
         generation += 1
-        ready = false
-        listVisible = false
+        phase = .closed
         clips = []
         labels = []
         pager = Pager()
@@ -190,12 +195,26 @@ final class HistoryModel: ObservableObject {
     /// Open history, import shares, reload and sync. When the user asks
     /// (pull to refresh, returning to Draupnir), reset transient backoff only.
     func refresh(userInitiated: Bool = false) async {
-        guard let visit = gate.current, await openHistory(background: false) else { return }
-        show(await coordinator.load())
-        guard valid(visit) else { return }
+        guard let visit = gate.current else { return }
+        // An interrupted manual retry can outlive reactivation. Only the
+        // latest opening attempt may start import or publish a first page.
+        let opening = !ready
+        if opening {
+            generation += 1
+            phase = .opening
+        }
+        let attempt = generation
+        func current() -> Bool { valid(visit) && (!opening || attempt == generation) }
+        defer {
+            if attempt == generation && phase == .opening { phase = .openFailed }
+        }
+        guard await openHistory(background: false), current() else { return }
+        let status = await coordinator.load()
+        guard current() else { return }
+        show(status)
         await importShares()
-        guard valid(visit) else { return }
-        ready = true
+        guard current() else { return }
+        if opening { phase = .loading }
         await load()
         if userInitiated { await coordinator.resume() }
         show(await coordinator.current())
@@ -247,6 +266,12 @@ final class HistoryModel: ObservableObject {
         guard ready, let visit = gate.current, valid(visit) else { return }
         generation += 1
         let request = generation
+        // Only the latest request owns the first page. A cancelled or
+        // superseded read must leave either a replacement or a retry.
+        if !listVisible { phase = .loading }
+        defer {
+            if request == generation && phase == .loading { phase = .loadFailed }
+        }
         let search = query
         let filter = board
         let continuing = shown?.query == search && shown?.board == filter
@@ -274,7 +299,7 @@ final class HistoryModel: ObservableObject {
             }
             clips = pager.clips
             hasMore = pager.more
-            listVisible = true
+            phase = .visible
         } catch {
             if current() { failure = "History could not be read. " + readable(error) }
         }
@@ -569,13 +594,14 @@ final class HistoryModel: ObservableObject {
     private func show(_ status: SyncCoordinator.Status) {
         sync = status
         var pairing: [Problems.Entry] = []
+        let forget: [Problems.Action] = status.canForget ? [.forgetPairing] : []
         if let unreadable = status.unreadable {
-            pairing.append(Problems.Entry(code: "pairing_unreadable", message: unreadable, actions: [.forgetPairing]))
+            pairing.append(Problems.Entry(code: "pairing_unreadable", message: unreadable, actions: forget))
         }
         if status.pending != nil {
             pairing.append(Problems.Entry(code: "pairing_unfinished",
                                           message: status.pendingFailure ?? "A pairing change has not finished.",
-                                          actions: [.forgetPairing]))
+                                          actions: forget))
         }
         if let notice = status.notice {
             pairing.append(Problems.Entry(code: "pairing_interrupted", message: notice, actions: [.acknowledge]))
@@ -585,9 +611,9 @@ final class HistoryModel: ObservableObject {
         var failures: [Problems.Entry] = []
         let retry: [Problems.Action] = status.enabled ? [.syncNow] : []
         if let stop = status.stop {
-            let canForget: [CoreError.Code] = [.unauthorized, .accountMismatch, .accountKeyMismatch]
-            let actions = canForget.contains(CoreError.Code(rawValue: stop.code) ?? .error)
-                ? retry + [.forgetPairing] : retry
+            let recoverable: [CoreError.Code] = [.unauthorized, .accountMismatch, .accountKeyMismatch]
+            let actions = recoverable.contains(CoreError.Code(rawValue: stop.code) ?? .error)
+                ? retry + forget : retry
             failures.append(Problems.Entry(code: stop.code, message: stop.message, actions: actions))
         }
         if let failure = status.failure {

@@ -55,7 +55,8 @@ enum Input {
         let image = try imageType(in: types)
         // Files offers a file URL alongside the actual text. Never import
         // a local path as a clip or follow the URL to read its contents.
-        let link = image == nil && !types.contains(.fileURL) && provider.canLoadObject(ofClass: NSURL.self)
+        let offersFileURL = types.contains { $0.conforms(to: .fileURL) }
+        let link = image == nil && !offersFileURL && provider.canLoadObject(ofClass: NSURL.self)
         let file = image ?? (link ? nil : types.first { $0.conforms(to: .plainText) })
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             if let file {
@@ -82,7 +83,8 @@ enum Input {
                         try outbox.enqueue(InputStream(data: data), kind: .url, source: source, generation: generation)
                     })
                 }
-            } else if provider.canLoadObject(ofClass: NSString.self) {
+            } else if !offersFileURL && provider.canLoadObject(ofClass: NSString.self) {
+                // Foundation can synthesize a string from a file URL.
                 provider.loadObject(ofClass: NSString.self) { object, error in
                     continuation.resume(with: Result {
                         guard error == nil, let text = object as? NSString else { throw unreadable }

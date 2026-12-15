@@ -156,3 +156,83 @@ extension Tests {
         expect(try second.entries().isEmpty && model.waiting.held.isEmpty && model.ready)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func interruptedOpenRetry(_ root: URL) async throws {
+        var resumed: [Bool] = []
+        for moveAside in [false, true] {
+            let rig = try ModelRig(root)
+            let model: HistoryModel
+            if moveAside {
+                let parent = rig.outbox.directory
+                let history = try Storage.folder(parent, name: "Draupnir")
+                try Data([1]).write(to: history.appending(path: "history.db"))
+                model = rig.model(storage: HistoryStore(directory: { try Storage.folder(parent, name: "Draupnir") },
+                                                       read: { nil }, create: { Data(count: 32) }))
+            } else {
+                rig.calls.fail("open", .storageUnavailable)
+                model = rig.model()
+            }
+            await model.activate()
+            expect(model.phase == .openFailed && !model.problems.all.isEmpty)
+            try rig.outbox.enqueue(InputStream(data: Data("queued".utf8)), kind: .text, source: .share)
+            try rig.calls.reply("capture", ["id": "queued", "class": "ordinary"])
+            let read = rig.pairing.holdRead()
+            let retry = Task {
+                if moveAside { await model.setHistoryAside() }
+                else { await model.refresh(userInitiated: true) }
+            }
+            await read.entered()
+            expect(model.phase == .opening && model.problems.all.isEmpty)
+            model.becameInactive()
+            read.release()
+            await retry.value
+            expect(model.phase == .openFailed)
+            await model.activate()
+            resumed.append(model.listVisible && rig.calls.capturedTexts == ["queued"])
+            let calls = rig.calls.operations
+            model.becameInactive()
+            await model.activate()
+            expect(rig.calls.operations == calls)
+        }
+        expect(resumed == [true, true], "Resume after Try again and Move history aside: \(resumed)")
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func validateSharingReset(_ root: URL) async throws {
+        let queue = try folder(root.appending(path: "invalid-reset"))
+        let store = OutboxStore(directory: { queue }, read: { nil },
+                                create: { fatalError("Reset created a key before validation") })
+        try Outbox.rotateGeneration(in: queue)
+        let generation = queue.appending(path: "generation")
+        let before = try Data(contentsOf: generation)
+        let share = queue.appending(path: "kept.share")
+        let bytes = Data([1, 2, 3])
+        try bytes.write(to: share)
+        let unexpected = try folder(queue.appending(path: "unexpected.partial"))
+        let snapshot = OutboxKeyMissing(files: [share.lastPathComponent, unexpected.lastPathComponent])
+        reject { try store.reset(snapshot) }
+        expect(try Data(contentsOf: generation) == before, "Reset rotated the fence before validation")
+        expect(try Data(contentsOf: share) == bytes)
+        expect(try unexpected.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func unexpectedQueueFolders(_ root: URL) async throws {
+        let outbox = try ModelRig(root).outbox
+        let queue = outbox.directory
+        let old = try folder(queue.appending(path: "stale.partial"))
+        try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: old.path)
+        let share = try folder(queue.appending(path: "item.share"))
+        var refused = 0
+        do { try Outbox.removeStalePartials(in: queue) } catch is Problem { refused += 1 }
+        do { try outbox.discard(["item"]) } catch is Problem { refused += 1 }
+        expect(refused == 2, "Unexpected directories refused by cleanup and discard: \(refused)")
+        expect(try [old, share].allSatisfy { try $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true })
+    }
+}

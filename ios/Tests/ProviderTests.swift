@@ -75,7 +75,26 @@ extension Tests {
         let text = "café"
         let little = text.data(using: .utf16LittleEndian)!
         let big = text.data(using: .utf16BigEndian)!
-        var inputs = [both]
+        // File URL coercion is not evidence that a provider offers text.
+        let pdf = root.appending(path: "document.pdf")
+        let zip = root.appending(path: "archive.zip")
+        try Data("%PDF-1.4".utf8).write(to: pdf)
+        try Data([0x50, 0x4b, 3, 4]).write(to: zip)
+        let urlOnly = NSItemProvider()
+        urlOnly.registerObject(note as NSURL, visibility: .all)
+        let unsupported = [NSItemProvider(contentsOf: pdf)!, NSItemProvider(object: pdf as NSURL),
+                           NSItemProvider(contentsOf: zip)!, urlOnly]
+        let app = try ModelRig(root)
+        let model = app.model()
+        await model.activate()
+        let caption = NSItemProvider()
+        caption.registerObject(note as NSURL, visibility: .all)
+        caption.registerObject("Caption" as NSString, visibility: .all)
+        let web = NSItemProvider()
+        let link = "https://example.org/page"
+        web.registerObject(NSURL(string: link)!, visibility: .all)
+        web.registerObject("Page title" as NSString, visibility: .all)
+        var inputs = [both, NSItemProvider(contentsOf: note)!, caption, web]
         for data in [little, Data([255, 254]) + little, Data([254, 255]) + big] {
             let path = rig.outbox.directory.appending(path: UUID().uuidString)
             try data.write(to: path)
@@ -86,8 +105,22 @@ extension Tests {
             }
             inputs.append(provider)
         }
+        for index in inputs.indices {
+            try app.calls.reply("capture", ["id": String(index), "class": "ordinary"])
+        }
+        let rejected = await Input.enqueue(unsupported, outbox: rig.outbox, source: .share)
+        await model.paste(unsupported)
+        expect(try rejected.saved == 0 && rejected.refusal != nil && rig.outbox.entries().isEmpty,
+               "Share queued \(rejected.saved) unsupported local paths")
+        expect(model.failure != nil && !app.calls.operations.contains("capture"),
+               "Paste imported \(app.calls.capturedTexts.count) unsupported local paths")
+
         let receipt = await Input.enqueue(inputs, outbox: rig.outbox, source: .share)
         let decoded = try rig.outbox.entries().map { String(decoding: try rig.outbox.read($0).1, as: UTF8.self) }
-        expect(receipt.saved == 4 && decoded.sorted() == [plain, text, text, text].sorted(), "Decoded \(decoded)")
+        let expected = [plain, plain, "Caption", link, text, text, text].sorted()
+        expect(receipt.saved == inputs.count && decoded.sorted() == expected)
+        model.failure = nil
+        await model.paste(inputs)
+        expect(try model.failure == nil && app.outbox.entries().isEmpty && app.calls.capturedTexts.sorted() == expected)
     }
 }
