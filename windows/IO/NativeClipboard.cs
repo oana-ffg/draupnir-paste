@@ -8,9 +8,6 @@ using System.Text;
 
 namespace Draupnir;
 
-// A copy read from the clipboard: the clip, or why it was not kept. Both null: excluded by its app.
-internal sealed record ClipboardRead(Content? Clip, string? Skipped);
-
 // Win32 clipboard calls. Except where noted, call them on the clipboard thread while it has the
 // clipboard open (ClipboardHost.LockedAsync). No OLE deserialization.
 internal static class NativeClipboard
@@ -148,7 +145,7 @@ internal static class NativeClipboard
         finally { if (block != 0) GlobalFree(block); }
     }
 
-    // The clipboard formats of a clip. An image arrives converted to PNG and CF_DIBV5.
+    // The clipboard formats of a clip. PNG is optional when CF_DIBV5 is available.
     internal static ClipboardData Payload(Content clip, ConvertedImage? image)
     {
         if (image != null) return image.Payload(Png);
@@ -182,51 +179,76 @@ internal static class NativeClipboard
     internal static ClipboardRead Capture(ByteBudget images)
     {
         if (Excluded()) return new(null, null);
+        int failures = 0;
         if (IsClipboardFormatAvailable(ClipboardFormats.Files))
         {
             // DROPFILES + NUL-separated paths. Never stat or open the files.
             var drop = Read(ClipboardFormats.Files, Content.MaxText * 2 + 64);
-            if (drop == null || drop.Length < 20 || BitConverter.ToInt32(drop, 16) == 0) return new(null, "an unsupported file list");
-            int offset = BitConverter.ToInt32(drop);
-            if (offset < 20 || offset >= drop.Length) return new(null, "an unsupported file list");
-            string paths = Content.Utf16.GetString(drop, offset, (drop.Length - offset) & ~1);
-            int end = paths.IndexOf("\0\0", StringComparison.Ordinal);
-            return end <= 0 ? new(null, "an unsupported file list") : new(new("file", paths[..end].Replace("\0", "\r\n")), null);
+            int offset = drop is { Length: >= 20 } ? BitConverter.ToInt32(drop) : 0;
+            if (drop != null && offset >= 20 && offset < drop.Length && BitConverter.ToInt32(drop, 16) != 0)
+            {
+                try
+                {
+                    string paths = Content.Utf16.GetString(drop, offset, (drop.Length - offset) & ~1);
+                    int end = paths.IndexOf("\0\0", StringComparison.Ordinal);
+                    if (end > 0) return new(new("file", paths[..end].Replace("\0", "\r\n")), null);
+                }
+                catch (DecoderFallbackException) { return TextOrImage(images, 1); }
+            }
+            failures++;
         }
+        return TextOrImage(images, failures);
+    }
+
+    private static ClipboardRead TextOrImage(ByteBudget images, int failures)
+    {
         if (IsClipboardFormatAvailable(ClipboardFormats.Unicode))
         {
+            string? text = null;
             var raw = Read(ClipboardFormats.Unicode, Content.MaxText * 2 + 16);
-            if (raw == null) return new(null, "text over 1 MiB");
-            string text;
-            try { text = Content.DecodeText(raw); }
-            catch (InvalidDataException) { return new(null, "text without an end"); }
-            if (text.Length != 0)
+            if (raw != null)
             {
-                if (IsClipboardFormatAvailable(Html) && Read(Html, Content.MaxBlob) is { } html)
+                try { text = Content.DecodeText(raw); }
+                catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
                 {
-                    try { return new(new("html", text, Content.HtmlFragment(html)), null); }
-                    catch (InvalidDataException)
+                    return Image(images, failures + 1);
+                }
+            }
+            if (text is { Length: > 0 } && Content.Utf8.GetByteCount(text) <= Content.MaxText)
+            {
+                if (IsClipboardFormatAvailable(Html))
+                {
+                    var html = Read(Html, Content.MaxBlob);
+                    if (html == null) failures++;
+                    else
                     {
-                        // A malformed HTML header or fragment: the plain text below is still the copy.
+                        try { return new(new("html", text, Content.HtmlFragment(html)), null, Failures: failures); }
+                        catch (InvalidDataException) { failures++; }
                     }
                 }
-                else if (IsClipboardFormatAvailable(Rtf) && Read(Rtf, Content.MaxBlob) is { } rtf)
+                if (IsClipboardFormatAvailable(Rtf))
                 {
-                    int end = Array.IndexOf(rtf, (byte)0);
-                    return new(new("rtf", text, end < 0 ? rtf : rtf[..end]), null);
+                    if (Read(Rtf, Content.MaxBlob) is { } rtf)
+                    {
+                        int end = Array.IndexOf(rtf, (byte)0);
+                        if (end != 0) return new(new("rtf", text, end < 0 ? rtf : rtf[..end]), null, Failures: failures);
+                    }
+                    failures++;
                 }
-                return new(new(Content.Classify(text), text), null);
+                return new(new(Content.Classify(text), text), null, Failures: failures);
             }
+            failures++;
         }
-        // The app's own encoding first: it is lossless or the original, and smaller than a bitmap.
-        foreach (var (format, kind) in new[] { (Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
-            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib") })
-        {
-            if (!IsClipboardFormatAvailable(format)) continue;
-            var bytes = Read(format, kind == "dib" ? BitmapLimit : EncodedLimit, images).Data;
-            return bytes == null ? new(null, "an image over the size limit") : new(new(kind, "", bytes), null);
-        }
-        return new(null, null);
+        return Image(images, failures);
+    }
+
+    private static ClipboardRead Image(ByteBudget images, int failures)
+    {
+        if (Formats().Count == 0) return new(null, null);
+        var image = CapturePolicy.Images([(Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
+            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib")], IsClipboardFormatAvailable,
+            format => Read(format, format is ClipboardFormats.DibV5 or ClipboardFormats.Dib ? BitmapLimit : EncodedLimit, images), images);
+        return image with { Failures = image.Failures + failures };
     }
 
     [DllImport("user32")] private static extern nint GetClipboardOwner();

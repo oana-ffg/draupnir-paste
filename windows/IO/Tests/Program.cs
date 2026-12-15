@@ -90,6 +90,7 @@ Check(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
     "a non-numeric field reads as absent");
 Draupnir.Tests.ForegroundTests.Run();
 await Draupnir.Tests.QueueTests.RunAsync();
+await Draupnir.Tests.CaptureTests.RunAsync();
 await Draupnir.Tests.PasteTests.RunAsync();
 // The real-clipboard tests briefly replace this machine's clipboard before putting it back, so
 // they run only where DRAUPNIR_DISPOSABLE_RUNNER=1 marks a throwaway CI machine; CI=true alone

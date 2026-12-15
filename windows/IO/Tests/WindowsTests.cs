@@ -149,6 +149,15 @@ internal static class WindowsTests
                 Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "newer", "a different clipboard owner wins");
             }
             finally { stale.Release(); }
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[2048]),
+                (NativeClipboard.MimePng, new byte[64])]), false, null, default);
+            var alternatives = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(alternatives is { Clip.Kind: "png", Clip.Data.Length: >= 64 and <= 1024, Failures: 1 },
+                "reserve GlobalSize before copying and try the other PNG encoding");
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Html, "broken header"u8.ToArray()),
+                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
+            var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
         }
         finally
         {

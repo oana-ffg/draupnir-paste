@@ -72,8 +72,11 @@ internal sealed class WindowTarget : IPasteTarget
     internal static bool FullscreenAppRunning()
     {
         Marshal.ThrowExceptionForHR(SHQueryUserNotificationState(out int state));
-        return state is 2 or 3 or 4; // QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN, QUNS_PRESENTATION_MODE
+        return FullscreenState(state);
     }
+
+    // QUNS_BUSY also includes presentation settings. Quiet time is unrelated to full screen.
+    internal static bool FullscreenState(int state) => state is 2 or 3 or 4;
 
     // Integrity level RID, or null when the token cannot be read.
     private static int? Integrity(nint process)

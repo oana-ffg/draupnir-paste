@@ -31,7 +31,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         string pipe = AgentPipe.UserPipe();
         clipboard = new ClipboardHost(new ClipboardWindow(Failed), App.Problems, TimeProvider.System, Failed, Capture.OwnerExcluded);
         flow = new PasteFlow(clipboard, TimeProvider.System, KeysStuck);
-        capture = new Capture(clipboard, Failed);
+        capture = new Capture(clipboard);
         agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, TimeProvider.System, token), App.Problems);
         SystemEvents.SessionSwitch += SessionChanged;
         SystemEvents.PowerModeChanged += PowerChanged;

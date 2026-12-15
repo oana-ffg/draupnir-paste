@@ -14,16 +14,12 @@ using Windows.Media.Ocr;
 
 namespace Draupnir;
 
-// A copied image as it is stored: at most 24 megapixels and 25 MiB, with a preview of at most
-// 512 px and 96 KiB when one fits. Ocr is null when the text could not be read.
-internal sealed record CapturedImage(Content Image, byte[]? Thumb, string? Ocr, string? OcrFailure);
-
 // Decodes untrusted images in a child process: capture (store, preview, then OCR), conversion to the
 // formats ordinary apps paste, and previews for clips that arrived without one.
 // Request: mode byte, kind byte, length-prefixed image bytes. Reply: length-prefixed parts.
 internal static class ImageWorker
 {
-    private const byte Capture = 1, Clipboard = 2, Preview = 3;
+    private const byte Normalize = 1, Clipboard = 2, Preview = 3, Inspect = 4;
     private const int ThumbSide = 512, ThumbLimit = 96 * 1024, InputLimit = 256 * 1024 * 1024 + 128;
     private static readonly TimeSpan ImageTime = TimeSpan.FromSeconds(15), OcrTime = TimeSpan.FromSeconds(20);
     private static readonly string[] Kinds = ["", "dib", "png", "webp", "jpeg"];
@@ -32,30 +28,31 @@ internal static class ImageWorker
         ? (byte)code
         : throw new InvalidDataException($"Images of kind {kind} cannot be read.");
 
-    // Store first: the image and its preview arrive before OCR, and an OCR failure or timeout
-    // still returns the image.
-    internal static async Task<CapturedImage> CaptureAsync(Content clip, Action<Exception> failed, CancellationToken stop)
+    // Send only the normalized primary frame to the parent. The parent stages it privately
+    // before starting another worker on exactly those bytes for the optional work.
+    internal static async Task<Content> NormalizeAsync(Content clip, Action<Exception> failed)
     {
-        using var worker = new Worker(failed, stop);
-        await worker.StartAsync(Capture, clip, ImageTime);
+        using var worker = new Worker(failed, CancellationToken.None);
+        await worker.StartAsync(Normalize, clip, ImageTime);
         var kind = await worker.ReadAsync(1);
         var stored = await worker.ReadAsync(Content.MaxBlob);
-        var thumb = await worker.ReadAsync(ThumbLimit);
-        var image = new Content(Kinds[kind is [var code and >= 2 and <= 4] ? code : throw new InvalidDataException("Unknown stored image kind.")], "", stored);
-        worker.Extend(OcrTime);
-        try
-        {
-            var text = await worker.ReadAsync(Content.MaxText);
-            await worker.FinishAsync();
-            return new(image, thumb.Length > 0 ? thumb : null, Content.Utf8.GetString(text), null);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException)
-        {
-            return new(image, thumb.Length > 0 ? thumb : null, null, worker.TimedOut ? "Reading its text took too long." : ex.Message);
-        }
+        if (kind is not [2 or 4] || stored.Length == 0) throw new InvalidDataException("Invalid stored image.");
+        await worker.FinishAsync();
+        return new(Kinds[kind[0]], "", stored);
     }
 
-    // A stored image as PNG plus CF_DIBV5, for pasting and copying.
+    internal static async Task<ImageDetails> InspectAsync(Content still, Action<Exception> failed, CancellationToken stop)
+    {
+        using var worker = new Worker(failed, stop);
+        await worker.StartAsync(Inspect, still, ImageTime);
+        var thumb = await worker.ReadAsync(ThumbLimit);
+        worker.Extend(OcrTime);
+        var text = await worker.ReadAsync(Content.MaxText);
+        await worker.FinishAsync();
+        return new(thumb.Length > 0 ? thumb : null, Content.Utf8.GetString(text));
+    }
+
+    // A stored image as optional PNG plus CF_DIBV5, for pasting and copying.
     internal static async Task<ConvertedImage> ConvertAsync(Content clip, Action<Exception> failed, CancellationToken stop)
     {
         using var worker = new Worker(failed, stop);
@@ -206,15 +203,13 @@ internal static class ImageWorker
             }
             switch (mode)
             {
-                case Capture:
+                case Normalize:
                     var (storedKind, stored) = await StoreAsync(decoder, kind);
                     await Send([storedKind], stored);
-                    using (var still = new MemoryStream(stored).AsRandomAccessStream())
-                    {
-                        var saved = await BitmapDecoder.CreateAsync(still);
-                        await Send(await ThumbAsync(saved));
-                        await Send(await RecognizeAsync(saved));
-                    }
+                    break;
+                case Inspect:
+                    await Send(await ThumbAsync(decoder));
+                    await Send(await RecognizeAsync(decoder));
                     break;
                 case Clipboard:
                     var (png, dib) = await ConvertAsync(decoder);
@@ -324,21 +319,22 @@ internal static class ImageWorker
         using var stream = new MemoryStream();
         encoder.Save(stream);
         void Failed(Exception ex) => Console.Error.WriteLine("Stopping the image worker failed: " + ex.Message);
-        var captured = await CaptureAsync(new Content("dib", "", stream.ToArray()[14..]), Failed, CancellationToken.None);
-        if (captured.Ocr?.Contains("4826") != true || captured.Image.Kind != "png" || captured.Thumb is not { } thumb ||
+        var captured = await NormalizeAsync(new Content("dib", "", stream.ToArray()[14..]), Failed);
+        var details = await InspectAsync(captured, Failed, CancellationToken.None);
+        if (!details.Ocr.Contains("4826") || captured.Kind != "png" || details.Thumb is not { } thumb ||
             ImageHeader.Size(thumb) is not (512, _)) return 10;
-        var again = await CaptureAsync(captured.Image, Failed, CancellationToken.None);
-        if (again.Ocr?.Contains("Draupnir", StringComparison.OrdinalIgnoreCase) != true || ImageHeader.Size(again.Image.Data!) is not (800, 170)) return 11;
+        var again = await NormalizeAsync(captured, Failed);
+        if (!details.Ocr.Contains("Draupnir", StringComparison.OrdinalIgnoreCase) || ImageHeader.Size(again.Data!) is not (800, 170)) return 11;
         // An 8x8, two-frame APNG (red, green) with an ancillary tEXt comment.
         var animated = Convert.FromBase64String(
             "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAGnRFWHRDb21tZW50AHN5bnRoZXRpYy1tZXRhZGF0YYlZpssAAAAIYWNUTAAAAAIAAAAA842TcAAAABpmY1RMAAAAAAAAAAgAAAAIAAAAAAAAAAAAAQABAAD+G1WDAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAGmZjVEwAAAABAAAACAAAAAgAAAAAAAAAAAABAAEAAGVov1cAAAAUZmRBVAAAAAJ4nGNg+M+AHQ0tCQDpMD/Bl5L9DgAAAABJRU5ErkJggg==");
-        var still = await CaptureAsync(new Content("png", "", animated), Failed, CancellationToken.None);
-        if (still.Image.Data.AsSpan().IndexOf("synthetic-metadata"u8) >= 0 ||
-            still.Image.Data.AsSpan().IndexOf("acTL"u8) >= 0 || ImageHeader.Size(still.Image.Data!) is not (8, 8)) return 14;
-        var primary = await ConvertAsync(still.Image, Failed, CancellationToken.None);
+        var still = await NormalizeAsync(new Content("png", "", animated), Failed);
+        if (still.Data.AsSpan().IndexOf("synthetic-metadata"u8) >= 0 ||
+            still.Data.AsSpan().IndexOf("acTL"u8) >= 0 || ImageHeader.Size(still.Data!) is not (8, 8)) return 14;
+        var primary = await ConvertAsync(still, Failed, CancellationToken.None);
         if (primary.Dib[124] != 0 || primary.Dib[125] != 0 || primary.Dib[126] != 255) return 15;
-        var converted = await ConvertAsync(captured.Image, Failed, CancellationToken.None);
+        var converted = await ConvertAsync(captured, Failed, CancellationToken.None);
         if (ImageHeader.Size(converted.Png) is not (800, 170) || converted.Dib.Length != 124 + 800 * 170 * 4) return 12;
-        return await PreviewAsync(captured.Image, Failed, CancellationToken.None) is { } preview && ImageHeader.Size(preview) is (512, _) ? 0 : 13;
+        return await PreviewAsync(captured, Failed, CancellationToken.None) is { } preview && ImageHeader.Size(preview) is (512, _) ? 0 : 13;
     }
 }
