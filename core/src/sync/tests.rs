@@ -3731,3 +3731,29 @@ fn rejected_policy_write_adopts_only_the_authenticated_winner() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn receipt_repair_defers_while_storage_is_being_copied() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id = a.capture(text("needs repair"));
+    a.sync()?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    let file = archive.join(format!("{id}.clip"));
+    std::fs::write(&file, b"damaged")?;
+    // The move has just copied this version. Until the switch commits,
+    // repairing the source would leave the copy and digest out of sync.
+    let work = a.store.borrow().file_work.clone();
+    let copying = work.lock().unwrap();
+    a.sync()?;
+    assert!(std::fs::read(&file)? == b"damaged");
+    assert!(!relay.row(&id).unwrap().preserved);
+    assert_eq!(a.query::<i64>("SELECT receipt_after FROM archives"), 0);
+    drop(copying);
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    assert_ne!(std::fs::read(file)?, b"damaged");
+    Ok(())
+}

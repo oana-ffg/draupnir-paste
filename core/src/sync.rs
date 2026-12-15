@@ -2193,11 +2193,25 @@ impl<'h, H: Host> Session<'h, H> {
     }
 
     fn send_receipts(&self, report: &mut Report) -> Result<bool> {
+        // Verification can replace a damaged archive and its recorded digest.
+        // Never race a path switch copying the old file, and never wait for
+        // a slow drive under the history mutex or hold file work over HTTP.
+        let files = self.host.store(|db| Ok(db.file_work.clone()))?;
+        let guard = match files.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        };
         let due = self.host.store(|db| db.receipts_due())?;
         let mut verified = Vec::new();
         let mut repaired = 0;
         for (id, nonce) in &due {
             let preserved = self.host.store(|db| {
+                check(
+                    std::sync::Arc::ptr_eq(&db.file_work, &files),
+                    "busy",
+                    "History was reopened. Try again.",
+                )?;
                 let status = match db.preserved(id) {
                     Ok(status) => status,
                     Err(error) if reason(&error).is_some() => Preserved::Unavailable,
@@ -2231,6 +2245,7 @@ impl<'h, H: Host> Session<'h, H> {
                 })?,
             }
         }
+        drop(guard);
         if repaired > 0 {
             report.problems.push(archive::repaired_problem(repaired));
         }
