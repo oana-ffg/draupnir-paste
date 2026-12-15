@@ -431,17 +431,15 @@ impl Store {
                         "invalid",
                         "search terms are limited to 256 bytes",
                     )?;
-                    Ok((self.archive_search(&json!({"query":query}))?, String::new()))
+                    Ok((
+                        self.archive_search(&json!({"query":query}), archive::Reader::Agent)?,
+                        String::new(),
+                    ))
                 } else {
                     let id = uuid::Uuid::parse_str(req(q, "id")?)
                         .map_err(|_| coded("invalid", "invalid archive ID"))?
                         .to_string();
-                    let restored = self.archive_restore(&json!({"id":id}))?;
-                    check(
-                        restored["class"] == "ordinary",
-                        "refused",
-                        "the archived item is not ordinary text",
-                    )?;
+                    let restored = self.archive_restore(&id, archive::Reader::Agent)?;
                     let id = req(&restored, "id")?.to_owned();
                     Ok((json!({"id":id}), id))
                 }

@@ -37,6 +37,10 @@ pub(crate) struct Store {
     pub grants: std::collections::HashMap<String, i64>,
     pub replies: agent::Replies,
     pub stages: agent::Stages,
+    pub scan: archive::Scan,
+    /// Held by maintenance and storage moves, whose file work runs without
+    /// the history lock; identifies this opened history across their steps.
+    pub file_work: std::sync::Arc<std::sync::Mutex<()>>,
 }
 pub fn dir(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
@@ -384,6 +388,25 @@ fn item(r: &Row) -> rusqlite::Result<Value> {
         "thumb": r.get::<_, bool>(12)?,
     }))
 }
+/// A query as a trigram index phrase, or None when it is too short for the
+/// index and a substring scan applies.
+pub(crate) fn phrase(query: &str) -> Option<String> {
+    (query.chars().count() >= 3).then(|| format!("\"{}\"", query.replace('"', "\"\"")))
+}
+/// Keyset paging anchor: `created` and `id` of the last item shown. An
+/// anchor deleted meanwhile pages from its second instead; the shell drops
+/// any item it already shows.
+pub(crate) fn before(q: &Value) -> Result<(i64, &str)> {
+    Ok(match q.get("before") {
+        None | Some(Value::Null) => (i64::MAX, ""),
+        Some(before) => (
+            before["created"]
+                .as_i64()
+                .ok_or_else(|| coded("invalid", "before needs created and id"))?,
+            req(before, "id")?,
+        ),
+    })
+}
 /// Map a missing row to `not_found`.
 pub(crate) fn found<T>(row: rusqlite::Result<T>, what: &str) -> Result<T> {
     row.optional()?
@@ -471,6 +494,8 @@ impl Store {
             grants: Default::default(),
             replies: Default::default(),
             stages: Default::default(),
+            scan: Default::default(),
+            file_work: Default::default(),
         };
         problems.extend(store.fill_digests()?);
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});
@@ -496,27 +521,17 @@ impl Store {
             ("private", _) => "private",
             _ => "label=?1 AND NOT private",
         };
-        let filter = if query.chars().count() >= 3 {
-            "rowid IN (SELECT rowid FROM search WHERE search MATCH ?2)"
-        } else {
-            "(?2='' OR instr(lower(text||ocr||label||purpose),lower(?2))>0)"
-        };
-        let term = if query.chars().count() >= 3 {
-            format!("\"{}\"", query.replace('"', "\"\""))
-        } else {
-            query.into()
-        };
-        // Keyset paging. An anchor deleted meanwhile pages from its second
-        // instead; the shell drops any item it already shows.
-        let (created, anchor) = match q.get("before") {
-            None | Some(Value::Null) => (i64::MAX, ""),
-            Some(before) => (
-                before["created"]
-                    .as_i64()
-                    .ok_or_else(|| coded("invalid", "before needs created and id"))?,
-                req(before, "id")?,
+        let (filter, term) = match phrase(query) {
+            Some(phrase) => (
+                "rowid IN (SELECT rowid FROM search WHERE search MATCH ?2)",
+                phrase,
+            ),
+            None => (
+                "(?2='' OR instr(lower(text||ocr||label||purpose),lower(?2))>0)",
+                query.into(),
             ),
         };
+        let (created, anchor) = before(q)?;
         let sql = format!(
             "SELECT {FIELDS} FROM clips WHERE {board} AND {filter}
              AND (created,rowid) < (?4, coalesce((SELECT rowid FROM clips WHERE id=?5), 9223372036854775807))
@@ -608,6 +623,13 @@ impl Store {
         }
         tx.commit()?;
         Ok(json!({}))
+    }
+
+    /// The class `capture` would give, without storing anything.
+    pub(crate) fn capture_class(&self, q: &Value, origin: Origin) -> Result<&'static str> {
+        let clip = Clip::parse(q, origin)?;
+        let class = clip.class(origin);
+        Ok(self.placement(&clip, class, origin).class())
     }
 
     pub fn capture(&mut self, q: &Value, origin: Origin) -> Result<Value> {
@@ -1569,7 +1591,7 @@ mod tests {
             let id = req(clip, "id")?;
             db.archive_one(id)?;
             db.delete(id, false)?;
-            restored.push(db.archive_restore(&json!({"id":id}))?);
+            restored.push(db.archive_restore(id, archive::Reader::Owner)?);
         }
         let history = db.agent(&agent::request(json!({"op":"history","agent":"dev"})))?;
         let shown: Vec<_> = history["items"]
