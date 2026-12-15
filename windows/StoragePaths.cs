@@ -10,10 +10,7 @@ internal static class StoragePaths
     // turns the archive off.
     internal static async Task<List<(string Code, string Message)>> ApplyAsync(string blobs, string? archive)
     {
-        var reply = await Core.CallAsync(new { op = "paths", blobs, archive });
-        var problems = reply.Problems();
-        // The current core reports leftovers as `warning`; the next reports `problems`.
-        if (reply.Text("warning") is { Length: > 0 } warning) problems.Add((CoreCode.StorageUnavailable, warning));
-        return problems;
+        var reply = await Core.FileWorkAsync(new { op = "paths", blobs, archive });
+        return reply.Problems();
     }
 }

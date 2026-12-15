@@ -2,26 +2,59 @@ using Draupnir;
 using Draupnir.Bridge;
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading.Tasks;
 using static Draupnir.Bridge.Checks;
 
 // A 1×1 PNG, valid as an image and as a thumbnail.
 byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==");
 const string Secret = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVATE KEY-----";
 
-// The archive operations are pending the core merge. Until then their tests run alone, on request,
-// in a process of their own because the core opens one database per process.
-if (args is ["archive"])
+// Each suite runs in a process of its own, because the core opens one database per process.
+// Without arguments both run, and their temporary folder is removed once they have exited.
+switch (args)
 {
-    await ArchiveBridge.RunAsync(Directory.CreateTempSubdirectory("Draupnir-Archive-").FullName);
-    Console.WriteLine("C# bridge passed archive search, paging, restore and delete.");
-    return;
+    case []:
+        return await RunSuitesAsync();
+    case ["archive", var archiveFolder]:
+        await ArchiveBridge.RunAsync(archiveFolder);
+        Console.WriteLine("C# bridge passed archive search, paging, restore and delete.");
+        return 0;
+    case ["history", _]:
+        break;
+    default:
+        Console.Error.WriteLine("Usage: Bridge [history|archive <empty folder>]");
+        return 2;
 }
 
-var path = Directory.CreateTempSubdirectory("Draupnir-Bridge-").FullName;
+static async Task<int> RunSuitesAsync()
+{
+    string root = Directory.CreateTempSubdirectory("Draupnir-Bridge-").FullName;
+    try
+    {
+        int failed = 0;
+        foreach (var suite in new[] { "history", "archive" })
+        {
+            string folder = Directory.CreateDirectory(Path.Combine(root, suite)).FullName;
+            string self = Environment.ProcessPath ?? throw new InvalidOperationException("The test's own path is unknown.");
+            var start = new ProcessStartInfo(self);
+            if (Path.GetFileNameWithoutExtension(self) == "dotnet") start.ArgumentList.Add(typeof(Checks).Assembly.Location);
+            start.ArgumentList.Add(suite);
+            start.ArgumentList.Add(folder);
+            using var child = Process.Start(start) ?? throw new InvalidOperationException("The " + suite + " suite did not start.");
+            await child.WaitForExitAsync();
+            if (child.ExitCode != 0) failed++;
+        }
+        return failed == 0 ? 0 : 1;
+    }
+    finally { Directory.Delete(root, recursive: true); }
+}
+
+string path = args[1];
 var pair = await Core.CallAsync(new { op = "keypair" });
 byte[] source = pair.GetProperty("privateKey").GetBytesFromBase64();
 using var key = VaultKey.Take(source);
@@ -47,10 +80,6 @@ Require(stripped.GetProperty("item").Text("text") == "Smørrebrød", "Markup con
 await Core.CallAsync(new { op = "edit", id, pinned = true, label = "Synthetic" });
 var result = await Core.CallAsync(new { op = "list", board = "Synthetic", query = "mør" });
 Require(result.GetProperty("items")[0].Flag("pinned"), "Board query failed");
-// The drawer's built-in tab names, which its Pin or label and New prefill forms refuse too.
-foreach (var reserved in CardText.ReservedLabels)
-    Require(await FailureCode(() => Core.CallAsync(new { op = "edit", id, pinned = true, label = reserved.ToUpperInvariant() })) == CoreCode.Invalid,
-        $"Reserved label {reserved} accepted");
 // New prefill: typed text saved straight onto a board, pinned.
 var prefill = await Core.CallAsync(new { op = "capture", kind = "text", text = "Synthetic prefill", source = "Draupnir", label = "Synthetic", pinned = true });
 Require(prefill.Text("class") == "ordinary" && (await Core.CallAsync(new { op = "list", board = "Synthetic", query = "prefill" })).GetProperty("items")[0].Flag("pinned"),
@@ -147,6 +176,6 @@ Require(maintained.GetProperty("problems").ValueKind == JsonValueKind.Array &&
     maintained.GetProperty("more").ValueKind is JsonValueKind.True or JsonValueKind.False, "Maintain reply shape");
 Require(await FailureCode(() => Core.CallAsync(new { op = "maintain" })) == CoreCode.Invalid, "Maintain requires syncEnabled");
 await Core.SyncAsync(new { op = "forgetAccount" });
-Console.WriteLine("C# bridge passed history, classes, private clips, reserved labels, prefills, the native vault entry point, thumbnails, " +
+Console.WriteLine("C# bridge passed history, classes, private clips, prefills, the native vault entry point, thumbnails, " +
     "agent grants, paging, storage folders, maintenance, forgetting the account and failure codes.");
-Console.WriteLine("Archive bridge tests are pending the core merge; run them with the argument archive.");
+return 0;

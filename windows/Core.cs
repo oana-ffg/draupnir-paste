@@ -90,6 +90,11 @@ internal static class Core
 
     public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
 
+    // `maintain` and `paths` copy and verify files without the core's history lock, so they run
+    // outside the gate and never hold up captures, the shelf or agents. A second one meanwhile
+    // fails with `busy`.
+    public static Task<JsonElement> FileWorkAsync(object request) => Task.Run(() => Call(request));
+
     // List, reveal or rescue vault entries through the native entry point, which keeps
     // the private key out of JSON. Pass an empty id to list.
     public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() =>

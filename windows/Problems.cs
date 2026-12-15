@@ -22,6 +22,7 @@ internal static class ProblemCode
     internal const string HistoryUnreadable = "history_unreadable";
     internal const string HotkeyUnavailable = "hotkey_unavailable";
     internal const string CaptureUnavailable = "capture_unavailable";
+    internal const string ArchiveFailed = "archive_failed";
 }
 
 // The persistent list of current problems (SHELLS §6). A producer reports a condition under a

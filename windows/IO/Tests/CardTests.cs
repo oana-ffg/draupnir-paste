@@ -16,8 +16,6 @@ internal static class CardTests
 
     private static void Labels()
     {
-        foreach (var name in new[] { "all", "Pinned", "STAGED", "private", "Vault", "archive", "Activity" })
-            Check(CardText.LabelProblem(name) != null, $"“{name}” is a built-in tab name");
         Check(CardText.LabelProblem("Work") == null && CardText.LabelProblem("") == null, "ordinary and empty labels pass");
         Check(CardText.LabelProblem(new string('a', 128)) == null, "128 bytes pass");
         Check(CardText.LabelProblem(new string('æ', 65)) != null, "the limit counts UTF-8 bytes");

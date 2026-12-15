@@ -8,15 +8,11 @@ namespace Draupnir;
 // What cards and capture notices say, shared with the macOS drawer (SHELLS §4).
 internal static class CardText
 {
-    // Board names the core refuses as labels, in any letter case.
-    internal static readonly string[] ReservedLabels = ["all", "pinned", "staged", "private", "vault", "archive", "activity"];
     internal const int MaxLabelBytes = 128;
 
-    // Why the core would refuse this new label, or null. The core also refuses credential-like labels.
+    // A label too long for the core, or null. The core judges the rest, such as credential-like labels.
     internal static string? LabelProblem(string label) =>
-        ReservedLabels.Contains(label, StringComparer.OrdinalIgnoreCase) ? "That label is reserved. Choose another."
-        : Encoding.UTF8.GetByteCount(label) > MaxLabelBytes ? $"A label can have at most {MaxLabelBytes} bytes."
-        : null;
+        Encoding.UTF8.GetByteCount(label) > MaxLabelBytes ? $"A label can have at most {MaxLabelBytes} bytes." : null;
 
     internal static bool IsImage(string kind) => kind is "png" or "webp" or "jpeg";
 

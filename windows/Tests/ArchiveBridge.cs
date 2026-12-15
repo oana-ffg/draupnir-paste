@@ -7,8 +7,7 @@ using static Draupnir.Bridge.Checks;
 
 namespace Draupnir.Bridge;
 
-// The drawer's Archive tab against the core (ArchiveClient). Pending the core merge of
-// archiveSearch, archiveRestore and archiveDelete; run with the argument "archive".
+// The drawer's Archive tab against the core (ArchiveClient), in a database of its own.
 internal static class ArchiveBridge
 {
     internal static async Task RunAsync(string folder)

@@ -414,21 +414,25 @@ internal sealed class App : Application
     private static async Task MaintainAsync()
     {
         maintenanceTimer.Stop();
-        bool more = false;
+        var next = TimeSpan.FromHours(1);
         try
         {
-            var reply = await Core.CallAsync(new { op = "maintain", syncEnabled = SyncActive });
+            var reply = await Core.FileWorkAsync(new { op = "maintain", syncEnabled = SyncActive });
+            var found = reply.Problems();
             Problems.Clear(MaintainProblem);
-            Problems.ReportGroup("maintain", reply.Problems());
-            more = reply.Flag("more");
+            Problems.ReportGroup("maintain", found);
+            // The core retries a clip it cannot archive with its own backoff; repeating now would spin.
+            if (reply.Flag("more") && !found.Any(problem => problem.Code == ProblemCode.ArchiveFailed)) next = TimeSpan.FromSeconds(1);
         }
+        // Another maintenance pass or a storage move is running.
+        catch (CoreException ex) when (ex.Code == CoreCode.Busy) { next = TimeSpan.FromSeconds(30); }
         catch (Exception ex)
         {
             Problems.Report(MaintainProblem, ex is CoreException core ? core.Code : CoreCode.Error, "History maintenance failed. " + ex.Message);
         }
         finally
         {
-            maintenanceTimer.Interval = more ? TimeSpan.FromSeconds(1) : TimeSpan.FromHours(1);
+            maintenanceTimer.Interval = next;
             maintenanceTimer.Start();
         }
     }
