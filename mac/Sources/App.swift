@@ -622,8 +622,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         do {
             let reply = try answer.get()
             if reply["problems"] != nil { deletionCommitted(Problems.parse(reply)) }
-        } catch { alert(Deletions.failure(error)) }
-        // Shows the item again when its deletion failed.
+        } catch {
+            // Release the optimistic hide before the alert or a slow reload.
+            drawer?.deletionsChanged()
+            alert(Deletions.failure(error))
+        }
         drawer?.reload()
     }
 

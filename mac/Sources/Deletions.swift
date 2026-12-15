@@ -94,7 +94,7 @@ final class Deletions {
     }
 
     static func failure(_ error: Error) -> String {
-        "The item you deleted could not be deleted, so it is back. \(error.localizedDescription)"
+        "Could not confirm deletion. \(error.localizedDescription)"
     }
 
     func finish() {

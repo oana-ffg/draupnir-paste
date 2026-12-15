@@ -835,7 +835,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 app.problems.clear(.archive)
                 app.deletionCommitted(problems)
                 app.drawer?.reload()
-            } catch { app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription) }
+            } catch {
+                app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
+                app.deletions.changed(.failure(error))
+            }
         }
     }
 

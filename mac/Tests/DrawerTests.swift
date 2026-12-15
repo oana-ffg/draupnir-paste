@@ -187,6 +187,25 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try command("[", 33)
     try command("[", 33)
     try expect(visible("Revoke Agent Access") && !visible("New Prefill…"))
+    try command("[", 33)
+    // An archive result became stale while the user confirmed deletion.
+    // Bind this offscreen drawer to the same change callback as a visible one.
+    let change = app.deletions.changed
+    var refusal: CoreError.Code?
+    app.deletions.changed = { [weak drawer] answer in
+        if case .failure(let error) = answer { refusal = error.coreCode }
+        drawer?.deletionsChanged()
+    }
+    let missing = UUID().uuidString
+    drawer.show([["id": missing, "kind": "text", "text": "Stale archive result"]], labels: [])
+    try expect(selection() == missing && cards().first?.number == nil)
+    drawer.deleteConfirmedArchive(missing)
+    try expect(cards().isEmpty && app.deletions.hidden.contains(missing))
+    app.deletions.finish()
+    try expect(app.problems.entries[.archive]?.first?.code == "not_found" && app.deletions.hidden.isEmpty)
+    try expect(refusal == .notFound && selection() == missing)
+    app.deletions.changed = change
+    try command("]", 30)
     try command("]", 30)
 
     for name in ["Archive", "private", "Vault", "All", "all", " All "] {
