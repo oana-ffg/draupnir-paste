@@ -196,8 +196,22 @@ Require(seen.Count == seen.Distinct().Count() && seen.Count >= 45, "Keyset pagin
 // Settings › Storage: images move to a new folder and stay readable.
 string imageFolder = Path.Combine(path, "images");
 Directory.CreateDirectory(imageFolder);
-Require((await StoragePaths.ApplyAsync(imageFolder, null)).Count == 0, "Moving the image folder reported problems");
-Require(await StoragePaths.ReadAsync() == new StoragePaths(imageFolder, null), "Committed storage was not read back");
+// Windows temporary paths can have 8.3 components. Exercise an alias on Unix even when TMPDIR
+// has none. A marker created after the move proves both names reach the same directory.
+string selected = OperatingSystem.IsWindows() ? imageFolder :
+    Directory.CreateSymbolicLink(Path.Combine(path, "image-link"), imageFolder).FullName;
+Require((await StoragePaths.ApplyAsync(selected, null)).Count == 0, "Moving the image folder reported problems");
+var committed = await StoragePaths.ReadAsync();
+string marker = Guid.NewGuid().ToString("N");
+File.WriteAllText(Path.Combine(selected, marker), marker);
+Require(committed.Archive == null && File.ReadAllText(Path.Combine(committed.Blobs, marker)) == marker &&
+    File.Exists(Path.Combine(committed.Blobs, image.Text("id"))) &&
+    !File.GetAttributes(committed.Blobs).HasFlag(FileAttributes.ReparsePoint), "Committed storage was not read back");
+if (OperatingSystem.IsWindows())
+    Require(StorageFolder.Same(StorageFolder.FinalPath(selected), committed.Blobs),
+        "The Windows directory handle and core identify the same destination");
+Require((await StoragePaths.ApplyAsync(committed.Blobs, null)).Count == 0 && await StoragePaths.ReadAsync() == committed,
+    "Committed names must round-trip unchanged");
 Require((await Core.CallAsync(new { op = "get", id = image.Text("id") })).GetProperty("item").GetProperty("data").GetBytesFromBase64().SequenceEqual(png),
     "An image was unreadable after the move");
 

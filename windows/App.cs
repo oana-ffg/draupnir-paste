@@ -333,15 +333,16 @@ internal sealed class App : Application
         var token = drawer.Session;
         if (!await ReadStorageAsync()) throw new IOException("Check the active storage folders before reviewing these settings.");
         var value = Preferences;
+        var folders = new StoragePaths(value.Blobs, value.Archive);
         var origin = value.SyncConfig == null ? "None" : SyncAccount.Origin(value.SyncConfig);
         async Task<long> Days() => (await Core.CallAsync(new { op = "retention" }, token)).Number("days");
         long days = await Days();
         token.ThrowIfCancellationRequested();
         if (!Dialogs.Confirm(null, $"Review recovered settings\n\n{Account.RecoveryNote}\n\n" +
-            $"Excluded apps\n{string.Join(", ", value.Denylist)}\n\nPairing\n{origin}\nImages\n{value.Blobs}\nArchive\n{value.Archive ?? "Off"}\n" +
+            $"Excluded apps\n{string.Join(", ", value.Denylist)}\n\nPairing\n{origin}\nImages\n{folders.ImagesText}\nArchive\n{folders.ArchiveText ?? "Off"}\n" +
             $"Retention\n{(days == 0 ? "Unlimited" : days + " days")}\n\nResume maintenance, including expiry? Capture, sync and automatic updates stay off until you enable them.",
             "Accept and resume maintenance", "Keep paused")) return;
-        if (await Days() != days || Preferences != value || !StorageKnown)
+        if (await Days() != days || !await ReadStorageAsync() || Preferences != value)
             throw new InvalidOperationException("Settings changed. Review them again.");
         token.ThrowIfCancellationRequested();
         Account.ConfirmReview();
@@ -394,7 +395,11 @@ internal sealed class App : Application
         JsonElement reply;
         try
         {
-            if (Preferences.Blobs == store.Images) SecureFolder.Create(store.Images);
+            // The profile can have a short parent name. Resolve only the local profile:
+            // a saved external drive may be offline and must not prevent opening history.
+            if (!Directory.Exists(store.Images) && (StorageFolder.Same(Preferences.Blobs, store.Images) ||
+                StorageFolder.Same(Preferences.Blobs, Path.Combine(StorageFolder.FinalPath(store.Root), "images"))))
+                SecureFolder.Create(store.Images);
             reply = await Core.CallAsync(new { op = "open", db = store.Database, blobs = Preferences.Blobs, archive = Preferences.Archive,
                 key = keys.Key, device = Preferences.Device, publicKey = vault == VaultState.Ready ? keys.PublicKey : null });
         }

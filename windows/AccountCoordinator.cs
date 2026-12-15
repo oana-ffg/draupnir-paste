@@ -127,6 +127,8 @@ internal sealed class AccountCoordinator
 
     internal void SetStorage(StoragePaths paths)
     {
+        // Persist the core's exact spelling even if the previous hint identifies the
+        // same directory. This is a serialization check, not a storage move decision.
         storageDirty |= Value.Blobs != paths.Blobs || Value.Archive != paths.Archive;
         if (!storageDirty) return;
         // A failed preference write must never roll back the displayed database paths.
