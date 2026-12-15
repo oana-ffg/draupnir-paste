@@ -37,11 +37,15 @@ final class MacIO {
         }
     }
 
-    func start(directory: URL) throws {
-        server = try AgentSocket(directory: directory, handle: { [weak self] data, deadline, connected in
+    /// Answer agents on the socket in the locked data directory.
+    func listen(_ lock: InstanceLock) throws {
+        server = try AgentSocket(lock: lock, handle: { [weak self] data, deadline, connected in
             guard let self else { throw AgentSocket.Failure.connection }
             return try self.handle(data, deadline: deadline, connected: connected)
         }, report: report)
+    }
+
+    func startCapture() {
         let timer = DispatchSource.makeTimerSource(queue: boardQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(240), leeway: .milliseconds(30))
         timer.setEventHandler { [weak self] in autoreleasepool { self?.observe(.general) } }

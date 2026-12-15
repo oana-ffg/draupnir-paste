@@ -82,7 +82,7 @@ final class SettingsWindow: NSWindow {
         updates.state = app.updater?.updater.automaticallyChecksForUpdates == true ? .on : .off
         denied.stringValue = app.denied.sorted().joined(separator: ", ")
         device.stringValue = Core.device
-        storage.stringValue = Core.blobs
+        storage.stringValue = Core.blobs()
         archive.stringValue = Core.archive.isEmpty ? "Disabled" : Core.archive
         days.stringValue = ""
         Core.background({ try Core.call(["op": "retention"]) }) { [weak self] result in
@@ -90,7 +90,7 @@ final class SettingsWindow: NSWindow {
                 guard let value = try result.get()["days"] as? Int else { throw Failure("Unknown retention policy") }
                 self?.initialDays = value
                 self?.days.integerValue = value
-            } catch { self?.app.report(error.localizedDescription, alert: true) }
+            } catch { self?.app.alert(error.localizedDescription) }
         }
         makeKeyAndOrderFront(nil)
     }
@@ -104,7 +104,7 @@ final class SettingsWindow: NSWindow {
         guard confirm("Apply capture and retention changes?", "Shorter retention can expire older history, including on connected devices.", action: "Apply") else { return }
         do {
             if shortcut.indexOfSelectedItem != defaults.integer(forKey: "shortcut") {
-                try app.hotkey.install(shortcut.indexOfSelectedItem)
+                try app.installShortcut(shortcut.indexOfSelectedItem)
                 defaults.set(shortcut.indexOfSelectedItem, forKey: "shortcut")
             }
             defaults.set(remote.state == .on, forKey: "ignoreRemote")
@@ -122,7 +122,7 @@ final class SettingsWindow: NSWindow {
             if login.state == .on && SMAppService.mainApp.status != .enabled { try SMAppService.mainApp.register() }
             else if login.state == .off && SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() }
             progress.stringValue = "Capture settings applied"
-        } catch { app.report(error.localizedDescription, alert: true) }
+        } catch { app.alert(error.localizedDescription) }
     }
 
     private func chooseDirectory(_ title: String) -> URL? {
@@ -139,7 +139,7 @@ final class SettingsWindow: NSWindow {
               confirm("Move encrypted storage?", url.path, action: "Move") else { return }
         authenticate("Change encrypted storage locations") { [weak self] _ in
             guard let self else { return }
-            let blobs = cold ? Core.blobs : url.path
+            let blobs = cold ? Core.blobs() : url.path
             let archive = cold ? url.path : Core.archive
             self.progress.stringValue = "Changing storage…"
             Core.background({ try Core.call(["op": "paths", "blobs": blobs, "archive": archive]) }) { result in
@@ -170,7 +170,7 @@ final class SettingsWindow: NSWindow {
                     self.progress.stringValue = summary.message
                     confirm("Pesty import finished", summary.message)
                     self.app.cloud.modified()
-                } catch { self.app.report(error.localizedDescription, alert: true); self.progress.stringValue = "Import failed" }
+                } catch { self.app.alert(error.localizedDescription); self.progress.stringValue = "Import failed" }
             }
         }
     }

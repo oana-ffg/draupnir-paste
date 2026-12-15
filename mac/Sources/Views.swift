@@ -65,14 +65,15 @@ final class ActionItem: NSMenuItem {
 }
 
 @discardableResult
-func confirm(_ title: String, _ body: String, action: String? = nil, accessory: NSView? = nil) -> Bool {
+func confirm(_ title: String, _ body: String, action: String? = nil, cancel: String = "Cancel",
+             accessory: NSView? = nil) -> Bool {
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = body
     alert.accessoryView = accessory
     alert.window.sharingType = .none
     alert.addButton(withTitle: action ?? "OK")
-    if action != nil { alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}" }
+    if action != nil { alert.addButton(withTitle: cancel).keyEquivalent = "\u{1b}" }
     if let field = accessory as? NSTextField { alert.window.initialFirstResponder = field }
     return alert.runModal() == .alertFirstButtonReturn
 }

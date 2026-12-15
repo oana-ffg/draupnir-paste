@@ -19,3 +19,15 @@ A paste puts the clip on the clipboard, sends ⌘V to the target and puts the pr
 ## Copy (Mac)
 
 An explicit Copy is a real copy: the clip's formats and the transaction ID only, kept to this Mac, so other clipboard managers record it. Vault and Private clips are copied concealed and cleared after 60 seconds if they are still on the clipboard.
+
+## Startup (Mac)
+
+- The single-instance lock (an exclusive `flock` on the 0700 data directory) is taken before history opens; the agent socket lives in that locked directory.
+- History opens whenever its own key works. A missing or unreadable vault key, a Secure Enclave failure or a failed binding opens history with the vault unavailable and a problem with **Reset Sensitive Vault…**. The reset warns how many entries are lost, authenticates, creates the new enclave key, replaces the Keychain items and then calls `vaultReset`.
+- When the history key is missing for an existing database, or does not open it (`unauthorized`), Draupnir offers **Move Aside and Start Fresh**: the database and its `-journal`, `-wal` and `-shm` files are renamed to `history.db.moved-<date>-<time>…` (never deleted), then a new history opens.
+- `newer_schema`: Draupnir explains that a newer version wrote the history and quits without touching it. Other failures offer Try Again or Quit.
+- A Keychain failure reading the sync setting leaves sync off with a problem; the app runs. A shortcut that cannot be registered is a problem with a way to choose another.
+
+## Problems (Mac)
+
+Background failures go to a persistent list in the menu-bar menu, never to a modal dialog; the menu-bar icon carries an orange dot while the list is not empty. Each source (history, vault, shortcut, agents, capture, sync, maintenance, notifications) replaces its own entries when it reports again and clears them when the condition is gone. A system notification is shown once per new problem for `unauthorized` and `vault_unavailable`, for `storage_unavailable` after 24 hours and for sync failing for 6 hours; when they were first seen and notified survives restarts. Sync waits quietly while another sync request runs. Failures of something the user just did are shown in a dialog.

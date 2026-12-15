@@ -453,13 +453,17 @@ struct IOTests {
     // MARK: IPC
 
     private static func socketTests(_ root: URL) throws {
-        let directory = root.appendingPathComponent("io-\(getpid())")
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        let directory = root.appendingPathComponent("io-\(getpid())/data")
+        let lock = try InstanceLock(directory: directory)
+        do {
+            _ = try InstanceLock(directory: directory)
+            throw Check(line: #line)
+        } catch InstanceLock.Failure.running { /* A second instance must not take over. */ }
         let socketURL = directory.appendingPathComponent("agent.sock")
         let swapped = DispatchSemaphore(value: 0)
         let disconnected = DispatchSemaphore(value: 0)
         let aborted = DispatchSemaphore(value: 0)
-        let service = try AgentSocket(directory: directory, handle: { request, deadline, connected in
+        let service = try AgentSocket(lock: lock, handle: { request, deadline, connected in
             if request == Data("cancel".utf8) {
                 let board = NSPasteboard.withUniqueName()
                 defer { board.releaseGlobally() }
@@ -482,10 +486,6 @@ struct IOTests {
             return request
         }, report: { fatalError($0) })
         defer { withExtendedLifetime(service) {} }
-        do {
-            _ = try AgentSocket(directory: directory, handle: { request, _, _ in request }, report: { fatalError($0) })
-            throw Check(line: #line)
-        } catch AgentSocket.Failure.running { /* A second instance must not take over. */ }
         for (url, expected) in [(directory, 0o700), (socketURL, 0o600)] {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             try check(attributes[.posixPermissions] as? Int == expected)
