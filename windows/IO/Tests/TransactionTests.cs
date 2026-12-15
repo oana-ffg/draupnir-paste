@@ -78,7 +78,13 @@ internal static class TransactionTests
     private static async Task Generations()
     {
         using var f = new Fixture();
-        f.Target.Focus = () => f.Board.Foreign(3);
+        bool prepared = false;
+        f.Target.Prepared = () => prepared = true;
+        f.Target.Focus = () =>
+        {
+            Check(prepared, "the target layout key is known before waiting for key release");
+            f.Board.Foreign(3);
+        };
         await Reject<PasteRefusedException>(() => f.Run());
         Check(!f.Target.Sent && f.Board.Text == 3 && f.Board.Empties == 0, "a copy during focus survives");
         f.Target.Focus = null;

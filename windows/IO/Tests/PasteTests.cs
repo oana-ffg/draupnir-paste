@@ -96,7 +96,12 @@ internal static class PasteTests
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
         internal (string Target, string Text)? Pasted { get; private set; }
-        public string? ForegroundTarget() => Foreground;
+        internal Action? Querying;
+        public string? ForegroundTarget()
+        {
+            Querying?.Invoke();
+            return Foreground;
+        }
         public string Shortcut => "Alt+Win+V";
         public bool CapturePaused => true;
 
@@ -137,6 +142,13 @@ internal static class PasteTests
     {
         var (reply, _, _, calls) = await AskAsync(Request("target"), "unused", new Desktop());
         Check(reply.Flag("ok") && reply.Text("target") == "notepad.exe#1234" && calls == 0, "target is answered by the shell");
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        var slow = new Desktop { Querying = () => clock.Now += TimeSpan.FromSeconds(30) };
+        string late = await AgentBroker.RespondAsync(Request("target"), _ => throw new Exception(), slow,
+            () => { }, () => { }, clock, default);
+        var expiredTarget = JsonSerializer.Deserialize<JsonElement>(late);
+        Check(expiredTarget.Text("code") == CoreCode.Expired && !expiredTarget.TryGetProperty("target", out _),
+            "a query that outlives its deadline cannot return a window");
         foreach (string invalid in new[]
         {
             """{"op":"target","deadline":1}""",

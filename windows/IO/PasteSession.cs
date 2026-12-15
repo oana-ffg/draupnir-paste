@@ -113,8 +113,8 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
             token.ThrowIfCancellationRequested();
             if (target.Elevated())
                 throw new PasteRefusedException(PasteRefusal.Elevated, "The target window runs as administrator.");
-            await target.FocusAsync(activate, token);
             target.PrepareInput();
+            await target.FocusAsync(activate, token);
             await clipboard.PublishAsync(offer, deadline, token);
             bool sent = false, delivered = false;
             SettleResult cleanup = SettleResult.Failed;

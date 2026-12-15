@@ -59,7 +59,9 @@ internal static class AgentBroker
         {
             if (desktop.ForegroundGeneration == null)
                 return Failure(PasteCode.TargetMismatch, "Foreground tracking is unavailable. Restart Draupnir before targeting a window.");
-            return desktop.ForegroundTarget() is { } target
+            var target = desktop.ForegroundTarget();
+            if (deadline <= clock.GetUtcNow()) return Failure(CoreCode.Expired, "The request deadline passed.");
+            return target != null
                 ? JsonSerializer.Serialize(new { ok = true, target })
                 : Failure(PasteCode.TargetMismatch, "No window that can take a paste is in the foreground.");
         }
