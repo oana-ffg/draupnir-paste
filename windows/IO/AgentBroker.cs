@@ -36,8 +36,12 @@ internal static class AgentBroker
     // How far ahead a deadline may lie, as in the core.
     private static readonly TimeSpan MaxDeadline = TimeSpan.FromSeconds(60);
 
+    // The managed gate can delay dispatch. Check the same session again on the
+    // worker about to enter the native core, returning a refusal if it ended.
+    internal delegate Task<string> AgentCall(string line, Func<string?> beforeDispatch);
+
     // token cancels when Draupnir shuts down or the agent hangs up.
-    internal static async Task<string> RespondAsync(AgentRequest request, Func<string, Task<string>> core, IAgentDesktop desktop,
+    internal static async Task<string> RespondAsync(AgentRequest request, AgentCall core, IAgentDesktop desktop,
         Action changed, Action activity, TimeProvider clock, CancellationToken token)
     {
         // The session belongs to the accepted connection, even if the same HWND
@@ -86,7 +90,7 @@ internal static class AgentBroker
         try
         {
             if (Ended()) return SessionEnded();
-            var pending = core(request.Line);
+            var pending = core(request.Line, () => Ended() ? SessionEnded() : null);
             reply = op == "paste-once" ? await pending : await pending.WaitAsync(left, clock, token);
         }
         catch (TimeoutException) { return Failure(CoreCode.Expired, "The request timed out. Check Activity before retrying."); }

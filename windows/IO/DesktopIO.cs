@@ -17,7 +17,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     private readonly Capture capture;
     private readonly AgentPipe agents;
     private readonly CancellationTokenSource stop = new();
-    private CancellationTokenSource session = new();
+    private readonly DesktopSessions sessions = new();
     private readonly Func<string?> shortcut;
     private readonly ForegroundTracker? foreground;
 
@@ -42,16 +42,19 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     {
         if (e.Reason is SessionSwitchReason.SessionLock or SessionSwitchReason.ConsoleDisconnect or SessionSwitchReason.RemoteDisconnect)
             Revoke();
+        else if (e.Reason is SessionSwitchReason.SessionUnlock or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.RemoteConnect)
+            sessions.Change(leaving: false);
     }
 
     private void PowerChanged(object sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Suspend) Revoke();
+        else if (e.Mode == PowerModes.Resume) sessions.Change(leaving: false);
     }
 
     private async void Revoke()
     {
-        Interlocked.Exchange(ref session, new CancellationTokenSource()).Cancel();
+        sessions.Change(leaving: true);
         try { await clipboard.RevokeAsync(); }
         catch (Exception ex) { Failed(ex); }
     }
@@ -75,7 +78,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     // Take this on the UI thread, before fetching or converting the clip.
     internal readonly record struct PasteIntent(uint Sequence, long Generation, CancellationToken Session);
-    internal PasteIntent Intent() => new(clipboard.Sequence, foreground?.HumanGeneration ?? 0, Session);
+    internal PasteIntent Intent() => new(clipboard.Sequence, foreground?.HumanGeneration ?? 0, sessions.Human);
 
     internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, (uint Sequence, string Reason)? consent,
         PasteIntent intent, Action dismiss) => Task.Run(async () =>
@@ -108,7 +111,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     private Task CopyAsync(Content content, bool concealed, CancellationToken token, DateTimeOffset? expires)
     {
-        var current = Session;
+        var current = sessions.Human;
         return Task.Run(async () =>
         {
             using var request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, current, token);
@@ -124,7 +127,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
             count => $"The outcome of {count} agent paste request(s) could not be recorded. Check the destination before retrying.");
 
     public uint ClipboardSequence => clipboard.Sequence;
-    public CancellationToken Session => Volatile.Read(ref session).Token;
+    public CancellationToken Session => sessions.Agent;
     public long? ForegroundGeneration => foreground?.Generation;
 
     public string? ForegroundTarget() => WindowTarget.Foreground()?.Id;

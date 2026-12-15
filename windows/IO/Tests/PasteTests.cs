@@ -24,6 +24,7 @@ internal static class PasteTests
         Timings();
         await AgentAsync();
         await HeldConnectionsAsync();
+        await WaitingForCoreAsync();
         await IdleListenerAsync();
         await WipeFramesAsync();
         await ReplyDeadlineAsync();
@@ -138,7 +139,7 @@ internal static class PasteTests
         CancellationToken token = default)
     {
         int changed = 0, calls = 0;
-        string raw = await AgentBroker.RespondAsync(new(request, desktop.Session), _ =>
+        string raw = await AgentBroker.RespondAsync(new(request, desktop.Session), (_, _) =>
         {
             calls++;
             return Task.FromResult(coreReply);
@@ -189,7 +190,7 @@ internal static class PasteTests
         Check(reply.Flag("ok") && reply.Text("target") == "notepad.exe#1234" && calls == 0, "target is answered by the shell");
         var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
         var slow = new Desktop { Querying = () => clock.Now += TimeSpan.FromSeconds(30) };
-        string late = await AgentBroker.RespondAsync(new(Request("target"), slow.Session), _ => throw new Exception(), slow,
+        string late = await AgentBroker.RespondAsync(new(Request("target"), slow.Session), (_, _) => throw new Exception(), slow,
             () => { }, () => { }, clock, default);
         var expiredTarget = JsonSerializer.Deserialize<JsonElement>(late);
         Check(expiredTarget.Text("code") == CoreCode.Expired && !expiredTarget.TryGetProperty("target", out _),
@@ -261,7 +262,7 @@ internal static class PasteTests
         Check(changed == 1 && restored.Activity == 0, "archive restoration refreshes history once");
         using var beforeLock = new CancellationTokenSource();
         var locked = new Desktop { Session = beforeLock.Token };
-        var lockedReply = await AgentBroker.RespondAsync(new(Request("paste-once"), locked.Session), _ =>
+        var lockedReply = await AgentBroker.RespondAsync(new(Request("paste-once"), locked.Session), (_, _) =>
         {
             locked.Session = default;
             beforeLock.Cancel();
@@ -271,7 +272,7 @@ internal static class PasteTests
             JsonSerializer.Deserialize<JsonElement>(lockedReply).Text("code") == CoreCode.Refused,
             "locking during approval invalidates the paste even if the foreground did not change");
         var desktop = new Desktop();
-        var moved = await AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session), _ =>
+        var moved = await AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session), (_, _) =>
         {
             desktop.ForegroundGeneration += 2;
             return Task.FromResult(Inject);
@@ -292,7 +293,7 @@ internal static class PasteTests
         Private(raw, "audit failure");
         using var lost = new CancellationTokenSource();
         var disconnectedDesktop = new Desktop();
-        await Reject<OperationCanceledException>(() => AgentBroker.RespondAsync(new(Request("paste-once"), disconnectedDesktop.Session), _ =>
+        await Reject<OperationCanceledException>(() => AgentBroker.RespondAsync(new(Request("paste-once"), disconnectedDesktop.Session), (_, _) =>
         {
             lost.Cancel();
             return Task.FromResult(Inject);
@@ -361,14 +362,19 @@ internal static class PasteTests
     {
         foreach (var op in new[] { "paste-once", "target", "slot.put", "slot.get", "slot.delete", "stage" })
         {
-            using var original = new CancellationTokenSource();
-            using var next = new CancellationTokenSource();
+            var sessions = new DesktopSessions();
             using var stop = new CancellationTokenSource();
             string name = Guid.NewGuid().ToString("N");
             using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
             int dispatches = 0, changes = 0;
-            var desktop = new Desktop { Session = original.Token, Querying = () => dispatches++ };
-            Task<string> Answer(AgentRequest request, CancellationToken token) => AgentBroker.RespondAsync(request, _ =>
+            var desktop = new Desktop { Session = sessions.Agent, Querying = () => dispatches++ };
+            void Transition(bool leaving)
+            {
+                sessions.Change(leaving);
+                desktop.Session = sessions.Agent;
+            }
+
+            Task<string> Answer(AgentRequest request, CancellationToken token) => AgentBroker.RespondAsync(request, (_, _) =>
             {
                 dispatches++;
                 return Task.FromResult(op == "paste-once" ? Inject : """{"ok":true}""");
@@ -415,14 +421,62 @@ internal static class PasteTests
                 Private(raw, boundary);
             }
 
-            await Exchange("lock", () => { desktop.Session = next.Token; original.Cancel(); });
-            await Exchange("fresh", null);
-            // Revoke exchanges the source before it signals cancellation.
+            await Exchange("lock, disconnect or suspend", () => Transition(leaving: true));
+            await Exchange("fresh while locked", null);
+            await Exchange("unlock, reconnect or resume", () => Transition(leaving: false));
+            await Exchange("fresh after return", null);
+            // The desktop exchanges the source before it signals cancellation.
             using var replacement = new CancellationTokenSource();
             await Exchange("session exchange", () => desktop.Session = replacement.Token);
-            next.Cancel();
             await Exchange("shutdown", stop.Cancel);
         }
+    }
+
+    private static async Task WaitingForCoreAsync()
+    {
+        // Hold the real managed gate. Both delegates return synthetic replies before
+        // P/Invoke, so even a failed guard cannot reach native code.
+        using var release = new ManualResetEventSlim();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocker = Core.AgentAsync(Request("stage"), () =>
+        {
+            entered.SetResult();
+            Check(release.Wait(TimeSpan.FromSeconds(10)), "the first request was released");
+            return AgentBroker.SessionEnded();
+        });
+        var sessions = new DesktopSessions();
+        var desktop = new Desktop { Session = sessions.Agent };
+        int calls = 0;
+        string Dispatch()
+        {
+            calls++;
+            return Inject;
+        }
+        Task<string> Submit() => AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session),
+            (line, beforeDispatch) => Core.AgentAsync(line, () => beforeDispatch() ?? Dispatch()),
+            desktop, () => throw new Exception("unexpected refresh"), () => desktop.Activity++, TimeProvider.System, default);
+
+        Task<string> pending;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            pending = Submit();
+            Check(!pending.IsCompleted, "the second request is waiting at the gate");
+            sessions.Change(leaving: false);
+            desktop.Session = sessions.Agent;
+        }
+        finally
+        {
+            release.Set();
+            await blocker;
+        }
+        var result = JsonSerializer.Deserialize<JsonElement>(await pending);
+        Check(result.Text("code") == CoreCode.Refused && result.Text("status") == "aborted" &&
+            calls == 0 && desktop.Attempts == 0 && desktop.Activity == 0 && desktop.Reports.Count == 0,
+            "a session change at the managed gate prevents native dispatch, approval and audit");
+        var fresh = JsonSerializer.Deserialize<JsonElement>(await Submit());
+        Check(fresh.Flag("ok") && calls == 1 && desktop.Attempts == 1 && desktop.Reports.Single() == (Audit, "delivered", null),
+            "a fresh request through the same gate is dispatched and audited once");
     }
 
     private static async Task IdleListenerAsync()
@@ -463,7 +517,7 @@ internal static class PasteTests
         var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(peer.Task), async token =>
         {
             using var registration = token.Register(() => cancelled.TrySetResult());
-            return await AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session), _ => approval.Task, desktop,
+            return await AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session), (_, _) => approval.Task, desktop,
                 () => { }, () => { }, TimeProvider.System, token);
         }, stop.Token);
         if (stopping) stop.Cancel();
@@ -514,7 +568,7 @@ internal static class PasteTests
         var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
         string request = Request("target");
         clock.Now += TimeSpan.FromSeconds(30);
-        string expired = await AgentBroker.RespondAsync(new(request, default), _ => throw new Exception(), new Desktop(),
+        string expired = await AgentBroker.RespondAsync(new(request, default), (_, _) => throw new Exception(), new Desktop(),
             () => { }, () => { }, clock, default);
         using var pipe = new MemoryStream();
         var peer = new TaskCompletionSource<PeerEnd>();

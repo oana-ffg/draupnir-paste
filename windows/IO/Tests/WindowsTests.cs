@@ -444,10 +444,9 @@ internal static class WindowsTests
     {
         var problems = new Problems(TimeProvider.System);
         string name = "Draupnir.Tests." + Guid.NewGuid().ToString("N");
-        using var before = new CancellationTokenSource();
-        using var after = new CancellationTokenSource();
+        var sessions = new DesktopSessions();
         int calls = 0;
-        using (var server = new AgentPipe(name, () => before.IsCancellationRequested ? after.Token : before.Token, (request, _) =>
+        using (var server = new AgentPipe(name, () => sessions.Agent, (request, _) =>
         {
             calls++;
             return Task.FromResult(request.Line.Replace("ping", "pong"));
@@ -466,13 +465,13 @@ internal static class WindowsTests
                 Check(!reply.Flag("ok") && reply.Text("code") == CoreCode.Refused && reply.Text("status") == "aborted",
                     "a held Windows pipe receives a definite refusal");
             }
-            await Held(before.Cancel);
-            for (int connection = 0; connection < 2; connection++)
+            foreach (bool leaving in new[] { true, false })
             {
+                await Held(() => sessions.Change(leaving));
                 using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
                 await client.ConnectAsync(5000);
                 await client.WriteAsync("""{"op":"ping"}"""u8.ToArray().Append((byte)'\n').ToArray());
-                Check(await Framing.ReadLineAsync(client, default) == """{"op":"pong"}""", "the pipe answers one connection after another");
+                Check(await Framing.ReadLineAsync(client, default) == """{"op":"pong"}""", "a fresh connection works both while locked and after unlock");
             }
             await Held(server.BeginShutdown);
         }
