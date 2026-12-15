@@ -324,6 +324,13 @@ impl Metadata {
     }
 }
 
+struct PendingUpload {
+    id: String,
+    nonce: String,
+    op: String,
+    expired_base: Option<String>,
+}
+
 enum Preparation {
     Idle,
     Deferred,
@@ -978,8 +985,10 @@ impl Store {
         let count: Option<i64> = self
             .db
             .query_row(
-                "UPDATE pending SET conflicts=conflicts+1 WHERE id=? AND nonce=? RETURNING conflicts",
-                params![id, nonce],
+                "UPDATE pending SET conflicts=conflicts+1,
+                 retry_at=CASE WHEN conflicts>=2 THEN ?3+(60<<min(conflicts-2,6)) ELSE retry_at END
+                 WHERE id=?1 AND nonce=?2 RETURNING conflicts",
+                params![id, nonce, now()],
                 |r| r.get(0),
             )
             .optional()?;
@@ -1078,38 +1087,38 @@ impl Store {
         Ok(())
     }
 
-    /// The next pending operation, except those in `skip`. Uploads that keep
+    /// The next pending operation. Uploads that keep
     /// meeting conflicts go last. Attachments wait while
     /// their storage is offline; text still syncs. Operations on the history
     /// of a forgotten account wait until it is joined again. A clip that stopped being
     /// syncable after it was queued is never sent. An edit waits while the
     /// relay's current version of its clip is unread here, so it never
     /// replaces a version nobody on this device has seen; a deletion does not.
-    fn prepare_next(&self, root: &[u8; 32], skip: &[String]) -> Result<Preparation> {
-        let row = self
+    fn next_pending(&self) -> Result<Option<PendingUpload>> {
+        Ok(self
             .db
             .query_row(
                 "SELECT p.id,p.nonce,p.op,CASE WHEN p.expired_created IS NOT NULL AND c.id IS NULL AND v.content IS NULL THEN v.nonce END
                  FROM pending p LEFT JOIN clips c USING(id) LEFT JOIN versions v USING(id)
-                 WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
-                 AND p.nonce NOT IN (SELECT value FROM json_each(?2))
+                 WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?2
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
                  AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND ((c.syncable AND NOT c.private) OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",
-                params![self.blobs_ready(), serde_json::to_string(skip)?,now()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
-        let Some((id, nonce, op, expected)) = row else {
+                params![self.blobs_ready(), now()],
+                |r| Ok(PendingUpload{id:r.get(0)?,nonce:r.get(1)?,op:r.get(2)?,expired_base:r.get(3)?}),
+            ).optional()?)
+    }
+
+    fn prepare_next(&self, root: &[u8; 32]) -> Result<Preparation> {
+        let Some(PendingUpload {
+            id,
+            nonce,
+            op,
+            expired_base: expected,
+        }) = self.next_pending()?
+        else {
             return Ok(Preparation::Idle);
         };
         if let Some(expected) = expected {
@@ -1663,6 +1672,16 @@ impl Store {
             [STORAGE, SUPERSEDED, TRANSFER],
             |r| r.get(0),
         )?;
+        if self
+            .db
+            .prepare(
+                "SELECT 1 FROM pending p WHERE conflicts>2
+            AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)",
+            )?
+            .exists([])?
+        {
+            problems.push(problem("conflict","A change repeatedly conflicted with a newer version. Sync will retry it after a delay."));
+        }
         if quarantined > 0 {
             problems.push(problem(
                 "quarantined",
@@ -2070,7 +2089,7 @@ impl<'h, H: Host> Session<'h, H> {
             // Failed rekeys are reported by sync_problems.
             self.host.store(|db| db.try_rebirth(&id))?;
         }
-        more |= self.upload(report)?;
+        more |= self.upload()?;
         if !more && page.overdue_since.is_none() {
             self.host.store(|db| {
                 db.db
@@ -2192,11 +2211,11 @@ impl<'h, H: Host> Session<'h, H> {
         Ok(due.len() == RECEIPTS)
     }
 
-    fn upload(&self, report: &mut Report) -> Result<bool> {
+    fn upload(&self) -> Result<bool> {
         let root = &*self.root;
-        let mut stuck = Vec::new();
+        let mut progressed = false;
         for _ in 0..UPLOADS {
-            let upload = match self.host.store(|db| db.prepare_next(root, &stuck))? {
+            let upload = match self.host.store(|db| db.prepare_next(root))? {
                 Preparation::Idle => return Ok(false),
                 Preparation::Deferred => continue,
                 Preparation::Ready(upload) => upload,
@@ -2298,22 +2317,15 @@ impl<'h, H: Host> Session<'h, H> {
                     if conflict != Conflict::Stuck {
                         return Ok(true);
                     }
-                    // Pulling cannot resolve it. Let the rest of the queue pass.
-                    if stuck.is_empty() {
-                        report.problems.push(problem(
-                            "conflict",
-                            "A change could not be uploaded because the relay keeps \
-                             reporting a newer version. It is retried with each sync.",
-                        ));
-                    }
-                    stuck.push(upload.nonce.clone());
+                    // This nonce is backed off. Let other operations pass.
                     continue;
                 }
             };
             self.host
                 .store(|db| db.finish_upload(root, &upload, accepted))?;
+            progressed = true;
         }
-        Ok(true)
+        Ok(progressed || self.host.store(|db| Ok(db.next_pending()?.is_some()))?)
     }
 }
 

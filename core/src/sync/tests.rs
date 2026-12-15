@@ -737,8 +737,8 @@ fn text(body: &str) -> Value {
 }
 
 impl Store {
-    fn next_upload(&self, root: &[u8; 32], skip: &[String]) -> Result<Option<Upload>> {
-        match self.prepare_next(root, skip)? {
+    fn next_upload(&self, root: &[u8; 32]) -> Result<Option<Upload>> {
+        match self.prepare_next(root)? {
             Preparation::Ready(upload) => Ok(Some(upload)),
             Preparation::Idle => Ok(None),
             Preparation::Deferred | Preparation::Expired { .. } => {
@@ -750,7 +750,7 @@ impl Store {
 
 /// An upload as the relay would deliver it, for engine-level tests.
 fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
-    let u = store.next_upload(root, &[])?.context("missing upload")?;
+    let u = store.next_upload(root)?.context("missing upload")?;
     let payload = match u.cipher {
         Some(cipher) => Payload::Data(cipher),
         None => Payload::Deleted(deletion_proof(root, &u.id, &u.nonce)),
@@ -858,12 +858,12 @@ fn expired_offline_pin_is_rekeyed_once_and_a_signed_delete_purges_the_whole_capt
             .prepare("SELECT 1 FROM imports WHERE origin='item'")?
             .exists([])?
     );
-    let recovered = db.next_upload(&root, &[])?.unwrap();
+    let recovered = db.next_upload(&root)?.unwrap();
     assert_eq!(recovered.id, new_id);
     assert_eq!(recovered.expected, None);
     assert!(recovered.retention.0, "a pinned clip is kept");
     db.finish_upload(&root, &recovered, true)?;
-    assert!(db.next_upload(&root, &[])?.is_none());
+    assert!(db.next_upload(&root)?.is_none());
     // A signed deletion of the old ID reaches its archived copy and the
     // replacement: both are one capture.
     let nonce = Uuid::new_v4().to_string();
@@ -899,7 +899,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     for db in [&mut left, &mut right] {
         db.native("edit", &json!({"id":id,"pinned":false,"label":"Board"}))?;
     }
-    let upload = left.next_upload(&root, &[])?.unwrap();
+    let upload = left.next_upload(&root)?.unwrap();
     left.finish_upload(&root, &upload, false)?;
     left.finish_upload(&root, &upload, false)?;
     let elected = next(&left, &root)?;
@@ -908,7 +908,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     right.receive(&root, elected)?;
     right.finish_snapshot(&root)?;
     right.finish_snapshot(&root)?;
-    let merged = right.next_upload(&root, &[])?.unwrap();
+    let merged = right.next_upload(&root)?.unwrap();
     assert_eq!(merged.expected, Some(nonce));
     assert_eq!(merged.id, new_id);
     assert!(merged.retention.0, "a labelled clip is kept");
@@ -940,7 +940,7 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
         2
     );
     assert!(a.vault("rescue", &local).is_err());
-    assert!(a.next_upload(&[1; 32], &[])?.is_none());
+    assert!(a.next_upload(&[1; 32])?.is_none());
     assert!(b.vault("vault", &local).is_err());
     assert!(!b.db.prepare("SELECT 1 FROM vault")?.exists([])?);
     Ok(())
@@ -1265,10 +1265,10 @@ fn a_policy_change_uploads_no_clip_and_cannot_unpin_an_offline_edit() -> Result<
     let id = ids(&a)[0].clone();
     b.receive(&root, next(&a, &root)?)?;
     b.set_days(10, true)?;
-    assert!(b.next_upload(&root, &[])?.is_none());
+    assert!(b.next_upload(&root)?.is_none());
     a.native("edit", &json!({"id":id,"pinned":true,"label":"Board"}))?;
     b.receive(&root, next(&a, &root)?)?;
-    assert!(b.next_upload(&root, &[])?.is_none());
+    assert!(b.next_upload(&root)?.is_none());
     assert_eq!(
         b.list(&json!({"label":"Board"}))?["items"][0]["pinned"],
         true
@@ -1282,7 +1282,7 @@ fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
     a.capture(&text("rounded"), Origin::Local)?;
     let created: i64 =
         a.db.query_row("SELECT created FROM clips", [], |r| r.get(0))?;
-    let (keep, anchor, grace) = a.next_upload(&[1; 32], &[])?.unwrap().retention;
+    let (keep, anchor, grace) = a.next_upload(&[1; 32])?.unwrap().retention;
     assert!(!keep);
     assert_eq!(anchor % DAY, 0);
     assert!((created..created + DAY).contains(&anchor));
@@ -1754,7 +1754,7 @@ fn a_lost_push_response_reapplies_the_version_that_replaced_it() -> Result<()> {
     a.sync()?;
     b.sync()?;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
-    let item = a.store.borrow().next_upload(&a.root(), &[])?.unwrap();
+    let item = a.store.borrow().next_upload(&a.root())?.unwrap();
     let session = Session::open(&*a, Config::parse(a.config.borrow().as_ref().unwrap())?)?;
     let pushed = session.client.push(
         &id,
@@ -2950,7 +2950,7 @@ fn probe_populated_v1_rescan_then_repeat_keeps_a_concurrent_pin() -> Result<()> 
             store.native("capture", &text("normal"))?;
         }
     }
-    let upload = store.next_upload(&root, &[])?.unwrap();
+    let upload = store.next_upload(&root)?.unwrap();
     assert!(upload.edit && upload.retention.0);
     assert_eq!(store.full(&id)?["pinned"], true);
     Ok(())
@@ -3612,6 +3612,40 @@ fn legacy_pending_unpin_survives_expiry_without_overriding_concurrent_protection
         assert_eq!(relay.row(&id).unwrap().keep, concurrent);
         assert_eq!(a.query::<bool>("SELECT pinned FROM clips"), concurrent);
         assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn stuck_conflicts_back_off_and_allow_overdue_clear() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let ids = (0..UPLOADS)
+        .map(|i| a.capture(text(&format!("stuck {i}"))))
+        .collect::<Vec<_>>();
+    a.sync()?;
+    for id in &ids {
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        // Force permanent version conflict (expected mismatch that never resolves).
+        a.execute_sql(
+            "UPDATE versions SET nonce=? WHERE id=?",
+            params![Uuid::new_v4().to_string(), id],
+        );
+        a.execute_sql("UPDATE pending SET conflicts=3 WHERE id=?", [id]);
+    }
+    // Set an old overdueSince while relay currently reports none.
+    a.store(|s| s.put_setting("overdueSince", "12345"))?;
+    for attempt in 0..3 {
+        let before = relay.routes("/v2/push");
+        let res = a.sync_once()?;
+
+        assert_eq!(
+            relay.routes("/v2/push") - before,
+            if attempt == 0 { UPLOADS } else { 0 }
+        );
+        assert_eq!(res["more"], false);
+        assert!(codes(&res).contains(&"conflict".to_string()));
+        assert!(!codes(&res).contains(&"archive_overdue".to_string()));
     }
     Ok(())
 }
