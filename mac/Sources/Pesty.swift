@@ -2,12 +2,26 @@ import Foundation
 
 enum Pesty {
     struct Summary {
-        var saved = 0, sensitive = 0, ignored = 0, failed = 0
+        /// Ordinary history, possible secrets kept on this Mac, and Sensitive Vault entries.
+        var saved = 0, kept = 0, vault = 0
+        var duplicates = 0, excluded = 0, failed = 0
         var firstFailure: String?
         var message: String {
-            var result = "\(saved) added • \(sensitive) quarantined • \(ignored) duplicates or expired • \(failed) failed"
+            var result = "\(saved) added • \(kept) kept on this Mac as possible secrets • "
+                + "\(vault) moved to the Sensitive Vault • \(duplicates) already imported • "
+                + "\(excluded) from excluded apps • \(failed) failed"
             if let firstFailure { result += "\nFirst failure • \(firstFailure)" }
             return result
+        }
+
+        mutating func count(_ reply: JSON) throws {
+            if reply["duplicate"] as? Bool == true { duplicates += 1; return }
+            switch reply.string("class") {
+            case "ordinary": saved += 1
+            case "private": kept += 1
+            case "secret": vault += 1
+            default: throw Failure("Unexpected capture reply")
+            }
         }
     }
 
@@ -43,13 +57,31 @@ enum Pesty {
                         capture: (JSON) throws -> JSON) throws -> Summary {
         let store = try JSONDecoder().decode(Store.self, from: bytes(root.appending(path: "store.json"), max: 64 << 20))
         var summary = Summary()
+        // Pesty board name → the label the core accepted for it.
+        var labels: [String: String] = [:]
+        func submit(_ request: JSON, board: String?) throws -> JSON {
+            guard let board else { return try capture(request) }
+            var labelled = request
+            labelled["label"] = labels[board] ?? board
+            do {
+                return try capture(labelled)
+            } catch let error as CoreError where error.code == .invalid && labels[board] == nil {
+                // A board named like a built-in one ("Pinned", "Vault", …) keeps
+                // its clips under a label of its own instead of failing.
+                let renamed = "\(board) (Pesty)"
+                labelled["label"] = renamed
+                let reply = try capture(labelled)
+                labels[board] = renamed
+                return reply
+            }
+        }
         func save(_ clip: Clip, board: String?) {
-            if let bundle = clip.sourceBundleID, denied.contains(bundle) { summary.ignored += 1; return }
+            if let bundle = clip.sourceBundleID, denied.contains(bundle) { summary.excluded += 1; return }
             do {
                 var request: JSON = [
                     "op": "capture", "created": Int(clip.createdAt.timeIntervalSince1970),
                     "importId": "pesty:\(clip.id)", "source": clip.sourceAppName ?? clip.sourceBundleID ?? "Pesty",
-                    "kind": "text", "text": clip.text ?? "", "label": board ?? "", "pinned": board != nil
+                    "kind": "text", "text": clip.text ?? "", "pinned": board != nil
                 ]
                 switch clip.type {
                 case "image":
@@ -78,13 +110,14 @@ enum Pesty {
                 case "text": break
                 default: throw Failure("Unsupported Pesty clip type")
                 }
-                let response = try capture(request)
-                if response["ignored"] as? Bool == true { summary.ignored += 1 }
-                else if response["sensitive"] as? Bool == true { summary.sensitive += 1 }
-                else { summary.saved += 1 }
+                try summary.count(submit(request, board: board))
             } catch {
                 summary.failed += 1
-                if summary.firstFailure == nil { summary.firstFailure = (error as? Failure)?.errorDescription ?? "Cannot read source item" }
+                // Only our own and the core's messages, which never name files or content.
+                if summary.firstFailure == nil {
+                    summary.firstFailure = (error as? Failure)?.errorDescription
+                        ?? (error as? CoreError)?.message ?? "Cannot read source item"
+                }
             }
         }
         // Import pinned copies first so a repeated history ID cannot discard the label.

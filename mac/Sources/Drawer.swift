@@ -14,8 +14,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var board = "all"
     private var clips: [JSON] = []
     private var cards: [Card] { strip.arrangedSubviews.compactMap { $0 as? Card } }
-    private var selected = 0, page = 0, generation = 0
-    private let pageSize = 24
+    private var selected = 0, generation = 0
+    private let pageSize = 40
+    /// `before` anchors of the pages above the current one (keyset paging).
+    private var anchors: [JSON] = []
     private var canAdvance = false
     private var vaultContext: LAContext?
     private var modal = false
@@ -131,7 +133,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         searchTask?.cancel()
         search.stringValue = ""
         board = choice
-        page = 0
+        anchors = []
         search.isHidden = protected || activity
         passwordBar.isHidden = !protected
         if protected {
@@ -144,8 +146,13 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     private func turn(_ step: Int) {
-        guard step > 0 ? canAdvance : page > 0 else { return }
-        page += step
+        if step > 0 {
+            guard canAdvance, let last = clips.last else { return }
+            anchors.append(["created": last["created"] ?? 0, "id": last.string("id")])
+        } else {
+            guard !anchors.isEmpty else { return }
+            anchors.removeLast()
+        }
         refresh()
     }
 
@@ -164,7 +171,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     func refresh() {
         guard isVisible else { return }
         generation += 1
-        let version = generation, offset = page * pageSize, limit = pageSize
+        let version = generation, before = anchors.last, limit = pageSize
         let board = board, query = search.stringValue, context = vaultContext
         updatePause()
         footer.stringValue = "Loading…"
@@ -177,18 +184,23 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             let reply: JSON
             if let context { reply = try Core.vault("vault", context: context) }
             else if board == "activity" || board == "slots" { reply = try Core.call(["op": board == "activity" ? "audit" : "slots"]) }
-            else { reply = try Core.call(["op": "list", "board": board, "query": query, "offset": offset, "limit": limit+1]) }
+            else {
+                var request: JSON = ["op": "list", "board": board, "query": query, "limit": limit + 1]
+                if let before { request["before"] = before }
+                reply = try Core.call(request)
+            }
             guard let items = reply["items"] as? [JSON] else { throw Failure("Invalid item list") }
-            let local = context != nil || board == "activity" || board == "slots"
-            return (labels, Array(items.dropFirst(local ? offset : 0).prefix(limit+1)))
+            return (labels, items)
         }) { [weak self] result in
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
             self.makeKeyAndOrderFront(nil)
             do {
                 let (labels, items) = try result.get()
-                self.canAdvance = items.count > limit
-                self.show(Array(items.prefix(limit)), labels: labels)
+                // Vault, audit and slot lists are short and arrive whole.
+                let paged = context == nil && !self.activity
+                self.canAdvance = paged && items.count > limit
+                self.show(paged ? Array(items.prefix(limit)) : items, labels: labels)
             } catch {
                 if self.protected { self.resetVault(); self.passwordBar.isHidden = true }
                 self.footer.stringValue = error.localizedDescription
@@ -218,7 +230,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         else if !AXIsProcessTrusted() {
             hint = protected ? "Enable Accessibility in Settings to paste secrets" : "⌘C  Copy     Enable Accessibility in Settings for direct paste"
         } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     Right-click for actions" }
-        footer.stringValue = "Page \(page + 1)     \(hint)     esc  Close"
+        footer.stringValue = "Page \(anchors.count + 1)     \(hint)     esc  Close"
     }
 
     @objc private func loadImages() { cards.forEach { $0.updateImage() } }
@@ -253,6 +265,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             return
         }
         let id = clips[index].string("id"), context = vaultContext, version = generation
+        let concealed = context != nil || clips[index]["private"] as? Bool == true
         guard !modal, !protected || context != nil else { return }
         // A Secure Enclave prompt may temporarily take focus from the drawer.
         if context != nil { modal = true }
@@ -265,7 +278,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             do {
                 let item = try result.get()
                 self.hide()
-                self.app.io.paste(item: item, target: destination, sensitive: context != nil) { [weak app = self.app] status in
+                self.app.io.paste(item: item, target: destination, sensitive: concealed) { [weak app = self.app] status in
                     app?.report(status, alert: !status.hasPrefix("Paste sent"))
                 }
             } catch { self.footer.stringValue = error.localizedDescription }
@@ -339,7 +352,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         searchTask?.cancel()
-        page = 0
+        anchors = []
         let task = DispatchWorkItem { [weak self] in self?.refresh() }
         searchTask = task
         DispatchQueue.main.asyncAfter(deadline: .now()+0.12, execute: task)

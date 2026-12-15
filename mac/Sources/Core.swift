@@ -9,6 +9,39 @@ struct Failure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+/// A failure reported by the core. Branch on `code`; show `message` to people.
+/// Codes mirror the table in docs/bridge.md. A code this build does not know
+/// is treated as unclassified.
+struct CoreError: LocalizedError {
+    enum Code: String {
+        case error, invalid, refused, expired, busy, offline, unauthorized
+        case tooLarge = "too_large", notFound = "not_found", rateLimited = "rate_limited"
+        case accountMismatch = "account_mismatch", invalidPairing = "invalid_pairing"
+        case storageUnavailable = "storage_unavailable", vaultUnavailable = "vault_unavailable"
+        case newerSchema = "newer_schema"
+    }
+    let code: Code
+    let message: String
+    var errorDescription: String? { message }
+
+    init(_ code: Code, _ message: String) {
+        self.code = code
+        self.message = message
+    }
+
+    /// The failure in a core reply, or nil when the reply succeeded.
+    init?(reply: JSON) {
+        guard reply["ok"] as? Bool != true else { return nil }
+        self.init(Code(rawValue: reply.string("code")) ?? .error,
+                  reply["error"] as? String ?? "Core request failed")
+    }
+}
+
+extension Error {
+    /// The core's stable code, or nil for failures that did not come from the core.
+    var coreCode: CoreError.Code? { (self as? CoreError)?.code }
+}
+
 extension Dictionary where Key == String, Value == Any {
     func string(_ key: String) -> String { self[key] as? String ?? "" }
     func required(_ key: String) throws -> String {
@@ -118,7 +151,7 @@ enum Core {
     static func agent(_ data: Data) -> Data {
         var request = data
         do { return try exchange(&request, agent: true) }
-        catch { return Data(#"{"ok":false,"error":"Invalid IPC message"}"#.utf8) }
+        catch { return Data(#"{"ok":false,"error":"Invalid IPC message","code":"invalid"}"#.utf8) }
     }
 
     @discardableResult
@@ -133,9 +166,7 @@ enum Core {
         guard let response = try JSONSerialization.jsonObject(with: reply) as? JSON else {
             throw Failure("Invalid core response")
         }
-        guard response["ok"] as? Bool == true else {
-            throw Failure(response["error"] as? String ?? "Core request failed")
-        }
+        if let failure = CoreError(reply: response) { throw failure }
         return response
     }
 

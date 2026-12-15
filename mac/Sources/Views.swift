@@ -114,11 +114,13 @@ final class Card: NSView {
         let header = row([label(source, 12, .ice, .semibold), NSView(),
                           label(age.localizedString(for: date, relativeTo: Date()), 11, .muted)])
         let kind = clip.string("kind")
+        let masked = clip["private"] as? Bool == true
         var detail = clip.string("text")
         if locked { detail = kind == "password" ? "Generated password" : "Protected \(kind)" }
+        else if masked { detail = Card.mask(kind: kind, text: detail) }
         else if detail.isEmpty { detail = clip.string("purpose") }
         let content: NSView
-        if !locked && ["png", "webp"].contains(kind) {
+        if !locked && !masked && ["png", "webp", "jpeg"].contains(kind) {
             let image = NSImageView()
             image.imageScaling = .scaleProportionallyDown
             image.image = NSImage(systemSymbolName: "photo", accessibilityDescription: "Image")
@@ -153,6 +155,14 @@ final class Card: NSView {
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         setAccessibilityLabel("\(source) • \(detail) • \(metadata)")
+    }
+
+    /// What a private clip shows instead of its content. Previews stop at 512
+    /// characters, so a longer clip is described as such.
+    static func mask(kind: String, text: String) -> String {
+        if ["png", "webp", "jpeg"].contains(kind) { return "•••••• · Image · Possible secret" }
+        let count = text.count < 512 ? "\(text.count)" : "512+"
+        return "•••••• · \(count) characters · Possible secret"
     }
 
     required init?(coder: NSCoder) { fatalError() }

@@ -88,9 +88,9 @@ func verify(workspace: URL) throws {
         try Pesty.migrate(from: workspace, denied: ["excluded"], ocr: { _ in throw Failure("Unexpected OCR") }, capture: Core.call)
     }
     let first = try migrate()
-    try expect(first.saved == 1 && first.ignored == 2 && first.failed == 1)
+    try expect(first.saved == 1 && first.duplicates == 1 && first.excluded == 1 && first.failed == 1)
     let second = try migrate()
-    try expect(second.saved == 0 && second.ignored == 3 && second.failed == 1)
+    try expect(second.saved == 0 && second.duplicates == 2 && second.excluded == 1 && second.failed == 1)
     try expect(Data(contentsOf: store) == original)
     guard let items = try Core.call(["op": "list", "board": "Sites"])["items"] as? [JSON], let clip = items.first else {
         throw Failure("Missing import")
@@ -109,7 +109,7 @@ func verify(workspace: URL) throws {
         do {
             _ = try Core.unlock("reveal", id: id, encoded: encoded, entry: nil)
             throw Failure("Vault accepted an absent hardware secret")
-        } catch let error as Failure where error.errorDescription == "Secure Enclave unlock required" {}
+        } catch let error as CoreError where error.code == .unauthorized {}
     }
     let revealed = try Core.unlock("reveal", id: id, encoded: encoded, entry: entry).item()
     try expect(revealed.string("text").count == 24)

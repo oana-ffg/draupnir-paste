@@ -83,7 +83,7 @@ final class App: NSObject, NSApplicationDelegate {
             }
             return result
         } catch {
-            return Data(#"{"ok":false,"error":"Invalid agent message"}"#.utf8)
+            return Data(#"{"ok":false,"error":"Invalid agent message","code":"invalid"}"#.utf8)
         }
     }, capture: { [weak self] request in
         do {

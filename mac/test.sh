@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build
 work=$(mktemp -d "$PWD/build/check.XXXXXX")
+trap '/usr/bin/trash "$work"' EXIT
 echo "Synthetic fixtures in $work"
 if [[ ! -d build/Sparkle/Sparkle.xcframework ]]; then ./sparkle.sh; fi
 if [[ -z "${RUST_DIR:-}" ]]; then
