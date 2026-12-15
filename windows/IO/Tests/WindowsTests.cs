@@ -123,5 +123,22 @@ internal static class WindowsTests
             }
         }
         Check(problems.Current.Count == 0, "the pipe served both connections without problems");
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var listener = new AgentPipe(name, async (_, token) =>
+        {
+            started.SetResult();
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { if (token.IsCancellationRequested) cancelled.SetResult(); }
+            return "unexpected";
+        }, problems);
+        using (var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous))
+        {
+            await client.ConnectAsync(5000);
+            await client.WriteAsync("request\n"u8.ToArray());
+            await started.Task.WaitAsync(Budget);
+        }
+        await cancelled.Task.WaitAsync(Budget);
     }
 }

@@ -26,7 +26,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         string pipe = AgentPipe.UserPipe();
         clipboard = new ClipboardHost(Failed);
         capture = new Capture(clipboard, Failed);
-        agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, token), App.Problems);
+        agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, TimeProvider.System, token), App.Problems);
     }
 
     private static void Failed(Exception ex) =>
@@ -125,7 +125,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
 
     // An agent paste-once. Unlike a shelf paste it refuses with a reason, and it never activates a
     // window: the target must already be in front.
-    public async Task<PasteOutcome> PasteAsync(string target, string text, bool concealed, DateTimeOffset deadline, CancellationToken token)
+    public async Task<PasteOutcome> PasteAsync(string target, string text, DateTimeOffset deadline, CancellationToken token)
     {
         var left = deadline - DateTimeOffset.UtcNow;
         if (left <= TimeSpan.Zero) throw new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.");
@@ -144,7 +144,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
                 prior = await SnapshotAsync(expiry.Token);
                 if (prior.Unrestorable != null) throw new PasteRefusedException(PasteRefusal.Unrestorable, prior.Unrestorable);
                 var timings = PasteTimings.Default.Within(deadline - DateTimeOffset.UtcNow);
-                return await new PasteSession(clipboard, timings, Report).RunAsync(prior, payload, concealed, window, activate: false, expiry.Token);
+                return await new PasteSession(clipboard, timings, Report).RunAsync(prior, payload, true, window, activate: false, expiry.Token);
             }
             finally
             {

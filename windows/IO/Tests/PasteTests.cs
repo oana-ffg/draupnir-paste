@@ -183,20 +183,20 @@ internal static class PasteTests
     {
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
-        internal (string Target, string Text, bool Concealed)? Pasted { get; private set; }
+        internal (string Target, string Text)? Pasted { get; private set; }
         public string? ForegroundTarget() => Foreground;
         public string Shortcut => "Alt+Win+V";
         public bool CapturePaused => true;
 
-        public Task<PasteOutcome> PasteAsync(string target, string text, bool concealed, DateTimeOffset deadline, CancellationToken token)
+        public Task<PasteOutcome> PasteAsync(string target, string text, DateTimeOffset deadline, CancellationToken token)
         {
-            Pasted = (target, text, concealed);
+            Pasted = (target, text);
             return Failure != null ? Task.FromException<PasteOutcome>(Failure) : Task.FromResult(new PasteOutcome("restored", true));
         }
     }
 
     private const string Secret = "hunter2-correct-horse";
-    private static readonly string Inject = JsonSerializer.Serialize(new { ok = true, inject = true, text = Secret, target = "notepad.exe#1234", concealed = true });
+    private static readonly string Inject = JsonSerializer.Serialize(new { ok = true, inject = true, text = Secret, target = "notepad.exe#1234", concealed = false });
 
     private static async Task<(JsonElement Reply, string Raw, int Changed, int CoreCalls)> AskAsync(string request, string coreReply, Desktop desktop,
         CancellationToken token = default)
@@ -206,11 +206,11 @@ internal static class PasteTests
         {
             calls++;
             return Task.FromResult(coreReply);
-        }, desktop, () => changed++, token);
+        }, desktop, () => changed++, TimeProvider.System, token);
         return (JsonSerializer.Deserialize<JsonElement>(raw), raw, changed, calls);
     }
 
-    private static string Request(string op) => JsonSerializer.Serialize(new { op, agent = "review", requestId = Guid.NewGuid(), deadline = 1 });
+    private static string Request(string op) => JsonSerializer.Serialize(new { op, agent = "review", requestId = Guid.NewGuid(), deadline = DateTimeOffset.UtcNow.AddSeconds(15).ToUnixTimeMilliseconds() });
 
     private static void Private(string raw, string description)
     {
@@ -223,6 +223,24 @@ internal static class PasteTests
     {
         var (reply, _, _, calls) = await AskAsync(Request("target"), "unused", new Desktop());
         Check(reply.Flag("ok") && reply.Text("target") == "notepad.exe#1234" && calls == 0, "target is answered by the shell");
+        foreach (string invalid in new[]
+        {
+            """{"op":"target","deadline":1}""",
+            Request("target").Replace("review", "bad agent"),
+            Request("target").Replace("requestId", "missing"),
+            Request("target").Replace("{", """{"op":"history","""),
+            JsonSerializer.Serialize(new { op = "target", agent = "review", requestId = Guid.NewGuid(), deadline = long.MaxValue })
+        })
+        {
+            (reply, _, _, calls) = await AskAsync(invalid, "unused", new Desktop());
+            Check(reply.Text("code") == CoreCode.Invalid && calls == 0, "target rejects malformed envelopes before dispatch");
+        }
+        foreach (var op in new[] { "target", "paste-once" })
+        {
+            var expired = JsonSerializer.Serialize(new { op, agent = "review", requestId = Guid.NewGuid(), deadline = long.MinValue });
+            (reply, _, _, calls) = await AskAsync(expired, "unused", new Desktop());
+            Check(reply.Text("code") == CoreCode.Expired && calls == 0, "an expired envelope cannot reach the desktop or core");
+        }
         (reply, _, _, _) = await AskAsync(Request("target"), "unused", new Desktop { Foreground = null });
         Check(reply.Text("code") == CoreCode.NotFound, "no foreground window");
         (reply, _, _, calls) = await AskAsync("{", "unused", new Desktop());
@@ -230,7 +248,7 @@ internal static class PasteTests
         (reply, _, _, _) = await AskAsync("[1]", "unused", new Desktop());
         Check(reply.Text("code") == CoreCode.Invalid, "a request must be an object");
         (reply, _, _, _) = await AskAsync("""{"op":"history","deadline":"soon"}""", """{"ok":true,"items":[]}""", new Desktop());
-        Check(reply.Flag("ok"), "a malformed deadline is the core's to judge");
+        Check(reply.Text("code") == CoreCode.Invalid, "all requests require a valid envelope");
 
         var (_, raw, changed, _) = await AskAsync(Request("history"), """{"ok":true,"items":[]}""", new Desktop());
         Check(raw == """{"ok":true,"items":[]}""" && changed == 0, "read-only replies pass through without a refresh");
@@ -244,17 +262,25 @@ internal static class PasteTests
         (_, raw, _, _) = await AskAsync(Request("config"), """{"ok":false,"code":"busy","error":"later"}""", new Desktop());
         Check(raw == """{"ok":false,"code":"busy","error":"later"}""", "a failed config passes through");
 
+        foreach (var op in new[] { "slot.put", "slot.delete" })
+        {
+            (_, _, changed, _) = await AskAsync(Request(op), """{"ok":true}""", new Desktop());
+            Check(changed == 1, "slot changes refresh Activity");
+        }
         var desktop = new Desktop();
         (reply, raw, changed, _) = await AskAsync(Request("paste-once"), Inject, desktop);
         Check(reply.Flag("ok") && reply.Text("status") == "restored" && reply.Text("delivery") == "delivered" && changed == 1,
             "a paste reports its status and delivery");
-        Check(desktop.Pasted == ("notepad.exe#1234", Secret, true), "the desktop receives the target, text and concealment");
+        Check(desktop.Pasted == ("notepad.exe#1234", Secret), "the desktop receives only target and text");
         Private(raw, "paste");
 
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new PasteRefusedException(PasteRefusal.Elevated, "The target window runs as administrator.") });
         Check(!reply.Flag("ok") && reply.Text("status") == "aborted" && reply.Text("code") == CoreCode.Refused, "an elevated target is refused");
         Private(raw, "refusal");
+        (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject,
+            new Desktop { Failure = new PasteRefusedException(PasteRefusal.Unrestorable, Secret) });
+        Check(reply.Text("code") == "unrestorable" && !raw.Contains(Secret), "clipboard format names stay local");
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new PasteRefusedException(PasteRefusal.ClipboardBusy, "busy") });
         Check(reply.Text("code") == CoreCode.Busy, "a busy clipboard is retryable");
@@ -266,8 +292,30 @@ internal static class PasteTests
         Check(reply.Text("code") == CoreCode.Refused && desktop.Pasted == null, "only inject:true pastes");
         Private(raw, "not injected");
 
+        (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject,
+            new Desktop { Failure = new PasteRefusedException(PasteRefusal.TargetChanged, Secret, SettleResult.Failed) });
+        Check(reply.Text("code") == "target_mismatch" && reply.Text("clipboard") == "restore_failed", "cleanup failure accompanies a refusal");
+        Private(raw, "cleanup");
+        var blocked = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var disconnected = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var began = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var connection = AgentConnection.RespondAsync(disconnected.Task, async token =>
+        {
+            began.SetResult();
+            try { return await blocked.Task.WaitAsync(token); }
+            finally { if (token.IsCancellationRequested) closed.SetResult(); }
+        }, default);
+        await began.Task;
+        disconnected.SetResult(0);
+        await Reject<EndOfStreamException>(() => connection);
+        await closed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var stalled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var shutdown = new CancellationTokenSource();
+        var waiting = AgentConnection.RespondAsync(new TaskCompletionSource<int>().Task, _ => stalled.Task, shutdown.Token);
         shutdown.Cancel();
+        await Reject<OperationCanceledException>(() => waiting);
+        stalled.SetResult("late");
         await Reject<OperationCanceledException>(() => AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
     }
