@@ -268,14 +268,18 @@ private struct ClipThumbnail: View {
         .accessibilityLabel(failure ?? "\(clip.kind.uppercased()) image")
         .task(id: clip.id) {
             do {
-                image = try await thumbnails.image(for: clip)
+                let loaded = try await thumbnails.image(for: clip)
+                try Task.checkCancellation()
+                image = loaded
                 failure = nil
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
+                image = nil
                 failure = HistoryModel.describe(error)
             }
         }
+        .onDisappear { image = nil }
     }
 }
 

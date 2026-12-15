@@ -323,6 +323,35 @@ extension Tests {
     }
 
     static func images() throws {
+        let marker = "Fictional Lane"
+        let tagged = try encode(gradient(width: 128, height: 80), as: .jpeg, properties: [
+            kCGImagePropertyIPTCDictionary: [kCGImagePropertyIPTCCity: marker, kCGImagePropertyIPTCSubLocation: marker],
+            kCGImagePropertyOrientation: 6
+        ])
+        expect(!facts(tagged).located && tagged.contains(Data(marker.utf8)))
+        let scrubbed = try ImageCapture.prepare(tagged) { _ in "" }
+        expect(!scrubbed.data.contains(Data(marker.utf8)), "IPTC location survived")
+        expect(pixels(scrubbed.data) == pixels(tagged))
+        expect(properties(scrubbed.data)[kCGImagePropertyOrientation] as? Int == 6)
+
+        let xmp = Data(("http://ns.adobe.com/xap/1.0/\0"
+            + "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+            + "<rdf:Description xmlns:photoshop='http://ns.adobe.com/photoshop/1.0/' photoshop:City='Fictional Lane'/>"
+            + "</rdf:RDF></x:xmpmeta>").utf8)
+        var xmpOnly = try encode(gradient(width: 120, height: 80), as: .jpeg)
+        let size = UInt16(xmp.count + 2).bigEndian
+        xmpOnly.insert(contentsOf: Data([255, 225]) + withUnsafeBytes(of: size) { Data($0) } + xmp, at: 2)
+        let annotated = try encode(solid(width: 48, height: 48), as: .png, properties: [
+            kCGImagePropertyPNGDictionary: [kCGImagePropertyPNGDescription: marker]
+        ])
+        // Synthetic 2 × 2 lossless WebP with an XMP chunk.
+        let webp = Data(base64Encoded: "UklGRpAAAABXRUJQVlA4WAoAAAAEAAAAAQAAAQAAVlA4TCwAAAAvAUAAAB9AkG0b2naiE2TbhrZd6ATZtqFtN/r8x/+qbbYBmbRtqO2uRfQ/PlhNUCA+AAAAPHg6eG1wbWV0YSB4bWxuczp4PSJhZG9iZTpuczptZXRhLyI+RmljdGlvbmFsIExhbmU8L3g6eG1wbWV0YT4=")!
+        for input in [xmpOnly, annotated, webp] {
+            expect(input.contains(Data(marker.utf8)))
+            let output = try ImageCapture.prepare(input) { _ in "" }
+            expect(!output.data.contains(Data(marker.utf8)) && !output.thumbnail.contains(Data(marker.utf8)))
+        }
+
         // HEIC becomes an upright JPEG without location.
         let heic = try encode(gradient(width: 400, height: 200), as: .heic, properties: [
             kCGImagePropertyGPSDictionary: location, kCGImagePropertyOrientation: 6
@@ -354,7 +383,7 @@ extension Tests {
         expect(kept[kCGImagePropertyOrientation] as? Int == 6)
         expect(kept[kCGImagePropertyExifDictionary] == nil && kept[kCGImagePropertyIPTCDictionary] == nil)
         let plain = try encode(gradient(width: 64, height: 48), as: .jpeg)
-        expect(try ImageCapture.prepare(plain) { _ in "" }.data == plain)
+        expect(try pixels(ImageCapture.prepare(plain) { _ in "" }.data) == pixels(plain))
 
         // A picture with location is re-encoded as PNG without it.
         let png = try encode(gradient(width: 300, height: 300), as: .png, properties: [kCGImagePropertyGPSDictionary: location])

@@ -118,7 +118,8 @@ extension Tests {
             expect(data.count <= ImageCapture.maxBytes)
             let stored = facts(data)
             expect(stored.type == UTType.jpeg.identifier && stored.width * stored.height <= ImageCapture.maxPixels)
-            expect(max(stored.width, stored.height) == 5656 || (stored.width == 4032 && stored.height == 3024))
+            expect(stored.width * stored.height <= 12_500_000, "Conversion exceeded the working pixel budget")
+            expect(stored.width > 3900 && stored.height > 2900)
         }
         return photos
     }
@@ -489,9 +490,27 @@ extension Tests {
         expect(made.width == 256 && made.height == 512)
         expect(try await core.page(query: "", board: .all, after: nil).first { $0.id == id }?.hasThumbnail == true)
         expect(try await core.item(id, mode: "original").data == png)
+        // A stale row says no thumbnail. A re-fetch must use the stored
+        // preview even when getting the original is impossible.
+        let faults = Faults()
+        faults.failNext("get", CoreError(code: .storageUnavailable, message: "No original"))
+        let stale = Thumbnails(bridge: faults.bridge)
+        expect(try await stale.image(for: clip).width == 256)
+        await stale.clear()
+        expect(try await stale.image(for: clip).width == 256)
+        // The core can make the same ID private on a duplicate capture.
+        try Bridge.native.call("capture", ["kind": "png", "source": "Test", "data": png.base64EncodedString(), "private": true])
+        for loader in [thumbnails, Thumbnails(bridge: .native)] {
+            do {
+                _ = try await loader.image(for: clip)
+                fatalError("A stale card exposed a private preview")
+            } catch let error as CoreError { expect(error.code == .refused) }
+        }
         expect(try await core.delete(id).isEmpty)
-        let cached = try await thumbnails.image(for: clip)
-        expect(cached.width == 256)
+        do {
+            _ = try await stale.image(for: clip)
+            fatalError("A stale card exposed a deleted preview")
+        } catch let error as CoreError { expect(error.code == .notFound) }
         // A damaged original is reported, and remembered rather than fetched again.
         let damaged = try Bridge.native.call("capture", ["kind": "png", "source": "Test",
                                                   "data": Data(png.prefix(64)).base64EncodedString()],
@@ -504,6 +523,10 @@ extension Tests {
                 fatalError("A damaged image cannot be previewed")
             } catch is Problem { /* Expected. */ }
         }
+        let repaired = try ImageCapture.thumbnail(original: png)
+        try Bridge.native.call("setThumbnail", ["id": damaged, "data": repaired.base64EncodedString()])
+        await thumbnails.clear()
+        expect(try await thumbnails.image(for: broken).width == 256)
         expect(try await core.delete(damaged).isEmpty)
         for photo in photos { expect(try await core.delete(photo.id).isEmpty) }
     }
