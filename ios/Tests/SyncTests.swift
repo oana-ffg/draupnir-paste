@@ -1,0 +1,290 @@
+import Foundation
+
+@MainActor
+private extension ModelRig {
+    static let identity = UUID().uuidString.lowercased()
+    static let peer = UUID().uuidString.lowercased()
+    static func code(restore: Bool) throws -> Pairing {
+        let key = Data(repeating: 7, count: 32).base64EncodedString()
+        var fields = ["url": "https://relay.example", "root": key, restore ? "token" : "ticket": key]
+        if restore { fields["deviceId"] = identity }
+        return try Pairing(String(decoding: JSONSerialization.data(withJSONObject: fields), as: UTF8.self))
+    }
+
+    var relay: [String] {
+        calls.operations.filter { ["join", "devices", "sync", "revoke"].contains($0) }
+    }
+
+    func paired() async throws -> HistoryModel {
+        try pairing.save(JSONEncoder().encode(Connection(config: Self.code(restore: true).config,
+                                                        deviceID: Self.identity)))
+        preferences.set(true, forKey: "CloudSyncEnabled")
+        let model = model()
+        await model.activate()
+        return model
+    }
+
+    func joined() throws {
+        try calls.reply("join", ["config": Self.code(restore: true).config, "deviceId": Self.identity])
+    }
+
+    func devices() throws {
+        try calls.reply("devices", ["items": [
+            ["current": true, "label": "iOS", "id": Self.identity],
+            ["current": false, "label": "iOS", "id": Self.peer]
+        ]])
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func offAndStopped(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        await model.configure(.disable)
+        await model.loadDevices()
+        await model.tick()
+        model.endVisit()
+        let cold = rig.model()
+        expect(await cold.backgroundRefresh())
+        await cold.activate()
+        await cold.loadDevices()
+        expect(rig.relay.isEmpty)
+        try rig.devices()
+        await cold.loadDevices(explicit: true)
+        expect(rig.relay == ["devices"])
+        let cached = cold.sync.devices!
+        expect(cached.confirmed && cached.items[0].suffix != cached.items[1].suffix)
+        rig.calls.fail("devices", .unauthorized)
+        await cold.loadDevices(explicit: true)
+        expect(cold.sync.stop?.code == "unauthorized")
+        expect(cold.sync.devices?.items == cached.items && cold.sync.devices?.failure != nil)
+        expect(cold.sync.devices?.confirmed == false)
+        await cold.configure(.revoke(cached.items[0]))
+        await cold.configure(.enable)
+        await cold.loadDevices(explicit: true)
+        expect(rig.relay == ["devices", "devices"])
+        let again = rig.model()
+        await again.activate()
+        await again.refresh(userInitiated: true)
+        await again.tick()
+        expect(again.sync.stop?.code == "unauthorized" && rig.relay == ["devices", "devices"])
+        await again.syncNow()
+        expect(again.sync.stop == nil && rig.relay.last == "sync")
+
+        for code: CoreError.Code in [.accountMismatch, .accountKeyMismatch, .workerOutdated, .updateRequired] {
+            rig.calls.fail("sync", code)
+            await again.syncNow()
+            let count = rig.relay.count
+            let relaunch = rig.model()
+            expect(await relaunch.backgroundRefresh())
+            await relaunch.activate()
+            await relaunch.tick()
+            expect(rig.relay.count == count && relaunch.sync.stop?.code == code.rawValue)
+            await relaunch.syncNow()
+            expect(relaunch.sync.stop == nil && rig.relay.count == count + 1)
+        }
+    }
+
+    @MainActor
+    static func timingAndHealth(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        try rig.calls.reply("open", ["problems": [["code": "storage_unavailable", "message": "Offline"]]])
+        let model = try await rig.paired()
+        try rig.calls.reply("sync", ["more": true, "retryAfter": 120, "quarantined": 4,
+            "serverTime": 12 * 86400, "overdueSince": 86400,
+            "problems": [["code": "conflict", "message": "Conflicts"],
+                         ["code": "attachment_unreadable", "message": "Local retry"],
+                         ["code": "transfer_failed", "message": "Download retry"],
+                         ["code": "clock_skew", "message": "Check clock"]]])
+        try rig.calls.reply("maintain", ["problems": [], "more": true])
+        await model.tick()
+        expect(rig.calls.operations.filter { $0 == "maintain" }.count == 2)
+        for code in ["attachment_unreadable", "transfer_failed", "clock_skew"] {
+            expect(model.problems.all.contains { $0.code == code })
+        }
+        expect(model.sync.health.contains { $0.code == "quarantined" && $0.message.contains("4") })
+        expect(model.sync.health.contains { $0.code == "archive_overdue" && $0.message.contains("3 days") })
+        expect(model.sync.health.filter { $0.code == "conflict" }.count == 1)
+        rig.pairing.fail(.read)
+        await model.refresh(userInitiated: true)
+        expect(model.sync.unreadable != nil && !model.sync.enabled)
+        await model.refresh(userInitiated: true)
+        expect(model.sync.health.contains { $0.code == "attachment_unreadable" })
+        expect(model.problems.all.contains { $0.code == "storage_unavailable" })
+        await model.edit(try ModelRig.clip(hidden: false), pinned: true, label: "")
+        rig.clock.advance(3)
+        await model.tick()
+        await model.syncNow()
+        await model.loadDevices(explicit: true)
+        model.endVisit()
+        expect(await model.backgroundRefresh())
+        let restored = rig.model()
+        expect(await restored.backgroundRefresh())
+        rig.clock.advance(116)
+        await restored.activate()
+        await restored.syncNow()
+        expect(rig.relay == ["sync"])
+        rig.clock.advance(1)
+        rig.calls.fail("sync", .invalid, "Invalid upload identifier")
+        expect(!(await model.backgroundRefresh()))
+        expect(model.sync.stop == nil && model.sync.failure?.message == "Invalid upload identifier")
+        expect(model.sync.health.contains { $0.code == "quarantined" })
+        expect(!model.problems.all.flatMap(\.actions).contains(.forgetPairing))
+        expect(rig.relay == ["sync", "sync"])
+        rig.clock.advance(30)
+        expect(await model.backgroundRefresh())
+        expect(model.sync.health.isEmpty && model.sync.failure == nil)
+        expect(rig.relay.count == 3)
+    }
+
+    @MainActor
+    static func inFlight(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        let hold = rig.calls.hold("sync")
+        let request = Task { await model.tick() }
+        await hold.entered()
+        expect(model.syncing)
+        await model.edit(try ModelRig.clip(hidden: false), pinned: true, label: "")
+        hold.release()
+        await request.value
+        rig.clock.advance(2)
+        rig.calls.fail("sync", .offline)
+        await model.tick()
+        expect(rig.relay == ["sync", "sync"] && !model.syncing)
+        try rig.devices()
+        await model.loadDevices()
+        rig.calls.fail("revoke", .offline)
+        await model.configure(.revoke(model.sync.devices!.items[1]))
+        expect(model.sync.devices?.confirmed == false)
+        rig.clock.advance(29)
+        await model.tick()
+        expect(rig.relay.last == "revoke")
+        rig.clock.advance(1)
+        await model.tick()
+        expect(rig.relay.last == "sync")
+
+        let gate = rig.calls.hold("devices")
+        try rig.devices()
+        let reading = Task { await model.loadDevices() }
+        await gate.entered()
+        let disable = Task { await model.configure(.disable) }
+        while !model.configuring { await Task.yield() }
+        let queued = Task { await model.loadDevices() }
+        gate.release()
+        await reading.value
+        await disable.value
+        await queued.value
+        expect(!model.sync.enabled && model.sync.devices == nil)
+        expect(rig.relay.filter { $0 == "devices" }.count == 2)
+    }
+}
+
+extension Tests {
+    @MainActor
+    static func transitions(_ root: URL) async throws {
+        let ticket = try ModelRig.code(restore: false)
+        let restore = try ModelRig.code(restore: true)
+        expect(ticket.restoring == nil && restore.restoring == ModelRig.identity)
+        let missing = try ModelRig(root)
+        let fresh = missing.model()
+        await fresh.activate()
+        missing.calls.fail("join", .accountMismatch)
+        await fresh.configure(.join(ticket))
+        let retry = missing.model()
+        await retry.activate()
+        expect(retry.account == nil && retry.problems.all.flatMap(\.actions).contains(.forgetPairing))
+        await retry.configure(.forget)
+        expect(retry.sync.stop == nil && missing.calls.operations.contains("forgetAccount"))
+
+        for pairing in [ticket, restore] {
+            let rig = try ModelRig(root)
+            let model = rig.model()
+            await model.activate()
+            try rig.joined()
+            rig.pairing.fail(.save)
+            rig.calls.fail("forgetAccount", .busy, "Binding busy")
+            await model.configure(.join(pairing))
+            expect(model.sync.pending != nil && !model.sync.enabled)
+            expect(model.sync.pendingFailure?.contains("Saving failed") == true)
+            expect(model.sync.pendingFailure?.contains("Binding busy") == true)
+            let recovery = rig.model()
+            await recovery.activate()
+            expect(recovery.sync.pending == nil && recovery.sync.notice != nil && recovery.account == nil)
+            expect(rig.relay == ["join"])
+            expect(recovery.sync.notice?.contains(Device.suffix(of: ModelRig.identity)) == true)
+            expect(recovery.sync.notice?.contains("same code") == (pairing.restoring == nil))
+            await recovery.acknowledge()
+            try rig.joined()
+            await recovery.configure(.join(pairing))
+            expect(recovery.sync.enabled && recovery.account?.deviceID == ModelRig.identity)
+            expect(try rig.pairing.read() != nil && recovery.sync.notice == nil)
+            if pairing.restoring == nil {
+                try rig.devices()
+                await recovery.loadDevices()
+            }
+            rig.pairing.fail(.forget)
+            await recovery.configure(pairing.restoring == nil ? .revoke(recovery.sync.devices!.items[0]) : .forget)
+            expect(!recovery.sync.enabled && recovery.sync.pending?.change == .forgetting)
+            await recovery.configure(.enable)
+            await recovery.loadDevices()
+            await recovery.syncNow()
+            let end = rig.model()
+            await end.activate()
+            expect(!end.sync.enabled && end.sync.pending == nil && end.account == nil)
+            expect(try rig.pairing.read() == nil)
+            expect(rig.relay.filter { $0 == "revoke" }.count == (pairing.restoring == nil ? 1 : 0))
+            expect(!rig.relay.contains("sync"))
+        }
+        let interrupted = try ModelRig(root)
+        let current = try await interrupted.paired()
+        try interrupted.devices()
+        await current.loadDevices()
+        let barrier = interrupted.calls.hold("revoke")
+        let revoke = Task { await current.configure(.revoke(current.sync.devices!.items[0])) }
+        await barrier.entered()
+        // Snapshot what would be on disk if the process died in the request.
+        let crash = try ModelRig(root)
+        try crash.pairing.save(interrupted.pairing.read()!)
+        try crash.journal.save(interrupted.journal.load()!)
+        barrier.release()
+        await revoke.value
+        let restart = crash.model()
+        await restart.activate()
+        await restart.tick()
+        expect(!restart.sync.enabled && restart.sync.notice != nil && crash.relay.isEmpty)
+
+        // Unreadable state never silently enables the relay or unbinds history.
+        crash.pairing.fail(.read)
+        await restart.refresh()
+        await restart.syncNow()
+        expect(restart.sync.unreadable != nil && !crash.calls.operations.contains("forgetAccount"))
+        expect(crash.relay.isEmpty)
+
+        // A crash before receiving the join reply gives no proof the core
+        // ever established a new binding. Do not remove an existing one.
+        let uncertain = try ModelRig(root)
+        try uncertain.journal.save(.init(pending: .init(change: .joining)))
+        let check = uncertain.model()
+        await check.activate()
+        expect(check.sync.notice != nil && !uncertain.calls.operations.contains("forgetAccount"))
+
+        let saved = try ModelRig(root)
+        try saved.pairing.save(JSONEncoder().encode(Connection(config: restore.config, deviceID: ModelRig.identity)))
+        try saved.journal.save(.init(pending: .init(change: .joining, device: ModelRig.identity)))
+        saved.pairing.fail(.read)
+        let resuming = saved.model()
+        await resuming.activate()
+        expect(!resuming.sync.enabled && resuming.sync.pending != nil && !saved.calls.operations.contains("forgetAccount"))
+        await resuming.refresh()
+        expect(resuming.sync.enabled && resuming.sync.pending == nil)
+        let mismatched = try ModelRig(root)
+        try mismatched.pairing.save(JSONEncoder().encode(Connection(config: restore.config, deviceID: ModelRig.peer)))
+        let wrong = mismatched.model()
+        await wrong.activate()
+        await wrong.tick()
+        expect(wrong.sync.unreadable != nil && mismatched.relay.isEmpty)
+        expect(!mismatched.calls.operations.contains("maintain"))
+    }
+}

@@ -8,6 +8,9 @@ import Foundation
 struct Pairing: Sendable {
     let endpoint: String
     let config: String
+    /// For a full configuration: the device identity it restores. Nil for
+    /// a one-time code, which makes a new identity.
+    let restoring: String?
 
     init(_ raw: String) throws {
         let invalid = Problem("Scan a valid Draupnir pairing code with a trusted HTTPS relay address.")
@@ -36,6 +39,7 @@ struct Pairing: Sendable {
         endpoint = "https://" + host + (components.port.map { ":\($0)" } ?? "")
         guard value == endpoint || value == endpoint + "/" else { throw invalid }
         config = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+        restoring = configuration ? object["deviceId"] as? String : nil
     }
 }
 
@@ -45,8 +49,17 @@ struct Connection: Codable, Sendable {
     let deviceID: String
 }
 
-struct Account: Sendable {
+extension Connection {
+    func validated() throws -> Account {
+        let parsed = try Pairing(config)
+        guard parsed.restoring?.lowercased() == deviceID.lowercased() else {
+            throw Problem("The saved pairing has a different device ID.")
+        }
+        return Account(endpoint: parsed.endpoint, deviceID: deviceID.lowercased())
+    }
+}
+
+struct Account: Equatable, Sendable {
     let endpoint: String
     let deviceID: String
-    let enabled: Bool
 }

@@ -1,77 +1,120 @@
 import Foundation
 
-/// When to sync next, from the outcome of the last sync, and what to tell
-/// people about a failure. Free of UI, so the rules are testable.
+/// When sync may run next, and what to tell people about a failure. Free of
+/// UI and of the system clock, so the rules are testable.
+///
+/// Three kinds of deadline:
+/// - `notBefore`, the relay's earliest permitted time (`retryAfter`): a lower
+///   bound on every sync, Sync now included. It is kept with the pairing.
+/// - `retryAt`, after a failed call, from 30 seconds doubling to 15 minutes:
+///   a lower bound on automatic syncs. Returning to Draupnir, pull to
+///   refresh and Sync now clear it.
+/// - `due` (60 seconds after a sync, 2 while the relay has more) and `dirty`
+///   (2 seconds after a local change): when a sync is wanted.
 struct SyncSchedule: Equatable, Sendable {
     static let initialBackoff: TimeInterval = 30
     static let maximumBackoff: TimeInterval = 900
     static let interval: TimeInterval = 60
-    /// While the relay has more to send.
-    static let more: TimeInterval = 2
+    /// While the relay has more to send, and after a local change.
+    static let soon: TimeInterval = 2
     /// Another sync call holds the core's sync lock; it ends soon.
     static let busy: TimeInterval = 5
 
-    enum Next: Equatable {
-        case after(TimeInterval)
+    enum Outcome: Equatable {
+        case retry(Date)
         /// Retrying cannot help until the user acts.
         case stop
     }
 
-    /// The wait after the next ordinary failure.
+    /// The wait after the next failure.
     private(set) var backoff = initialBackoff
-    /// Why sync stopped, until the user acts or a sync succeeds.
-    private(set) var stopped: CoreError.Code?
+    private(set) var retryAt: Date?
+    private(set) var due: Date?
+    private(set) var dirty: Date?
+    var notBefore: Date?
 
-    /// After a failure, syncs wait for the backoff instead of local changes.
-    var backingOff: Bool { backoff > Self.initialBackoff }
-
-    /// A sync went through. `retryAfter` is the relay's request to slow down.
-    mutating func succeeded(more: Bool, retryAfter: Int?) -> TimeInterval {
-        reset()
-        if let retryAfter { return TimeInterval(max(retryAfter, 1)) }
-        return more ? Self.more : Self.interval
+    /// When the next automatic sync may start, or nil when none is wanted.
+    var next: Date? {
+        guard let wanted = [due, dirty, retryAt].compactMap({ $0 }).min() else { return nil }
+        return [wanted, retryAt, notBefore].compactMap { $0 }.max()
     }
 
-    mutating func failed(_ code: CoreError.Code) -> Next {
-        switch code {
-        case .busy:
-            return .after(Self.busy)
-        case .unauthorized, .accountMismatch, .invalid:
-            stopped = code
-            return .stop
-        default:
-            let wait = backoff
-            backoff = min(Self.maximumBackoff, backoff * 2)
-            return .after(wait)
-        }
+    /// The relay allows a sync now.
+    func allowed(at now: Date) -> Bool { notBefore.map { now >= $0 } ?? true }
+
+    /// History changed here: sync soon, within the other bounds.
+    mutating func changed(at now: Date) {
+        dirty = min(dirty ?? .distantFuture, now.addingTimeInterval(Self.soon))
     }
 
-    /// The user asked to sync, or the app came back: try now, whatever the backoff.
-    mutating func reset() {
+    /// Draupnir came back or someone asked: forget the failure backoff and
+    /// sync now, but never before the relay allows.
+    mutating func requested(at now: Date) {
         backoff = Self.initialBackoff
-        stopped = nil
+        retryAt = nil
+        dirty = now
     }
 
-    /// The code of a failed sync call. Failures outside the core, such as an
+    /// A sync starts. Changes made from now on need another one.
+    mutating func started() {
+        due = nil
+        dirty = nil
+    }
+
+    mutating func succeeded(at now: Date, more: Bool, retryAfter: Int?) {
+        backoff = Self.initialBackoff
+        retryAt = nil
+        notBefore = retryAfter.map { now.addingTimeInterval(TimeInterval(max($0, 1))) }
+        due = notBefore ?? now.addingTimeInterval(more ? Self.soon : Self.interval)
+    }
+
+    mutating func failed(_ code: CoreError.Code, at now: Date) -> Outcome {
+        due = nil
+        if Self.stops(code) {
+            retryAt = nil
+            dirty = nil
+            return .stop
+        }
+        let wait = code == .busy ? Self.busy : backoff
+        if code != .busy { backoff = min(Self.maximumBackoff, backoff * 2) }
+        let at = now.addingTimeInterval(wait)
+        retryAt = at
+        return .retry(at)
+    }
+
+    /// Failures retrying cannot fix: the relay no longer accepts this
+    /// device, or history belongs to another account. `invalid` is not one
+    /// of them: it is a failure of that call, such as a reply the core
+    /// refused, and the stored settings were checked when they were read.
+    static func stops(_ code: CoreError.Code) -> Bool {
+        [.unauthorized, .accountMismatch, .updateRequired, .workerOutdated, .accountKeyMismatch].contains(code)
+    }
+
+    /// The code of a failed call. Failures outside the core, such as an
     /// unreadable Keychain item, are unclassified.
     static func code(of error: Error) -> CoreError.Code {
         (error as? CoreError)?.code ?? .error
     }
 
-    /// What people see for a failed sync call. Nil when it needs no mention
-    /// because it resolves itself.
-    static func message(for error: Error) -> String? {
+    /// What people see for a failed sync call.
+    static func message(for error: Error) -> String {
         switch code(of: error) {
         case .busy:
-            return nil
+            return "Sync is still running. Try again in a moment."
         case .unauthorized:
-            return "This device was revoked, or the relay no longer accepts it. Forget the pairing on this device, then pair it again."
+            return "The relay no longer accepts this device. It may have been revoked. Try again, or forget the pairing on this device and pair it again."
+        case .updateRequired:
+            return "This relay requires a newer Draupnir. Update the app, then try Sync now."
+        case .workerOutdated:
+            return "The sync relay needs a protocol update. Ask its operator to update it, then try Sync now."
+        case .accountKeyMismatch:
+            return "This sync key does not match the account. Check your pairing with a trusted device."
+        case .accountUnverified:
+            return "The relay cannot confirm this key yet. Sync a previously paired device, then try again."
         case .accountMismatch:
             return "This history belongs to a different sync account. Forget the pairing on this device before pairing with another account."
-        case .invalid:
-            return "The saved sync settings are not valid. Forget the pairing on this device, then pair it again."
         default:
-            return (error as? CoreError)?.message ?? (error as? Problem)?.message ?? "Sync failed."
+            return readable(error, otherwise: "Sync failed.")
         }
     }
 }

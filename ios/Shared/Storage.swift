@@ -24,26 +24,29 @@ enum Storage {
               let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: group)
         else { throw Problem("The Draupnir App Group is unavailable.") }
         let directory = try folder(container, name: "Outbox")
-        let empty = try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty
-        let key = try Secret.outbox.key(create: initialize && empty)
-        return Outbox(directory: directory, key: SymmetricKey(data: key))
+        // A new key only while nothing is encrypted with the old one; the
+        // pairing generation file is not encrypted.
+        let encrypted = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            .contains { $0.hasSuffix(".share") || $0.hasSuffix(".partial") }
+        let key = try Secret.outbox.key(create: initialize && !encrypted)
+        let outbox = Outbox(directory: directory, key: SymmetricKey(data: key))
+        if initialize { try outbox.ensureGeneration() }
+        return outbox
     }
 }
 
 enum Secret: String {
     case history, outbox, pairing
 
-    private func attributes() throws -> [String: Any] {
+    func attributes(in info: [String: Any] = Bundle.main.infoDictionary ?? [:]) throws -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrAccount as String: rawValue,
             kSecAttrService as String: "com.firefungames.draupnir.ios.v1"
         ]
-        if self == .outbox {
-            guard let group = Bundle.main.object(forInfoDictionaryKey: "DraupnirKeychain") as? String
-            else { throw Problem("Missing Keychain access group.") }
-            query[kSecAttrAccessGroup as String] = group
-        }
+        let key = self == .outbox ? "DraupnirKeychain" : "DraupnirPrivateKeychain"
+        guard let group = info[key] as? String, !group.isEmpty else { throw Problem("Missing Keychain access group.") }
+        query[kSecAttrAccessGroup as String] = group
         return query
     }
 

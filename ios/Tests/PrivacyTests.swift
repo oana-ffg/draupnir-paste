@@ -1,0 +1,103 @@
+import Foundation
+
+extension Tests {
+    @MainActor
+    static func privacy(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let (phone, calls) = (rig.phone, rig.calls)
+        let model = rig.model()
+        let row = try ModelRig.clip()
+        let ordinary = try ModelRig.clip(hidden: false)
+        let full = String(repeating: "A long note\n", count: 60) + "last line"
+        func next(_ id: String = "clip", hidden: Bool = true) throws {
+            try calls.reply("get", ["item": ModelRig.row(id: id, text: full, hidden: hidden)])
+        }
+        await model.activate()
+        model.query = "guess"
+        model.board = .private
+        expect(model.query.isEmpty)
+        model.board = .label("private")
+        model.query = "still searchable"
+        await model.load()
+        expect(!model.query.isEmpty)
+
+        // Late authentication must neither reveal nor unlock the next visit.
+        phone.suspendPrompt = true
+        let late = Task { await model.inspect(row) }
+        while phone.answer == nil { await Task.yield() }
+        model.endVisit()
+        expect(phone.invalidations == 1)
+        await model.activate()
+        phone.answer?.resume(returning: true)
+        await late.value
+        expect(model.detail == nil && !calls.operations.contains("get"))
+
+        // Face ID itself can make a scene inactive. Wait for active before
+        // releasing content, without prompting twice.
+        try next()
+        let copy = Task { await model.copy(ordinary) }
+        while phone.answer == nil { await Task.yield() }
+        model.becameInactive()
+        phone.answer?.resume(returning: true)
+        while phone.answer != nil { await Task.yield() }
+        expect(phone.publications.isEmpty)
+        await model.activate()
+        await copy.value
+        expect(phone.prompts == 2 && phone.publications.count == 1)
+        expect(phone.publications[0].text == full && phone.publications[0].expires == rig.clock.now.addingTimeInterval(60))
+        phone.suspendPrompt = false
+        try next(hidden: false)
+        await model.copy(row)
+        expect(phone.prompts == 2 && phone.publications.last?.expires != nil)
+        try next("another")
+        await model.copy(row)
+        expect(phone.publications.count == 2)
+
+        try next()
+        await model.inspect(row)
+        guard let detail = model.detail else { fatalError("Missing authenticated detail") }
+        expect(detail.item.text == full)
+        model.closeDetail()
+        await model.declassify(detail)
+        expect(!calls.operations.contains("declassify"))
+        try next()
+        await model.inspect(row)
+        guard let previous = model.detail else { fatalError("Missing second detail") }
+        model.protectedDataLost()
+        expect(model.detail == nil)
+        await model.activate()
+        await model.declassify(previous)
+        expect(!calls.operations.contains("declassify"))
+        try next()
+        await model.inspect(row)
+        guard let current = model.detail else { fatalError("Missing current detail") }
+        await model.declassify(current)
+        expect(model.detail == nil && calls.operations.filter { $0 == "declassify" }.count == 1)
+
+        // The entire fetch must belong to this visit, even for an ordinary row.
+        let barrier = calls.hold("get")
+        try next(hidden: false)
+        let stale = Task { await model.copy(ordinary) }
+        await barrier.entered()
+        model.endVisit()
+        barrier.release()
+        await stale.value
+        await model.activate()
+        expect(phone.publications.count == 2)
+        phone.suspendPrompt = true
+        let interrupted = Task { await model.copy(row) }
+        while phone.answer == nil { await Task.yield() }
+        model.protectedDataLost()
+        phone.answer?.resume(returning: true)
+        await interrupted.value
+        await model.activate()
+        let cancelled = Task { await model.inspect(row) }
+        while phone.answer == nil { await Task.yield() }
+        phone.answer?.resume(returning: false)
+        await cancelled.value
+        expect(model.detail == nil)
+        phone.protectedDataAvailable = false
+        await model.copy(row)
+        expect(phone.publications.count == 2)
+    }
+}

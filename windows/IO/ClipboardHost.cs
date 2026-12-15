@@ -231,8 +231,8 @@ internal sealed class ClipboardHost : IDisposable
 
     // The paste offer for a snapshot and payload. It takes ownership of both: they are wiped once
     // the paste ends (Release) and any clipboard cleanup it needs has finished.
-    internal Offer Prepare(ClipboardSnapshot prior, ClipboardData payload, bool sensitive, uint targetProcess) =>
-        new(this, prior, payload, sensitive, targetProcess);
+    internal Offer Prepare(ClipboardSnapshot prior, ClipboardData payload, bool sensitive) =>
+        new(this, prior, payload, sensitive);
 
     // Offer the payload with delayed rendering, under one opening that first checks the request is
     // still wanted and that the clipboard is still the snapshot. A failed write is rolled back to
@@ -337,7 +337,9 @@ internal sealed class ClipboardHost : IDisposable
     // that cannot be replaced is cleared instead. Pending: even clearing failed.
     private SettleResult Replace(Offer offer, Settlement settlement)
     {
-        // Our own concealed copy that would have expired meanwhile is not put back.
+        // Clearing an expired timed copy counts as a successful restore. Only the original
+        // destructive choice needs a distinct outcome for the drawer.
+        var success = settlement == Settlement.Clear ? SettleResult.Cleared : SettleResult.Done;
         for (int attempt = 0; attempt < 2; attempt++)
         {
             if (settlement == Settlement.Restore && offer.Prior.ConcealedUntil is { } until &&
@@ -354,7 +356,7 @@ internal sealed class ClipboardHost : IDisposable
             {
                 Write(formats, next);
                 if (next is Copied { Expires: { } expires } copy) _ = ExpireAsync(copy, expires);
-                return SettleResult.Done;
+                return success;
             }
             catch (ClipboardWriteException ex)
             {
@@ -365,6 +367,7 @@ internal sealed class ClipboardHost : IDisposable
         try
         {
             Write([], null);
+            if (settlement == Settlement.Clear) return success;
             problems.Report(RestoreProblem, CoreCode.Error,
                 "Draupnir could not put your previous clipboard back after the write failed, so it emptied the clipboard.",
                 problems.Dismiss(RestoreProblem));
@@ -387,58 +390,76 @@ internal sealed class ClipboardHost : IDisposable
     internal static PasteRefusedException CopyExpired() =>
         new(PasteRefusal.Expired, "The copy expired before it could be placed on the clipboard.");
 
-    // An explicit copy: a real copy, or a concealed one that stays out of clipboard history and
-    // clears itself after 60 seconds or at an earlier expiry. With expected, the copy is
-    // made only if the clipboard has not changed since that sequence number, so it never replaces
-    // a newer copy.
+    // Explicit Copy replaces the clipboard without asking its owner to render anything.
+    // Only the automatic fallback (expected supplied) requires a restorable snapshot.
     internal async Task CopyAsync(ClipboardData data, bool concealed, uint? expected, CancellationToken token, DateTimeOffset? expires = null)
     {
         try
         {
             await LockedAsync(() =>
             {
-                token.ThrowIfCancellationRequested();
-                if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                if (time.GetUtcNow() >= expires) throw CopyExpired();
-                if (expected is { } sequence && system.Sequence != sequence)
-                    throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
-                var prior = Snapshot();
-                if (expected != null && prior.Unrestorable != null) throw UnsafeFallback();
-                var transaction = Prepare(prior, new ClipboardData([]), concealed, 0);
+                var clearAt = expires;
+                void Check()
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
+                    if (time.GetUtcNow() >= clearAt) throw CopyExpired();
+                }
+                Check();
+                Offer? fallback = null;
+                if (expected is { } sequence)
+                {
+                    if (system.Sequence != sequence)
+                        throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
+                    var prior = Snapshot();
+                    if (prior.Unrestorable != null) throw UnsafeFallback();
+                    fallback = Prepare(prior, new ClipboardData([]), concealed);
+                }
+
+                if (concealed)
+                {
+                    var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
+                    if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
+                }
+                var copy = new Copied(clearAt, Session);
                 try
                 {
-                    var clearAt = expires;
-                    if (concealed)
-                    {
-                        var ordinaryLimit = time.GetUtcNow() + ConcealedLife;
-                        if (clearAt == null || clearAt > ordinaryLimit) clearAt = ordinaryLimit;
-                    }
-                    void Check()
-                    {
-                        token.ThrowIfCancellationRequested();
-                        if (closing) throw new ClipboardStoppedException("Draupnir is closing.");
-                        if (time.GetUtcNow() >= clearAt) throw CopyExpired();
-                    }
                     var formats = data.Formats.Select(entry => (entry.Format, (byte[]?)entry.Data));
-                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, transaction, Check);
-                    var copy = new Copied(clearAt, transaction.Session) { Generation = transaction.Generation };
-                    system.Owner = copy;
+                    Write(concealed ? Markers(offer: false).Concat(formats) : formats, copy, Check);
                     if (clearAt is { } until) _ = ExpireAsync(copy, until);
                 }
                 catch (ClipboardWriteException ex)
                 {
-                    var cleanup = ex.Emptied ? RollBack(transaction) : SettleResult.Done;
+                    var cleanup = ex.Emptied ? UndoCopy(copy, fallback) : SettleResult.Done;
                     if (ex.InnerException is PasteRefusedException refused) throw refused.After(cleanup);
                     if (ex.InnerException is OperationCanceledException && cleanup == SettleResult.Done)
                         throw new OperationCanceledException("The copy was cancelled.", ex, token);
                     failed(ex);
                     throw new PasteRefusedException(PasteRefusal.WriteFailed, "Draupnir could not copy the clip.", cleanup);
                 }
-                finally { transaction.Release(); }
+                finally { fallback?.Release(); }
                 return true;
             }, CopyBudget, token);
         }
         catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
+    }
+
+    // Clipboard thread, still under the write open. The failed placement owns any partial data.
+    private SettleResult UndoCopy(Copied copy, Offer? fallback)
+    {
+        if (fallback != null)
+        {
+            fallback.Partial = copy;
+            return RollBack(fallback);
+        }
+
+        bool cleared = ClearIfOurs(copy);
+        if (!cleared) Defer(() => ClearIfOurs(copy));
+        problems.Report(RestoreProblem, CoreCode.Error, cleared
+            ? "Copy stopped after replacing the previous clipboard. The clipboard was cleared."
+            : "Copy stopped after replacing the previous clipboard. Check the clipboard before pasting.",
+            problems.Dismiss(RestoreProblem));
+        return cleared ? SettleResult.Done : SettleResult.Pending;
     }
 
     // Session lock/suspend: invalidate delayed requests immediately on the window thread.
@@ -505,7 +526,7 @@ internal sealed class ClipboardHost : IDisposable
         if (!Ours(copy))
         {
             if (Held(copy)) problems.Report(RestoreProblem, CoreCode.Error,
-                "The clipboard changed while it contained a protected copy. Check it before pasting again.", problems.Dismiss(RestoreProblem));
+                "The clipboard changed before Draupnir could clear its copy. Check it before pasting again.", problems.Dismiss(RestoreProblem));
             return true;
         }
         try
@@ -651,21 +672,19 @@ internal sealed class ClipboardHost : IDisposable
         internal Placed? Partial { get; set; }
         internal bool Revoked => host.closing || Session != host.Session;
 
-        internal Offer(ClipboardHost host, ClipboardSnapshot prior, ClipboardData payload, bool sensitive, uint targetProcess)
+        internal Offer(ClipboardHost host, ClipboardSnapshot prior, ClipboardData payload, bool sensitive)
             : base(host.Session)
         {
             this.host = host;
             Prior = prior;
             Payload = payload;
             Sensitive = sensitive;
-            TargetProcess = targetProcess;
         }
 
         internal ClipboardSnapshot Prior { get; }
         internal ClipboardData Payload { get; }
         // Sensitive content is never served to a request that came before arming.
         internal bool Sensitive { get; }
-        internal uint TargetProcess { get; }
         // Clipboard thread only.
         internal bool Armed { get; set; }
         // A request came before arming.
@@ -679,8 +698,8 @@ internal sealed class ClipboardHost : IDisposable
             set => invalidated = value;
         }
 
-        // Completes at the first request after arming that was served, from the target's process
-        // or from a window-less opener. A timing hint, not proof of delivery.
+        // The first successful render after arming is a timing hint. A hosted window can
+        // use another process to read the clipboard, and any reader can open it without a HWND.
         internal Task Delivered => delivered.Task;
 
         // The state is read once, at entry: a request that began unarmed is answered as unarmed.
@@ -688,7 +707,6 @@ internal sealed class ClipboardHost : IDisposable
         {
             bool armed = Armed;
             if (Invalidated || !host.Ours(this)) return;
-            uint requester = host.system.Requester();
             if (!armed && Sensitive)
             {
                 // Another app asked before the keystroke. Release nothing, and give up the paste.
@@ -696,14 +714,13 @@ internal sealed class ClipboardHost : IDisposable
                 invalidated = true;
                 return;
             }
-            if (Sensitive && requester != 0 && requester != TargetProcess) return;
             foreach (var (offered, data) in Payload.Formats)
             {
                 if (offered != format) continue;
                 host.system.Set(format, data);
                 // Rendering changes the sequence number too.
                 Generation = host.system.Sequence;
-                if (armed && (requester == 0 || requester == TargetProcess)) delivered.TrySetResult();
+                if (armed) delivered.TrySetResult();
                 return;
             }
         }

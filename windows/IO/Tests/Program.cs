@@ -7,12 +7,16 @@ using Draupnir;
 
 using static Draupnir.Tests.Expect;
 
-if (args is ["--job-child"])
+if (args is ["--job-child" or "--reader-child"])
 {
     if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("DRAUPNIR_DISPOSABLE_RUNNER") != "1")
         throw new InvalidOperationException("The test worker only runs on a disposable Windows runner.");
-    Console.WriteLine("ready");
-    await Console.In.ReadLineAsync();
+    if (args[0] == "--reader-child") await Draupnir.Tests.WindowsTests.ReadAsHelperAsync();
+    else
+    {
+        Console.WriteLine("ready");
+        await Console.In.ReadLineAsync();
+    }
     return;
 }
 

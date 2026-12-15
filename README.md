@@ -11,9 +11,9 @@
 | | macOS 14+ (Apple silicon) | Windows 10 19041+ (x64) | iOS 17+ |
 | --- | --- | --- | --- |
 | History | Automatic capture | Automatic capture | Explicit **Paste** button and Share extension; no clipboard watcher |
-| Drawer and paste | ⌘⌥V | Alt+Win+V | Tap a card to copy |
+| Drawer and paste | ⌘⌥V | Alt+Win+V | Tap a card to copy locally or choose **Inspect** |
 | Text in images (OCR) | On device | On device | On device |
-| Sensitive Vault and password generator | Yes | Yes | No; possible secrets stay on the device for review |
+| Sensitive Vault and password generator | Yes | Yes | No. Possible secrets stay on the **Private** board for authenticated review |
 | Agent CLI `draupnir` | Yes | Yes | No |
 | History sync (self-hosted relay) | Yes | Yes | Yes |
 | Install | Release download | Release download | Build from source |
@@ -80,7 +80,7 @@ Copy [the agent skill](docs/agent-skill.md) into your agent's skills or instruct
 Sync is optional and needs your own relay: deploy the [Cloudflare Worker](worker/README.md) first.
 
 1. In Settings on one desktop, set up the first device with your Worker's HTTPS address, then enroll the displayed fingerprint with the Worker tool as its README describes.
-2. From a paired desktop, create a private pairing code for each further device. Enter it in the sync settings of another desktop, or scan it on iPhone with **Settings → Scan pairing code**. Treat the code as a secret and check the Worker address before confirming.
+2. From a paired desktop, create a private pairing code for each further device. Enter it in the sync settings of another desktop, or scan it on iPhone with **Settings → Pair → Scan pairing code**. On iPhone, **Restore** reuses a saved device identity and revocation affects every copy. Treat the code as a secret and check the Worker address before confirming.
 
 See [sync](docs/sync.md) for the protocol and what the relay can see.
 

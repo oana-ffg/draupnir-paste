@@ -121,16 +121,9 @@ pub(super) fn spool_used(db: &Connection) -> Result<i64> {
 impl Store {
     fn stage_attachment(&self, id: &str, data: &[u8]) -> Result<(PathBuf, i64)> {
         let sealed = encrypt(&self.key, data, id)?;
-        let mut size = 0;
         let path = if self.blobs_ready() {
             self.blobs.join(id)
         } else {
-            size = sealed.len() as i64;
-            check(
-                spool_used(&self.db)? <= SPOOL_LIMIT - size,
-                sync::STORAGE,
-                "The local attachment spool is full. Reconnect storage.",
-            )?;
             let root = spool(&self.db)?;
             if !root.exists() {
                 fs::create_dir(&root)?;
@@ -143,13 +136,7 @@ impl Store {
             )?;
             root.join(id)
         };
-        archive::stage(&self.db, &path, &[&sealed])?;
-        if size != 0 {
-            self.db.execute(
-                "UPDATE garbage SET spooled=? WHERE path=?",
-                params![size, archive::path_str(&path)?],
-            )?;
-        }
+        let size = archive::stage(&self.db, &path, &sealed)?;
         Ok((path, size))
     }
 }
@@ -167,7 +154,12 @@ pub(crate) fn read_attachment(
             "Attachment unavailable. Reconnect the drive that holds it.",
         )
     })?;
-    decrypt(key, &sealed, id)
+    decrypt(key, &sealed, id).map_err(|error| {
+        error.context(Coded {
+            code: sync::STORAGE,
+            message: "The attachment could not be verified.".into(),
+        })
+    })
 }
 /// Key a SQLCipher connection with the raw history key.
 pub(crate) fn apply_key(db: &Connection, k: &[u8; 32]) -> Result<()> {
@@ -959,27 +951,31 @@ impl Store {
         else {
             return Ok(None);
         };
+        // A stronger privacy verdict must survive even if repairing a
+        // damaged attachment then fails or the app stops mid-write. Leave
+        // the import receipt and recency update for a successful retry.
+        let mut private = private;
+        if placement != Placement::Ordinary {
+            let tx = self.db.transaction()?;
+            let demoted = tx
+                .prepare(
+                    "SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified",
+                )?
+                .query_map([digest], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for copy in &demoted {
+                Store::withdraw(&tx, self.archive.as_deref(), copy)?;
+            }
+            tx.commit()?;
+            for copy in demoted {
+                private |= copy == id;
+                self.grants.remove(&copy);
+            }
+        }
         if blob {
             self.repair_attachment(&id, digest, clip.data)?;
         }
         let tx = self.db.transaction()?;
-        // Every copy of the content the user has not declared harmless.
-        let demoted = if placement == Placement::Ordinary {
-            Vec::new()
-        } else {
-            tx.prepare("SELECT id FROM clips WHERE digest=? AND NOT private AND NOT declassified")?
-                .query_map([digest], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        for copy in &demoted {
-            tx.execute(
-                "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
-                [copy],
-            )?;
-            Store::withdraw(&tx, self.archive.as_deref(), copy)?;
-        }
-        let demote = demoted.contains(&id);
-        let private = private || demote;
         // An import keeps its original date, so it never moves a newer copy
         // down. A copy within the same second still moves to the top here.
         if !kept && clip.created >= created {
@@ -987,7 +983,7 @@ impl Store {
                 "UPDATE clips SET created=?1,ord=(SELECT max(ord)+1 FROM clips) WHERE id=?2",
                 params![clip.created, id],
             )?;
-            if syncable && !demote && clip.created > created {
+            if syncable && !private && clip.created > created {
                 queue_put(&tx, &id, EDIT_DATE)?;
             }
         }
@@ -1007,9 +1003,6 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        for copy in &demoted {
-            self.grants.remove(copy);
-        }
         let class = if private { "private" } else { "ordinary" };
         Ok(Some((id, class)))
     }
@@ -1024,18 +1017,22 @@ impl Store {
         if !path.parent().is_some_and(Path::is_dir) {
             return Ok(());
         }
-        if let Ok(stored) = read_attachment(&self.db, &self.blobs, &self.key, id) {
-            let stored = Zeroizing::new(stored);
-            let (kind, text): (String, String) =
-                self.db
-                    .query_row("SELECT kind,text FROM clips WHERE id=?", [id], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?;
-            if digest(&kind, &text, &stored) == *expected {
-                return Ok(());
+        match read_attachment(&self.db, &self.blobs, &self.key, id) {
+            Err(error) if code_of(&error) == sync::STORAGE => {}
+            Err(error) => return Err(error),
+            Ok(stored) => {
+                let stored = Zeroizing::new(stored);
+                let (kind, text): (String, String) =
+                    self.db
+                        .query_row("SELECT kind,text FROM clips WHERE id=?", [id], |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })?;
+                if digest(&kind, &text, &stored) == *expected {
+                    return Ok(());
+                }
             }
         }
-        archive::replace(&self.db, &path, &[&encrypt(&self.key, data, id)?])
+        archive::replace(&self.db, &path, &encrypt(&self.key, data, id)?)
     }
 
     /// The storage folders in use: those of the last committed `paths`,
@@ -1070,12 +1067,7 @@ impl Store {
             "clip",
         )?;
         check(blob, "invalid", "This clip has no attachment.")?;
-        let data = read_attachment(&self.db, &self.blobs, &self.key, id).map_err(|error| {
-            error.context(Coded {
-                code: "storage_unavailable",
-                message: "The attachment could not be read or verified.".into(),
-            })
-        })?;
+        let data = read_attachment(&self.db, &self.blobs, &self.key, id)?;
         Ok((json!({"id":id,"kind":kind,"private":private}), data))
     }
 

@@ -19,22 +19,53 @@ struct Draupnir: App {
             HistoryView(model: delegate.model)
                 .preferredColorScheme(.dark)
                 .tint(.gold)
+                .onChange(of: phase) {
+                    if phase == .background { delegate.model.endVisit() }
+                    else if phase != .active { delegate.model.becameInactive() }
+                }
                 .task(id: phase) {
                     if phase == .active { await delegate.model.run() }
-                    else {
-                        delegate.model.pause()
-                        if phase == .background {
-                            await delegate.model.thumbnails.clear()
-                            await delegate.model.scheduleRefresh()
-                        }
+                    if phase == .background {
+                        await delegate.model.thumbnails.clear()
+                        await delegate.model.scheduleRefresh()
                     }
                 }
-                .overlay {
-                    if phase != .active {
-                        Color.midnight.ignoresSafeArea()
-                            .overlay(Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(Color.gold))
-                    }
-                }
+                .obscuredWhenInactive()
+        }
+    }
+}
+
+/// Covers content whenever the scene is not active. Sheets appear above the
+/// root view's overlay, so each applies it too.
+private struct Obscured: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if phase != .active {
+                Color.midnight.ignoresSafeArea()
+                    .overlay(Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(Color.gold))
+            }
+        }
+    }
+}
+
+extension View {
+    func obscuredWhenInactive() -> some View { modifier(Obscured()) }
+}
+
+/// Search, except on the Private board: a match there would confirm a
+/// guess about a masked clip.
+private struct HistorySearch: ViewModifier {
+    @ObservedObject var model: HistoryModel
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if model.board == .private {
+            content
+        } else {
+            content.searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always),
+                               prompt: "Search history, boards and OCR")
         }
     }
 }
@@ -44,7 +75,6 @@ private struct HistoryView: View {
     @State private var settings = false
     @State private var editing: Clip?
     @State private var deleting: Clip?
-    @State private var declassifying: Clip?
 
     var body: some View {
         NavigationStack {
@@ -66,8 +96,7 @@ private struct HistoryView: View {
                 }
                 history
                 HStack {
-                    Label(model.account?.enabled == true ? model.syncState : "Local history",
-                          systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")
+                    Label(model.syncState, systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")
                         .foregroundStyle(Color.muted).font(.footnote)
                     Spacer()
                     PasteButton(supportedContentTypes: [.image, .url, .plainText]) { providers in
@@ -80,7 +109,7 @@ private struct HistoryView: View {
             .background(Color.midnight)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    if model.account?.enabled == true {
+                    if model.sync.enabled {
                         if model.syncing {
                             ProgressView().accessibilityLabel("Syncing")
                         } else {
@@ -97,7 +126,7 @@ private struct HistoryView: View {
             }
             .navigationTitle("Draupnir")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search history, boards and OCR")
+            .modifier(HistorySearch(model: model))
             .task(id: model.query) {
                 do {
                     try await Task.sleep(for: .milliseconds(160))
@@ -106,19 +135,17 @@ private struct HistoryView: View {
                 catch { model.failure = error.localizedDescription }
             }
             .onChange(of: model.board) { Task { await model.load() } }
-            .sheet(isPresented: $settings) { SettingsView(model: model) }
-            .sheet(item: $editing) { EditView(model: model, clip: $0) }
+            .sheet(isPresented: $settings) { SettingsView(model: model).obscuredWhenInactive() }
+            .sheet(item: $editing) { EditView(model: model, clip: $0).obscuredWhenInactive() }
+            .sheet(item: Binding(get: { model.detail }, set: { if $0 == nil { model.closeDetail() } })) {
+                DetailView(model: model, detail: $0).obscuredWhenInactive()
+            }
             .alert("Delete from history?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
                 Button("Delete", role: .destructive) { Task { await model.delete(item) } }
                 Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("This also removes the item from paired devices when you sync.")
-            }
-            .alert("Not a secret?", isPresented: Binding(get: { declassifying != nil }, set: { if !$0 { declassifying = nil } }), presenting: declassifying) { item in
-                Button("Not a Secret") { Task { await model.declassify(item) } }
-                Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("This clip becomes ordinary history and syncs to your other devices.")
+            } message: { clip in
+                Text(clip.isPrivate ? "Remove this private clip from this device?"
+                     : "Remove this clip here? For synced history, deletion can reach other devices on the next sync with its account.")
             }
             .overlay(alignment: .bottom) {
                 if let message = model.message {
@@ -140,16 +167,16 @@ private struct HistoryView: View {
     private var boards: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
-                board("all", "History")
-                board("pinned", "Pinned")
-                ForEach(model.labels, id: \.self) { board($0, $0) }
-                board("staged", "Staged")
-                board("private", "Private")
+                board(.all, "History")
+                board(.pinned, "Pinned")
+                ForEach(model.labels, id: \.self) { board(.label($0), "#\($0)") }
+                board(.staged, "Staged")
+                board(.private, "Private")
             }.padding()
         }
     }
 
-    private func board(_ id: String, _ title: String) -> some View {
+    private func board(_ id: Board, _ title: String) -> some View {
         let selected = id == model.board
         return Button {
             model.board = id
@@ -167,7 +194,12 @@ private struct HistoryView: View {
                 if !model.ready {
                     if model.problems.all.isEmpty { ProgressView() }
                     else { Button("Try again") { Task { await model.refresh(userInitiated: true) } } }
-                } else if model.clips.isEmpty {
+                }
+                if model.ready && model.board == .private {
+                    Text("Private clips are masked and kept on this device only. There is no search here.")
+                        .font(.footnote).foregroundStyle(Color.muted)
+                }
+                if model.ready && model.clips.isEmpty {
                     ContentUnavailableView(
                         model.query.isEmpty ? "No clips yet" : "No results",
                         systemImage: "doc.on.clipboard",
@@ -195,12 +227,9 @@ private struct HistoryView: View {
 
     @ViewBuilder
     private func actions(_ clip: Clip) -> some View {
+        Button("Inspect…", systemImage: "eye") { Task { await model.inspect(clip) } }
         if clip.isPrivate {
-            Button(model.revealed.contains(clip.id) ? "Hide" : "Show", systemImage: "eye") {
-                Task { await model.toggleReveal(clip) }
-            }
             Button("Copy for one minute", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
-            Button("Not a secret…", systemImage: "checkmark.shield") { declassifying = clip }
         } else {
             Button("Copy original", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
             if !clip.isImage {
@@ -220,12 +249,12 @@ private struct HistoryView: View {
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(clip.created)), style: .relative)
             }.font(.caption).foregroundStyle(Color.muted)
-            if clip.isPrivate && !model.revealed.contains(clip.id) {
+            if clip.isPrivate {
                 Label(clip.masked, systemImage: "eye.slash").font(.subheadline).foregroundStyle(Color.muted)
             } else if clip.isImage {
-                ClipThumbnail(thumbnails: model.thumbnails, clip: clip).privacySensitive(clip.isPrivate)
+                ClipThumbnail(thumbnails: model.thumbnails, clip: clip)
             } else {
-                Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5).privacySensitive(clip.isPrivate)
+                Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5)
             }
             if clip.pinned || !clip.label.isEmpty || !clip.agent.isEmpty {
                 HStack {
@@ -242,7 +271,7 @@ private struct HistoryView: View {
 }
 
 /// A card's preview. Previews are cached by `Thumbnails`, so a card that
-/// scrolls back into view shows its preview without fetching it again.
+/// scrolls back into view rechecks privacy before using cached pixels.
 private struct ClipThumbnail: View {
     let thumbnails: Thumbnails
     let clip: Clip
@@ -268,14 +297,18 @@ private struct ClipThumbnail: View {
         .accessibilityLabel(failure ?? "\(clip.kind.uppercased()) image")
         .task(id: clip.id) {
             do {
-                image = try await thumbnails.image(for: clip)
+                let loaded = try await thumbnails.image(for: clip)
+                try Task.checkCancellation()
+                image = loaded
                 failure = nil
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
-                failure = HistoryModel.describe(error)
+                image = nil
+                failure = readable(error)
             }
         }
+        .onDisappear { image = nil }
     }
 }
 
@@ -312,8 +345,7 @@ private struct EditView: View {
                         Task { await model.edit(clip, pinned: pinned, label: value) }
                         dismiss()
                     }
-                    .disabled(trimmed.utf8.count > 128
-                              || (trimmed != clip.label && HistoryModel.builtInBoards.contains(trimmed.lowercased())))
+                    .disabled(trimmed.utf8.count > 128)
                 }
             }
             .onAppear { pinned = clip.pinned; label = clip.label }

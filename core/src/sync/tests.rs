@@ -363,9 +363,11 @@ impl State {
         if metadata.is_some()
             && row.is_some_and(|r| {
                 Some(r.nonce.as_str()) == expected
-                    && r.object
-                        .as_ref()
-                        .is_some_and(|key| !self.objects.contains_key(key))
+                    && r.object.as_ref().is_some_and(|key| {
+                        self.objects.get(key).is_none_or(|object| {
+                            self.size(r).is_some_and(|size| object.len() != size)
+                        })
+                    })
             })
         {
             return status(410);
@@ -950,8 +952,6 @@ impl Node {
         let mut store = self.store.borrow_mut();
         let store = &mut *store;
         let tx = store.db.transaction().unwrap();
-        tx.execute("UPDATE clips SET private=1,visible=0 WHERE id=?", [id])
-            .unwrap();
         Store::withdraw(&tx, store.archive.as_deref(), id).unwrap();
         tx.commit().unwrap();
     }
@@ -3036,5 +3036,150 @@ fn private_declassification_before_the_withdrawal_syncs_still_uses_a_new_id() ->
     assert!(!a.has(&id) && !b.has(&id));
     let new_id = b.query::<String>("SELECT id FROM clips");
     assert!(a.has(&new_id));
+    Ok(())
+}
+
+#[test]
+fn retry_a_missing_reissue_after_pruning_or_expiry_during_push() -> Result<()> {
+    for pruned in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let mut old = photo("old picture");
+        old["created"] = json!(now() - 40 * DAY);
+        let id = a.capture(old);
+        a.sync()?;
+        a.sync()?;
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        let source = a.store.borrow().blobs.join(&id);
+        let away = a.dir.path().join("unplugged");
+        std::fs::rename(&source, &away)?;
+        let other = a.capture(photo("later"));
+        let expire = {
+            let relay = relay.clone();
+            move || {
+                relay.advance(16 * DAY);
+                relay.sweep();
+                relay.state.borrow_mut().time = now();
+                if pruned {
+                    relay.prune();
+                }
+            }
+        };
+        if pruned {
+            expire();
+        } else {
+            *relay.before_push.borrow_mut() = Some(Box::new(expire));
+        }
+        let report = a.sync()?;
+        assert!(codes(&report).contains(&"attachment_unreadable".into()));
+        assert!(relay.row(&other).is_some());
+        assert_eq!(
+            a.query::<i64>("SELECT count(*) FROM pending WHERE retry_at>0"),
+            1
+        );
+        let calls = relay.routes("/v2/push");
+        a.sync()?;
+        assert_eq!(relay.routes("/v2/push"), calls);
+        std::fs::rename(&away, &source)?;
+        a.execute_sql("UPDATE pending SET retry_at=0", []);
+        a.execute_sql("UPDATE unapplied SET retry_at=0", []);
+        a.sync()?;
+        let new_id = replacement_id(&a.root(), &id);
+        assert!(a.has(&new_id) && relay.row(&new_id).unwrap().keep);
+    }
+    Ok(())
+}
+
+#[test]
+fn spool_budget_includes_rekeys_before_the_row_moves() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    std::fs::rename(&blobs, a.dir.path().join("unplugged"))?;
+    let id = a.capture(photo("frame"));
+    let other = a.capture(photo("second"));
+    let destination = Uuid::new_v4().to_string();
+    let used = || a.store(|s| store::spool_used(&s.db));
+    let before = used()?;
+    let key = || a.store(|s| s.copy_attachment(&id, &destination));
+    a.execute_sql(
+        "UPDATE clips SET spooled=? WHERE id=?",
+        params![store::SPOOL_LIMIT - 45, &other],
+    );
+    assert_eq!(code_of(key().unwrap_err()), STORAGE);
+    assert_eq!(used()?, store::SPOOL_LIMIT);
+    a.execute_sql("UPDATE clips SET spooled=46 WHERE id=?", [&other]);
+    key()?;
+    // A crash between writing and moving the row leaves a charged file.
+    assert_eq!(used()?, before + 45);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(used()?, before);
+    assert_eq!(a.store.borrow().full(&id)?["data"], b64(b"frame"));
+    Ok(())
+}
+
+#[test]
+fn private_repeat_with_a_failed_repair_still_withdraws_all_ordinary_copies() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    std::fs::rename(&blobs, a.dir.path().join("unplugged"))?;
+    let image = photo("frame");
+    let first = a.capture(image.clone());
+    let mut pinned = image.clone();
+    pinned["pinned"] = json!(true);
+    let recent = a.capture(pinned);
+    a.sync()?;
+    let path = a.store(|s| store::attachment(&s.db, &s.blobs, &recent))?;
+    std::fs::write(&path, b"broken")?;
+    a.execute_sql(
+        "UPDATE clips SET spooled=? WHERE id=?",
+        params![store::SPOOL_LIMIT - 45, &first],
+    );
+    let mut repeat = image.clone();
+    repeat["private"] = json!(true);
+    repeat["importId"] = json!("picture-1");
+    assert_eq!(
+        code_of(a.native("capture", repeat.clone()).unwrap_err()),
+        STORAGE
+    );
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM clips WHERE private AND NOT syncable"),
+        2
+    );
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM imports"), 0);
+    a.sync()?;
+    assert!(relay.row(&first).unwrap().deleted && relay.row(&recent).unwrap().deleted);
+    a.execute_sql("UPDATE clips SET spooled=45", []);
+    assert_eq!(a.native("capture", repeat)?["class"], "private");
+    assert_eq!(a.store.borrow().full(&recent)?["data"], image["data"]);
+    Ok(())
+}
+
+#[test]
+fn metadata_wrong_size_object_is_replaced_before_the_edit_is_acknowledged() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let image = photo(&"frame ".repeat(7500));
+    let id = a.capture(image.clone());
+    a.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    relay
+        .state
+        .borrow_mut()
+        .objects
+        .get_mut(&key)
+        .unwrap()
+        .pop();
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Art"}))?;
+    a.sync()?;
+    let repaired = relay.row(&id).unwrap();
+    assert_ne!(repaired.object.as_deref(), Some(key.as_str()));
+    assert!(repaired.metadata.is_none());
+    b.sync()?;
+    let item = b.store.borrow().full(&id)?;
+    assert_eq!(item["data"], image["data"]);
+    assert_eq!(item["label"], "Art");
     Ok(())
 }
