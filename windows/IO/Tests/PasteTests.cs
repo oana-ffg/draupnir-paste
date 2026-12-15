@@ -361,13 +361,18 @@ internal static class PasteTests
     {
         foreach (var op in new[] { "paste-once", "target", "slot.put", "slot.get", "slot.delete", "stage" })
         {
-            using var original = new CancellationTokenSource();
-            using var next = new CancellationTokenSource();
+            var sessions = new DesktopSessions();
             using var stop = new CancellationTokenSource();
             string name = Guid.NewGuid().ToString("N");
             using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
             int dispatches = 0, changes = 0;
-            var desktop = new Desktop { Session = original.Token, Querying = () => dispatches++ };
+            var desktop = new Desktop { Session = sessions.Agent, Querying = () => dispatches++ };
+            void Transition(bool leaving)
+            {
+                sessions.Change(leaving);
+                desktop.Session = sessions.Agent;
+            }
+
             Task<string> Answer(AgentRequest request, CancellationToken token) => AgentBroker.RespondAsync(request, _ =>
             {
                 dispatches++;
@@ -415,12 +420,13 @@ internal static class PasteTests
                 Private(raw, boundary);
             }
 
-            await Exchange("lock", () => { desktop.Session = next.Token; original.Cancel(); });
-            await Exchange("fresh", null);
-            // Revoke exchanges the source before it signals cancellation.
+            await Exchange("lock, disconnect or suspend", () => Transition(leaving: true));
+            await Exchange("fresh while locked", null);
+            await Exchange("unlock, reconnect or resume", () => Transition(leaving: false));
+            await Exchange("fresh after return", null);
+            // The desktop exchanges the source before it signals cancellation.
             using var replacement = new CancellationTokenSource();
             await Exchange("session exchange", () => desktop.Session = replacement.Token);
-            next.Cancel();
             await Exchange("shutdown", stop.Cancel);
         }
     }

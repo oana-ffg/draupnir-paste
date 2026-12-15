@@ -69,6 +69,7 @@ internal static class TransactionTests
         await Faults();
         await ExplicitCopy();
         await CopyLifetime();
+        await HumanSessionAsync();
         await Protection();
         await Rendering();
         await Cleanup();
@@ -288,6 +289,29 @@ internal static class TransactionTests
             Check(superseded ? busy.Board.Text == 7 : busy.Board.Data.Count == 0,
                 "a deferred clear only removes the partial copy it owns");
         }
+    }
+
+    private static async Task HumanSessionAsync()
+    {
+        using var f = new Fixture();
+        var sessions = new DesktopSessions();
+        var human = sessions.Human;
+        var agent = sessions.Agent;
+        sessions.Change(leaving: true);
+        Check(human.IsCancellationRequested && agent.IsCancellationRequested, "leaving interrupts both sessions");
+
+        human = sessions.Human;
+        agent = sessions.Agent;
+        f.Target.Prepared = () => sessions.Change(leaving: false);
+        Check((await f.Run(token: human)).Delivered && agent.IsCancellationRequested,
+            "a late unlock ends the old agent interval and preserves a human paste");
+        await f.Flow.CopyAsync(ct =>
+        {
+            sessions.Change(leaving: false);
+            return PrepareCopy(ct);
+        }, true, human);
+        Check(sessions.Human == human && !human.IsCancellationRequested && f.Board.Text == 2,
+            "a duplicate return leaves human copy and paste valid");
     }
 
     private static async Task CopyLifetime()
