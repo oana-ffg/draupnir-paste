@@ -79,9 +79,89 @@ pub(crate) fn attachment_key(history: &[u8; 32]) -> Zeroizing<[u8; 32]> {
         history,
     ))
 }
+pub(super) const SPOOL_LIMIT: i64 = 512 * 1024 * 1024;
+
+/// The spool follows the encrypted database, including when an app group
+/// moves. It is independent of changes to the configured attachment drive.
+pub(super) fn spool(db: &Connection) -> Result<PathBuf> {
+    let mut name = std::ffi::OsString::from(db.path().context("missing database path")?);
+    name.push(".spool");
+    Ok(PathBuf::from(name))
+}
+
+pub(super) fn attachment(db: &Connection, blobs: &Path, id: &str) -> Result<PathBuf> {
+    let local: bool = db.query_row("SELECT spooled>0 FROM clips WHERE id=?", [id], |r| r.get(0))?;
+    Ok(if local {
+        spool(db)?.join(id)
+    } else {
+        blobs.join(id)
+    })
+}
+
+/// Keep an encrypted file charged against the cap until it is removed.
+pub(super) fn retire_attachment(db: &Connection, blobs: &Path, id: &str) -> Result<PathBuf> {
+    let path = attachment(db, blobs, id)?;
+    archive::defer(db, &path)?;
+    db.execute(
+        "UPDATE garbage SET spooled=(SELECT spooled FROM clips WHERE id=?1) WHERE path=?2",
+        params![id, archive::path_str(&path)?],
+    )?;
+    Ok(path)
+}
+
+pub(super) fn spool_used(db: &Connection) -> Result<i64> {
+    Ok(db.query_row(
+        "SELECT coalesce((SELECT sum(spooled) FROM clips WHERE spooled>0),0)
+                    +coalesce((SELECT sum(spooled) FROM garbage WHERE spooled>0),0)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+impl Store {
+    fn stage_attachment(&self, id: &str, data: &[u8]) -> Result<(PathBuf, i64)> {
+        let sealed = encrypt(&self.key, data, id)?;
+        let mut size = 0;
+        let path = if self.blobs_ready() {
+            self.blobs.join(id)
+        } else {
+            size = sealed.len() as i64;
+            check(
+                spool_used(&self.db)? <= SPOOL_LIMIT - size,
+                sync::STORAGE,
+                "The local attachment spool is full. Reconnect storage.",
+            )?;
+            let root = spool(&self.db)?;
+            if !root.exists() {
+                fs::create_dir(&root)?;
+                archive::sync_dir(&root)?;
+            }
+            check(
+                fs::symlink_metadata(&root)?.is_dir(),
+                sync::STORAGE,
+                "Invalid attachment spool.",
+            )?;
+            root.join(id)
+        };
+        archive::stage(&self.db, &path, &[&sealed])?;
+        if size != 0 {
+            self.db.execute(
+                "UPDATE garbage SET spooled=? WHERE path=?",
+                params![size, archive::path_str(&path)?],
+            )?;
+        }
+        Ok((path, size))
+    }
+}
+
 /// Read and authenticate one attachment.
-pub(crate) fn read_attachment(blobs: &Path, key: &[u8; 32], id: &str) -> Result<Vec<u8>> {
-    let sealed = fs::read(blobs.join(id)).map_err(|_| {
+pub(crate) fn read_attachment(
+    db: &Connection,
+    blobs: &Path,
+    key: &[u8; 32],
+    id: &str,
+) -> Result<Vec<u8>> {
+    let sealed = fs::read(attachment(db, blobs, id)?).map_err(|_| {
         coded(
             "storage_unavailable",
             "Attachment unavailable. Reconnect the drive that holds it.",
@@ -610,7 +690,7 @@ impl Store {
     pub fn full(&self, id: &str) -> Result<Value> {
         let (mut value, blob) = self.metadata(id)?;
         if blob {
-            value["data"] = json!(b64(read_attachment(&self.blobs, &self.key, id)?));
+            value["data"] = json!(b64(read_attachment(&self.db, &self.blobs, &self.key, id)?));
         }
         Ok(value)
     }
@@ -748,13 +828,20 @@ impl Store {
         };
         let syncable = ordinary && clip.kind != "file";
         let blob = !clip.data.is_empty();
-        if blob {
-            archive::stage(
-                &self.db,
-                &self.blobs.join(&id),
-                &[&encrypt(&self.key, clip.data, &id)?],
-            )?;
-        }
+        let staged = if blob {
+            Some(self.stage_attachment(&id, clip.data).map_err(|error| {
+                if error.downcast_ref::<std::io::Error>().is_some() {
+                    coded(
+                        sync::STORAGE,
+                        "Could not save an attachment. Check storage access and available space.",
+                    )
+                } else {
+                    error
+                }
+            })?)
+        } else {
+            None
+        };
         // An import keeps its original date for display and ordering, but its
         // retention counts from now, so an old import never expires at once.
         let grace = match self.days()? {
@@ -797,8 +884,11 @@ impl Store {
                 DETECTOR,agent_blocked
             ],
         )?;
-        if blob {
-            archive::retain(&tx, &self.blobs.join(&id))?;
+        if let Some((path, size)) = staged {
+            if size > 0 {
+                tx.execute("UPDATE clips SET spooled=? WHERE id=?", params![size, id])?;
+            }
+            archive::retain(&tx, &path)?;
         }
         if !clip.import.is_empty() {
             tx.execute("INSERT INTO imports(origin) VALUES(?)", [clip.import])?;
@@ -933,10 +1023,11 @@ impl Store {
     /// attachment folder is offline nothing can be checked or written; the
     /// stored copy is assumed intact on the absent drive.
     fn repair_attachment(&self, id: &str, expected: &[u8; 32], data: &[u8]) -> Result<()> {
-        if !self.blobs_ready() {
+        let path = attachment(&self.db, &self.blobs, id)?;
+        if !path.parent().is_some_and(Path::is_dir) {
             return Ok(());
         }
-        if let Ok(stored) = read_attachment(&self.blobs, &self.key, id) {
+        if let Ok(stored) = read_attachment(&self.db, &self.blobs, &self.key, id) {
             let stored = Zeroizing::new(stored);
             let (kind, text): (String, String) =
                 self.db
@@ -947,11 +1038,7 @@ impl Store {
                 return Ok(());
             }
         }
-        archive::replace(
-            &self.db,
-            &self.blobs.join(id),
-            &[&encrypt(&self.key, data, id)?],
-        )
+        archive::replace(&self.db, &path, &[&encrypt(&self.key, data, id)?])
     }
 
     /// The storage folders in use: those of the last committed `paths`,
@@ -986,7 +1073,7 @@ impl Store {
             "clip",
         )?;
         check(blob, "invalid", "This clip has no attachment.")?;
-        let data = read_attachment(&self.blobs, &self.key, id).map_err(|error| {
+        let data = read_attachment(&self.db, &self.blobs, &self.key, id).map_err(|error| {
             error.context(Coded {
                 code: "storage_unavailable",
                 message: "The attachment could not be read or verified.".into(),
@@ -1075,7 +1162,7 @@ impl Store {
             return Err(coded("invalid", "only private clips move to the vault"));
         }
         if blob {
-            match read_attachment(&self.blobs, &self.key, id) {
+            match read_attachment(&self.db, &self.blobs, &self.key, id) {
                 Ok(data) => item["data"] = Value::String(b64(Zeroizing::new(data).as_slice())),
                 Err(error) => {
                     wipe(&mut item);
@@ -1320,7 +1407,7 @@ pub(crate) const EDIT_ALL: i64 = 7;
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
-         ON CONFLICT(id) DO UPDATE SET nonce=?2,
+         ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
            edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
         params![id, uuid::Uuid::new_v4().to_string(), edits],
     )?;
