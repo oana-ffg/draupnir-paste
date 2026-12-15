@@ -21,7 +21,7 @@ enum VaultSlot: String {
 
     /// Remove this slot's keys.
     func discard(_ store: KeyStore) throws {
-        for account in [privateKey, publicKey, enclave] { try store.delete(account) }
+        for account in [privateKey, enclave, publicKey] { try store.delete(account) }
     }
 }
 

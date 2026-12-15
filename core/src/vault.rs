@@ -36,6 +36,11 @@ pub fn binding(q: &Value) -> Result<Value> {
         let kem = kem_bytes(q.get("vaultMLKEM768"))?;
         let candidate = public_pin(&classical, kem.as_deref());
         reply["matches"] = json!(stored.as_ref() == Some(&candidate));
+        // A reset can identify the slot to protect even if the old enclave
+        // is gone. Opening the vault still requires the entire pin.
+        reply["classicalMatches"] = json!(stored.as_deref().is_some_and(|pin| {
+            pin == classical || pin.starts_with(&format!("v1:{classical}:"))
+        }));
     }
     Ok(reply)
 }
@@ -335,12 +340,12 @@ mod tests {
         q["publicKey"] = pair()["publicKey"].take();
         assert_eq!(
             dispatch(&q, false)?,
-            json!({"binding":"none","matches":false})
+            json!({"binding":"none","matches":false,"classicalMatches":false})
         );
         drop(Store::open(&q)?);
         assert_eq!(
             dispatch(&q, false)?,
-            json!({"binding":"classical","matches":true})
+            json!({"binding":"classical","matches":true,"classicalMatches":true})
         );
         let mut hybrid = q.clone();
         let generate = || {
@@ -357,17 +362,22 @@ mod tests {
         assert_eq!(dispatch(&q, false)?["matches"], true);
         drop(Store::open(&hybrid)?);
         assert_eq!(dispatch(&q, false)?["matches"], false);
+        // Missing or obsolete enclave hardware must not make the pinned
+        // Curve25519 key look like a stale reset candidate.
+        assert_eq!(dispatch(&q, false)?["classicalMatches"], true);
         let mut other = hybrid.clone();
         other["publicKey"] = pair()["publicKey"].take();
         assert_eq!(dispatch(&other, false)?["matches"], false);
+        assert_eq!(dispatch(&other, false)?["classicalMatches"], false);
         other = hybrid.clone();
         other["vaultMLKEM768"] = json!(generate());
         assert_eq!(dispatch(&other, false)?["matches"], false);
+        assert_eq!(dispatch(&other, false)?["classicalMatches"], true);
         other.as_object_mut().unwrap().remove("publicKey");
         assert_eq!(code_of(&dispatch(&other, false).unwrap_err()), "invalid");
         assert_eq!(
             dispatch(&hybrid, false)?,
-            json!({"binding":"hybrid","matches":true})
+            json!({"binding":"hybrid","matches":true,"classicalMatches":true})
         );
         Ok(())
     }

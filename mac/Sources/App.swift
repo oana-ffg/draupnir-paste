@@ -420,10 +420,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// The keys the vault is bound to; nil while it is unavailable.
-    private(set) var vaultKeys: VaultKeys? {
-        didSet { if let vaultKeys { selectedKeys = vaultKeys } }
-    }
-    private var selectedKeys: VaultKeys?
+    private(set) var vaultKeys: VaultKeys?
     private var resettingVault = false
 
     /// The Sensitive Vault became unavailable (with the reason) or ready (nil).
@@ -471,7 +468,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                           "This deletes \(entries) on this Mac; they cannot be recovered. If this Mac’s Keychain was "
                           + "restored from a backup, or the problem may be temporary, quit and reopen Draupnir instead.",
                           action: "Reset"), started == locks else { resettingVault = false; return }
-            let keys = profile.keys, usesEnclave = profile.enclave != nil, active = selectedKeys
+            let db = Startup.database(in: profile.directory)
+            let keys = profile.keys, usesEnclave = profile.enclave != nil
             authenticate("Reset the Sensitive Vault", cancelled: { [weak self] in self?.resettingVault = false }) { [weak self] context in
                 guard let self, self.locks == started else { self?.resettingVault = false; return }
                 self.vault.end()
@@ -484,7 +482,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          decapsulate: { try key.decapsulate($0) })
                         }
                     }
-                    return try Startup.resetVault(store: keys, context: context, enclave: enclave, active: active)
+                    return try Startup.resetVault(db: db, store: keys, context: context, enclave: enclave)
                 }) { [weak self] result in
                     guard let self else { return }
                     self.resettingVault = false
