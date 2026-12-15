@@ -1148,7 +1148,12 @@ struct IOTests {
         let swapped = DispatchSemaphore(value: 0)
         let disconnected = DispatchSemaphore(value: 0)
         let aborted = DispatchSemaphore(value: 0)
-        let service = try AgentSocket(lock: lock, handle: { request, deadline, connected in
+        let service = try AgentSocket(lock: lock, requestBudget: .seconds(1), handle: { request, deadline, connected in
+            if request == Data("expire".utf8) {
+                // Refuse only after the actual request deadline.
+                try check(DispatchSemaphore(value: 0).wait(timeout: deadline) == .timedOut)
+                return try JSONSerialization.data(withJSONObject: Paste.Abort(.expired, "Expired").refusal)
+            }
             if request == Data("cancel".utf8) {
                 let board = NSPasteboard.withUniqueName()
                 defer { board.releaseGlobally() }
@@ -1194,6 +1199,11 @@ struct IOTests {
         let handle = try connectClient()
         try handle.write(contentsOf: request)
         try check(try handle.readToEnd() == request)
+        let late = try connectClient()
+        try late.write(contentsOf: Data("expire\n".utf8))
+        guard let data = try late.readToEnd(), !data.isEmpty,
+              let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Check(line: #line) }
+        try check(reply["code"] as? String == "expired" && reply["status"] as? String == "aborted")
         let peer = try connectClient()
         try peer.write(contentsOf: Data("cancel\n".utf8))
         try check(swapped.wait(timeout: .now() + 5) == .success)
