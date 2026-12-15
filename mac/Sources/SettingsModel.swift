@@ -34,12 +34,16 @@ struct Shortcut: Equatable {
     init?(saved: [String: Any]?) {
         guard let key = saved?["key"] as? Int, let modifiers = saved?["modifiers"] as? Int, (0..<128).contains(key) else { return nil }
         self.init(keyCode: key, modifiers: modifiers)
+        if !valid { return nil }
     }
 
     var saved: [String: Any] { ["key": keyCode, "modifiers": modifiers] }
 
     /// Typing alone never triggers it: it needs ⌘, ⌃ or ⌥.
-    var valid: Bool { modifiers & (cmdKey | controlKey | optionKey) != 0 }
+    var valid: Bool {
+        let required = cmdKey | controlKey | optionKey
+        return (0..<128).contains(keyCode) && modifiers & required != 0 && modifiers & ~(required | shiftKey) == 0
+    }
 
     /// "⌃⌥⇧⌘" order, then what the key types (`character`) or its name.
     func title(character: (Int) -> String?) -> String {
@@ -96,29 +100,30 @@ enum CommandLineTool {
         [(URL(filePath: "/usr/local/bin", directoryHint: .isDirectory), false), (home.appending(path: ".local/bin"), true)]
     }
 
-    /// Link `helper` as `draupnir` in the first folder that is (or may be
-    /// created as) a writable directory. A symlink there is replaced; any other
-    /// file is never touched.
+    /// Never unlink a name in a shared directory. Creation cannot overwrite a
+    /// concurrent install. Only an exact link to this helper counts as success.
     static func install(_ helper: URL, into folders: [(url: URL, create: Bool)], path: [String]) throws -> Installed {
-        let files = FileManager.default
         for (folder, create) in folders {
-            var directory: ObjCBool = false
-            if !files.fileExists(atPath: folder.path, isDirectory: &directory) {
-                guard create else { continue }
-                try files.createDirectory(at: folder, withIntermediateDirectories: true)
-            } else if !directory.boolValue || !files.isWritableFile(atPath: folder.path) {
-                continue
+            if create { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+            let fd = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard fd >= 0 else {
+                if [ENOENT, EACCES, ENOTDIR, ELOOP].contains(errno) { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            defer { close(fd) }
             let link = folder.appending(path: "draupnir")
-            if (try? files.destinationOfSymbolicLink(atPath: link.path)) != nil {
-                try files.removeItem(at: link)
-            } else if files.fileExists(atPath: link.path) {
-                throw Failure("\(link.path) already exists and is not a link to Draupnir. Remove it, then try again.")
+            if symlinkat(helper.path, fd, "draupnir") != 0 {
+                if [EACCES, EPERM, EROFS].contains(errno) { continue }
+                guard errno == EEXIST else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
             }
-            try files.createSymbolicLink(at: link, withDestinationURL: helper)
+            var buffer = [UInt8](repeating: 0, count: Int(PATH_MAX))
+            let size = readlinkat(fd, "draupnir", &buffer, buffer.count)
+            guard size >= 0, size < buffer.count, buffer.prefix(size).elementsEqual(helper.path.utf8) else {
+                throw Failure("Cannot verify \(link.path) as a link to the bundled helper. Nothing was replaced.")
+            }
             return Installed(link: link, onPath: path.contains { URL(filePath: $0).standardizedFileURL.path == folder.standardizedFileURL.path })
         }
-        throw Failure("No folder to install into: \(folders.map(\.url.path).joined(separator: " and ")) cannot be written.")
+        throw Failure("Cannot write to any install folder in \(folders.map(\.url.path).joined(separator: ", ")).")
     }
 
     /// The folders new shells search: /etc/paths, /etc/paths.d and this app's PATH.
@@ -134,9 +139,7 @@ enum CommandLineTool {
 
     /// What Settings says after installing.
     static func message(_ installed: Installed) -> String {
-        let folder = installed.link.deletingLastPathComponent().path
-        return installed.onPath ? "Installed. Run draupnir --help in a new terminal."
-            : "Installed in \(folder), which is not on the system PATH. Add it to PATH in your shell profile, "
-            + "then run draupnir --help in a new terminal."
+        let estimate = installed.onPath ? "The folder appears on PATH." : "The folder may need adding to PATH."
+        return "Installed at \(installed.link.path). \(estimate) Check your shell with command -v draupnir."
     }
 }

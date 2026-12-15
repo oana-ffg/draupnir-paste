@@ -1,36 +1,47 @@
 import AppKit
 import Carbon.HIToolbox
 import CryptoKit
+import LocalAuthentication
 import Sparkle
-import UserNotifications
 
 final class HotKey {
-    private var reference: EventHotKeyRef?
-    /// The registered shortcut's title, for agents' `config`.
+    private let register: (Shortcut) throws -> EventHotKeyRef
+    private let unregister: (EventHotKeyRef) throws -> Void
+    private var current: (shortcut: Shortcut, reference: EventHotKeyRef)?
     private(set) var registered: String?
-    /// Register `shortcut`, replacing the current one only when that works.
+
     func install(_ shortcut: Shortcut, title: String) throws {
         guard shortcut.valid else { throw Failure("A shortcut needs ⌘, ⌃ or ⌥.") }
-        var key: EventHotKeyRef?
-        let id = EventHotKeyID(signature: 0x44524155, id: 1)
-        guard RegisterEventHotKey(UInt32(shortcut.keyCode), UInt32(shortcut.modifiers), id, GetApplicationEventTarget(), 0, &key) == noErr else {
-            throw Failure("Shortcut \(title) is unavailable. Quit competing clipboard apps or choose another shortcut.")
+        if current?.shortcut == shortcut { registered = title; return }
+        let key = try register(shortcut)
+        do {
+            _ = try suspend()
+        } catch {
+            let original = error
+            do { try unregister(key) }
+            catch { throw Failure("Two shortcuts may be active. Reopen Draupnir. " + error.localizedDescription) }
+            throw original
         }
-        suspend()
-        reference = key
+        current = (shortcut, key)
         registered = title
     }
 
-    /// No shortcut, while a new one is recorded.
-    func suspend() {
-        if let reference { UnregisterEventHotKey(reference) }
-        reference = nil
+    func suspend() throws -> Bool {
+        guard let current else { return false }
+        try unregister(current.reference)
+        self.current = nil
         registered = nil
+        return true
     }
 
-    init() {
+    init(register: @escaping (Shortcut) throws -> EventHotKeyRef, unregister: @escaping (EventHotKeyRef) throws -> Void) {
+        self.register = register
+        self.unregister = unregister
+    }
+
+    convenience init() {
         var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+        let handler = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var id = EventHotKeyID()
             guard GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                     nil, MemoryLayout<EventHotKeyID>.size, nil, &id) == noErr,
@@ -38,10 +49,21 @@ final class HotKey {
             DispatchQueue.main.async { (NSApp.delegate as? App)?.toggleDrawer() }
             return noErr
         }, 1, &event, nil, nil)
+        self.init(register: { shortcut in
+            guard handler == noErr else { throw Failure("Cannot receive drawer shortcuts (\(handler)). Reopen Draupnir.") }
+            var key: EventHotKeyRef?
+            let id = EventHotKeyID(signature: 0x44524155, id: 1)
+            let result = RegisterEventHotKey(UInt32(shortcut.keyCode), UInt32(shortcut.modifiers), id, GetApplicationEventTarget(), 0, &key)
+            guard result == noErr, let key else { throw Failure("Shortcut unavailable (\(result)). Choose another shortcut.") }
+            return key
+        }, unregister: { key in
+            let result = UnregisterEventHotKey(key)
+            guard result == noErr else { throw Failure("Cannot release the drawer shortcut (\(result)).") }
+        })
     }
 }
 
-final class App: NSObject, NSApplicationDelegate {
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let profile: Profile
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var preferences: Preferences { profile.preferences }
@@ -62,8 +84,10 @@ final class App: NSObject, NSApplicationDelegate {
         return problems
     }()
 
-    init(profile: Profile) {
+    init(profile: Profile, hotkey: HotKey? = nil) {
         self.profile = profile
+        super.init()
+        if let hotkey { self.hotkey = hotkey }
     }
 
     func toggleDrawer() {
@@ -91,13 +115,11 @@ final class App: NSObject, NSApplicationDelegate {
         settingsWindow = window
         return window
     }
-    lazy var thumbnails = Thumbnails()
-    lazy var vault = VaultSession { reason, cancelled, unlocked in
-        authenticate(reason, cancelled: cancelled, completion: unlocked)
-    }
+    lazy var vault = VaultSession { context, reason, done in evaluate(context, reason, done: done) }
     lazy var cloud: Cloud = {
         let cloud = Cloud(self)
         cloud.changed = { [weak self] in self?.settingsWindow?.syncChanged() }
+        cloud.devicesChanged = { [weak self] in self?.settingsWindow?.syncDevicesChanged() }
         return cloud
     }()
     var updater: SPUStandardUpdaterController?
@@ -137,17 +159,25 @@ final class App: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async { [weak self] in self?.captured(result) }
     }, agentProblem: { [weak self] message in
         DispatchQueue.main.async { [weak self] in self?.problems.report(.agents, code: "error", message) }
+    }, audit: { [weak self] request in
+        try Core.call(request)
+        DispatchQueue.main.async { [weak self] in self?.drawer?.changed() }
     })
 
     /// Copies not saved since the user last dismissed them, by reason.
-    private var skipped: [String: Int] = [:]
+    private lazy var skipped = preferences.dictionary(.skipped) as? [String: Int] ?? [:]
 
     private func captured(_ result: Result<JSON, Error>) {
         do {
             announce(try result.get())
             historyChanged()
         } catch {
-            skip(error.localizedDescription)
+            if error.coreCode == .storageUnavailable {
+                skip("Attachment storage is unavailable. Reconnect the image drive and copy again.")
+            } else {
+                skip("History could not save the copy.")
+                problems.report(.history, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
+            }
         }
     }
 
@@ -170,6 +200,7 @@ final class App: NSObject, NSApplicationDelegate {
             case .unsupported: skip("In a format Draupnir does not keep.")
             case .backlog: skip("Arrived while earlier images were still being saved.")
             case .unknownOrigin: skip("Copied while no app could be named, so excluded apps could not be checked.")
+            case .localTimeout: skip("An app took too long to supply a copy. Copy it again.")
             case .remoteTimeout: skip("A Universal Clipboard copy took too long to arrive.")
             }
         case .access(.allowed), .access(.undecided): problems.clear(.clipboard)
@@ -188,9 +219,16 @@ final class App: NSObject, NSApplicationDelegate {
     /// Count a copy that was not saved, until the user dismisses the list.
     private func skip(_ reason: String) {
         skipped[reason, default: 0] += 1
+        preferences.set(skipped, .skipped)
+        showSkipped()
+    }
+
+    private func showSkipped() {
+        guard !skipped.isEmpty else { return problems.clear(.capture) }
         let lines = skipped.sorted { $0.key < $1.key }.map { "\($0.value) × \($0.key)" }
         problems.report(.capture, code: "error", "Copies not saved: " + lines.joined(separator: " "),
                         action: .init(title: "Dismiss") { [weak self] in
+            self?.preferences.set(nil, .skipped)
             self?.skipped = [:]
             self?.problems.clear(.capture)
         })
@@ -237,14 +275,15 @@ final class App: NSObject, NSApplicationDelegate {
         if error is Startup.MissingHistoryKey || error.coreCode == .unauthorized {
             let fresh = confirm("Draupnir cannot open your clipboard history",
                                 "\(error.localizedDescription)\n\nIf this Mac’s Keychain was restored from a backup, quit and restore the "
-                                + "original Keychain. Otherwise Draupnir can rename the old history, keeping it, and start a new, empty one.",
+                                + "original Keychain. Otherwise Draupnir can keep the old history and start fresh in a separate image "
+                                + "folder. Archiving and sync will be off. The pairing stays saved until you choose what to do.",
                                 action: "Move Aside and Start Fresh", cancel: "Quit")
             guard fresh else { return NSApp.terminate(nil) }
             do {
                 let stamp = DateFormatter()
                 stamp.locale = Locale(identifier: "en_US_POSIX")
                 stamp.dateFormat = "yyyyMMdd-HHmmss"
-                let moved = try Startup.moveAside(Startup.database(in: profile.directory), stamp: stamp.string(from: .now))
+                let moved = try Startup.moveAside(profile, stamp: stamp.string(from: .now))
                 status("The old history was kept as \(moved.lastPathComponent) in the Draupnir folder.")
                 openHistory()
             } catch {
@@ -264,17 +303,21 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func started(_ opened: Startup.Opened) {
         problems.set(.history, opened.problems)
+        showSkipped()
+        vaultKeys = opened.vault
         vaultChanged(reason: opened.vaultReason)
         cloud.restore()
         seedExcludedApps()
         configureIO()
         io.startCapture()
         if let instance {
-            do { try io.listen(instance) }
+            do { try io.listen(instance); problems.clear(.agents) }
             catch { problems.report(.agents, code: "error", "Agents cannot reach Draupnir. \(error.localizedDescription)") }
         }
         ready = true
         registerShortcut()
+        NotificationCenter.default.addObserver(self, selector: #selector(layoutChanged),
+            name: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil)
         if let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String,
            Data(base64Encoded: key)?.count == 32 {
             // The probe loads the updater but never lets it reach the network.
@@ -287,6 +330,8 @@ final class App: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(lock),
             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(resume),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         maintenance = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.maintain() }
         resume()
         if profile.probe { finishProbe() }
@@ -308,8 +353,8 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        drawer?.quitting()
         if ready { io.stop() }
+        deletions.finish()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -317,19 +362,36 @@ final class App: NSObject, NSApplicationDelegate {
         return true
     }
 
-    @objc private func lock() {
+    /// Counts locks, sleeps and session resignations, so work started
+    /// before one (a pairing code on its way, say) is not shown after it.
+    private(set) var locks = 0
+
+    @objc func lock() {
+        locks += 1
+        settingsWindow?.cancelRecording()
+        cloud.pairingPanel?.withdraw()
+        if !io.clearConcealed() { status("Clearing the concealed copy as soon as the current clipboard operation ends.") }
         drawer?.hide()
         vault.end()
     }
-    @objc private func resume() { maintain(); cloud.syncNow() }
+    /// Launch, wake and unlock. Sync settings that could not be read are read again first.
+    @objc func resume() {
+        problems.checkDeadlines()
+        io.checkExpiry()
+        if cloud.state == .unknown { cloud.restore() }
+        maintain()
+        cloud.syncNow()
+    }
 
     /// Hourly, and again at once while the core has more to do. Each call is
     /// a bounded batch, and other core requests queued meanwhile go first.
     /// Items that failed to archive are picked again first, so after a
     /// failure the next attempt waits for the hourly run instead of spinning.
+    /// While it is unknown whether sync is on, maintenance waits: expiring
+    /// with the wrong mode can delete what sync still has to send.
     private func maintain() {
-        let syncEnabled = cloud.enabled
-        Core.background({ try Core.call(["op": "maintain", "syncEnabled": syncEnabled]) }) { [weak self] result in
+        guard let batch = cloud.maintenanceBatch() else { return }
+        Core.background(batch) { [weak self] result in
             guard let self else { return }
             do {
                 let reply = try result.get()
@@ -338,12 +400,28 @@ final class App: NSObject, NSApplicationDelegate {
                 }
                 let found = Problems.parse(reply)
                 problems.set(.maintenance, found)
+                if !more && found.isEmpty {
+                    for source in [Problems.Source.deletion, .archive, .mutation, .paths] {
+                        if problems.entries[source]?.allSatisfy({ $0.code == "storage_unavailable" }) == true {
+                            problems.clear(source)
+                        }
+                    }
+                }
                 if more && !found.contains(where: { $0.code == "archive_failed" }) { maintain() }
+            } catch is Cloud.Superseded {
+                maintain()
             } catch {
                 problems.report(.maintenance, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
             }
         }
     }
+
+    /// The keys the vault is bound to; nil while it is unavailable.
+    private(set) var vaultKeys: VaultKeys? {
+        didSet { if let vaultKeys { selectedKeys = vaultKeys } }
+    }
+    private var selectedKeys: VaultKeys?
+    private var resettingVault = false
 
     /// The Sensitive Vault became unavailable (with the reason) or ready (nil).
     private func vaultChanged(reason: String?) {
@@ -352,8 +430,29 @@ final class App: NSObject, NSApplicationDelegate {
                         action: .init(title: "Reset Sensitive Vault…") { [weak self] in self?.resetVault() })
     }
 
+    /// A vault operation found the private key missing or wrong. The vault
+    /// stays unavailable from now on, also after a restart, until it is reset.
+    private func vaultDamaged(_ damage: VaultKeyDamage) {
+        guard vaultKeys?.tag == damage.tag else { return }
+        vault.end()
+        vaultKeys = nil
+        preferences.set(Array(Set(preferences.strings(.vaultDamaged)).union([damage.tag])).sorted(), .vaultDamaged)
+        vaultChanged(reason: damage.localizedDescription + " New possible secrets stay Private.")
+    }
+
+    /// A vault operation failed. Keychain and Secure Enclave failures end the
+    /// session, so the next use asks again; a missing or wrong key is damage.
+    func vaultResult<T>(_ result: Result<T, Error>, context: LAContext?) {
+        guard let context, case .failure(let error) = result else { return }
+        if let damage = error as? VaultKeyDamage { return vaultDamaged(damage) }
+        if error.coreCode == nil, vault.context === context { vault.end() }
+    }
+
     /// Discard the vault's entries and give it new keys, after saying what is lost and authenticating.
     private func resetVault() {
+        guard !resettingVault else { return }
+        resettingVault = true
+        let started = locks
         Core.background({ try Core.call(["op": "vaultSummary"]) }) { [weak self] result in
             guard let self else { return }
             let entries: String
@@ -363,27 +462,35 @@ final class App: NSObject, NSApplicationDelegate {
             // The count is only for the warning; the reset itself does not depend on it.
             case .success(nil), .failure: entries = "all its entries"
             }
-            guard confirm("Reset the Sensitive Vault?",
+            guard started == locks, confirm("Reset the Sensitive Vault?",
                           "This deletes \(entries) on this Mac; they cannot be recovered. If this Mac’s Keychain was "
                           + "restored from a backup, or the problem may be temporary, quit and reopen Draupnir instead.",
-                          action: "Reset") else { return }
-            let keys = profile.keys, usesEnclave = profile.enclave != nil
-            authenticate("Reset the Sensitive Vault") { [weak self] context in
+                          action: "Reset"), started == locks else { resettingVault = false; return }
+            let keys = profile.keys, usesEnclave = profile.enclave != nil, active = selectedKeys
+            authenticate("Reset the Sensitive Vault", cancelled: { [weak self] in self?.resettingVault = false }) { [weak self] context in
+                guard let self, self.locks == started else { self?.resettingVault = false; return }
+                self.vault.end()
                 Core.background({
                     var enclave: (() throws -> Startup.EnclaveKey)?
                     if #available(macOS 26, *), usesEnclave {
                         enclave = {
                             let key = try VaultEnclave.create(context)
-                            return .init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation)
+                            return .init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation,
+                                         decapsulate: { try key.decapsulate($0) })
                         }
                     }
-                    try Startup.resetVault(store: keys, enclave: enclave)
+                    return try Startup.resetVault(store: keys, context: context, enclave: enclave, active: active)
                 }) { [weak self] result in
+                    guard let self else { return }
+                    self.resettingVault = false
                     do {
-                        try result.get()
-                        self?.vaultChanged(reason: nil)
-                        self?.status("The Sensitive Vault was reset.")
-                    } catch { self?.alert(error.localizedDescription) }
+                        let reset = try result.get()
+                        self.vaultKeys = reset.keys
+                        self.preferences.set(nil, .vaultDamaged)
+                        self.vaultChanged(reason: nil)
+                        if let unfinished = reset.unfinished { self.problems.report(.vault, code: "error", unfinished) }
+                        self.status("The Sensitive Vault was reset.")
+                    } catch { self.alert(error.localizedDescription) }
                 }
             }
         }
@@ -405,15 +512,21 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     /// Use and save a new drawer shortcut; the old one stays when it cannot be registered.
-    func installShortcut(_ new: Shortcut) throws {
+    func installShortcut(_ new: Shortcut, preset: Int? = nil) throws {
         try hotkey.install(new, title: title(of: new))
-        preferences.set(new.saved, .hotkey)
-        preferences.set(nil, .shortcut)
+        preferences.set(preset == nil ? new.saved : nil, .hotkey)
+        preferences.set(preset, .shortcut)
         problems.clear(.shortcut)
     }
 
     /// While Settings records a shortcut, the current one must not open the drawer.
-    func suspendShortcut() { hotkey.suspend() }
+    func suspendShortcut() throws -> Bool { try hotkey.suspend() }
+
+    @objc private func layoutChanged() {
+        settingsWindow?.cancelRecording()
+        registerShortcut()
+        settingsWindow?.showShortcut()
+    }
 
     func title(of shortcut: Shortcut) -> String {
         shortcut.title { KeyLayout.character(of: CGKeyCode($0)) }
@@ -462,13 +575,13 @@ final class App: NSObject, NSApplicationDelegate {
             let outcome = try result.get()
             switch outcome.status {
             case .restored where outcome.delivered == false:
-                status("Pasted, but the app did not ask for the content. Check the destination.")
+                status("Paste requested. No clipboard read was observed. Check the destination.")
             case .superseded where outcome.delivered == false:
                 status("The clipboard changed during the paste. Check the destination.")
-            case .restored, .superseded: break
-            case .restoreFailed: status("Pasted, but the previous clipboard could not be put back.")
-            case .kept: status("Pasted. The clip stays on the clipboard.")
-            case .cleared: status("Pasted. The clipboard was cleared, because its previous content could not be put back.")
+            case .restored, .superseded: status("Paste requested. Check the destination.")
+            case .restoreFailed: status("Paste requested. The previous clipboard could not be put back. Check the destination.")
+            case .kept: status("Paste requested. Check the destination. The clip stays on the clipboard.")
+            case .cleared: status("Paste requested. Check the destination. The clipboard was cleared.")
             }
         } catch {
             status(error.localizedDescription)
@@ -478,23 +591,11 @@ final class App: NSObject, NSApplicationDelegate {
     /// A failure of something the user just did. Background failures go to `problems`.
     func alert(_ message: String) { confirm("Draupnir", message) }
 
-    /// A system notification for a problem that needs attention.
+    /// A notification for a problem that needs attention; a failure to show it is a problem too.
     private func notify(_ message: String) {
-        let center = UNUserNotificationCenter.current()
-        let failed = { [weak self] (error: Error) in
+        profile.notify(message) { [weak self] error in
             DispatchQueue.main.async {
                 self?.problems.report(.notifications, code: "error", "Draupnir could not show a notification. \(error.localizedDescription)")
-            }
-        }
-        center.requestAuthorization(options: [.alert]) { granted, error in
-            if let error { return failed(error) }
-            // Declined: the problem still shows in the menu.
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Draupnir"
-            content.body = message
-            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
-                if let error { failed(error) }
             }
         }
     }
@@ -504,12 +605,38 @@ final class App: NSObject, NSApplicationDelegate {
         settings.present()
     }
 
+    /// The user's deletions, from the drawer and Delete Last.
+    lazy var deletions: Deletions = {
+        let deletions = Deletions()
+        deletions.changed = { [weak self] answer in self?.deletionsChanged(answer) }
+        return deletions
+    }()
+
+    private func deletionsChanged(_ answer: Result<JSON, Error>?) {
+        refreshMenu()
+        guard let answer else { return drawer?.deletionsChanged() ?? () }
+        do {
+            let reply = try answer.get()
+            if reply["problems"] != nil { deletionCommitted(Problems.parse(reply)) }
+        } catch { alert(Deletions.failure(error)) }
+        // Shows the item again when its deletion failed.
+        drawer?.reload()
+    }
+
+    func deletionCommitted(_ found: [Problems.Problem]) {
+        // A separate deletion cannot establish that an earlier cleanup succeeded.
+        if !found.isEmpty { problems.set(.deletion, found) }
+        status(cloud.enabled ? "Deleted here. Sync pending." : "Deleted here.")
+        cloud.modified()
+    }
+
     func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }
 
     /// The result of something the user changed: the drawer shows it at once.
     func changed(_ result: Result<JSON, Error>) {
         do {
-            _ = try result.get()
+            let reply = try result.get()
+            if reply["problems"] != nil { problems.set(.mutation, Problems.parse(reply)) }
             drawer?.reload()
             cloud.modified()
         } catch { alert(error.localizedDescription) }
@@ -519,6 +646,17 @@ final class App: NSObject, NSApplicationDelegate {
     private func historyChanged() {
         drawer?.changed()
         cloud.modified()
+    }
+
+    static func captureStatus(paused: Bool, secureInput: Bool) -> String {
+        if secureInput { return "Capture paused • Secure Keyboard Entry is active" }
+        return paused ? "Capture paused" : "Capture active"
+    }
+
+    private weak var captureItem: NSMenuItem?
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        captureItem?.title = Self.captureStatus(paused: paused, secureInput: io.secureInput)
     }
 
     func refreshMenu() {
@@ -535,21 +673,13 @@ final class App: NSObject, NSApplicationDelegate {
             }
         }
         if !found.isEmpty { menu.addItem(.separator()) }
+        menu.delegate = self
+        captureItem = menu.addItem(withTitle: Self.captureStatus(paused: paused, secureInput: io.secureInput),
+                                   action: nil, keyEquivalent: "")
         menu.addItem(ActionItem("Show Draupnir") { [weak self] in self?.toggleDrawer() })
         menu.addItem(ActionItem(paused ? "Resume capture" : "Pause capture") { [weak self] in self?.togglePause() })
-        menu.addItem(ActionItem("Delete last item…") { [weak self] in
-            Core.background({ try Core.call(["op": "list", "limit": 1]) }) { result in
-                do {
-                    let response = try result.get()
-                    guard let id = (response["items"] as? [JSON])?.first?.string("id") else {
-                        confirm("No items", "History is empty."); return
-                    }
-                    if confirm("Delete the latest regular item?", "This bypasses archival.", action: "Delete") {
-                        self?.change(["op": "delete", "id": id])
-                    }
-                } catch { self?.alert(error.localizedDescription) }
-            }
-        })
+        menu.addItem(ActionItem("Delete Last Item…") { [weak self] in self?.deleteLast() })
+        if deletions.pending != nil { menu.addItem(ActionItem("Undo Delete") { [weak self] in self?.deletions.undo() }) }
         menu.addItem(.separator())
         menu.addItem(withTitle: message, action: nil, keyEquivalent: "")
         menu.addItem(ActionItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
@@ -558,6 +688,25 @@ final class App: NSObject, NSApplicationDelegate {
         statusItem.button?.image = Self.icon(problems: found.count)
         statusItem.button?.toolTip = found.isEmpty ? message : "\(message)\n\(found.count) problem(s)"
         statusItem.button?.appearsDisabled = paused
+    }
+
+    /// Delete the newest item the drawer would show first, after naming it,
+    /// with the drawer's undo.
+    private func deleteLast() {
+        let hidden = deletions.hidden
+        Core.background({ try LatestItem.first(excluding: hidden) }) { [weak self] result in
+            guard let self else { return }
+            do {
+                guard let item = try result.get(), !self.deletions.hidden.contains(item.string("id")) else {
+                    confirm("No items", "No regular history item is available.")
+                    return
+                }
+                guard confirm("Delete the latest item?", LatestItem.describe(item, now: .now) + " Deleted items are not "
+                              + "archived. You can undo for \(Int(self.deletions.undoWindow)) seconds.", action: "Delete")
+                else { return }
+                self.deletions.delete(id: item.string("id"), request: ["op": "delete", "id": item.string("id")])
+            } catch { self.alert(error.localizedDescription) }
+        }
     }
 
     /// The menu bar icon, badged while there are problems.

@@ -12,7 +12,7 @@ enum DrawerTab: Hashable {
         switch self {
         case .all: "All"
         case .pinned: "Pinned"
-        case .board(let label): label
+        case .board(let label): "• " + label
         case .staged: "Staged"
         case .private: "Private"
         case .vault: "Vault"
@@ -26,11 +26,18 @@ enum DrawerTab: Hashable {
         switch self {
         case .all: "all"
         case .pinned: "pinned"
-        case .board(let label): label
+        case .board: "all"
         case .staged: "staged"
         case .private: "private"
         case .vault, .archive, .activity: nil
         }
+    }
+
+    func list(query: String, before: JSON?, limit: Int) -> JSON {
+        var request: JSON = ["op": "list", "board": board ?? "all", "query": self == .private ? "" : query, "limit": limit]
+        if case .board(let label) = self { request["label"] = label }
+        if let before { request["before"] = before }
+        return request
     }
 
     /// Pinned and the boards offer New Prefill…; the board is its default label.
@@ -51,12 +58,7 @@ enum DrawerTab: Hashable {
 
 /// What the drawer may do with a clip.
 enum ClipRules {
-    /// Kinds the core shares with agents (`grant`); never private clips.
-    private static let shareable: Set<String> = ["text", "url", "color", "html", "rtf"]
-
-    static func canSend(_ clip: JSON) -> Bool {
-        clip["private"] as? Bool != true && shareable.contains(clip.string("kind"))
-    }
+    static func canSend(_ clip: JSON) -> Bool { clip["grantable"] as? Bool == true }
 
     /// New Prefill…: text the user types, kept as a clip with an optional
     /// board label and pinned unless they say otherwise.
@@ -121,21 +123,32 @@ enum ArchiveIndex {
 /// The Activity tab's tables: every field is untrusted plain text from agents.
 enum ActivityRows {
     static let auditColumns = ["Time", "Agent", "Operation", "Purpose", "Item", "Outcome"]
-    static let slotColumns = ["Slot", "Agent", "Purpose", "Size", "Expires", "Content"]
+    static let slotColumns = ["Slot", "Agent", "Purpose", "Size", "Expires"]
 
     static func audit(_ entry: JSON, now: Date) -> [String] {
         let outcome = entry.string("outcome")
+        let status: String
+        if entry.string("op") == "paste-once", outcome == "ok" {
+            switch entry.string("delivery") {
+            case "delivered": status = "Read observed"
+            case "not_requested": status = "No read observed"
+            case "refused": status = "Refused • " + entry.string("code")
+            default: status = "Approved • no report"
+            }
+        } else {
+            status = outcome.isEmpty ? "Running" : outcome == "ok" ? "OK" : outcome
+        }
         return [time(entry["created"], now: now),
                 entry.string("agent").isEmpty ? "Draupnir" : entry.string("agent"),
                 entry.string("op"), entry.string("purpose"), entry.string("item"),
-                outcome.isEmpty ? "Running" : outcome == "ok" ? "OK" : outcome]
+                status]
     }
 
     static func slot(_ entry: JSON, now: Date) -> [String] {
         let size = ByteCountFormatter.string(fromByteCount: Int64((entry["bytes"] as? NSNumber)?.intValue ?? 0),
                                              countStyle: .file)
         return [entry.string("name"), entry.string("agent"), entry.string("purpose"), size,
-                time(entry["expires"], now: now), entry["concealed"] as? Bool == true ? "Concealed" : "Text"]
+                time(entry["expires"], now: now)]
     }
 
     private static func time(_ value: Any?, now: Date) -> String {
@@ -143,5 +156,24 @@ enum ActivityRows {
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .abbreviated
         return formatter.localizedString(for: Date(timeIntervalSince1970: seconds.doubleValue), relativeTo: now)
+    }
+}
+
+/// Return repeats the precise action that prompted the warning, even when
+/// a numbered shortcut or context menu chose a different card.
+struct PasteIntent: Equatable {
+    let id: String
+    let mode: String
+    let target: String
+    let concealed: Bool
+}
+
+struct PasteWarning {
+    let intent: PasteIntent
+    let generation: Int
+    let reason: ClipboardSnapshot.Unrestorable
+
+    func accepts(_ choice: PasteIntent, _ snapshot: ClipboardSnapshot) -> Bool {
+        intent == choice && generation == snapshot.changeCount && reason == snapshot.unrestorable
     }
 }

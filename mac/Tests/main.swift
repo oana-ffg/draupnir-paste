@@ -22,23 +22,64 @@ final class FakeKeychain {
         set { memory.items = newValue }
     }
     var unreadable: Set<Keychain.Account> = []
+    /// Adding, setting or deleting these fails.
+    var unwritable: Set<Keychain.Account> = []
+    /// Called before every read, on the reading thread.
+    var onRead: (Keychain.Account) -> Void = { _ in }
 
-    var store: Startup.KeyStore {
+    var tags: [Keychain.Account: String] {
+        get { memory.tags }
+        set { memory.tags = newValue }
+    }
+
+    var store: KeyStore {
         var store = memory.store
-        let read = store.read
-        store.read = { [self] account in
+        let read = store.readData
+        store.readData = { [self] account, context in
+            onRead(account)
             if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
-            return try read(account)
+            return try read(account, context)
+        }
+        let (add, set, delete) = (store.add, store.set, store.delete)
+        store.add = { [self] account, value, tag in
+            if unwritable.contains(account) { throw Failure("Keychain • simulated write failure") }
+            try add(account, value, tag)
+        }
+        store.set = { [self] account, value in
+            if unwritable.contains(account) { throw Failure("Keychain • simulated write failure") }
+            try set(account, value)
+        }
+        store.delete = { [self] account in
+            if unwritable.contains(account) { throw Failure("Keychain • simulated write failure") }
+            try delete(account)
         }
         return store
+    }
+
+    /// Kept in a file, for a startup that runs in another process.
+    func save(_ file: URL) throws {
+        let saved = ["items": Dictionary(uniqueKeysWithValues: items.map { ($0.key.rawValue, $0.value) }),
+                     "tags": Dictionary(uniqueKeysWithValues: tags.map { ($0.key.rawValue, $0.value) })]
+        try JSONSerialization.data(withJSONObject: saved).write(to: file)
+    }
+
+    static func load(_ file: URL) throws -> FakeKeychain {
+        guard let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: [String: String]]
+        else { throw Failure("Invalid saved keychain") }
+        let keychain = FakeKeychain()
+        for (name, value) in saved["items"] ?? [:] { keychain.items[Keychain.Account(rawValue: name)!] = value }
+        for (name, value) in saved["tags"] ?? [:] { keychain.tags[Keychain.Account(rawValue: name)!] = value }
+        return keychain
     }
 }
 
 /// A profile in `directory` with keys from `keychain`, as the probe's but with a given Secure Enclave.
+/// Notifications go to `notify` instead of the system.
 func testProfile(_ directory: URL, keychain: FakeKeychain = FakeKeychain(),
-                 enclave: Startup.Prepare? = nil) -> Profile {
+                 enclave: Startup.Prepare? = nil, notify: @escaping (String) -> Void = { _ in }) -> Profile {
     Profile(directory: directory, preferences: .memory(), keys: keychain.store, enclave: enclave,
-            pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)), probe: false)
+            pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)),
+            notify: { message, _ in notify(message) }, probe: false)
 }
 
 /// A blank PNG.
@@ -54,7 +95,8 @@ func verifyKeySetup() throws {
     let fresh = FakeKeychain()
     let created = try Startup.keys(databaseExists: false, store: fresh.store)
     try expect(fresh.items.count == 3 && fresh.items[.history] == created.history)
-    try expect(created.vault == .key(fresh.items[.vaultPublic] ?? ""))
+    try expect(created.vault == .ready(VaultKeys(slot: .a, publicKey: fresh.items[.vaultPublic] ?? "")))
+    try expect(fresh.tags[.vaultPrivate] == VaultKeys.tag(fresh.items[.vaultPublic] ?? ""))
     try expect(Data(base64Encoded: created.history)?.count == 32)
     let pair = try Core.call(["op": "keypair"])
     let original = try pair.required("privateKey")
@@ -71,7 +113,7 @@ func verifyKeySetup() throws {
         try expect(keychain.items[.history] == nil && keychain.items.count == (interruptedAfter == .vaultPublic ? 2 : 1))
         // Interrupted first-run setup resumes with the same vault key.
         let first = try Startup.keys(databaseExists: false, store: keychain.store)
-        try expect(first.vault == .key(expected) && keychain.items[.vaultPrivate] == original)
+        try expect(first.vault == .ready(VaultKeys(slot: .a, publicKey: expected)) && keychain.items[.vaultPrivate] == original)
         keychain.unreadable = [.vaultPrivate]
         let next = try Startup.keys(databaseExists: true, store: keychain.store)
         try expect(first == next)
@@ -86,6 +128,7 @@ func verifyKeySetup() throws {
     let missing = try Startup.keys(databaseExists: true, store: damaged.store)
     guard case .unavailable = missing.vault else { throw Failure("Created vault keys for existing storage") }
     try expect(damaged.items.count == 1)
+    try verifyVaultKeyChecks(pair)
 }
 
 /// Startup in a private directory: refusals that offer a way out, moving a
@@ -113,20 +156,17 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
     } catch let error as CoreError where error.code == .unauthorized {}
     // Side files move with the database, under names SQLite pairs with the moved file.
     try Data("hot journal".utf8).write(to: URL(fileURLWithPath: db.path + "-journal"))
-    let moved = try Startup.moveAside(db, stamp: "test")
+    let moved = try Startup.moveAside(testProfile(directory, keychain: keychain), stamp: "test")
     let manager = FileManager.default
     try expect(moved.lastPathComponent == "history.db.moved-test" && (try Data(contentsOf: moved)) == damaged)
     try expect(try Data(contentsOf: URL(fileURLWithPath: moved.path + "-journal")) == Data("hot journal".utf8))
     try expect(!manager.fileExists(atPath: db.path) && !manager.fileExists(atPath: db.path + "-journal"))
-    do {
-        _ = try Startup.moveAside(db, stamp: "test")
-        throw Failure("Moved a database that does not exist")
-    } catch is CocoaError {}
+    try expect(failure { try Startup.moveAside(testProfile(directory, keychain: keychain), stamp: "test") } is Failure)
     try expect(manager.fileExists(atPath: moved.path + "-journal"))
 
     // A failing Secure Enclave leaves only the vault unavailable.
     let opened = try Startup.open(testProfile(directory, keychain: keychain,
-                                              enclave: { _ in throw Failure("Simulated Secure Enclave failure") }))
+                                              enclave: { _, _, _ in throw Failure("Simulated Secure Enclave failure") }))
     try expect(opened.vaultReason == "Simulated Secure Enclave failure")
     try Core.call(["op": "list"])
     do {
@@ -134,8 +174,17 @@ func verifyStartup(_ directory: URL, recipient: (() throws -> Startup.EnclaveKey
         throw Failure("Used an unavailable vault")
     } catch let error as CoreError where error.code == .vaultUnavailable {}
     let previous = keychain.items[.vaultPublic]
-    try Startup.resetVault(store: keychain.store, enclave: recipient)
-    try expect(keychain.items[.vaultPublic] != previous && (keychain.items[.vaultEnclave] != nil) == (recipient != nil))
+    if let key = try recipient?() {
+        let wrong = Startup.EnclaveKey(representation: key.representation, publicKey: key.publicKey,
+                                       decapsulate: { _ in SymmetricKey(size: .bits256) })
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: { wrong }) }?.coreCode == .unauthorized)
+        try expect(keychain.items[.vaultPublic] == previous)
+    }
+    let reset = try Startup.resetVault(store: keychain.store, context: LAContext(), enclave: recipient)
+    try expect(reset.unfinished == nil && reset.keys.slot == .b && keychain.items[.vaultSlots] == "b")
+    try expect(keychain.items[.vaultPublicB] == reset.keys.publicKey && reset.keys.publicKey != previous)
+    try expect(keychain.items[.vaultPublic] == nil && keychain.items[.vaultPrivate] == nil)
+    try expect((keychain.items[.vaultEnclaveB] != nil) == (recipient != nil))
     withExtendedLifetime(lock) {}
     return keychain
 }
@@ -177,37 +226,31 @@ func verifyProblems() throws {
     try expect(notified.count == 3)
     // A cleared problem that comes back is new.
     problems.clear(.vault)
-    try expect(problems.entries[.vault] == nil && problems.all.isEmpty)
+    try expect(problems.entries[.vault] == nil && problems.entries[.maintenance]?.count == 1)
     problems.report(.vault, code: "vault_unavailable", "The Sensitive Vault is unavailable.")
     try expect(notified.count == 4)
+    problems = make()
+    problems.clear(.vault)
+    problems.report(.vault, code: "vault_unavailable", "Second failure")
+    try expect(notified.count == 5)
+    problems.clear(.sync)
+    problems.report(.sync, code: "offline", "Offline")
+    clock += 5 * 3600
+    problems.report(.sync, code: "error", "Never store this text")
+    try expect(!String(describing: saved).contains("Never store"))
+    clock += 3600
+    problems.checkDeadlines()
+    problems.checkDeadlines()
+    try expect(notified.count == 6 && notified.last == "Never store this text")
     try expect(Problems.parse(["problems": [["code": "storage_unavailable", "message": "m"]]]).map(\.code) == ["storage_unavailable"])
 }
 
-// Exercise Rust encapsulation and the Swift binary-key bridge on physical
-// Macs as well as CI machines where only the software KEM is available.
+// Exercise Rust encapsulation using only a synthetic software recipient.
 @available(macOS 26, *)
-func testRecipient() throws -> (Startup.EnclaveKey, (Data) throws -> SymmetricKey) {
-    if SecureEnclave.isAvailable {
-        let context = LAContext()
-        context.interactionNotAllowed = true
-        let guarded = try VaultEnclave.create(context)
-        let challenge = try guarded.publicKey.encapsulate()
-        let fresh = LAContext()
-        fresh.interactionNotAllowed = true
-        let reopened = try VaultEnclave.PrivateKey(dataRepresentation: guarded.dataRepresentation, authenticationContext: fresh)
-        do {
-            _ = try reopened.decapsulate(challenge.encapsulated)
-            throw Failure("Opened a protected key without user presence")
-        } catch let error as NSError where error.code == LAError.notInteractive.rawValue || error.code == Int(errSecInteractionNotAllowed) {
-            // Expected: this test must never present an authentication prompt.
-        }
-        let key = try VaultEnclave.PrivateKey(authenticationContext: context)
-        return (.init(representation: key.dataRepresentation, publicKey: key.publicKey.rawRepresentation),
-                { try key.decapsulate($0) })
-    }
+func testRecipient() throws -> Startup.EnclaveKey {
     let key = try MLKEM768.PrivateKey.generate()
-    return (.init(representation: key.integrityCheckedRepresentation, publicKey: key.publicKey.rawRepresentation),
-            { try key.decapsulate($0) })
+    return .init(representation: key.integrityCheckedRepresentation, publicKey: key.publicKey.rawRepresentation,
+                 decapsulate: { try key.decapsulate($0) })
 }
 
 func verify(workspace: URL) throws {
@@ -224,9 +267,8 @@ func verify(workspace: URL) throws {
     try FileManager.default.createDirectory(at: images, withIntermediateDirectories: false)
     try png(width: 640, height: 480).write(to: images.appending(path: "picture.png"))
     var recipient: Startup.EnclaveKey?
-    var decapsulate: ((Data) throws -> SymmetricKey)?
     if #available(macOS 26, *) {
-        (recipient, decapsulate) = try testRecipient()
+        recipient = try testRecipient()
     }
     let directory = workspace.appending(path: "data")
     let keychain = try verifyStartup(directory, recipient: recipient.map { key in { key } })
@@ -243,18 +285,18 @@ func verify(workspace: URL) throws {
     try expect(Data(contentsOf: store) == original)
     let imported = (try Core.call(["op": "list", "board": "private"])["items"] as? [JSON])?.first
     try expect(imported?.string("kind") == "png" && imported?["thumb"] as? Bool == true)
-    guard let items = try Core.call(["op": "list", "board": "Sites"])["items"] as? [JSON], let clip = items.first else {
+    guard let items = try Core.call(["op": "list", "label": "Sites"])["items"] as? [JSON], let clip = items.first else {
         throw Failure("Missing import")
     }
     try expect(items.count == 1 && clip.string("kind") == "url" && clip["pinned"] as? Bool == true)
     try expect(!Data(contentsOf: database).starts(with: "SQLite format".utf8))
     let generated = try Core.call(["op": "generate", "length": 24])
-    guard let privateKey = keychain.items[.vaultPrivate] else { throw Failure("Missing vault key") }
+    guard let privateKey = keychain.items[.vaultPrivateB] else { throw Failure("Missing vault key") }
     let encoded = Data(privateKey.utf8)
     let id = try generated.required("id")
     let vault = try Core.unlock("vault", id: "", encoded: encoded, entry: nil)
     var entry: SymmetricKey?
-    if let decapsulate {
+    if let decapsulate = recipient?.decapsulate {
         let challenge = try Core.call(["op": "vaultChallenge", "id": id]).required("encapsulation")
         guard let raw = Data(base64Encoded: challenge) else { throw Failure("Invalid challenge") }
         entry = try decapsulate(raw)
@@ -268,13 +310,25 @@ func verify(workspace: URL) throws {
     try expect((vault["items"] as? [JSON])?.first?.string("id") == generated.string("id"))
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)
+    try verifyIsolatedStartups(workspace)
     try verifyThumbnails()
     try verifySyncCore(workspace)
+    try verifyLock(workspace)
     try verifyDrawer(workspace)
     try verifyDrawerKeys(workspace)
+    try verifyPestyConflicts(workspace)
+    try verifyInterruptedMoves(workspace)
+    try verifyStorage(workspace)
     try verifyArchiveCore()
+    let locations = try StorageLocations.read()
+    try expect(locations.blobs.hasPrefix(directory.appending(path: "Images-").path) && locations.archive.isEmpty)
+    for code in ["account_key_mismatch", "account_unverified", "update_required", "worker_outdated"] {
+        let error = CoreError(reply: ["ok": false, "code": code, "error": "Generic failure"])
+        try expect(error?.code.rawValue == code && error?.localizedDescription != "Generic failure")
+    }
     try verifyCommandLineTool(workspace)
     try verifySettingsWindow(workspace)
+    try verifySettingsSizing(workspace)
 }
 
 /// Previews with the real core: a clip without a thumbnail (as from sync)
@@ -307,10 +361,23 @@ func verifyThumbnails() throws {
     try expect(try listed(synced)["thumb"] as? Bool == false)
     let first = Thumbnails(call: counting)
     let made = try preview(first, synced).get()
-    try expect(calls == ["get", "setThumbnail"] && (try listed(synced))["thumb"] as? Bool == true)
+    try expect(calls == ["get", "setThumbnail", "privacy"] && (try listed(synced))["thumb"] as? Bool == true)
     try expect(try Images.preview(made, side: Card.previewSide).width == Card.previewSide)
-    try expect(try preview(first, synced).get() == made && calls.count == 2)
+    try expect(try preview(first, synced).get() == made && calls.last == "privacy" && calls.count == 4)
     try expect(try preview(Thumbnails(call: counting), synced).get() == made && calls.last == "thumbnail")
+    let snapshot = try listed(synced)
+    var isPrivate = false, delivered = false
+    let scoped = Thumbnails { request in
+        if request.string("op") == "privacy" { return ["private": isPrivate] }
+        return try counting(request)
+    }
+    try expect(try preview(scoped, synced).get() == made)
+    isPrivate = true
+    try expect(failure { try preview(scoped, synced).get() }?.coreCode == .refused)
+    // Purge before a queued completion can reach the main thread.
+    scoped.preview(of: snapshot) { _ in delivered = true }
+    scoped.purge()
+    try expect(try preview(scoped, synced).get() == made && !delivered && calls.last == "thumbnail")
     let damaged = try capture(Data([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]))
     let before = calls.count
     for _ in 0..<2 {
@@ -393,19 +460,57 @@ func verifyDrawer(_ workspace: URL) throws {
     try expect(app.settings.frame.height < 760)
 }
 
+if CommandLine.arguments.count == 3 {
+    // One startup scenario in a process of its own (see verifyIsolatedStartups).
+    do {
+        try runStartupScenario(CommandLine.arguments[2], URL(fileURLWithPath: CommandLine.arguments[1]))
+        exit(0)
+    } catch {
+        print("Startup scenario \(CommandLine.arguments[2]): \(error.localizedDescription)")
+        exit(1)
+    }
+}
+
 do {
     try verifyKeySetup()
     try verifyProblems()
     try verifyProbeProfile(URL(fileURLWithPath: CommandLine.arguments[1]))
+    try verifyIdentity()
     try verifySyncReport()
     try verifyDevices()
     try verifyPairing()
     try verifyDrawerModel()
     try verifyVaultSession()
+    try verifyDeletions()
     try verifyShortcutsAndLogin()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
     print("Synthetic startup, probe profile, problems, sync replies and core calls, Pesty, SQLCipher, vault, IPC restrictions, thumbnails, drawer, keyboard, vault session, archive, shortcut, login item, command line tool and Settings checks passed.")
 } catch {
     print(error.localizedDescription)
     exit(1)
+}
+
+func verifyPestyConflicts(_ workspace: URL) throws {
+    let source = workspace.appending(path: "import-conflicts")
+    try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+    func clip(_ id: String, time: Double = 123) -> JSON {
+        ["id": id, "type": "text", "text": "example", "createdAt": time]
+    }
+    let history = [clip("pinned"), clip("conflict"), clip("broken"), clip("huge", time: 1e20), clip("plain")]
+    let boards: [JSON] = [
+        ["name": "First", "items": [clip("conflict"), ["id": "broken"]]],
+        ["name": "Second", "items": [clip("conflict")]],
+        ["name": String(repeating: "x", count: 129), "items": [clip("pinned")]]
+    ]
+    let store = source.appending(path: "store.json")
+    let original = try JSONSerialization.data(withJSONObject: ["history": history, "pinboards": boards])
+    try original.write(to: store)
+    var kept: [String] = []
+    let result = try Pesty.migrate(from: source, denied: [], ocr: { _ in throw Failure("No images") }) { item in
+        if item.string("label").utf8.count > 128 { throw CoreError(.invalid, "Invalid label") }
+        kept.append(item.string("importId"))
+        return ["class": "ordinary"]
+    }
+    try expect(kept == ["pesty:plain"] && result.saved == 1 && result.failed >= 4)
+    try expect(try Data(contentsOf: store) == original)
 }

@@ -2,9 +2,8 @@ import AppKit
 import LocalAuthentication
 
 final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
-    /// How long a deleted clip can be brought back.
-    static let undoWindow: TimeInterval = 5
     private unowned let app: App
+    private let thumbnails = Thumbnails()
     private let search = NSSearchField()
     private let editor = SearchEditor()
     private let strip = row([])
@@ -21,9 +20,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var vaultCount = 0
     /// The Vault tab without an unlocked session: only the count shows.
     private var locked = false
-    /// The items as loaded. `shown` leaves out a deletion that can still be undone.
+    /// The items as loaded. `shown` leaves out the user's deletions until the core confirms them.
     private var clips: [JSON] = []
-    private var shown: [JSON] { clips.filter { $0.string("id") != pending?.id } }
+    private var shown: [JSON] {
+        let hidden = app.deletions.hidden
+        return clips.filter { !hidden.contains($0.string("id")) }
+    }
     private var cards: [Card] { strip.arrangedSubviews.compactMap { $0 as? Card } }
     /// The selection is the clip's ID; the index is where it was, for when
     /// that clip goes away.
@@ -39,14 +41,19 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var arrived = 0
     private var arrivalCheck: DispatchWorkItem?
     private lazy var arrivals = ActionButton("") { [weak self] in self?.loadArrivals() }
-    /// A deletion the user can still undo, and the timer that makes it final.
-    private var pending: (id: String, request: JSON, timer: Timer)?
     private lazy var undo = ActionButton("Undo") { [weak self] in self?.undoDeletion() }
     private lazy var prefill = ActionButton("New Prefill…") { [weak self] in self?.newPrefill() }
     private lazy var revoke = ActionButton("Revoke Agent Access") { [weak self] in self?.revokeAgents() }
     private var modal = false
     /// The clip the user was told cannot be pasted without losing the clipboard.
-    private var unrestorableConfirmed: String?
+    private var warning: PasteWarning?
+    private var pasteAttempt = 0
+
+    private func cancelPaste() {
+        pasteAttempt += 1
+        if warning != nil { footer.stringValue = footerText() }
+        warning = nil
+    }
     private var searchTask: DispatchWorkItem?
     private lazy var pause = ActionButton("Pause") { [weak self] in self?.app.togglePause() }
     override var canBecomeKey: Bool { true }
@@ -98,12 +105,27 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         search.sendsSearchStringImmediately = true
         search.setContentHuggingPriority(.defaultLow, for: .horizontal)
         editor.isFieldEditor = true
-        editor.copying = { [weak self] in self?.copySelection() }
+        editor.allowsUndo = true
+        editor.copying = { [weak self] text, done in
+            guard let self else { return done(false) }
+            guard let text else {
+                if self.pastes, let current = self.current { self.copy(current) }
+                return done(false)
+            }
+            self.app.io.copy(item: ["kind": "text", "text": text], concealed: false) { [weak self] result in
+                switch result {
+                case .success: done(true)
+                case .failure(let error):
+                    self?.footer.stringValue = error.localizedDescription
+                    done(false)
+                }
+            }
+        }
         let settings = ActionButton("Settings", symbol: "gearshape") { [weak self] in
             guard let self else { return }; self.hide(); self.app.showSettings()
         }
         let header = row([label("◎  Draupnir", 20, .gold, .bold), search, pause, settings])
-        length.addItems(withTitles: ["16", "20", "24", "32", "48", "64"])
+        length.addItems(withTitles: (12...128).map(String.init))
         length.selectItem(withTitle: "24")
         let generate = ActionButton("Generate Password", symbol: "key") { [weak self] in self?.generate() }
         [length, generate, label("Local only • expires after 30 days", 12, .muted)].forEach(passwordBar.addArrangedSubview)
@@ -154,7 +176,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let width = min(bounds.width * 0.94, 1320)
         setFrame(NSRect(x: bounds.midX - width/2, y: bounds.minY + 14, width: width, height: 324), display: false)
         makeKeyAndOrderFront(nil)
-        app.vault.drawerShown()
         selectTab(.all)
         makeFirstResponder(search)
     }
@@ -168,12 +189,13 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     func hide() {
-        commitDeletion()
+        cancelPaste()
         generation += 1
         searchTask?.cancel()
         arrivalCheck?.cancel()
         loadedTop = nil
         showArrivals(0)
+        thumbnails.purge()
         app.vault.drawerHidden()
         modal = true
         orderOut(nil)
@@ -198,7 +220,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     private func configure(for choice: DrawerTab) {
         selectedTab = choice
-        search.isHidden = choice.board == nil && choice != .archive
+        search.isHidden = choice == .private || (choice.board == nil && choice != .archive)
         search.placeholderString = choice == .archive ? "Search the archive and image text" : "Search clipboard and image text"
         passwordBar.isHidden = choice != .vault
         prefill.isHidden = !choice.prefill.offered
@@ -212,6 +234,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// A new tab or search: its first page, with the newest item selected.
     private func startView() {
+        cancelPaste()
         anchors = []
         selectedID = nil
         selected = 0
@@ -253,7 +276,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// page at a time (one extra item tells whether another page follows);
     /// vault entries, the audit log and slots arrive whole.
     private static func content(_ tab: DrawerTab, query: String, before: JSON?, limit: Int,
-                                session: LAContext?) throws -> Content {
+                                keys: KeyStore, vault: VaultKeys?, session: LAContext?) throws -> Content {
         func items(_ reply: JSON) throws -> [JSON] {
             guard let items = reply["items"] as? [JSON] else { throw Failure("Invalid item list") }
             return items
@@ -261,15 +284,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         switch tab {
         case .vault:
             guard let session else { return .locked }
-            return .clips(try items(Core.vault("vault", context: session)), more: false, notes: [])
+            return .clips(try items(Core.vault("vault", keys: keys, vault: vault, context: session)), more: false, notes: [])
         case .activity:
             return .activity(audit: try items(Core.call(["op": "audit"])), slots: try items(Core.call(["op": "slots"])))
         case .archive:
             let page = try ArchiveIndex.search(query: query, before: before, limit: limit)
             return .clips(page.items, more: page.more, notes: page.notes)
         case .all, .pinned, .board, .staged, .private:
-            var request: JSON = ["op": "list", "board": tab.board ?? "all", "query": query, "limit": limit + 1]
-            if let before { request["before"] = before }
+            let request = tab.list(query: query, before: before, limit: limit + 1)
             let found = try items(Core.call(request))
             return .clips(Array(found.prefix(limit)), more: found.count > limit, notes: [])
         }
@@ -278,10 +300,11 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// Load the current page again, after the user changed something. The
     /// selected clip stays selected; when it is gone, the one now in its place is.
     func reload() {
+        cancelPaste()
         guard isVisible else { return }
         generation += 1
         let version = generation, page = anchors.last, tab = selectedTab, query = search.stringValue, limit = pageSize
-        let session = tab == .vault ? app.vault.context : nil
+        let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys, vaultKeys = app.vaultKeys
         updatePause()
         footer.stringValue = "Loading…"
         clips = []
@@ -291,11 +314,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         if session != nil { modal = true }
         Core.background({ () throws -> (labels: [String], vault: Int, content: Content) in
             let labels = try Core.call(["op": "boards"])["labels"] as? [String] ?? []
-            let vault = try Core.call(["op": "vaultSummary"])["count"] as? Int ?? 0
-            return (labels, vault, try Drawer.content(tab, query: query, before: page?.before, limit: limit, session: session))
-        }) { [weak self] result in
+            let count = try Core.call(["op": "vaultSummary"])["count"] as? Int ?? 0
+            return (labels, count, try Drawer.content(tab, query: query, before: page?.before, limit: limit, keys: keys,
+                                                      vault: vaultKeys, session: session))
+        }) { [weak self, weak app] result in
+            app?.vaultResult(result, context: session)
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
+            if let session, self.app.vault.context !== session { self.reload(); return }
             self.makeKeyAndOrderFront(nil)
             do {
                 let (labels, count, content) = try result.get()
@@ -319,8 +345,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                     self.footer.stringValue = self.footerText()
                 }
             } catch {
-                // Keychain and Secure Enclave failures end the vault session; the next use asks again.
-                if session != nil && error.coreCode == nil { self.app.vault.end() }
                 self.updateTabs()
                 self.footer.stringValue = error.localizedDescription
             }
@@ -348,8 +372,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         // Before the first page has loaded, that load brings the new items.
         guard isVisible, let loadedTop else { return }
         let version = generation, tab = selectedTab, query = search.stringValue, limit = pageSize
-        let session = tab == .vault ? app.vault.context : nil
-        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, session: session) }) { [weak self] result in
+        let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys, vault = app.vaultKeys
+        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, keys: keys, vault: vault, session: session) }) { [weak self, weak app] result in
+            app?.vaultResult(result, context: session)
             guard let self, self.generation == version, self.isVisible else { return }
             do {
                 if case .clips(let items, _, _) = try result.get() { self.showArrivals(loadedTop.arrivals(in: items)) }
@@ -393,7 +418,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let style: Card.Style = selectedTab == .vault ? .vault : selectedTab == .archive ? .archive : .history
         for (index, item) in items.enumerated() {
             let number = style != .archive && !item.string("id").isEmpty && index < 9 ? index + 1 : nil
-            let card = Card(item, number: number, style: style, thumbnails: app.thumbnails) { [weak self] in
+            let card = Card(item, number: number, style: style, thumbnails: thumbnails) { [weak self] in
                 self?.select(index)
                 self?.activateSelection()
             }
@@ -404,7 +429,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let kept = selectedID.flatMap { id in items.firstIndex { $0.string("id") == id } }
         select(kept ?? min(selected, items.count - 1))
         loadPreviews()
-        undo.isHidden = pending == nil
+        undo.isHidden = app.deletions.pending == nil
         footer.stringValue = (notes + [footerText()]).joined(separator: "     ")
     }
 
@@ -421,7 +446,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     ⌘[ ⌘]  Tabs     Right-click for actions" }
         }
         let paged = selectedTab.board != nil || selectedTab == .archive
-        return [pending == nil ? nil : "Deleted. ⌘Z  Undo", app.recentStatus, paged ? "Page \(anchors.count + 1)" : nil,
+        return [app.deletions.pending == nil ? nil : "Deleted. ⌘Z  Undo", app.recentStatus, paged ? "Page \(anchors.count + 1)" : nil,
                 hint, "esc  Close"].compactMap { $0 }.joined(separator: "     ")
     }
 
@@ -437,6 +462,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     @objc private func loadPreviews() { cards.forEach { $0.loadPreview() } }
 
     private func select(_ index: Int) {
+        cancelPaste()
         let items = shown
         guard items.indices.contains(index) else { return }
         selected = index
@@ -469,6 +495,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// ↩ or a click: paste, restore from the archive, or unlock the vault.
     @objc private func activateSelection() {
+        if let warning, let clip = shown.first(where: { $0.string("id") == warning.intent.id }) {
+            return paste(clip, mode: warning.intent.mode, confirming: warning)
+        }
         switch selectedTab {
         case .activity: return
         case .vault where locked: unlockVault()
@@ -501,18 +530,19 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// Fetch a clip's content: the vault entry for the Vault tab, otherwise the history item.
     private func content(of clip: JSON, mode: String, then: @escaping (JSON) -> Void) {
-        let id = clip.string("id"), version = generation
+        let id = clip.string("id"), version = generation, keys = app.profile.keys, vault = app.vaultKeys
         let fetch = { [weak self] (context: LAContext?) in
             guard let self else { return }
             if context != nil { self.modal = true }
             Core.background({
-                if let context { return try Core.vault("reveal", id: id, context: context).item() }
+                if let context { return try Core.vault("reveal", id: id, keys: keys, vault: vault, context: context).item() }
                 return try Core.call(["op": "get", "id": id, "mode": mode]).item()
-            }) { [weak self] result in
+            }) { [weak self, weak app = self.app] result in
+                app?.vaultResult(result, context: context)
                 guard let self, version == self.generation, self.isVisible else { return }
                 self.modal = false
+                if let context, self.app.vault.context !== context { self.reload(); return }
                 do { then(try result.get()) } catch {
-                    if context != nil && error.coreCode == nil { self.app.vault.end() }
                     self.footer.stringValue = error.localizedDescription
                 }
             }
@@ -526,24 +556,16 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// ⌘C: the selected search text, otherwise the selected clip. Both go
     /// through Draupnir's own copy, so the watcher does not record a search.
     @objc private func copySelection() {
-        if let text = editorSelection {
-            app.io.copy(item: ["kind": "text", "text": text], concealed: false) { [weak self] result in
-                if case .failure(let error) = result { self?.footer.stringValue = error.localizedDescription }
-            }
-        } else if pastes, let current {
-            copy(current)
-        }
-    }
-
-    private var editorSelection: String? {
-        guard search.currentEditor() === editor, editor.selectedRange().length > 0 else { return nil }
-        return (editor.string as NSString).substring(with: editor.selectedRange())
+        if search.currentEditor() === editor { editor.copy(nil) }
+        else if pastes, let current { copy(current) }
     }
 
     private func copy(_ clip: JSON) {
+        cancelPaste()
         guard !modal else { return }
         let concealed = concealed(clip)
         content(of: clip, mode: "original") { [weak self] item in
+            let concealed = concealed || item["private"] as? Bool == true
             self?.app.io.copy(item: item, concealed: concealed) { [weak self] copied in
                 switch copied {
                 case .success:
@@ -560,26 +582,28 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// something that cannot be put back, the drawer says so and a second ↩
     /// pastes anyway. Nothing in this path is modal, because a modal window
     /// would take the focus from the target.
-    private func paste(_ clip: JSON, mode: String = "original") {
+    private func paste(_ clip: JSON, mode: String = "original", confirming: PasteWarning? = nil) {
         guard pastes, !modal else { return }
         guard let destination = targetWindow else {
-            footer.stringValue = "No target window. Focus a text field and reopen Draupnir."
+            footer.stringValue = "Accessibility could not identify one focused window. Check access and reopen Draupnir, or use Copy."
             return
         }
         let id = clip.string("id"), version = generation, concealed = concealed(clip)
-        let confirmed = unrestorableConfirmed == id
+        cancelPaste()
+        let attempt = pasteAttempt
+        let intent = PasteIntent(id: id, mode: mode, target: destination, concealed: concealed)
         app.io.preflight { [weak self] snapshot in
-            guard let self, version == self.generation, self.isVisible else { return }
-            if let reason = snapshot.unrestorable, !confirmed {
-                self.unrestorableConfirmed = id
+            guard let self, version == self.generation, self.isVisible, self.pasteAttempt == attempt else { return }
+            if let reason = snapshot.unrestorable, confirming?.accepts(intent, snapshot) != true {
+                self.warning = PasteWarning(intent: intent, generation: snapshot.changeCount, reason: reason)
                 self.footer.stringValue = "The clipboard holds \(reason.explanation), which cannot be put back. "
                     + (concealed ? "Press ↩ again to paste; the clipboard is cleared afterwards."
                                  : "Press ↩ again to paste and keep this clip on the clipboard.")
                 return
             }
-            self.unrestorableConfirmed = nil
             self.content(of: clip, mode: mode) { [weak self] item in
-                guard let self else { return }
+                guard let self, self.pasteAttempt == attempt else { return }
+                guard concealed || item["private"] as? Bool != true else { return self.reload() }
                 self.hide()
                 self.app.io.paste(item: item, target: destination, concealed: concealed, prepared: snapshot,
                                   allowUnrestorable: snapshot.unrestorable != nil) { [weak app = self.app] result in
@@ -593,9 +617,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// pasted or copied from its card for as long as the session lasts.
     private func generate() {
         let size = Int(length.titleOfSelectedItem ?? "") ?? 24
-        withVault("Generate a password") { [weak self] _ in
+        withVault("Generate a password") { [weak self] context in
             Core.background({ try Core.call(["op": "generate", "length": size]).required("id") }) { [weak self] result in
-                guard let self else { return }
+                guard let self, self.app.vault.context === context, self.isVisible else { return }
                 do {
                     self.anchors = []
                     self.selectedID = try result.get()
@@ -662,17 +686,18 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         let move = confirm("Move this to regular history?", "It may become available to agents, sync and archives.", action: "Move")
         modal = false
         guard move else { return }
-        let id = item.string("id")
+        let id = item.string("id"), keys = app.profile.keys, vault = app.vaultKeys
         withVault("Move a Sensitive Vault entry to history") { [weak self] context in
             self?.modal = true
-            Core.background({ try Core.vault("rescue", id: id, context: context) }) { [weak self] result in
+            Core.background({ try Core.vault("rescue", id: id, keys: keys, vault: vault, context: context) }) { [weak self, weak app = self?.app] result in
                 self?.modal = false
-                self?.app.changed(result)
+                app?.vaultResult(result, context: context)
+                app?.changed(result)
             }
         }
     }
 
-    /// Pinning and labelling need no authentication; the core refuses built-in board names.
+    /// Pinning and labelling need no authentication. Board labels have their own namespace.
     private func edit(_ item: JSON) {
         modal = true
         defer { modal = false }
@@ -727,7 +752,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         Core.background({ try Core.call(["op": "grant", "id": id]) }) { [weak self] result in
             do {
                 _ = try result.get()
-                self?.footer.stringValue = "Sent. Agents can read this clip for 15 minutes."
+                self?.footer.stringValue = "Any agent under this login can read this clip for 15 minutes."
             } catch { self?.footer.stringValue = error.localizedDescription }
         }
     }
@@ -737,7 +762,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         Core.background({ try Core.call(["op": "revokeGrants"]) }) { [weak self] result in
             do {
                 _ = try result.get()
-                self?.app.status("Agents can no longer read what you sent them or search the archive.")
+                self?.app.status("Temporary clip and archive grants revoked. Ordinary recent history access is unchanged.")
                 self?.reload()
             } catch { self?.footer.stringValue = error.localizedDescription }
         }
@@ -749,59 +774,43 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         if let current { delete(current) }
     }
 
-    /// Deleting takes effect after the undo window, when the drawer hides or
-    /// when Draupnir quits; until then ⌘Z brings the clip back.
+    /// Deleting takes effect after the undo window (`Deletions`); until
+    /// then ⌘Z brings the clip back, also after the drawer was closed.
     private func delete(_ item: JSON) {
         switch selectedTab {
         case .activity: return
         case .archive: return deleteArchived(item)
         default: break
         }
-        commitDeletion()
         let id = item.string("id")
-        let timer = Timer(timeInterval: Self.undoWindow, repeats: false) { [weak self] _ in self?.commitDeletion() }
-        RunLoop.main.add(timer, forMode: .common)
-        pending = (id, ["op": selectedTab == .vault ? "forget" : "delete", "id": id], timer)
+        app.deletions.delete(id: id, request: ["op": selectedTab == .vault ? "forget" : "delete", "id": id])
         render()
     }
 
     @objc private func undoDeletion() {
-        guard let pending else { return }
-        pending.timer.invalidate()
-        self.pending = nil
+        guard let pending = app.deletions.pending else { return }
         selectedID = pending.id
+        app.deletions.undo()
         render()
     }
 
-    private func commitDeletion() {
-        guard let pending else { return }
-        pending.timer.invalidate()
-        self.pending = nil
-        undo.isHidden = true
-        app.change(pending.request)
-    }
-
-    /// Draupnir is quitting: a deletion still in its undo window happens now.
-    func quitting() {
-        guard let pending else { return }
-        pending.timer.invalidate()
-        self.pending = nil
-        do { try Core.call(pending.request) } catch { app.alert("The item you deleted could not be deleted. \(error.localizedDescription)") }
-    }
+    /// A deletion started, was undone, or was sent.
+    func deletionsChanged() { thumbnails.purge(); render() }
 
     // MARK: Archive
 
     private func restore(_ item: JSON) {
         let id = item.string("id")
-        Core.background({ try ArchiveIndex.restore(id) }) { [weak self] result in
-            guard let self else { return }
+        Core.background({ try ArchiveIndex.restore(id) }) { [weak app] result in
+            guard let app else { return }
             do {
                 let reply = try result.get()
-                self.app.status("Restored to history.")
-                self.app.announce(reply)
-                self.app.cloud.modified()
-                if self.isVisible { self.render() }
-            } catch { self.footer.stringValue = error.localizedDescription }
+                app.problems.set(.archive, Problems.parse(reply))
+                app.status("Restored to history.")
+                app.announce(reply)
+                app.cloud.modified()
+                app.drawer?.reload()
+            } catch { app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription) }
         }
     }
 
@@ -812,12 +821,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         modal = false
         guard delete else { return }
         let id = item.string("id")
-        Core.background({ try ArchiveIndex.delete(id) }) { [weak self] result in
+        Core.background({ try ArchiveIndex.delete(id) }) { [weak app] result in
+            guard let app else { return }
             do {
                 let problems = try result.get()
-                self?.app.status(problems.isEmpty ? "Deleted everywhere." : problems.map(\.message).joined(separator: " "))
-                self?.reload()
-            } catch { self?.footer.stringValue = error.localizedDescription }
+                app.problems.clear(.archive)
+                app.deletionCommitted(problems)
+                app.drawer?.reload()
+            } catch { app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription) }
         }
     }
 
@@ -833,9 +844,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(copySelection): editorSelection != nil || (pastes && current != nil)
+        case #selector(copySelection): (search.currentEditor() === editor && editor.selectedRange().length > 0) || (pastes && current != nil)
         case #selector(deleteSelection): current != nil && selectedTab != .activity && !locked
-        case #selector(undoDeletion): pending != nil
+        case #selector(undoDeletion): app.deletions.pending != nil
         case #selector(loadArrivals): arrived > 0
         case #selector(previousTab), #selector(nextTab): true
         case #selector(toggleReveal): cards.contains { $0.selected && $0.masked }
@@ -847,6 +858,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
+            if firstResponder === editor && editor.owns(event) {
+                super.sendEvent(event)
+                return
+            }
             if event.modifierFlags.contains(.command), commands.performKeyEquivalent(with: event) { return }
             switch event.keyCode {
             case 53: hide(); return
@@ -863,11 +878,49 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 /// The search field's editor. Copy and Cut go through the drawer, which
 /// copies with Draupnir's own copy, or the selected clip when no text is selected.
 final class SearchEditor: NSTextView {
-    var copying: () -> Void = {}
-    override func copy(_ sender: Any?) { copying() }
+    var copying: (String?, @escaping (Bool) -> Void) -> Void = { _, done in done(false) }
+    private var revision = 0
+
+    override func didChangeText() {
+        revision += 1
+        super.didChangeText()
+    }
+
+    func owns(_ event: NSEvent) -> Bool {
+        if hasMarkedText() { return true }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let selected = selectedRange().length > 0
+        switch event.keyCode {
+        case 51:
+            // Search has focus on every open. Only a fresh ⌘⌫ in an empty
+            // field can delete a card. Holding it to clear a query cannot.
+            return modifiers != .command || event.isARepeat || selected || !string.isEmpty
+        case 117: return true
+        case 123...126: return selected || !modifiers.isEmpty
+        case 36, 76: return !modifiers.isEmpty
+        default:
+            if modifiers.contains(.command) && event.charactersIgnoringModifiers?.lowercased() == "z" {
+                return selected || !string.isEmpty || undoManager?.canUndo == true
+            }
+            return false
+        }
+    }
+
+    override func copy(_ sender: Any?) {
+        let selection = selectedRange()
+        copying(selection.length > 0 ? (string as NSString).substring(with: selection) : nil) { _ in }
+    }
+
     override func cut(_ sender: Any?) {
-        copying()
-        if selectedRange().length > 0 { delete(sender) }
+        let selection = selectedRange(), version = revision, original = string
+        guard selection.length > 0, !hasMarkedText() else { return }
+        copying((original as NSString).substring(with: selection)) { [weak self] success in
+            guard success, let self, self.revision == version, self.string == original, !self.hasMarkedText(),
+                  self.selectedRange() == selection, self.window?.firstResponder === self,
+                  self.shouldChangeText(in: selection, replacementString: "") else { return }
+            self.replaceCharacters(in: selection, with: "")
+            self.didChangeText()
+        }
     }
 }
 

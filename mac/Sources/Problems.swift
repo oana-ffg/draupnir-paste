@@ -9,7 +9,7 @@ final class Problems {
     /// Where a problem comes from, in menu order. `sync` is a sync request
     /// that failed; `syncReport` holds the conditions the last sync reported.
     enum Source: String, CaseIterable {
-        case history, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
+        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
     }
 
     struct Action {
@@ -39,6 +39,7 @@ final class Problems {
 
     private(set) var entries: [Source: [Problem]] = [:]
     private var records: [String: Record]
+    private var timer: Timer?
     private let save: ([String: Any]) -> Void
     private let notify: (String) -> Void
     private let now: () -> Date
@@ -56,25 +57,73 @@ final class Problems {
         self.save = save
         self.notify = notify
         self.now = now
+        // Never persist free-form error messages, paths, or request fields.
+        // Recreate a safe reminder. The owning service supplies fresh details.
+        for key in records.keys.sorted() {
+            let parts = key.split(separator: ":", maxSplits: 1)
+            guard parts.count == 2, let source = Source(rawValue: String(parts[0])) else { continue }
+            let code = String(parts[1])
+            let summary = code == "storage_unavailable" ? "Reconnect storage to finish pending work."
+                : "An earlier \(source.rawValue) problem needs attention (\(code))."
+            entries[source, default: []].append(.init(code: code, message: summary))
+        }
+        schedule()
     }
+
+    deinit { timer?.invalidate() }
 
     var all: [Problem] { Source.allCases.flatMap { entries[$0] ?? [] } }
 
     func set(_ source: Source, _ problems: [Problem]) {
         entries[source] = problems.isEmpty ? nil : problems
-        let current = Set(problems.map { key(source, $0) })
-        records = records.filter { !$0.key.hasPrefix(source.rawValue + ":") || current.contains($0.key) }
+        let prefix = source.rawValue + ":"
+        let previous = records.filter { $0.key.hasPrefix(prefix) }
+        records = records.filter { !$0.key.hasPrefix(prefix) }
         for problem in problems {
             let key = key(source, problem)
-            var record = records[key] ?? Record(firstSeen: now(), notified: false)
-            if !record.notified, urgent(source, problem, since: record.firstSeen) {
-                record.notified = true
-                notify(problem.message)
+            let continuing = source == .sync && !immediate(problem)
+                ? previous.first { !$0.key.hasSuffix(":unauthorized") }?.value : nil
+            records[key] = previous[key] ?? continuing ?? Record(firstSeen: now(), notified: false)
+        }
+        checkDeadlines()
+        changed()
+    }
+
+    private func immediate(_ problem: Problem) -> Bool {
+        ["unauthorized", "vault_unavailable", "archive_overdue"].contains(problem.code)
+    }
+
+    private func due(_ source: Source, _ problem: Problem) -> Date? {
+        guard let record = records[key(source, problem)], !record.notified else { return nil }
+        if immediate(problem) { return record.firstSeen }
+        if source == .sync { return record.firstSeen + 6 * 3600 }
+        if problem.code == "storage_unavailable" { return record.firstSeen + 24 * 3600 }
+        return nil
+    }
+
+    private func schedule() {
+        timer?.invalidate()
+        let next = entries.flatMap { source, items in items.compactMap { due(source, $0) } }.min()
+        guard let next else { return }
+        let timer = Timer(timeInterval: max(0, next.timeIntervalSince(now())), repeats: false) { [weak self] _ in
+            self?.checkDeadlines()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func checkDeadlines() {
+        var messages: [String] = []
+        for (source, items) in entries {
+            for item in items {
+                guard let deadline = due(source, item), now() >= deadline else { continue }
+                records[key(source, item)]?.notified = true
+                messages.append(item.message)
             }
-            records[key] = record
         }
         save(records.mapValues { ["firstSeen": $0.firstSeen, "notified": $0.notified] })
-        changed()
+        schedule()
+        messages.forEach(notify)
     }
 
     func report(_ source: Source, code: String, _ message: String, action: Action? = nil) {
@@ -93,13 +142,4 @@ final class Problems {
 
     private func key(_ source: Source, _ problem: Problem) -> String { "\(source.rawValue):\(problem.code)" }
 
-    private func urgent(_ source: Source, _ problem: Problem, since: Date) -> Bool {
-        let age = now().timeIntervalSince(since)
-        switch (source, problem.code) {
-        case (_, "unauthorized"), (_, "vault_unavailable"), (_, "archive_overdue"): return true
-        case (_, "storage_unavailable"): return age > 24 * 3600
-        case (.sync, _): return age > 6 * 3600
-        default: return false
-        }
-    }
 }

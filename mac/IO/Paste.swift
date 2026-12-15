@@ -218,6 +218,13 @@ enum Paste {
         var errorDescription: String? {
             previousLost ? message + " The previous clipboard could not be put back." : message
         }
+        var refusal: [String: Any] {
+            var reply: [String: Any] = ["ok": false, "status": "aborted", "code": code.rawValue,
+                                        "error": errorDescription ?? message]
+            if previousLost { reply["clipboard"] = "restore_failed" }
+            return reply
+        }
+
         init(_ code: Code, _ message: String) {
             self.code = code
             self.message = message
@@ -278,7 +285,7 @@ enum Paste {
 
     /// Whether the clipboard is still exactly Draupnir's write.
     private static func owns(_ board: NSPasteboard, _ generation: Int, _ transaction: String) -> Bool {
-        board.changeCount == generation && board.string(forType: .transaction) == transaction
+        board.changeCount == generation && board.string(forType: .transaction) == transaction && board.changeCount == generation
     }
 
     /// The clipboard generation an explicit copy produced, and its transaction ID.
@@ -309,8 +316,8 @@ enum Paste {
     /// Put content on the clipboard, send the paste, and put the previous
     /// clipboard back once the target has read it. Call on the pasteboard queue.
     ///
-    /// - `prepared`: a snapshot taken earlier (the drawer's preflight); retaken
-    ///   if the clipboard changed since.
+    /// - `prepared`: a snapshot taken earlier (the drawer's preflight).
+    ///   A newer generation cancels that paste.
     /// - `own`: Draupnir's current concealed copy, which is put back with its
     ///   remaining lifetime, and cleared instead once it has expired.
     /// - `allowUnrestorable`: paste even when the previous clipboard cannot be
@@ -326,9 +333,11 @@ enum Paste {
                             deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
                             connected: () -> Bool, verify: () -> Bool, send: () -> Void,
                             changed: (Change) -> Void) throws -> Outcome {
-        let snapshot = prepared.flatMap { $0.changeCount == board.changeCount ? $0 : nil }
-            ?? ClipboardSnapshot.take(board, own: own)
-        if let reason = snapshot.unrestorable, !allowUnrestorable {
+        // A drawer confirmation covers one generation only. Never transfer it
+        // to a new snapshot when a copy arrives during a fetch or unlock.
+        if let prepared, prepared.changeCount != board.changeCount { throw Abort(.clipboardChanged, changedMessage) }
+        let snapshot = prepared ?? ClipboardSnapshot.take(board, own: own)
+        if let reason = snapshot.unrestorable, !allowUnrestorable || prepared == nil {
             throw reason == .noAccess
                 ? Abort(.permissionRequired, "Draupnir may not read the clipboard, so it cannot put it back. "
                         + "Allow Paste from Other Apps for Draupnir in System Settings.")
@@ -368,7 +377,7 @@ enum Paste {
             }
             return abort
         }
-        guard board.writeObjects([written.item]), board.changeCount == own else {
+        guard board.changeCount == own, board.writeObjects([written.item]), board.changeCount == own else {
             if board.changeCount != own { throw Abort(.clipboardChanged, changedMessage) }
             throw undo(Abort(.error, "Could not write to the clipboard. Nothing was pasted."))
         }
@@ -417,7 +426,9 @@ enum Paste {
                 owner = count
             }
         }
-        if owner == own && !clearOwn() { return .superseded }
+        // A failed restore can itself have left a partial copy, including a secret.
+        guard let cleared = clear(board, ifStill: owner) else { return .superseded }
+        changed(.own(cleared))
         return .restoreFailed
     }
 }

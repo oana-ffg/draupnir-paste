@@ -61,12 +61,16 @@ struct IOTests {
         /// Answers only through the main thread, as AppKit serves other processes' requests.
         let needsMain: Bool
         private(set) var requests = 0
+        private let lock = NSLock()
+        private var done = false
+        var finished: Bool { lock.withLock { done } }
         init(_ value: String?, delay: TimeInterval = 0, needsMain: Bool = false) {
             self.value = value
             self.delay = delay
             self.needsMain = needsMain
         }
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            defer { lock.withLock { done = true } }
             requests += 1
             if needsMain && !Thread.isMainThread { DispatchQueue.main.sync {} }
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
@@ -81,6 +85,8 @@ struct IOTests {
         guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
         try check(PasteboardClear(reference) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData, []) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
+                                          text("synthetic transaction") as CFData, []) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
                                           .notSaved) == noErr)
     }
@@ -164,6 +170,10 @@ struct IOTests {
         }
         try notSavedConcealed(board)
         try check(try snapshot(board, access: .allowed).unrestorable == .protected)
+
+        // Even a matching transaction cannot override an explicit Carbon not-saved flag.
+        let protected = ConcealedCopy(transaction: "synthetic transaction", generation: board.changeCount, expires: .now + 60)
+        try check(try snapshot(board, access: .allowed, own: protected).unrestorable == .protected)
 
         // Draupnir's own concealed copy is restorable while it is current and tracked.
         let secret = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
@@ -460,7 +470,12 @@ struct IOTests {
         try notSavedConcealed(board)
         try expect(.unrestorable) { try transaction(board) { fatalError("Sent over another app's secret.") } }
         try check(board.string(forType: .string) == "hunter2" && board.types?.contains(.concealed) == true)
-        outcome = try transaction(board, allowUnrestorable: true) {}
+        let staleConsent = try IOTests.snapshot(board, access: .allowed)
+        try notSavedConcealed(board)
+        try expect(.clipboardChanged) {
+            try transaction(board, prepared: staleConsent, allowUnrestorable: true) { }
+        }
+        outcome = try transaction(board, prepared: try IOTests.snapshot(board, access: .allowed), allowUnrestorable: true) {}
         try check(outcome.status == .kept && board.string(forType: .string) == "pasted")
 
         // Draupnir's own concealed copy comes back concealed with its remaining
@@ -502,13 +517,19 @@ struct IOTests {
             }
         }
         try check(undone.code == .targetMismatch && undone.previousLost && board.pasteboardItems?.isEmpty == true)
+        try check(undone.refusal["clipboard"] as? String == "restore_failed")
+        // A writer can win even after the clear but before publication.
+        try expect(.clipboardChanged) {
+            try transaction(board, changed: { if case .own = $0 { copyElsewhere(board, "wins") } }) {}
+        }
+        try check(board.string(forType: .string) == "wins")
     }
 
     // MARK: Concealed copies
 
     private static func concealedCopyTests() throws {
         let board = board()
-        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) },
+        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in fatalError("Unexpected audit") },
                        concealedLifetime: 0.3)
         func copy(_ text: String) throws {
             var result: Result<Void, Error>?
@@ -536,7 +557,7 @@ struct IOTests {
 
         // Quitting never waits without limit on pasteboard work that needs the
         // main thread (here: a snapshot of this process's own provider).
-        let other = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) })
+        let other = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in fatalError("Unexpected audit") })
         let slow = Provider("main thread content", needsMain: true)
         try lazy(board, slow)
         var preflighted: ClipboardSnapshot?
@@ -682,7 +703,7 @@ struct IOTests {
             ("agent", nil), ("agent", "has space"), ("agent", ""), ("agent", String(repeating: "a", count: 65)),
             ("agent", 7), ("requestId", nil), ("requestId", "not-a-uuid"), ("deadline", nil),
             ("deadline", "soon"), ("deadline", NSNumber(value: 1_005_000.5)), ("deadline", NSNumber(value: true)),
-            ("deadline", NSNumber(value: clock + 60_001)),
+            ("deadline", NSNumber(value: clock + 60_001)), ("deadline", NSNumber(value: UInt64.max)),
         ]
         for (key, value) in malformed {
             var bad = request
@@ -741,9 +762,42 @@ struct IOTests {
             throw Check(line: #line)
         } catch is OCR.Failed { /* Malformed image. */ }
 
-        // Stored formats: single-frame PNG, WebP and JPEG as they are; TIFF as PNG; HEIC as JPEG.
-        try check(try Images.prepare(png, kind: "png") == ("png", png))
-        try check(try Images.prepare(webp, kind: "webp") == ("webp", webp))
+        // A single-frame PNG with both GPS and unstructured text. Confirm the
+        // source really carries both, then check the exact bytes sent to OCR.
+        let location: [CFString: Any] = [kCGImagePropertyGPSLatitude: 12.5, kCGImagePropertyGPSLatitudeRef: "N",
+            kCGImagePropertyGPSLongitude: 34.5, kCGImagePropertyGPSLongitudeRef: "E"]
+        let tagged = NSMutableData()
+        let encoder = CGImageDestinationCreateWithData(tagged, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(encoder, NSBitmapImageRep(data: png)!.cgImage!,
+                                   [kCGImagePropertyGPSDictionary: location] as CFDictionary)
+        try check(CGImageDestinationFinalize(encoder))
+        let text = Data("tEXtComment\0Synthetic private note".utf8)
+        var chunk = Data()
+        withUnsafeBytes(of: UInt32(text.count - 4).bigEndian) { chunk.append(contentsOf: $0) }
+        chunk.append(text)
+        let crc = text.withUnsafeBytes { UInt32(crc32(0, $0.bindMemory(to: Bytef.self).baseAddress, uInt($0.count))) }
+        withUnsafeBytes(of: crc.bigEndian) { chunk.append(contentsOf: $0) }
+        var original = tagged as Data
+        original.insert(contentsOf: chunk, at: 33)
+        func located(_ data: Data) throws -> Bool {
+            let source = try Images.source(data).0
+            let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+            let gps = CGImageSourceCopyMetadataAtIndex(source, 0, nil).flatMap {
+                CGImageMetadataCopyTagMatchingImageProperty($0, kCGImagePropertyGPSDictionary, kCGImagePropertyGPSLatitude)
+            }
+            return props?[kCGImagePropertyGPSDictionary] != nil || gps != nil
+        }
+        try check(try located(original) && original.range(of: text) != nil)
+        let cleaned = try Images.prepare(original, kind: "png")
+        try check(try !located(cleaned.data) && cleaned.data.range(of: text) == nil)
+        try check(try Images.prepare(original, kind: "png").data == cleaned.data)
+        var checked = Data()
+        let captured = try Clipboard.Clip("png", "", data: original).request(source: "Test", remote: false, created: 1) {
+            checked = $0
+            return ""
+        }
+        try check(captured["data"] as? String == cleaned.data.base64EncodedString() && checked == cleaned.data)
+        try check(try Images.prepare(webp, kind: "webp").kind == "png")
         let tiff = try Images.convert(png, to: "public.tiff")
         let fromTIFF = try Images.prepare(tiff, kind: "tiff")
         try check(fromTIFF.kind == "png" && (try Images.source(fromTIFF.data).1) == 256)
@@ -751,7 +805,7 @@ struct IOTests {
         let fromHEIC = try Images.prepare(heic, kind: "heic")
         try check(fromHEIC.kind == "jpeg" && fromHEIC.data.starts(with: [0xFF, 0xD8]))
         let jpeg = try Images.convert(png, to: "public.jpeg")
-        try check(try Images.prepare(jpeg, kind: "jpeg") == ("jpeg", jpeg))
+        try check(try Images.prepare(jpeg, kind: "jpeg").kind == "jpeg")
 
         // Checks see the primary frame alone, so an animation is never kept as
         // it is: only the still that was checked is stored.
@@ -874,7 +928,15 @@ struct IOTests {
         try copy(text("secret", [("org.nspasteboard.ConcealedType", Data())]))
         try copy(text("transient", [("de.petermaurer.TransientPasteboardType", Data())]))
         try copy(text("from a helper", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
+        try copy(text("permitted first marker", [("org.nspasteboard.source", Data("com.example.editor".utf8))])
+            + text("excluded second", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
         front = vault
+        let excluded = Provider("com.example.editor"), source = NSPasteboardItem()
+        try check(source.setDataProvider(excluded, forTypes: [.source]))
+        board.clearContents()
+        try check(board.writeObjects([source]))
+        try offMain { queue.sync { watcher.poll() } }
+        try check(excluded.requests == 0)
         try copy(text("from the vault app"))
         try copy(text("with an empty marker", [("org.nspasteboard.source", Data())]))
         try copy(text("naming an allowed helper", [("org.nspasteboard.source", Data("com.example.editor".utf8))]))
@@ -924,6 +986,19 @@ struct IOTests {
         let remote = try requests(1)[0]
         try check(remote["text"] as? String == "phone two" && remote["remote"] as? Bool == true
                   && remote["source"] as? String == "Universal Clipboard")
+
+        // A local lazy provider may need the main thread too. Block it until
+        // poll returns and require a reported skip instead of a hung paste.
+        let local = Provider("local late", needsMain: true)
+        try lazy(board, local)
+        queue.sync { watcher.poll() }
+        guard case .skipped(.localTimeout) = try lock.withLock({ () throws -> ClipboardWatcher.Event in
+            guard events.count == 1 else { throw Check(line: #line) }
+            return events.removeFirst()
+        }) else { throw Check(line: #line) }
+        let limit = Date.now + 3
+        while !local.finished && Date.now < limit { _ = RunLoop.main.run(mode: .default, before: limit) }
+        try check(local.finished)
 
         // A transfer that stalls (here: a provider waiting for the main thread,
         // which this test keeps busy) is given up after a hard limit and
@@ -1127,12 +1202,78 @@ struct IOTests {
         try check(aborted.wait(timeout: .now() + 5) == .success)
     }
 
+    private static func remoteInterleavings() throws {
+        let board = board(), queue = DispatchQueue(label: "test.remote")
+        var secure = false, tasks: [() -> Void] = [], timers: [() -> Void] = []
+        let lock = NSLock()
+        var delivered = 0, timeouts = 0
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: nil, name: nil) },
+            fullscreen: { false }, secureInput: { secure }, access: { _ in .allowed }, ocr: { _ in "" },
+            schedule: { _, task in timers.append(task) }, transferRead: { tasks.append($0) }) { event in
+            lock.withLock {
+                if case .captured = event { delivered += 1 }
+                if case .skipped(.remoteTimeout) = event { timeouts += 1 }
+            }
+        }
+        queue.sync { watcher.options.paused = false; watcher.poll() }
+        func remote(_ value: String) throws {
+            try write(board, [[("public.utf8-plain-text", text(value)), ("com.apple.is-remote-clipboard", Data())]])
+            queue.sync { watcher.poll(); timers.removeLast()() }
+        }
+        try remote("first")
+        // A decision made before the remote read does not survive Secure Input.
+        queue.sync { secure = true }
+        tasks.removeFirst()()
+        queue.sync {}
+        queue.sync { secure = false }
+        try remote("second")
+        // A newer local provider must not be touched by an old remote read.
+        let newer = Provider("local")
+        try lazy(board, newer)
+        tasks.removeFirst()()
+        queue.sync {}
+        try check(newer.requests == 0)
+        try remote("stalled")
+        queue.sync { timers.removeLast()() }
+        try remote("also waiting")
+        queue.sync { timers.removeLast()() }
+        try check(lock.withLock { timeouts == 2 })
+        tasks.removeFirst()()
+        queue.sync {}
+        try check(watcher.drain(within: .seconds(2)) && lock.withLock { delivered == 0 })
+    }
+
+    private static func auditTests() throws {
+        let board = board()
+        var reports = [[String: Any]](), problems = [String](), attempts = 0
+        let io = MacIO(board: board, agent: { $0 }, capture: { _ in }, agentProblem: { problems.append($0) },
+                       audit: { reports.append($0); if reports.count == 2 { throw Check(line: #line) } })
+        let id = UUID().uuidString
+        for read in [true, false] {
+            let client = try io.attempt(auditID: id) {
+                attempts += 1
+                return Paste.Outcome(status: .restored, delivered: read)
+            }
+            try check(client["auditId"] == nil && reports.last?["auditId"] as? String == id)
+            try check(reports.last?["outcome"] as? String == (read ? "delivered" : "not_requested"))
+        }
+        let refused = try io.attempt(auditID: id) { throw Paste.Abort(.targetMismatch, "not for audit") }
+        try check(refused["status"] as? String == "aborted" && reports.last?["code"] as? String == "target_mismatch")
+        do {
+            _ = try io.attempt(auditID: id) { throw Paste.Abort(.disconnected, "disconnected") }
+            throw Check(line: #line)
+        } catch AgentSocket.Failure.connection {}
+        try check(attempts == 2 && problems.count == 1 && reports.count == 4 && reports.last?.count == 4)
+    }
+
     static func main() {
         OCR.runHelperIfNeeded()
         readerIfNeeded()
         defer { boards.forEach { $0.releaseGlobally() } }
         do {
+            try auditTests()
             try snapshotTests()
+            try remoteInterleavings()
             try pasteTests()
             try concealedCopyTests()
             try contentTests()

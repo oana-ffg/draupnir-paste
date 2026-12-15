@@ -3,7 +3,7 @@ import AppKit
 /// The Activity tab: agent slots (never their content) beside the audit
 /// log, as read-only tables of plain text.
 final class ActivityView: NSView {
-    private let slots = TextTable(ActivityRows.slotColumns, widths: [90, 80, 110, 60, 70, 70])
+    private let slots = TextTable(ActivityRows.slotColumns, widths: [90, 80, 150, 60, 100])
     private let audit = TextTable(ActivityRows.auditColumns, widths: [70, 80, 90, 120, 130, 70])
 
     init() {

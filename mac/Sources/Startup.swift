@@ -11,33 +11,19 @@ enum Startup {
         var errorDescription: String? { "The key to this Mac’s clipboard history is missing from the Keychain." }
     }
 
-    /// The Keychain items startup and sync read and write. The probe and tests
-    /// use `MemoryKeychain`.
-    struct KeyStore {
-        var read: (Keychain.Account) throws -> String?
-        var add: (Keychain.Account, String) throws -> Void
-        var replace: (Keychain.Account, String) throws -> Void
-        /// Removing an item that does not exist succeeds.
-        var delete: (Keychain.Account) throws -> Void
-
-        static let system = KeyStore(read: { account in
-            guard account == .vaultPrivate else { return try Keychain.read(account) }
-            let context = LAContext()
-            context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
-            return try Keychain.read(account, context: context)
-        }, add: Keychain.add, replace: Keychain.replace, delete: Keychain.delete)
-    }
-
     /// The Mac's Secure Enclave vault key: its stored representation and its
     /// ML-KEM-768 public key.
     struct EnclaveKey {
         let representation: Data
         let publicKey: Data
+        let decapsulate: (Data) throws -> SymmetricKey
     }
 
-    /// Prepares the enclave key at launch (creating it after the enrollment
-    /// check when missing) and returns its public key. Nil without a Secure Enclave.
-    typealias Prepare = (_ checkEnrollment: () throws -> Void) throws -> Data
+    /// Prepares the slot's enclave key at launch (creating it after the
+    /// enrollment check when missing), returns its public key and tags the
+    /// exact stored representation. Nil without a Secure Enclave.
+    typealias Prepare = (_ keys: KeyStore, _ account: Keychain.Account, _ checkEnrollment: () throws -> Void)
+        throws -> (publicKey: Data, tag: String)
 
     static var enclave: Prepare? {
         guard #available(macOS 26, *), SecureEnclave.isAvailable else { return nil }
@@ -45,20 +31,23 @@ enum Startup {
     }
 
     enum VaultKey: Equatable {
-        case key(String)
+        case ready(VaultKeys)
+        /// A reset was interrupted after writing these keys; the core may already use them.
+        case resuming(VaultKeys)
         /// Why the vault cannot be used.
         case unavailable(String)
     }
 
-    /// The history key, and the vault's public key or why there is none.
+    /// The history key, and the vault's keys or why there are none.
     /// Interrupted first-run setup is resumed before the first open; keys of
-    /// existing storage are never replaced.
-    static func keys(databaseExists: Bool, store: KeyStore) throws -> (history: String, vault: VaultKey) {
+    /// existing storage are never replaced. `damaged` holds the tags of
+    /// public keys whose private key was found missing or wrong while in use.
+    static func keys(databaseExists: Bool, store: KeyStore, damaged: Set<String> = []) throws -> (history: String, vault: VaultKey) {
         let stored = try store.read(.history)
         if databaseExists && stored == nil { throw MissingHistoryKey() }
         let vault: VaultKey
         do {
-            vault = .key(try vaultKey(databaseExists: databaseExists, store: store))
+            vault = try vaultKey(databaseExists: databaseExists, store: store, damaged: damaged)
         } catch {
             vault = .unavailable(error.localizedDescription)
         }
@@ -68,31 +57,80 @@ enum Startup {
             throw Failure("Cannot generate a history key.")
         }
         let history = Data(random).base64EncodedString()
-        try store.add(.history, history)
+        try store.add(.history, history, nil)
         return (history, vault)
     }
 
-    private static func vaultKey(databaseExists: Bool, store: KeyStore) throws -> String {
-        if let key = try store.read(.vaultPublic) { return key }
-        guard !databaseExists else { throw Failure("The Sensitive Vault key is missing from the Keychain.") }
+    /// The private key's presence and its pairing with the public key are
+    /// checked without reading it, so launch never asks for authentication.
+    private static func vaultKey(databaseExists: Bool, store: KeyStore, damaged: Set<String>) throws -> VaultKey {
+        let slots = try VaultSlots.read(store)
+        if let next = slots.resetting {
+            if let publicKey = try store.read(next.publicKey), try store.find(next.privateKey)?.tag == VaultKeys.tag(publicKey) {
+                let keys = VaultKeys(slot: next, publicKey: publicKey)
+                guard !damaged.contains(keys.tag) else { throw VaultKeyDamage(.mismatched, tag: keys.tag) }
+                return .resuming(keys)
+            }
+            // A key can also disappear *after* the switch. Try the old slot,
+            // but discard nothing until the core confirms its binding.
+        }
+        let slot = slots.current
+        guard let publicKey = try store.read(slot.publicKey) else {
+            guard !databaseExists else { throw Failure("The Sensitive Vault key is missing from the Keychain.") }
+            return .ready(try createVaultKeys(slot, store: store))
+        }
+        return .ready(try existing(slot, publicKey: publicKey, store: store, damaged: damaged))
+    }
+
+    private static func existing(_ slot: VaultSlot, publicKey: String, store: KeyStore, damaged: Set<String>) throws -> VaultKeys {
+        let keys = VaultKeys(slot: slot, publicKey: publicKey)
+        guard let found = try store.find(slot.privateKey) else { throw VaultKeyDamage(.missing, tag: keys.tag) }
+        if (found.tag != nil && found.tag != keys.tag) || damaged.contains(keys.tag) {
+            throw VaultKeyDamage(.mismatched, tag: keys.tag)
+        }
+        return keys
+    }
+
+    /// Between recording an intent and committing a reset, the previous
+    /// classical pin can prove exactly which key is still live. The enrollment
+    /// check alone also accepts an unbound database, so require both checks.
+    private static func originalIfBound(_ slot: VaultSlot, db: URL, history: String,
+                                        store: KeyStore, damaged: Set<String>) throws -> VaultKeys? {
+        let binding = try Core.call(["op": "vaultBinding", "db": db.path, "key": history])
+        guard binding.string("binding") == "classical", let original = try store.read(slot.publicKey) else { return nil }
+        do {
+            try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": original])
+        } catch where error.coreCode == .vaultUnavailable {
+            return nil // A committed reset: only the candidate can now match.
+        }
+        return try existing(slot, publicKey: original, store: store, damaged: damaged)
+    }
+
+    /// First run: a new key pair, or the public half of a private key an
+    /// interrupted first run already stored.
+    private static func createVaultKeys(_ slot: VaultSlot, store: KeyStore) throws -> VaultKeys {
         let publicKey: String
-        if let stored = try store.read(.vaultPrivate) {
+        let context = LAContext()
+        context.localizedReason = "Finish setting up the Draupnir Sensitive Vault"
+        if let stored = try store.read(slot.privateKey, context: context) {
             guard let bytes = Data(base64Encoded: stored) else { throw Failure("Unreadable vault key") }
             publicKey = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes).publicKey.rawRepresentation
                 .base64EncodedString()
         } else {
             let pair = try Core.call(["op": "keypair"])
             publicKey = try pair.required("publicKey")
-            try store.add(.vaultPrivate, pair.required("privateKey"))
+            try store.add(slot.privateKey, pair.required("privateKey"), VaultKeys.tag(publicKey))
         }
-        try store.add(.vaultPublic, publicKey)
-        return publicKey
+        try store.add(slot.publicKey, publicKey, nil)
+        return VaultKeys(slot: slot, publicKey: publicKey)
     }
 
     struct Opened {
+        /// The keys the vault is bound to; nil when it is unavailable.
+        let vault: VaultKeys?
         /// Why the Sensitive Vault is unavailable; nil when it is ready.
         let vaultReason: String?
-        /// Problems the core reported while opening.
+        /// Problems the core reported while opening, and an unfinished reset's cleanup.
         let problems: [Problems.Problem]
     }
 
@@ -102,68 +140,211 @@ enum Startup {
     static func open(_ profile: Profile) throws -> Opened {
         let directory = profile.directory, preferences = profile.preferences, enclave = profile.enclave
         let db = database(in: directory)
+        let fresh = try resumeMove(profile)
         let exists = FileManager.default.fileExists(atPath: db.path)
-        let (history, vault) = try keys(databaseExists: exists, store: profile.keys)
-        var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": preferences.blobs(in: directory),
-                             "archive": preferences.archive, "device": preferences.device]
-        var reason: String?
+        let damaged = Set(preferences.strings(.vaultDamaged))
+        let (history, vault) = try keys(databaseExists: exists, store: profile.keys, damaged: damaged)
+        var request: JSON = ["op": "open", "db": db.path, "key": history, "blobs": fresh?.blobs ?? preferences.blobs(in: directory),
+                             "archive": fresh?.archive ?? preferences.archive, "device": preferences.device]
+        var reason: String?, chosen: VaultKeys?
         switch vault {
         case .unavailable(let why): reason = why
-        case .key(let publicKey):
+        case .ready(let candidate), .resuming(let candidate):
             do {
+                var keys = candidate
+                if case .resuming = vault, exists,
+                   let original = try originalIfBound(candidate.slot.other, db: db, history: history,
+                                                       store: profile.keys, damaged: damaged) {
+                    keys = original
+                }
                 // The vault opens with both keys or not at all, never weaker than it was bound.
                 if let enclave {
-                    request["vaultMLKEM768"] = try enclave {
+                    let hardware = try enclave(profile.keys, keys.slot.enclave) {
                         if exists {
-                            try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": publicKey])
+                            try Core.call(["op": "checkVaultEnrollment", "db": db.path, "key": history, "publicKey": keys.publicKey])
                         }
-                    }.base64EncodedString()
+                    }
+                    request["vaultMLKEM768"] = hardware.publicKey.base64EncodedString()
+                    keys.enclaveTag = hardware.tag
                 }
-                request["publicKey"] = publicKey
+                request["publicKey"] = keys.publicKey
+                chosen = keys
             } catch {
                 reason = error.localizedDescription
             }
         }
         let opened = try Core.call(request)
         let ready = opened.string("vault") == "ready"
-        return Opened(vaultReason: ready ? nil : reason ?? opened.string("vaultReason"), problems: Problems.parse(opened))
+        var problems = Problems.parse(opened)
+        reason = ready ? nil : reason ?? opened.string("vaultReason")
+        if ready, let chosen, exists {
+            // The core verified the binding. Retry even after a crash between
+            // selecting the new slot and removing the keys it replaced.
+            do {
+                let slots = try VaultSlots.read(profile.keys)
+                if slots.resetting != nil {
+                    try VaultSlots.finish(chosen.slot, profile.keys)
+                } else if try chosen.slot.other.exists(profile.keys) {
+                    try chosen.slot.other.discard(profile.keys)
+                }
+            } catch {
+                problems.append(.init(code: "error", message: "Could not finish Sensitive Vault key cleanup. "
+                                      + "Draupnir tries again at the next launch. \(error.localizedDescription)"))
+            }
+        } else if case .resuming = vault {
+            reason = "Resetting the Sensitive Vault did not finish. \(reason ?? "")"
+        }
+        return Opened(vault: ready ? chosen : nil, vaultReason: reason, problems: problems)
     }
 
-    /// Rename the database and its SQLite side files to `<name>.moved-<stamp>`
-    /// so a fresh history can start; nothing is deleted. Either everything
-    /// moves or nothing does. Returns the moved database.
-    static func moveAside(_ db: URL, stamp: String) throws -> URL {
-        let moved = db.deletingLastPathComponent().appending(path: "\(db.lastPathComponent).moved-\(stamp)")
-        let manager = FileManager.default
-        var done: [(from: URL, to: URL)] = []
-        do {
-            // Side files first: a journal left behind would be applied to the new database.
-            for suffix in ["-journal", "-wal", "-shm", ""] {
-                let from = URL(fileURLWithPath: db.path + suffix), to = URL(fileURLWithPath: moved.path + suffix)
-                guard suffix.isEmpty || manager.fileExists(atPath: from.path) else { continue }
-                try manager.moveItem(at: from, to: to)
-                done.append((from, to))
+    /// One durable plan for the exact SQLite family at confirmation time.
+    /// The completed record seeds the new database only. Once open, the core
+    /// uses its committed paths, including any subsequent storage moves.
+    private struct Move: Codable {
+        static let family = ["-journal", "-wal", "-shm", ".spool", ""]
+        let stamp: String
+        let suffixes: [String]
+        let images: UUID
+        var done = false
+
+        static func manifest(_ profile: Profile) -> URL { profile.directory.appending(path: "history-move.json") }
+
+        static func exists(_ url: URL) throws -> Bool {
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                if errno == ENOENT { return false }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
-        } catch {
-            for (from, to) in done.reversed() { try manager.moveItem(at: to, to: from) }
-            throw error
+            guard info.st_mode & S_IFMT == (url.pathExtension == "spool" ? S_IFDIR : S_IFREG) else { throw Failure("Unexpected file type in the history set.") }
+            return true
         }
-        return moved
+
+        static func flush(_ url: URL) throws {
+            let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            guard fsync(fd) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+
+        func save(_ profile: Profile) throws {
+            let file = Self.manifest(profile)
+            try JSONEncoder().encode(self).write(to: file, options: .atomic)
+            try Self.flush(file)
+            try Self.flush(profile.directory)
+        }
+
+        func files(_ db: URL, _ suffix: String) throws -> (URL, URL) {
+            guard !stamp.isEmpty, stamp.utf8.count <= 64,
+                  stamp.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 })
+            else { throw Failure("Invalid recovery timestamp.") }
+            return (URL(fileURLWithPath: db.path + suffix), URL(fileURLWithPath: db.path + ".moved-" + stamp + suffix))
+        }
+    }
+
+    /// The caller holds the instance lock. After the first rename we only roll
+    /// forward, and a conflicting source or destination stops startup.
+    static func moveAside(_ profile: Profile, stamp: String, afterRename: () throws -> Void = {}) throws -> URL {
+        _ = try resumeMove(profile)
+        let db = database(in: profile.directory)
+        let suffixes = try Move.family.filter { try Move.exists(URL(fileURLWithPath: db.path + $0)) }
+        guard suffixes.contains("") else { throw Failure("The original history is missing.") }
+        let plan = Move(stamp: stamp, suffixes: suffixes, images: UUID())
+        for suffix in Move.family {
+            guard try !Move.exists(plan.files(db, suffix).1) else { throw Failure("A saved history already uses this name.") }
+        }
+        try plan.save(profile)
+        _ = try resumeMove(profile, afterRename: afterRename)
+        return try plan.files(db, "").1
+    }
+
+    static func resumeMove(_ profile: Profile, afterRename: () throws -> Void = {}) throws -> StorageLocations? {
+        let file = Move.manifest(profile)
+        guard try Move.exists(file) else { return nil }
+        var plan = try JSONDecoder().decode(Move.self, from: Data(contentsOf: file))
+        let seed = StorageLocations(blobs: profile.directory.appending(path: "Images-" + plan.images.uuidString).path, archive: "")
+        guard !plan.done else { return seed }
+        let db = database(in: profile.directory)
+        guard plan.suffixes.contains(""), plan.suffixes == Move.family.filter({ plan.suffixes.contains($0) }) else {
+            throw Failure("The history recovery record is inconsistent.")
+        }
+        try profile.keys.delete(.cloudEnabled)
+        for suffix in Move.family {
+            let (source, destination) = try plan.files(db, suffix)
+            let from = try Move.exists(source), to = try Move.exists(destination)
+            guard plan.suffixes.contains(suffix) ? from != to : !from && !to else {
+                throw Failure("The history files changed during recovery. No database was opened.")
+            }
+            guard from else { continue }
+            guard renamex_np(source.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            try afterRename()
+        }
+        try Move.flush(profile.directory)
+        plan.done = true
+        try plan.save(profile)
+        return seed
+    }
+
+    /// A finished reset: the keys the vault now uses, and why the keys they
+    /// replaced are still in the Keychain, if they are.
+    struct Reset {
+        let keys: VaultKeys
+        let unfinished: String?
     }
 
     /// Replace the vault's keys and discard its entries. Authenticate first.
-    /// The new enclave key is created before anything is replaced.
-    static func resetVault(store: KeyStore, enclave: (() throws -> EnclaveKey)?) throws {
-        let key = try enclave?()
-        let pair = try Core.call(["op": "keypair"])
-        let publicKey = try pair.required("publicKey")
-        try store.replace(.vaultPrivate, pair.required("privateKey"))
-        try store.replace(.vaultPublic, publicKey)
-        var request: JSON = ["op": "vaultReset", "publicKey": publicKey]
-        if let key {
-            try store.replace(.vaultEnclave, key.representation.base64EncodedString())
+    /// The new keys go into the slot not in use, complete, before the core
+    /// switches to them; the old slot stays until it has (`VaultSlots`).
+    /// A vault protected by the Secure Enclave is never reset without it.
+    static func resetVault(store: KeyStore, context: LAContext, enclave: (() throws -> EnclaveKey)?,
+                           active: VaultKeys? = nil) throws -> Reset {
+        var slots = try VaultSlots.read(store)
+        if let active, slots.current != active.slot {
+            guard slots.resetting == active.slot, try store.read(active.slot.publicKey) == active.publicKey else {
+                throw Failure("Vault keys changed. Reopen Draupnir before resetting.")
+            }
+            try VaultSlots.finish(active.slot, store)
+            slots = VaultSlots(current: active.slot)
+        }
+        if enclave == nil, try store.find(slots.current.enclave) != nil {
+            throw Failure("This Sensitive Vault is protected by the Secure Enclave, which is unavailable right now. Try again later.")
+        }
+        let next = slots.current.other
+        try next.discard(store)
+        var request: JSON = ["op": "vaultResetChallenge"]
+        let recipient = try enclave?()
+        if let key = recipient {
+            try store.add(next.enclave, key.representation.base64EncodedString(), nil)
             request["vaultMLKEM768"] = key.publicKey.base64EncodedString()
         }
-        try Core.call(request)
+        let pair = try Core.call(["op": "keypair"])
+        let keys = VaultKeys(slot: next, publicKey: try pair.required("publicKey"),
+                             enclaveTag: recipient.map { KeyItem.tag(of: $0.representation.base64EncodedString()) })
+        try store.add(next.privateKey, pair.required("privateKey"), keys.tag)
+        try store.add(next.publicKey, keys.publicKey, nil)
+        let challenge = try Core.call(request)
+        var entry: SymmetricKey?
+        if let recipient {
+            guard let ciphertext = Data(base64Encoded: try challenge.required("encapsulation")), ciphertext.count == 1088
+            else { throw Failure("Invalid Sensitive Vault reset challenge.") }
+            entry = try recipient.decapsulate(ciphertext)
+        }
+        // Prove possession of the saved private key with the same authenticated context.
+        _ = try keys.hardwareKey(store)
+        var encoded = try keys.privateKey(store, context: context)
+        defer { encoded.resetBytes(in: encoded.indices) }
+        try VaultSlots(current: slots.current, resetting: next).write(store)
+        // On failure the record still names the new slot: the next launch
+        // opens with it if the core switched, or recovers the original
+        // classical key if its binding can still be proven.
+        _ = try Core.unlock("vaultReset", id: challenge.required("id"), encoded: encoded, entry: entry)
+        do {
+            try VaultSlots.finish(next, store)
+            return Reset(keys: keys, unfinished: nil)
+        } catch {
+            return Reset(keys: keys, unfinished: "The Sensitive Vault was reset, but its old keys could not be removed from "
+                         + "the Keychain. Draupnir tries again at the next launch. \(error.localizedDescription)")
+        }
     }
 }

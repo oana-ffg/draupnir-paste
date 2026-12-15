@@ -3,22 +3,33 @@ import LocalAuthentication
 
 /// Tabs, prefills, agent sharing, archive replies and activity rows.
 func verifyDrawerModel() throws {
+    let action = PasteIntent(id: "other", mode: "strip", target: "Editor#1", concealed: true)
+    let warned = PasteWarning(intent: action, generation: 1, reason: .protected)
+    try expect(warned.accepts(action, ClipboardSnapshot(changeCount: 1, contents: .failure(.protected))))
+    try expect(!warned.accepts(action, ClipboardSnapshot(changeCount: 2, contents: .failure(.protected))))
+    try expect(!warned.accepts(action, ClipboardSnapshot(changeCount: 1, contents: .failure(.promise))))
+    for different in [PasteIntent(id: "other", mode: "plain", target: "Editor#1", concealed: true),
+                      PasteIntent(id: "other", mode: "strip", target: "Editor#2", concealed: true),
+                      PasteIntent(id: "current", mode: "strip", target: "Editor#1", concealed: true)] {
+        try expect(!warned.accepts(different, ClipboardSnapshot(changeCount: 1, contents: .failure(.protected))))
+    }
     let tabs = DrawerTab.tabs(labels: ["Sites", "Work"])
     try expect(tabs == [.all, .pinned, .board("Sites"), .board("Work"), .staged, .private, .vault, .archive, .activity])
-    try expect(tabs.map(\.title) == ["All", "Pinned", "Sites", "Work", "Staged", "Private", "Vault", "Archive", "Activity"])
+    try expect(tabs.map(\.title) == ["All", "Pinned", "• Sites", "• Work", "Staged", "Private", "Vault", "Archive", "Activity"])
     try expect(DrawerTab.all.moved(-1, in: tabs) == .activity && DrawerTab.activity.moved(1, in: tabs) == .all)
     try expect(DrawerTab.board("Work").moved(1, in: tabs) == .staged && DrawerTab.board("Gone").moved(1, in: tabs) == .all)
-    try expect(tabs.compactMap(\.board) == ["all", "pinned", "Sites", "Work", "staged", "private"])
+    try expect(tabs.compactMap(\.board) == ["all", "pinned", "all", "all", "staged", "private"])
     try expect(tabs.filter(\.prefill.offered) == [.pinned, .board("Sites"), .board("Work")])
     try expect(DrawerTab.board("Work").prefill.label == "Work")
 
-    try expect(ClipRules.canSend(["kind": "text", "private": false]) && ClipRules.canSend(["kind": "rtf"]))
+    try expect(ClipRules.canSend(["grantable": true]) && !ClipRules.canSend(["kind": "text", "grantable": false]))
     try expect(!ClipRules.canSend(["kind": "text", "private": true]) && !ClipRules.canSend(["kind": "png"])
                && !ClipRules.canSend(["kind": "file"]))
     try expect(failure { try ClipRules.prefill(text: " \n", label: "", pinned: true) } is Failure)
     let prefill = try ClipRules.prefill(text: "Dear team,\n", label: " Sites ", pinned: true)
     try expect(NSDictionary(dictionary: prefill) == NSDictionary(dictionary: [
         "op": "capture", "kind": "text", "text": "Dear team,\n", "source": "Draupnir", "pinned": true, "label": "Sites"]))
+    try expect(!ClipRules.canSend(["kind": "text"]))
     try expect(try ClipRules.prefill(text: "x", label: "", pinned: false)["label"] == nil)
 
     let page = try ArchiveIndex.page(["items": [["id": "a"], ["id": "b"], ["id": "c"]],
@@ -34,40 +45,85 @@ func verifyDrawerModel() throws {
     let now = Date(timeIntervalSince1970: 1_800_000_000)
     let row = ActivityRows.audit(["created": now.timeIntervalSince1970 - 120, "op": "grant", "agent": "",
                                   "purpose": "", "item": "abc", "outcome": ""], now: now)
+    let denied = ActivityRows.audit(["op": "paste-once", "outcome": "ok", "delivery": "refused", "code": "expired"], now: now)
+    try expect(denied.last?.contains("expired") == true)
     try expect(row.count == ActivityRows.auditColumns.count && row[1] == "Draupnir" && row[2] == "grant" && row[5] == "Running")
     try expect(ActivityRows.audit(["agent": "claude", "outcome": "ok"], now: now)[1...] == ["claude", "", "", "", "OK"])
     try expect(ActivityRows.audit(["outcome": "refused"], now: now)[5] == "refused")
     let slot = ActivityRows.slot(["name": "draft", "agent": "codex", "purpose": "reply", "bytes": 2048,
-                                  "expires": now.timeIntervalSince1970 + 600, "concealed": true], now: now)
-    try expect(slot.count == ActivityRows.slotColumns.count && slot[0] == "draft" && slot[5] == "Concealed")
-    try expect(ActivityRows.slot(["concealed": false], now: now)[5] == "Text")
+                                  "expires": now.timeIntervalSince1970 + 600], now: now)
+    try expect(slot.count == ActivityRows.slotColumns.count && slot[0] == "draft" && slot.count == 5 && !slot[4].isEmpty)
 }
 
-/// One unlock per session; it ends after the grace period once the drawer hides.
+/// One unlock per session. Only using the vault renews it; it ends after the
+/// grace period once the drawer hides, after its lifetime, or when ended, and
+/// a late reply to a prompt never opens it again.
 func verifyVaultSession() throws {
-    var unlocks = 0, cancels = 0, allow = true
-    let session = VaultSession(grace: 0.05) { _, cancelled, unlocked in
-        unlocks += 1
-        if allow { unlocked(LAContext()) } else { cancelled() }
+    var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    var replies: [(Bool) -> Void] = [], contexts: [LAContext] = []
+    let session = VaultSession(grace: 60, lifetime: 600, now: { clock }) { context, _, done in
+        contexts.append(context)
+        replies.append(done)
     }
-    var used = 0
-    session.open("Test") { _ in used += 1 }
-    session.open("Test") { _ in used += 1 }
-    try expect(unlocks == 1 && used == 2 && session.context != nil)
+    var used = 0, cancels = 0
+    func open() { session.open("Test", cancelled: { cancels += 1 }) { _ in used += 1 } }
+    func answer(_ success: Bool) { replies.removeFirst()(success) }
+
+    open()
+    try expect(replies.count == 1 && session.context == nil && used == 0)
+    answer(true)
+    try expect(used == 1 && session.context === contexts[0])
+    open()
+    try expect(replies.isEmpty && used == 2)
+
+    // Reopening the drawer does not renew the session; using the vault does.
     session.drawerHidden()
-    session.drawerShown()
-    RunLoop.main.run(until: .now + 0.2)
+    clock += 50
     try expect(session.context != nil)
+    open()
+    clock += 50
+    try expect(session.context != nil && used == 3)
     session.drawerHidden()
-    RunLoop.main.run(until: .now + 0.2)
+    clock += 61
     try expect(session.context == nil)
-    allow = false
-    session.open("Test", cancelled: { cancels += 1 }) { _ in used += 1 }
-    try expect(unlocks == 2 && cancels == 1 && used == 2 && session.context == nil)
-    allow = true
-    session.open("Test") { _ in used += 1 }
+
+    // The lifetime bounds a session that is used all the time.
+    open()
+    answer(true)
+    for _ in 0..<10 {
+        clock += 59
+        open()
+    }
+    try expect(used == 14 && replies.isEmpty)
+    clock += 11
+    try expect(session.context == nil)
+    open()
+    try expect(replies.count == 1)
+    answer(true)
+    try expect(used == 15 && session.context === contexts.last)
+
+    // A reply that arrives after the session ended, or after the drawer hid, is discarded.
     session.end()
-    try expect(unlocks == 3 && session.context == nil)
+    open()
+    session.end()
+    answer(true)
+    try expect(session.context == nil && used == 15)
+    open()
+    session.drawerHidden()
+    answer(true)
+    try expect(session.context == nil && used == 15)
+    // Only the latest prompt counts.
+    open()
+    open()
+    answer(true)
+    try expect(session.context == nil && used == 15)
+    answer(false)
+    try expect(cancels == 1 && session.context == nil)
+    open()
+    answer(true)
+    try expect(session.context === contexts.last && used == 16)
+    session.end()
+    try expect(session.context == nil)
 }
 
 /// Shortcuts through the drawer's key equivalents; delete with undo against the real core.
@@ -82,13 +138,44 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     func visible(_ title: String) -> Bool {
         descendants(content).contains { ($0 as? NSButton)?.title == title && !$0.isHiddenOrHasHiddenAncestor }
     }
-    func command(_ key: String, _ keyCode: UInt16) throws {
+    func command(_ key: String, _ keyCode: UInt16, repeated: Bool = false) throws {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
                                            windowNumber: drawer.windowNumber, context: nil, characters: key,
-                                           charactersIgnoringModifiers: key, isARepeat: false, keyCode: keyCode)
+                                           charactersIgnoringModifiers: key, isARepeat: repeated, keyCode: keyCode)
         else { throw Failure("Cannot make a key event") }
         drawer.sendEvent(event)
     }
+
+    guard let search = descendants(content).compactMap({ $0 as? NSSearchField }).first,
+          drawer.makeFirstResponder(search), let editor = search.currentEditor() as? SearchEditor else {
+        throw Failure("Missing search field editor")
+    }
+    var sent: [String?] = [], completed: ((Bool) -> Void)?
+    editor.copying = { sent.append($0); completed = $1 }
+    editor.string = "swift"
+    editor.setSelectedRange(NSRange(location: 1, length: 0))
+    editor.cut(nil)
+    try expect(sent.isEmpty && editor.string == "swift")
+    editor.copy(nil)
+    try expect(sent.count == 1 && sent[0] == nil)
+    let selected = NSRange(location: 1, length: 2)
+    editor.setSelectedRange(selected)
+    editor.cut(nil)
+    try expect(sent.last == "wi" && editor.string == "swift")
+    completed?(false)
+    try expect(editor.string == "swift")
+    editor.cut(nil)
+    editor.insertText("WI", replacementRange: selected)
+    editor.insertText("wi", replacementRange: selected)
+    editor.setSelectedRange(selected)
+    completed?(true)
+    try expect(editor.string == "swift")
+    editor.cut(nil)
+    completed?(true)
+    try expect(editor.string == "sft")
+    try command("\u{7f}", 51)
+    try expect(app.deletions.pending == nil)
+    drawer.makeFirstResponder(nil)
 
     // ⌘[ and ⌘] move through the tabs and wrap; each tab shows its own controls.
     try expect(!visible("New Prefill…") && !visible("Revoke Agent Access"))
@@ -99,24 +186,36 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try expect(visible("Revoke Agent Access") && !visible("New Prefill…"))
     try command("]", 30)
 
-    // The core decides which labels are reserved.
-    try expect(failure { try Core.call(ClipRules.prefill(text: "x", label: "Archive", pinned: true)) }?.coreCode == .invalid)
+    for name in ["Archive", "private", "Vault", "All", "all", " All "] {
+        let added = try Core.call(["op": "capture", "kind": "text", "text": "Board test", "label": name, "source": "Test"])
+        let request = DrawerTab.board(name).list(query: "Board", before: nil, limit: 5)
+        let found = try Core.call(request)["items"] as? [JSON]
+        try expect(found?.map { $0.string("id") } == [added.string("id")])
+    }
     let reply = try Core.call(ClipRules.prefill(text: "Prefilled greeting", label: "Replies", pinned: true))
-    let listed = try Core.call(["op": "list", "board": "Replies"])["items"] as? [JSON] ?? []
+    let listed = try Core.call(["op": "list", "label": "Replies"])["items"] as? [JSON] ?? []
+    try expect(listed.first.map(ClipRules.canSend) == true)
     try expect(reply.string("class") == "ordinary" && listed.first?.string("id") == reply.string("id")
                && listed.first?["pinned"] as? Bool == true)
 
     // ⌘⌫ removes the selected clip at once, ⌘Z brings it back, and the core
-    // deletes it only when the undo window ends or the drawer hides.
+    // deletes it when the undo window ends, also after the drawer hides.
     let ids = try (1...3).map { try Core.call(["op": "capture", "kind": "text", "text": "Undo check \($0)", "source": "Test"]).required("id") }
     drawer.show(ids.enumerated().map { ["id": $1, "kind": "text", "text": "Undo check", "created": 100 - $0, "source": "Test"] },
                 labels: [])
     try expect(selection() == ids[0])
+    search.stringValue = ""
+    try expect(drawer.makeFirstResponder(search))
+    try command("\u{7f}", 51, repeated: true)
+    try expect(app.deletions.pending == nil)
     try command("\u{7f}", 51)
     try expect(cards().map { $0.clip.string("id") } == Array(ids.dropFirst()))
     try expect(selection() == ids[1])
     try expect(visible("Undo"))
     try expect(cards().first?.number == 1)
+    // The field still owns undo for its earlier edits. After editing ends,
+    // undo applies to the card.
+    try expect(drawer.makeFirstResponder(nil))
     try command("z", 6)
     try expect(cards().count == 3 && selection() == ids[0] && !visible("Undo"))
     try expect(try Core.call(["op": "get", "id": ids[0]]).item().string("id") == ids[0])
@@ -131,20 +230,76 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     let locked = Drawer(app)
     locked.show([], labels: [], locked: true)
     guard let lockedContent = locked.contentView else { throw Failure("Missing drawer content") }
+    let lengths = descendants(lockedContent).compactMap { $0 as? NSPopUpButton }.first { $0.titleOfSelectedItem == "24" }
+    try expect(lengths?.itemTitles == (12...128).map(String.init))
     try expect(descendants(lockedContent).contains { ($0 as? NSButton)?.title == "Unlock…" })
     try expect(descendants(lockedContent).compactMap { ($0 as? NSTextField)?.stringValue }.contains("The Sensitive Vault is empty."))
     locked.hide()
 }
 
-/// The archive operations, once the core that has them is merged.
 func verifyArchiveCore() throws {
-    let page: ArchiveIndex.Page
-    do { page = try ArchiveIndex.search(query: "", before: nil, limit: 5) } catch let error as CoreError
-        where error.code == .invalid && error.message == "unknown operation" {
-        print("PENDING CORE MERGE: archiveSearch, archiveRestore and archiveDelete are not in this core; archive core checks not run.")
-        return
-    }
+    let page = try ArchiveIndex.search(query: "", before: nil, limit: 5)
     try expect(page.items.count <= 5)
     try expect(failure { try ArchiveIndex.restore("missing") }?.coreCode == .notFound)
     try expect(failure { try ArchiveIndex.delete("missing") }?.coreCode == .notFound)
+}
+
+/// Deletions stay hidden until the core answers, survive the drawer, come
+/// back when they fail, and are all done before Draupnir quits (AR-M12).
+func verifyDeletions() throws {
+    var queued: [(JSON, (Result<JSON, Error>) -> Void)] = []
+    var changes = 0
+    let deletions = Deletions(undoWindow: 3600, perform: { queued.append(($0, $1)) }, drain: {
+        for (request, done) in queued { done(request.string("id") == "b" ? .failure(Failure("Synthetic failure")) : .success(["problems": [["code": "storage_unavailable", "message": "Cleanup pending"]]])) }
+        queued = []
+    })
+    deletions.changed = { _ in changes += 1 }
+    deletions.delete(id: "a", request: ["op": "delete", "id": "a"])
+    try expect(deletions.hidden == ["a"] && deletions.pending?.id == "a" && queued.isEmpty)
+    deletions.undo()
+    try expect(deletions.hidden.isEmpty && deletions.pending == nil)
+    // A second deletion sends the first; both stay hidden until the core answers.
+    deletions.delete(id: "a", request: ["op": "delete", "id": "a"])
+    deletions.delete(id: "b", request: ["op": "delete", "id": "b"])
+    try expect(deletions.hidden == ["a", "b"] && queued.map { $0.0.string("id") } == ["a"])
+    var answers: [Result<JSON, Error>] = []
+    deletions.changed = { if let answer = $0 { answers.append(answer) } }
+    // Quitting consumes each result once, including cleanup reports.
+    deletions.finish()
+    try expect(answers.count == 2 && deletions.hidden.isEmpty && queued.isEmpty && changes >= 4)
+    try expect(try Problems.parse(answers[0].get()).first?.code == "storage_unavailable")
+    try expect(failure { try answers[1].get() }?.localizedDescription == "Synthetic failure")
+    deletions.finish()
+    try expect(answers.count == 2)
+
+    let now = Date(timeIntervalSince1970: 1_800_000_000)
+    var pages = 0
+    let item = try LatestItem.first(excluding: ["hidden"], limit: 2) { request in
+        pages += 1
+        if let before = request["before"] as? JSON {
+            try expect(before.string("id") == "hidden")
+            return ["items": [["id": "safe", "private": false]]]
+        }
+        return ["items": [["id": "private", "private": true], ["id": "hidden", "private": false, "created": 3]]]
+    }
+    try expect(item?.string("id") == "safe" && pages == 2)
+    try expect(LatestItem.describe(["kind": "png", "created": now.timeIntervalSince1970], now: now).hasPrefix("Image, copied "))
+}
+
+func verifyLock(_ workspace: URL) throws {
+    let app = App(profile: testProfile(workspace))
+    let board = app.profile.pasteboard
+    var result: Result<Void, Error>?
+    app.io.copy(item: ["kind": "text", "text": "synthetic"], concealed: true) { result = $0 }
+    try waitFor { result != nil }
+    try result?.get()
+    try expect(board.types?.contains(.concealed) == true)
+    app.lock()
+    try expect(board.pasteboardItems?.isEmpty == true)
+    result = nil
+    app.io.copy(item: ["kind": "text", "text": "expired"], concealed: true, expires: .distantPast) { result = $0 }
+    try waitFor { result != nil }
+    guard case .failure = result else { throw Failure("Copied an expired code") }
+    try expect(board.pasteboardItems?.isEmpty == true)
+    try expect(App.captureStatus(paused: false, secureInput: true) != App.captureStatus(paused: false, secureInput: false))
 }

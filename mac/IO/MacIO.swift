@@ -7,6 +7,7 @@ final class MacIO {
     /// The general pasteboard, except in the footprint probe.
     private let board: NSPasteboard
     private let agent: (Data) -> Data
+    private let audit: ([String: Any]) throws -> Void
     private let agentProblem: (String) -> Void
     private var server: AgentSocket?
     private var timer: DispatchSourceTimer?
@@ -20,11 +21,21 @@ final class MacIO {
     private let concealedLifetime: TimeInterval
     /// Draupnir's concealed copy still waiting to be cleared. Only on `boardQueue`.
     private var concealedCopy: ConcealedCopy?
+    private let sessionLock = NSLock()
+    private var session = 0
+
+    /// A queued write or an in-progress preflight must not publish after a lock.
+    private func sessionCheck() -> () -> Bool {
+        let start = sessionLock.withLock { session }
+        return { self.sessionLock.withLock { self.session == start } }
+    }
 
     /// `capture` receives capture requests on a background queue, in copy
     /// order, and skips and access changes on the pasteboard queue.
     init(board: NSPasteboard, agent: @escaping (Data) -> Data, capture: @escaping (ClipboardWatcher.Event) -> Void,
-         agentProblem: @escaping (String) -> Void, concealedLifetime: TimeInterval = 60) {
+         agentProblem: @escaping (String) -> Void, audit: @escaping ([String: Any]) throws -> Void,
+         concealedLifetime: TimeInterval = 60) {
+        self.audit = audit
         self.board = board
         self.agent = agent
         self.capture = capture
@@ -57,6 +68,7 @@ final class MacIO {
     /// without OCR, as private). Waits a bounded time; what is left then is
     /// logged, because the app is going away.
     func stop() {
+        sessionLock.withLock { session += 1 }
         timer?.cancel()
         timer = nil
         server = nil
@@ -76,7 +88,14 @@ final class MacIO {
     /// progress delayed it; it then happens as soon as that paste ends.
     @discardableResult
     func clearConcealed() -> Bool {
-        onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
+        sessionLock.withLock { session += 1 }
+        return onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
+    }
+
+    func checkExpiry() {
+        boardQueue.async {
+            if let copy = self.concealedCopy, copy.expires <= Date() { self.clearConcealedCopy() }
+        }
     }
 
     /// Run `work` on the pasteboard queue and wait for it at most `limit`.
@@ -126,9 +145,9 @@ final class MacIO {
         else { return refusal("invalid", "requestId must be a UUID") }
         // JSON true and 1.5 are numbers to Foundation, but not deadlines.
         guard let number = request["deadline"] as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(), !CFNumberIsFloatType(number)
+              CFGetTypeID(number) != CFBooleanGetTypeID(), !CFNumberIsFloatType(number),
+              let deadline = Int64(exactly: number)
         else { return refusal("invalid", "deadline must be whole Unix milliseconds") }
-        let deadline = number.int64Value
         guard deadline <= now() + maxDeadlineAhead else { return refusal("invalid", "deadline too far ahead") }
         let expired = refusal("expired", "the request deadline passed before Draupnir could run it")
         guard now() <= deadline else { return expired }
@@ -155,15 +174,20 @@ final class MacIO {
     /// An explicit copy from the drawer. Concealed content is cleared after
     /// `concealedLifetime` if it is still on the clipboard, also when a paste
     /// put it back meanwhile. The deadline is wall-clock time, so time asleep counts.
-    func copy(item: [String: Any], concealed: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
+    func copy(item: [String: Any], concealed: Bool, expires: Date = .distantFuture,
+              completion: @escaping (Result<Void, Error>) -> Void) {
+        let valid = sessionCheck()
         boardQueue.async {
             let result = Result {
-                let copied = try Paste.copy(PasteContent(item), concealed: concealed, to: self.board)
+                let content = try PasteContent(item)
+                let until = min(expires, Date() + self.concealedLifetime)
+                guard valid(), until > Date() else { throw Paste.Abort(.expired, "The copy expired.") }
+                let copied = try Paste.copy(content, concealed: concealed, to: self.board)
                 self.watcher.own(copied.generation)
                 guard concealed else { return }
                 self.concealedCopy = ConcealedCopy(transaction: copied.transaction, generation: copied.generation,
-                                                   expires: Date() + self.concealedLifetime)
-                self.boardQueue.asyncAfter(wallDeadline: .now() + self.concealedLifetime) {
+                                                   expires: until)
+                self.boardQueue.asyncAfter(wallDeadline: .now() + max(0, until.timeIntervalSinceNow)) {
                     guard self.concealedCopy?.transaction == copied.transaction else { return }
                     self.clearConcealedCopy()
                 }
@@ -178,11 +202,12 @@ final class MacIO {
                allowUnrestorable: Bool, completion: @escaping (Result<Paste.Outcome, Error>) -> Void) {
         let key = KeyLayout.pasteKey()
         let deadline = DispatchTime.now() + 5
+        let valid = sessionCheck()
         boardQueue.async {
             let result = Result {
                 try self.inject(PasteContent(item), target: target, protection: concealed ? .secret : .ordinary,
                                 prepared: prepared,
-                                allowUnrestorable: allowUnrestorable, key: key, deadline: deadline)
+                                allowUnrestorable: allowUnrestorable, key: key, deadline: deadline, valid: valid)
             }
             DispatchQueue.main.async { completion(result) }
         }
@@ -191,7 +216,7 @@ final class MacIO {
     /// Call on the pasteboard queue.
     private func inject(_ content: PasteContent, target: String, protection: Paste.Protection, prepared: ClipboardSnapshot?,
                         allowUnrestorable: Bool, key: CGKeyCode, deadline: DispatchTime,
-                        connected: () -> Bool = { true }) throws -> Paste.Outcome {
+                        valid: () -> Bool, connected: () -> Bool = { true }) throws -> Paste.Outcome {
         guard AXIsProcessTrusted() else {
             throw Paste.Abort(.permissionRequired, "Allow Accessibility access for Draupnir to paste.")
         }
@@ -208,7 +233,7 @@ final class MacIO {
                                   allowUnrestorable: allowUnrestorable, deadline: deadline,
                                   connected: connected, verify: {
                 guard let current = PasteTarget.current() else { return false }
-                return current.name == target && current.pid == before.pid
+                return current.name == target && current.pid == before.pid && valid()
             }, send: {
                 down.postToPid(before.pid)
                 up.postToPid(before.pid)
@@ -229,12 +254,16 @@ final class MacIO {
         if request["op"] as? String == "target" {
             return try JSONSerialization.data(withJSONObject: Self.answerTarget(request, query: target))
         }
+        let valid = sessionCheck()
         let response = agent(data)
         guard let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any]
         else { throw AgentSocket.Failure.connection }
         guard reply["inject"] != nil else { return response }
-        let result: [String: Any]
-        do {
+        guard let id = reply["auditId"] as? String, UUID(uuidString: id) != nil else {
+            agentProblem("Agent paste stopped because its approval had no audit identifier.")
+            return try JSONSerialization.data(withJSONObject: Paste.Abort(.invalid, "Invalid paste approval.").refusal)
+        }
+        let result = try attempt(auditID: id) {
             guard reply["ok"] as? Bool == true, reply["inject"] as? Bool == true,
                   let target = reply["target"] as? String, let text = reply["text"] as? String
             else { throw Paste.Abort(.invalid, "Invalid paste request.") }
@@ -244,27 +273,37 @@ final class MacIO {
             }
             // Text Input Sources answer only on the main thread, which never waits on this queue.
             let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }
-            let outcome = try boardQueue.sync {
+            return try boardQueue.sync {
                 try inject(PasteContent(["kind": "text", "text": text]), target: target,
                            protection: reply["concealed"] as? Bool == true ? .secret : .concealed, prepared: nil,
                            allowUnrestorable: false,
-                           key: key, deadline: min(deadline, requested ?? deadline), connected: connected)
+                           key: key, deadline: min(deadline, requested ?? deadline), valid: valid, connected: connected)
             }
-            result = ["ok": true, "status": outcome.status.rawValue,
-                      "delivery": outcome.delivered == true ? "delivered" : "not_requested"]
-        } catch let abort as Paste.Abort {
-            if abort.code == .disconnected {
-                // Nobody is left to tell: the user must learn that the clipboard changed.
-                if abort.previousLost {
-                    agentProblem("An agent paste was cancelled, and the previous clipboard could not be put back.")
-                }
-                throw AgentSocket.Failure.connection
-            }
-            var refusal: [String: Any] = ["ok": false, "status": "aborted", "code": abort.code.rawValue,
-                                          "error": abort.errorDescription ?? abort.message]
-            if abort.previousLost { refusal["clipboard"] = "not_restored" }
-            result = refusal
         }
         return try JSONSerialization.data(withJSONObject: result)
+    }
+
+    /// The private approval ID never crosses the socket. Reporting is separate
+    /// from execution, even if the client disconnected or the report fails.
+    func attempt(auditID: String, paste: () throws -> Paste.Outcome) throws -> [String: Any] {
+        func report(_ outcome: String, code: String? = nil) {
+            var fields: [String: Any] = ["op": "auditOutcome", "auditId": auditID, "outcome": outcome]
+            fields["code"] = code
+            do { try audit(fields) }
+            catch { agentProblem("Could not record an agent paste outcome. Check Activity before trying again.") }
+        }
+        do {
+            let outcome = try paste()
+            let delivery = outcome.delivered == true ? "delivered" : "not_requested"
+            report(delivery)
+            if outcome.status == .restoreFailed { agentProblem("An agent paste could not restore the previous clipboard.") }
+            return ["ok": true, "status": outcome.status.rawValue, "delivery": delivery]
+        } catch {
+            let abort = error as? Paste.Abort ?? Paste.Abort(.error, "The agent paste failed.")
+            report("refused", code: abort.code.rawValue)
+            if abort.previousLost { agentProblem("An agent paste stopped and could not restore the previous clipboard.") }
+            if abort.code == .disconnected { throw AgentSocket.Failure.connection }
+            return abort.refusal
+        }
     }
 }

@@ -1,60 +1,90 @@
 import Foundation
 
-/// Card previews. A clip's stored thumbnail, or, for an image that arrived
-/// by sync without one, a thumbnail made once from the original and stored
-/// with `setThumbnail`. The work runs on its own queue, so previews never hold
-/// up a paste. Recent previews are kept, so scrolling and reopening the drawer
-/// do not fetch them again, and so are images that cannot be previewed, so
-/// their originals are not fetched again.
+/// Previews live for one drawer opening. A cached image still needs a fresh
+/// privacy check, and a deliberately revealed Private image never enters the cache.
 final class Thumbnails {
     typealias Call = (JSON) throws -> JSON
-    /// Previews kept, at most 96 KiB each.
     static let capacity = 200
     private let call: Call
     private let queue = DispatchQueue(label: "Draupnir.thumbnails", qos: .utility)
-    // Main thread only.
-    private var kept: [String: Data] = [:]
+    private struct Request: Hashable {
+        let id: String
+        let reveal: Bool
+    }
+    private var kept: [String: Result<Data, Images.Failure>] = [:]
     private var order: [String] = []
-    private var unusable: [String: Images.Failure] = [:]
-    private var waiting: [String: [(Result<Data, Error>) -> Void]] = [:]
+    private var waiting: [Request: [(Result<Data, Error>) -> Void]] = [:]
+    private var generation = 0
 
     init(call: @escaping Call = Core.call) { self.call = call }
 
-    /// The preview of an image clip as `list` describes it. Call on the main
-    /// thread; `completion` runs on the main thread.
-    func preview(of clip: JSON, completion: @escaping (Result<Data, Error>) -> Void) {
+    func purge() {
+        generation += 1
+        kept.removeAll()
+        order.removeAll()
+        waiting.removeAll()
+    }
+
+    /// Call on the main thread. A purge cancels pending callbacks too.
+    func preview(of clip: JSON, revealing: Bool = false, completion: @escaping (Result<Data, Error>) -> Void) {
         let id = clip.string("id")
-        if let data = kept[id] { return completion(.success(data)) }
-        if let failure = unusable[id] { return completion(.failure(failure)) }
-        if waiting[id] != nil { waiting[id]?.append(completion); return }
-        waiting[id] = [completion]
-        let stored = clip["thumb"] as? Bool == true
-        queue.async { [weak self, call] in
-            let result = autoreleasepool { Result { try Thumbnails.load(id: id, stored: stored, call: call) } }
-            DispatchQueue.main.async { self?.finish(id, result) }
+        let request = Request(id: id, reveal: revealing && clip["private"] as? Bool == true)
+        if waiting[request] != nil { waiting[request]?.append(completion); return }
+        if case .failure(let failure) = kept[id] { return completion(.failure(failure)) }
+        waiting[request] = [completion]
+        let stored = clip["thumb"] as? Bool == true, current = generation
+        var cached: Data?
+        if case .success(let data) = kept[id] { cached = data }
+        queue.async { [weak self, call, cached] in
+            let result = autoreleasepool { Result {
+                try Self.load(request, stored: stored, cached: cached, call: call)
+            } }
+            DispatchQueue.main.async {
+                guard let self, self.generation == current else { return }
+                self.finish(request, result)
+            }
         }
     }
 
-    private func finish(_ id: String, _ result: Result<Data, Error>) {
-        switch result {
-        case .success(let data):
-            kept[id] = data
-            order.append(id)
-            if order.count > Self.capacity { kept[order.removeFirst()] = nil }
-        case .failure(let failure as Images.Failure):
-            unusable[id] = failure
-        case .failure:
-            break // Other failures, such as image storage that is not connected, are tried again next time.
+    private func finish(_ request: Request, _ result: Result<Data, Error>) {
+        let id = request.id
+        kept[id] = nil
+        order.removeAll { $0 == id }
+        if !request.reveal {
+            switch result {
+            case .success(let data): kept[id] = .success(data)
+            case .failure(let failure as Images.Failure): kept[id] = .failure(failure)
+            case .failure: break // Missing storage or changed privacy must be checked again.
+            }
+            if kept[id] != nil {
+                order.append(id)
+                if order.count > Self.capacity { kept[order.removeFirst()] = nil }
+            }
         }
-        waiting.removeValue(forKey: id)?.forEach { $0(result) }
+        waiting.removeValue(forKey: request)?.forEach { $0(result) }
     }
 
-    /// The stored thumbnail, or one made from the original and stored.
-    static func load(id: String, stored: Bool, call: Call) throws -> Data {
-        if stored { return try decoded(call(["op": "thumbnail", "id": id]).required("data")) }
-        let original = try decoded(call(["op": "get", "id": id]).item().required("data"))
-        let thumbnail = try Images.thumbnail(original)
+    private static func load(_ request: Request, stored: Bool, cached: Data?, call: Call) throws -> Data {
+        let id = request.id
+        func check(_ reply: JSON) throws {
+            guard let masked = reply["private"] as? Bool, !masked || request.reveal else {
+                throw CoreError(.refused, "This preview is private. Reload the drawer to review it.")
+            }
+        }
+        if let cached {
+            try check(call(["op": "privacy", "id": id]))
+            return cached
+        }
+        if stored {
+            let reply = try call(["op": "thumbnail", "id": id])
+            try check(reply)
+            return try decoded(reply.required("data"))
+        }
+        let item = try call(["op": "get", "id": id]).item()
+        try check(item)
+        let thumbnail = try Images.thumbnail(decoded(item.required("data")))
         _ = try call(["op": "setThumbnail", "id": id, "data": thumbnail.base64EncodedString()])
+        try check(call(["op": "privacy", "id": id]))
         return thumbnail
     }
 

@@ -14,17 +14,29 @@ struct Failure: LocalizedError {
 /// is treated as unclassified.
 struct CoreError: LocalizedError {
     enum Code: String {
-        case error, invalid, refused, expired, busy, offline, unauthorized
+        case error, invalid, stale, refused, expired, busy, offline, unauthorized
         case tooLarge = "too_large", notFound = "not_found", rateLimited = "rate_limited"
         case accountMismatch = "account_mismatch", invalidPairing = "invalid_pairing"
         case storageUnavailable = "storage_unavailable", vaultUnavailable = "vault_unavailable"
         case newerSchema = "newer_schema"
+        case updateRequired = "update_required", workerOutdated = "worker_outdated"
+        case accountKeyMismatch = "account_key_mismatch", accountUnverified = "account_unverified"
     }
+    let days: Int?
     let code: Code
     let message: String
-    var errorDescription: String? { message }
+    var errorDescription: String? {
+        switch code {
+        case .updateRequired: "The relay requires a newer Draupnir. Update this app to continue syncing."
+        case .workerOutdated: "This relay uses an older sync protocol. Update its Worker before syncing."
+        case .accountKeyMismatch: "This device’s encryption key differs from the account’s. Pair again from a working device."
+        case .accountUnverified: "The relay has no account key check yet. Sync an already paired device, then try again."
+        default: message
+        }
+    }
 
-    init(_ code: Code, _ message: String) {
+    init(_ code: Code, _ message: String, days: Int? = nil) {
+        self.days = days
         self.code = code
         self.message = message
     }
@@ -33,7 +45,7 @@ struct CoreError: LocalizedError {
     init?(reply: JSON) {
         guard reply["ok"] as? Bool != true else { return nil }
         self.init(Code(rawValue: reply.string("code")) ?? .error,
-                  reply["error"] as? String ?? "Core request failed")
+                  reply["error"] as? String ?? "Core request failed", days: reply["days"] as? Int)
     }
 }
 
@@ -55,70 +67,7 @@ extension Dictionary where Key == String, Value == Any {
     }
 }
 
-enum Keychain {
-    enum Account: String { case history, vaultPrivate, vaultPublic, vaultEnclave, cloud, cloudEnabled }
-    private static func query(_ account: Account) -> JSON {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecUseDataProtectionKeychain as String: true,
-         kSecAttrService as String: "com.firefungames.draupnir",
-         kSecAttrAccount as String: account.rawValue]
-    }
-
-    private static func check(_ status: OSStatus) throws {
-        guard status == errSecSuccess else {
-            let reason = SecCopyErrorMessageString(status, nil) as String? ?? String(status)
-            throw Failure("Keychain • \(reason)")
-        }
-    }
-
-    static func read(_ account: Account, context: LAContext? = nil) throws -> String? {
-        guard let data = try readData(account, context: context) else { return nil }
-        guard let value = String(data: data, encoding: .utf8), !value.isEmpty else { throw Failure("Unreadable Keychain item") }
-        return value
-    }
-
-    static func readData(_ account: Account, context: LAContext? = nil) throws -> Data? {
-        var request = query(account)
-        request[kSecReturnData as String] = true
-        if let context { request[kSecUseAuthenticationContext as String] = context }
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(request as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        try check(status)
-        guard let data = result as? Data, !data.isEmpty else { throw Failure("Unreadable Keychain item") }
-        return data
-    }
-
-    static func add(_ account: Account, _ value: String) throws {
-        var request = query(account)
-        request[kSecValueData as String] = Data(value.utf8)
-        let protection = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        if account == .vaultPrivate {
-            var error: Unmanaged<CFError>?
-            guard let access = SecAccessControlCreateWithFlags(nil, protection, .userPresence, &error)
-            else { throw Failure("Cannot enforce user presence for the Sensitive Vault.") }
-            request[kSecAttrAccessControl as String] = access
-        } else {
-            request[kSecAttrAccessible as String] = protection
-        }
-        try check(SecItemAdd(request as CFDictionary, nil))
-    }
-
-    /// Replace an item, or add it when there is none.
-    static func replace(_ account: Account, _ value: String) throws {
-        try delete(account)
-        try add(account, value)
-    }
-
-    /// Remove an item; one that does not exist is already gone.
-    static func delete(_ account: Account) throws {
-        let status = SecItemDelete(query(account) as CFDictionary)
-        if status != errSecItemNotFound { try check(status) }
-    }
-}
-
 enum Core {
-    static let directory = URL.applicationSupportDirectory.appending(path: "Draupnir", directoryHint: .isDirectory)
     private static let queue = DispatchQueue(label: "Draupnir.core", qos: .userInitiated)
 
     static func background<T>(_ work: @escaping () throws -> T, then: @escaping (Result<T, Error>) -> Void) {
@@ -167,9 +116,28 @@ enum Core {
         return response
     }
 
-    static func vault(_ operation: String, id: String = "", context: LAContext) throws -> JSON {
-        guard var encoded = try Keychain.readData(.vaultPrivate, context: context) else {
-            throw Failure("Vault key unavailable. Restore the original Keychain.")
+    /// A vault operation with the keys history opened with (nil when the
+    /// vault is unavailable), after the user authenticated with `context`.
+    static func vault(_ operation: String, id: String = "", keys: KeyStore, vault: VaultKeys?, context: LAContext) throws -> JSON {
+        guard let vault else { throw CoreError(.vaultUnavailable, "The Sensitive Vault is unavailable.") }
+        var encoded: Data
+        let hardware: String?
+        do {
+            hardware = try vault.hardwareKey(keys)
+            encoded = try vault.privateKey(keys, context: context)
+        } catch let damage as VaultKeyDamage {
+            // Disable deposits on this queue, even if the drawer has gone away.
+            let slots: VaultSlots
+            do { slots = try VaultSlots.read(keys) }
+            catch {
+                try call(["op": "vaultDisable"])
+                throw damage
+            }
+            if slots.current != vault.slot && slots.resetting != vault.slot {
+                throw CoreError(.stale, "The Sensitive Vault was reset.")
+            }
+            try call(["op": "vaultDisable"])
+            throw damage
         }
         defer { encoded.resetBytes(in: encoded.indices) }
         var entry: SymmetricKey?
@@ -178,7 +146,7 @@ enum Core {
             guard #available(macOS 26, *), let bytes = Data(base64Encoded: challenge) else {
                 throw Failure("Cannot open this device-bound vault entry.")
             }
-            entry = try VaultEnclave.restore(context).decapsulate(bytes)
+            entry = try VaultEnclave.restore(hardware, context: context).decapsulate(bytes)
         }
         return try unlock(operation, id: id, encoded: encoded, entry: entry)
     }

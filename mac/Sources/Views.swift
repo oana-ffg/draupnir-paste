@@ -30,12 +30,53 @@ func row(_ views: [NSView], spacing: CGFloat = 10) -> NSStackView {
     return stack
 }
 
+/// Secondary text that wraps.
+func note(_ text: String = "") -> NSTextField {
+    let field = NSTextField(wrappingLabelWithString: text)
+    field.font = .systemFont(ofSize: 12)
+    field.textColor = .secondaryLabelColor
+    return field
+}
+
 func column(_ views: [NSView], spacing: CGFloat = 12) -> NSStackView {
     let stack = NSStackView(views: views)
     stack.orientation = .vertical
     stack.alignment = .leading
     stack.spacing = spacing
     return stack
+}
+
+/// A column that scrolls once it is taller than `maxHeight`, so a long
+/// list never stretches the window around it.
+final class ScrollingColumn: NSScrollView {
+    private let stack: NSStackView
+    private let maxHeight: CGFloat
+    private lazy var height = heightAnchor.constraint(equalToConstant: 0)
+
+    init(width: CGFloat, maxHeight: CGFloat, spacing: CGFloat = 6) {
+        stack = column([], spacing: spacing)
+        self.maxHeight = maxHeight
+        super.init(frame: .zero)
+        hasVerticalScroller = true
+        autohidesScrollers = true
+        drawsBackground = false
+        documentView = stack
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([widthAnchor.constraint(equalToConstant: width), height,
+                                     stack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+                                     stack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+                                     stack.topAnchor.constraint(equalTo: contentView.topAnchor)])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Replace the rows and fit the height to them, up to `maxHeight`.
+    func set(_ views: [NSView]) {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        views.forEach(stack.addArrangedSubview)
+        stack.layoutSubtreeIfNeeded()
+        height.constant = min(stack.fittingSize.height, maxHeight)
+    }
 }
 
 final class ActionButton: NSButton {
@@ -82,14 +123,19 @@ func confirm(_ title: String, _ body: String, action: String? = nil, cancel: Str
 /// does not authenticate, after any failure was shown.
 func authenticate(_ reason: String, cancelled: @escaping () -> Void = {}, completion: @escaping (LAContext) -> Void) {
     let context = LAContext()
+    evaluate(context, reason) { $0 ? completion(context) : cancelled() }
+}
+
+/// Authenticate `context` for `reason`; `done` runs on the main thread. A
+/// failure other than a cancellation (including the app's own) is shown first.
+func evaluate(_ context: LAContext, _ reason: String, done: @escaping (Bool) -> Void) {
     context.localizedReason = reason
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in
         DispatchQueue.main.async {
-            if success { return completion(context) }
-            if ![LAError.userCancel, .systemCancel, .appCancel].contains((error as? LAError)?.code ?? .authenticationFailed) {
+            if !success, ![LAError.userCancel, .systemCancel, .appCancel].contains((error as? LAError)?.code ?? .authenticationFailed) {
                 confirm("Authentication failed", error?.localizedDescription ?? "Access denied.")
             }
-            cancelled()
+            done(success)
         }
     }
 }
@@ -195,6 +241,10 @@ final class Card: NSView {
     private func update() {
         let hidden = masked && !revealed
         let picture = preview != nil && !hidden
+        if hidden {
+            preview?.image = nil
+            requested = false
+        }
         preview?.isHidden = !picture
         text.isHidden = picture
         text.stringValue = hidden ? mask : detail
@@ -207,12 +257,13 @@ final class Card: NSView {
     func loadPreview() {
         guard let preview, !preview.isHidden, !requested, !visibleRect.isEmpty else { return }
         requested = true
-        thumbnails.preview(of: clip) { [weak self] result in
+        thumbnails.preview(of: clip, revealing: revealed) { [weak self, weak preview] result in
+            guard let self, let preview, !preview.isHidden else { return }
             do {
                 preview.image = NSImage(cgImage: try Images.preview(result.get(), side: Card.previewSide), size: .zero)
             } catch {
                 preview.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Preview unavailable")
-                self?.toolTip = error.localizedDescription
+                self.toolTip = error.localizedDescription
             }
         }
     }

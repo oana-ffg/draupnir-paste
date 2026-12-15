@@ -1,22 +1,27 @@
 import AppKit
+import UserNotifications
 
 /// Where one running Draupnir keeps its state. The installed app uses the
 /// user's data directory, preferences, Keychain, Secure Enclave and the
 /// general pasteboard; the release footprint probe (`--idle-probe`) runs the
 /// same startup with throwaway ones, so it never touches the user's.
 struct Profile {
+    typealias Notify = (_ message: String, _ failed: @escaping (Error) -> Void) -> Void
     let directory: URL
     let preferences: Preferences
-    let keys: Startup.KeyStore
+    let keys: KeyStore
     let enclave: Startup.Prepare?
     let pasteboard: NSPasteboard
+    /// Shows a system notification; calls `failed` (on any thread) when it cannot.
+    let notify: Notify
     /// The footprint probe: opens and closes the drawer once, prints `ready`
     /// and never starts the updater.
     let probe: Bool
 
-    static func standard() -> Profile {
-        Profile(directory: Core.directory, preferences: Preferences(.standard), keys: .system,
-                enclave: Startup.enclave, pasteboard: .general, probe: false)
+    static func standard(_ identity: Identity = .current) -> Profile {
+        Profile(directory: identity.directory, preferences: Preferences(.standard),
+                keys: Keychain(service: identity.keychainService).store, enclave: Startup.enclave, pasteboard: .general,
+                notify: systemNotification, probe: false)
     }
 
     /// A private directory under `TMPDIR`, preferences and keys in memory,
@@ -31,7 +36,23 @@ struct Profile {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         return Profile(directory: directory, preferences: .memory(), keys: MemoryKeychain().store, enclave: nil,
-                       pasteboard: NSPasteboard(name: .init("org.draupnir.probe." + UUID().uuidString)), probe: true)
+                       pasteboard: NSPasteboard(name: .init("org.draupnir.probe." + UUID().uuidString)),
+                       notify: systemNotification, probe: true)
+    }
+
+    static func systemNotification(_ message: String, failed: @escaping (Error) -> Void) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert]) { granted, error in
+            if let error { return failed(error) }
+            // Declined: the problem still shows in the menu.
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Draupnir"
+            content.body = message
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+                if let error { failed(error) }
+            }
+        }
     }
 }
 
@@ -40,7 +61,9 @@ struct Profile {
 final class Preferences {
     enum Key: String {
         /// `shortcut` is the preset number earlier versions saved; `hotkey` replaces it.
-        case shortcut, hotkey, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems
+        case shortcut, hotkey, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems, skipped
+        /// Tags of vault public keys whose private key was found missing or wrong (`VaultKeyDamage`).
+        case vaultDamaged
     }
 
     private let read: (String) -> Any?
@@ -76,17 +99,4 @@ final class Preferences {
     func blobs(in directory: URL) -> String { string(.blobs) ?? directory.appending(path: "Images").path }
     var archive: String { string(.archive) ?? "" }
     var device: String { string(.device) ?? "Mac" }
-}
-
-/// Keychain items in memory, as the real Keychain behaves: adding an item
-/// that exists fails. For the footprint probe and tests.
-final class MemoryKeychain {
-    var items: [Keychain.Account: String] = [:]
-
-    var store: Startup.KeyStore {
-        Startup.KeyStore(read: { [self] in items[$0] }, add: { [self] account, value in
-            guard items[account] == nil else { throw Failure("Keychain • The item already exists.") }
-            items[account] = value
-        }, replace: { [self] in items[$0] = $1 }, delete: { [self] in items[$0] = nil })
-    }
 }
