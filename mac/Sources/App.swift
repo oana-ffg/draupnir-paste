@@ -67,6 +67,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     lazy var settings = SettingsWindow(self)
+    lazy var thumbnails = Thumbnails()
     lazy var cloud = Cloud(self)
     var updater: SPUStandardUpdaterController?
     var paused: Bool { defaults.bool(forKey: "paused") }
@@ -86,10 +87,10 @@ final class App: NSObject, NSApplicationDelegate {
                 reply["accessibility"] = AXIsProcessTrusted()
                 return try JSONSerialization.data(withJSONObject: reply)
             }
-            // Only changes refresh the drawer; reads leave it as it is.
+            // Only changes reach the drawer; reads leave it as it is.
             switch operation {
-            case "stage", "archive.restore": DispatchQueue.main.async { [weak self] in self?.localChange() }
-            case "slot.put", "slot.delete", "paste-once": DispatchQueue.main.async { [weak self] in self?.drawer?.refresh() }
+            case "stage", "archive.restore": DispatchQueue.main.async { [weak self] in self?.historyChanged() }
+            case "slot.put", "slot.delete", "paste-once": DispatchQueue.main.async { [weak self] in self?.drawer?.changed() }
             default: break
             }
             return result
@@ -118,7 +119,7 @@ final class App: NSObject, NSApplicationDelegate {
             case "secret": status("Moved to the Sensitive Vault.")
             default: break
             }
-            localChange()
+            historyChanged()
         } catch {
             skip(error.localizedDescription)
         }
@@ -444,13 +445,18 @@ final class App: NSObject, NSApplicationDelegate {
 
     func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }
 
+    /// The result of something the user changed: the drawer shows it at once.
     func changed(_ result: Result<JSON, Error>) {
-        do { _ = try result.get(); localChange() }
-        catch { alert(error.localizedDescription) }
+        do {
+            _ = try result.get()
+            drawer?.reload()
+            cloud.modified()
+        } catch { alert(error.localizedDescription) }
     }
 
-    private func localChange() {
-        drawer?.refresh()
+    /// History changed without the user acting in the drawer: a capture or an agent.
+    private func historyChanged() {
+        drawer?.changed()
         cloud.modified()
     }
 

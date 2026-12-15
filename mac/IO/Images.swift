@@ -115,6 +115,13 @@ enum Images {
         throw Failure.tooLarge
     }
 
+    /// A stored thumbnail decoded for display at most `side` px, after
+    /// checking that it is no larger than a thumbnail may be.
+    static func preview(_ data: Data, side: Int) throws -> CGImage {
+        let (source, _, _) = try source(data, maxPixels: thumbnailSide * thumbnailSide, maxSide: thumbnailSide)
+        return try render(source, side: side)
+    }
+
     /// The picture on white, so transparent areas do not turn black in a JPEG.
     private static func flatten(_ image: CGImage) throws -> CGImage {
         guard let context = CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8,

@@ -20,6 +20,14 @@ A paste puts the clip on the clipboard, sends ⌘V to the target and puts the pr
 
 An explicit Copy is a real copy: the clip's formats and the transaction ID only, kept to this Mac, so other clipboard managers record it. Vault and Private clips are copied concealed and cleared after 60 seconds if they are still on the clipboard.
 
+## Drawer (Mac)
+
+- **Selection** is the clip's ID. When the list loads again the same clip stays selected; when it is gone, the clip now in its place is. ⌘1–9 paste the clip whose card shows that number.
+- **Nothing moves under the user.** While the drawer is open, captures, syncs and agent changes leave History, the boards and the Vault as they are; a "N new" button counts the items that arrived above the first page (or were copied again and moved to the top). Clicking it or ⌘R shows the first page with the newest item selected. Activity and Slots are read-only and load again in place. The user's own changes (delete, pin, Not a secret, Move to Vault) show at once. Read-only agent requests change nothing.
+- **Pages** hold 40 clips and continue with `before`; a page drops any clip the page before it showed.
+- **Previews** come from `thumbnail`, on their own queue so they never hold up a paste, and stay for as long as the card does. An image without one (from sync, or saved before previews existed) is fetched once in the background, its size read from the header before decoding, and a preview of at most 512 px and 96 KiB stored with `setThumbnail`. A preview is decoded only after checking that it is no larger than that. The last 200 previews are kept for the next time the drawer opens; an image that cannot be previewed is not fetched again until Draupnir restarts.
+- **Private clips** show "•••••• · N characters · Possible secret" (or "Image"). Their actions are Paste and Copy (both concealed), Show/Hide, **Not a secret…** (`declassify`, after a confirmation, because the clip then syncs; agents still need a grant) and **Move to Vault** (`vaultMove`), plus Delete.
+
 ## Capture (Mac)
 
 - The general pasteboard is polled every 240 ms on the same queue that pastes and copies; nothing else touches it.

@@ -38,7 +38,7 @@ final class Cloud {
                 if let warning = reply["warning"] as? String {
                     self.app.problems.report(.sync, code: "warning", warning)
                 } else { self.app.problems.clear(.sync) }
-                self.app.drawer?.refresh()
+                self.app.drawer?.changed()
                 self.schedule(reply["more"] as? Bool == true ? 2 : 60)
             }
         }

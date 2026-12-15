@@ -14,11 +14,20 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private var board = "all"
     private var clips: [JSON] = []
     private var cards: [Card] { strip.arrangedSubviews.compactMap { $0 as? Card } }
+    /// The selection is the clip's ID; the index is where it was, for when
+    /// that clip goes away.
+    private var selectedID: String?
     private var selected = 0, generation = 0
     private let pageSize = 40
-    /// `before` anchors of the pages above the current one (keyset paging).
-    private var anchors: [JSON] = []
+    /// The pages above the current one (keyset paging): where each next page
+    /// starts, and the IDs shown on the page before it.
+    private var anchors: [(before: JSON, above: Set<String>)] = []
     private var canAdvance = false
+    /// The first page as it was loaded, and how many items arrived above it since.
+    private var loadedTop: PageTop?
+    private var arrived = 0
+    private var arrivalCheck: DispatchWorkItem?
+    private lazy var arrivals = ActionButton("") { [weak self] in self?.loadArrivals() }
     private var vaultContext: LAContext?
     private var modal = false
     /// The clip the user was told cannot be pasted without losing the clipboard.
@@ -76,11 +85,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             stack.topAnchor.constraint(equalTo: scroll.contentView.topAnchor).isActive = true
         }
         scroller.contentView.postsBoundsChangedNotifications = true
-        NotificationCenter.default.addObserver(self, selector: #selector(loadImages),
+        NotificationCenter.default.addObserver(self, selector: #selector(loadPreviews),
             name: NSView.boundsDidChangeNotification, object: scroller.contentView)
         let previous = ActionButton("‹") { [weak self] in self?.turn(-1) }
         let next = ActionButton("›") { [weak self] in self?.turn(1) }
-        let bottom = row([footer, NSView(), previous, next])
+        arrivals.isHidden = true
+        arrivals.contentTintColor = .gold
+        arrivals.toolTip = "Show the new items (⌘R)"
+        let bottom = row([footer, NSView(), arrivals, previous, next])
         let content = column([header, tabScroller, scroller, bottom], spacing: 9)
         content.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(content)
@@ -112,6 +124,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     func hide() {
         generation += 1
         searchTask?.cancel()
+        arrivalCheck?.cancel()
+        loadedTop = nil
+        showArrivals(0)
         resetVault()
         modal = true
         orderOut(nil)
@@ -135,7 +150,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         searchTask?.cancel()
         search.stringValue = ""
         board = choice
-        anchors = []
+        startView()
         search.isHidden = protected || activity
         passwordBar.isHidden = !protected
         if protected {
@@ -144,18 +159,27 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             vaultContext = context
             timeout = Timer.scheduledTimer(withTimeInterval: 60, repeats: false) { [weak self] _ in self?.hide() }
         }
-        refresh()
+        reload()
+    }
+
+    /// A new board or search: its first page, with the newest item selected.
+    private func startView() {
+        anchors = []
+        selectedID = nil
+        selected = 0
     }
 
     private func turn(_ step: Int) {
         if step > 0 {
             guard canAdvance, let last = clips.last else { return }
-            anchors.append(["created": last["created"] ?? 0, "id": last.string("id")])
+            anchors.append((["created": last["created"] ?? 0, "id": last.string("id")], Set(clips.map { $0.string("id") })))
         } else {
             guard !anchors.isEmpty else { return }
             anchors.removeLast()
         }
-        refresh()
+        selectedID = nil
+        selected = 0
+        reload()
     }
 
     private func updateTabs(_ labels: [String]) {
@@ -170,19 +194,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
     }
 
-    func refresh() {
-        guard isVisible else { return }
-        generation += 1
-        let version = generation, before = anchors.last, limit = pageSize
-        let board = board, query = search.stringValue, context = vaultContext
-        updatePause()
-        footer.stringValue = "Loading…"
-        clips = []
-        canAdvance = false
-        strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        if context != nil { modal = true }
-        Core.background({
-            let labels = try Core.call(["op": "boards"])["labels"] as? [String] ?? []
+    /// The current view's items, on the core queue: a page of history, or
+    /// the whole vault, activity or slot list (one extra item tells whether
+    /// another page follows).
+    private func items(before: JSON?) -> () throws -> [JSON] {
+        let board = board, query = search.stringValue, context = vaultContext, limit = pageSize
+        return {
             let reply: JSON
             if let context { reply = try Core.vault("vault", context: context) }
             else if board == "activity" || board == "slots" { reply = try Core.call(["op": board == "activity" ? "audit" : "slots"]) }
@@ -192,17 +209,43 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 reply = try Core.call(request)
             }
             guard let items = reply["items"] as? [JSON] else { throw Failure("Invalid item list") }
-            return (labels, items)
+            return items
+        }
+    }
+
+    /// Load the current page again, after the user changed something. The
+    /// selected clip stays selected; when it is gone, the one now in its place is.
+    func reload() {
+        guard isVisible else { return }
+        generation += 1
+        let version = generation, page = anchors.last, limit = pageSize, context = vaultContext
+        let fetch = items(before: page?.before)
+        updatePause()
+        footer.stringValue = "Loading…"
+        clips = []
+        canAdvance = false
+        strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if context != nil { modal = true }
+        Core.background({
+            (try Core.call(["op": "boards"])["labels"] as? [String] ?? [], try fetch())
         }) { [weak self] result in
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
             self.makeKeyAndOrderFront(nil)
             do {
-                let (labels, items) = try result.get()
+                var (labels, items) = try result.get()
                 // Vault, audit and slot lists are short and arrive whole.
-                let paged = context == nil && !self.activity
-                self.canAdvance = paged && items.count > limit
-                self.show(paged ? Array(items.prefix(limit)) : items, labels: labels)
+                if context == nil && !self.activity {
+                    self.canAdvance = items.count > limit
+                    // A page whose anchor was deleted starts with items the page before showed.
+                    if let above = page?.above { items.removeAll { above.contains($0.string("id")) } }
+                    items = Array(items.prefix(limit))
+                }
+                if page == nil {
+                    self.loadedTop = PageTop(items)
+                    self.showArrivals(0)
+                }
+                self.show(items, labels: labels)
             } catch {
                 if self.protected { self.resetVault(); self.passwordBar.isHidden = true }
                 self.footer.stringValue = error.localizedDescription
@@ -210,23 +253,62 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
     }
 
+    /// History changed elsewhere: a capture, a sync or an agent. Lists the
+    /// user pastes from keep their order and offer what arrived instead, so
+    /// nothing moves under the user; read-only lists load again in place.
+    func changed() {
+        guard isVisible else { return }
+        if activity { return reload() }
+        arrivalCheck?.cancel()
+        let check = DispatchWorkItem { [weak self] in self?.countArrivals() }
+        arrivalCheck = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: check)
+    }
+
+    private func countArrivals() {
+        // Before the first page has loaded, that load brings the new items.
+        guard isVisible, let loadedTop else { return }
+        let version = generation
+        Core.background(items(before: nil)) { [weak self] result in
+            guard let self, self.generation == version, self.isVisible else { return }
+            do { self.showArrivals(loadedTop.arrivals(in: try result.get())) }
+            catch { self.footer.stringValue = error.localizedDescription }
+        }
+    }
+
+    private func showArrivals(_ count: Int) {
+        arrived = count
+        arrivals.isHidden = count == 0
+        arrivals.title = count > pageSize ? "\(pageSize)+ new" : "\(count) new"
+    }
+
+    /// The first page with what arrived, the newest selected.
+    private func loadArrivals() {
+        guard arrived > 0 else { return }
+        startView()
+        reload()
+    }
+
     func show(_ items: [JSON], labels: [String]) {
         updateTabs(labels)
         clips = items
+        strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
         if items.isEmpty {
             strip.addArrangedSubview(label("No items here", 16, .muted))
         }
         for (index, item) in items.enumerated() {
-            let card = Card(item, index: index, locked: protected) { [weak self] in
+            let number = !item.string("id").isEmpty && index < 9 ? index + 1 : nil
+            let card = Card(item, number: number, locked: protected, thumbnails: app.thumbnails) { [weak self] in
                 self?.select(index)
                 self?.paste(item)
             }
-            if !activity { card.menu = menu(for: item, index: index) }
+            if !activity { card.actions = { [weak self, unowned card] in self?.menu(for: item, card: card) ?? NSMenu() } }
             strip.addArrangedSubview(card)
         }
         contentView?.layoutSubtreeIfNeeded()
-        select(0)
-        loadImages()
+        let kept = selectedID.flatMap { id in items.firstIndex { $0.string("id") == id } }
+        select(kept ?? min(selected, items.count - 1))
+        loadPreviews()
         let hint: String
         if activity { hint = "Read-only" }
         else if !AXIsProcessTrusted() {
@@ -236,14 +318,26 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         footer.stringValue = "\(recent)Page \(anchors.count + 1)     \(hint)     esc  Close"
     }
 
-    @objc private func loadImages() { cards.forEach { $0.updateImage() } }
+    @objc private func loadPreviews() { cards.forEach { $0.loadPreview() } }
+
     private func select(_ index: Int) {
         guard clips.indices.contains(index) else { return }
         selected = index
+        let id = clips[index].string("id")
+        selectedID = id.isEmpty ? nil : id
         let views = cards
         for (i, card) in views.enumerated() { card.selected = i == index }
         if views.indices.contains(index) { strip.scrollToVisible(views[index].frame) }
     }
+
+    /// The selected clip, found by its ID.
+    private var current: JSON? {
+        guard let selectedID else { return nil }
+        return clips.first { $0.string("id") == selectedID }
+    }
+
+    /// The clip whose card shows ⌘`number`.
+    func clip(numbered number: Int) -> JSON? { cards.first { $0.number == number }?.clip }
 
     /// Fetch a clip's content: the vault entry for the Vault tab, otherwise the history item.
     private func content(of clip: JSON, mode: String, then: @escaping (JSON) -> Void) {
@@ -317,10 +411,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         app.change(["op": "generate", "length": Int(length.titleOfSelectedItem ?? "") ?? 24])
     }
 
-    private func menu(for item: JSON, index: Int) -> NSMenu {
+    private func menu(for item: JSON, card: Card) -> NSMenu {
         let menu = NSMenu(), id = item.string("id")
-        menu.addItem(ActionItem(protected ? "Paste here" : "Paste original") { [weak self] in self?.paste(item) })
         if protected {
+            menu.addItem(ActionItem("Paste here") { [weak self] in self?.paste(item) })
             menu.addItem(ActionItem("Copy, clear after a minute    ⌘C") { [weak self] in self?.copy(item) })
             if item.string("kind") != "password" {
                 menu.addItem(ActionItem("Not a secret → Move to history…") { [weak self] in
@@ -336,7 +430,15 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                     }
                 })
             }
+        } else if card.masked {
+            menu.addItem(ActionItem("Paste") { [weak self] in self?.paste(item) })
+            menu.addItem(ActionItem("Copy, clear after a minute    ⌘C") { [weak self] in self?.copy(item) })
+            menu.addItem(ActionItem(card.revealed ? "Hide" : "Show") { [weak card] in card?.revealed.toggle() })
+            menu.addItem(.separator())
+            menu.addItem(ActionItem("Not a secret…") { [weak self] in self?.declassify(item) })
+            menu.addItem(ActionItem("Move to Vault") { [weak self] in self?.app.change(["op": "vaultMove", "id": id]) })
         } else {
+            menu.addItem(ActionItem("Paste original") { [weak self] in self?.paste(item) })
             menu.addItem(ActionItem("Copy to this Mac    ⌘C") { [weak self] in self?.copy(item) })
             menu.addItem(ActionItem("Paste literal plain text") { [weak self] in self?.paste(item, mode: "plain") })
             menu.addItem(ActionItem("Strip Markdown / HTML") { [weak self] in self?.paste(item, mode: "strip") })
@@ -348,6 +450,15 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         }
         menu.addItem(ActionItem("Delete…") { [weak self] in self?.delete(item) })
         return menu
+    }
+
+    /// A possible secret the user says is not one: it becomes ordinary history and syncs.
+    private func declassify(_ item: JSON) {
+        modal = true
+        defer { modal = false }
+        guard confirm("Not a secret?", "This clip becomes ordinary history and syncs to your other devices. "
+                      + "Agents still cannot read it unless you send it to them.", action: "Not a Secret") else { return }
+        app.change(["op": "declassify", "id": item.string("id")])
     }
 
     private func edit(_ item: JSON) {
@@ -380,8 +491,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     func controlTextDidChange(_ obj: Notification) {
         searchTask?.cancel()
-        anchors = []
-        let task = DispatchWorkItem { [weak self] in self?.refresh() }
+        startView()
+        let task = DispatchWorkItem { [weak self] in self?.reload() }
         searchTask = task
         DispatchQueue.main.asyncAfter(deadline: .now()+0.12, execute: task)
     }
@@ -396,24 +507,50 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                     app.io.copy(item: ["kind": "text", "text": text], concealed: false) { [weak self] result in
                         if case .failure(let error) = result { self?.footer.stringValue = error.localizedDescription }
                     }
-                } else if clips.indices.contains(selected) { copy(clips[selected]) }
+                } else if let current { copy(current) }
                 return
             }
             if command, let digit = Int(event.charactersIgnoringModifiers ?? ""), digit > 0 {
-                if clips.indices.contains(digit - 1) { paste(clips[digit - 1]) }
+                if let clip = clip(numbered: digit) { paste(clip) }
                 return
             }
+            if command, event.charactersIgnoringModifiers?.lowercased() == "r" { loadArrivals(); return }
+            if command, event.keyCode == 51, !activity, let current { delete(current); return }
             switch event.keyCode {
             case 53: hide(); return
             case 36, 76:
-                if clips.indices.contains(selected) { paste(clips[selected]) }
+                if let current { paste(current) }
                 return
             case 123: select(selected-1); return
             case 124: select(selected+1); return
-            case 51 where command && clips.indices.contains(selected) && !activity: delete(clips[selected]); return
             default: break
             }
         }
         super.sendEvent(event)
     }
+}
+
+/// The top of a view's first page as it was loaded. Items listed above it
+/// arrived later, or were copied again and moved to the top.
+struct PageTop {
+    private let created: Double
+    private let id: String
+    private let ids: Set<String>
+
+    init(_ items: [JSON]) {
+        created = items.first.map(PageTop.created) ?? -.infinity
+        id = items.first?.string("id") ?? ""
+        ids = Set(items.map { $0.string("id") })
+    }
+
+    /// How many of `items` (newest first) are above the loaded top, not
+    /// counting the top itself copied again.
+    func arrivals(in items: [JSON]) -> Int {
+        items.prefix { item in
+            let time = PageTop.created(item)
+            return time > created || (time == created && !ids.contains(item.string("id")))
+        }.filter { $0.string("id") != id }.count
+    }
+
+    private static func created(_ item: JSON) -> Double { (item["created"] as? NSNumber)?.doubleValue ?? 0 }
 }

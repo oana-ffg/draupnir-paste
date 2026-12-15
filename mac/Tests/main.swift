@@ -233,24 +233,130 @@ func verify(workspace: URL) throws {
     try expect((vault["items"] as? [JSON])?.first?.string("id") == generated.string("id"))
     let rejected = try JSONSerialization.jsonObject(with: Core.agent(Data(#"{"op":"vault"}"#.utf8))) as? JSON
     try expect(rejected?["ok"] as? Bool == false)
+    try verifyThumbnails()
+    try verifyDrawer(workspace)
+}
+
+/// Previews with the real core: a clip without a thumbnail (as from sync)
+/// gets one made once from its original; afterwards it is read back, and a
+/// kept or unusable preview is not fetched again.
+func verifyThumbnails() throws {
+    func png(width: Int, height: Int) throws -> Data {
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0),
+              let data = bitmap.representation(using: .png, properties: [:]) else { throw Failure("Cannot draw a test image") }
+        return data
+    }
+    func capture(_ data: Data) throws -> String {
+        try Core.call(["op": "capture", "kind": "png", "data": data.base64EncodedString(), "source": "Test"]).required("id")
+    }
+    func listed(_ id: String) throws -> JSON {
+        let items = try Core.call(["op": "list", "limit": 200])["items"] as? [JSON] ?? []
+        guard let item = items.first(where: { $0.string("id") == id }) else { throw Failure("Missing clip \(id)") }
+        return item
+    }
+    func preview(_ thumbnails: Thumbnails, _ id: String) throws -> Result<Data, Error> {
+        var outcome: Result<Data, Error>?
+        thumbnails.preview(of: try listed(id)) { outcome = $0 }
+        let deadline = Date.now + 20
+        while outcome == nil && Date.now < deadline { RunLoop.main.run(until: .now + 0.01) }
+        guard let outcome else { throw Failure("No preview for \(id)") }
+        return outcome
+    }
+    let lock = NSLock()
+    var calls: [String] = []
+    let counting: Thumbnails.Call = { request in
+        lock.withLock { calls.append(request.string("op")) }
+        return try Core.call(request)
+    }
+    let synced = try capture(png(width: 1200, height: 800))
+    try expect(try listed(synced)["thumb"] as? Bool == false)
+    let first = Thumbnails(call: counting)
+    let made = try preview(first, synced).get()
+    try expect(calls == ["get", "setThumbnail"] && (try listed(synced))["thumb"] as? Bool == true)
+    try expect(try Images.preview(made, side: Card.previewSide).width == Card.previewSide)
+    try expect(try preview(first, synced).get() == made && calls.count == 2)
+    try expect(try preview(Thumbnails(call: counting), synced).get() == made && calls.last == "thumbnail")
+    let damaged = try capture(Data([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]))
+    let before = calls.count
+    for _ in 0..<2 {
+        guard case .failure(let error) = try preview(first, damaged), error as? Images.Failure == .unreadable else {
+            throw Failure("Previewed a damaged image")
+        }
+    }
+    try expect(calls.count == before + 1)
+}
+
+/// Selection by ID, ⌘-numbers from the cards, masked possible secrets, and
+/// counting what arrived above the loaded first page.
+func verifyDrawer(_ workspace: URL) throws {
     _ = NSApplication.shared
     let app = App()
     let drawer = Drawer(app)
-    drawer.show(Array(repeating: clip, count: 8), labels: ["Sites"])
+    func clip(_ id: String, created: Int, possibleSecret: Bool = false) -> JSON {
+        ["id": id, "kind": "text", "text": "Clip \(id)", "created": created, "source": "Test", "private": possibleSecret]
+    }
+    let page = (1...8).map { clip("c\($0)", created: 100 - $0) }
+    drawer.show(page, labels: ["Sites"])
     guard let content = drawer.contentView else { throw Failure("Missing drawer content") }
     content.layoutSubtreeIfNeeded()
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-    let cards = descendants(content).compactMap { $0 as? Card }
-    try expect(cards.count == 8)
-    try expect(cards[0].frame.width == 222 && cards[0].frame.height == 158)
-    try expect(!cards[0].visibleRect.isEmpty)
-    try expect(cards.last?.visibleRect.isEmpty == true)
+    func cards() -> [Card] { descendants(content).compactMap { $0 as? Card } }
+    try expect(cards().count == 8)
+    try expect(cards()[0].frame.width == 222 && cards()[0].frame.height == 158)
+    try expect(!cards()[0].visibleRect.isEmpty)
+    try expect(cards().last?.visibleRect.isEmpty == true)
     if let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
         content.cacheDisplay(in: content.bounds, to: bitmap)
         try bitmap.representation(using: .png, properties: [:])?.write(to: workspace.appending(path: "drawer.png"))
     }
+
+    // The selection follows the clip when the list changes; ⌘N is the number on the card.
+    func press(_ keyCode: UInt16) throws {
+        guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                           windowNumber: drawer.windowNumber, context: nil, characters: "",
+                                           charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)
+        else { throw Failure("Cannot make a key event") }
+        drawer.sendEvent(event)
+    }
+    func selection() -> String? { cards().first { $0.selected }?.clip.string("id") }
+    try expect(selection() == "c1")
+    try press(124)
+    try expect(selection() == "c2")
+    drawer.show([clip("new", created: 200)] + page, labels: [])
+    try expect(selection() == "c2" && drawer.clip(numbered: 2)?.string("id") == "c1")
+    // When the selected clip is gone, the one now in its place is selected.
+    drawer.show(page.filter { $0.string("id") != "c2" }, labels: [])
+    try expect(selection() == "c4")
+
+    // A possible secret is masked until the user shows it.
+    drawer.show([clip("secret", created: 300, possibleSecret: true)] + page, labels: [])
+    guard let masked = cards().first, masked.masked,
+          let click = NSEvent.mouseEvent(with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                         windowNumber: drawer.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+    else { throw Failure("Missing masked card") }
+    try expect(masked.accessibilityLabel()?.contains("Clip secret") == false)
+    func actions() throws -> NSMenu {
+        guard let menu = masked.menu(for: click) else { throw Failure("Missing actions") }
+        return menu
+    }
+    try expect(Set(try actions().items.map(\.title)).isSuperset(of: ["Paste", "Show", "Not a secret…", "Move to Vault"]))
+    let menu = try actions()
+    menu.performActionForItem(at: menu.indexOfItem(withTitle: "Show"))
+    try expect(masked.revealed && masked.accessibilityLabel()?.contains("Clip secret") == true)
+    try expect(try actions().indexOfItem(withTitle: "Hide") >= 0)
+
+    // Items above the loaded top arrived later; the top copied again moves nothing.
+    let top = PageTop(page)
+    try expect(top.arrivals(in: page) == 0)
+    try expect(top.arrivals(in: [clip("a", created: 120), clip("b", created: 99)] + page) == 2)
+    try expect(top.arrivals(in: [clip("c1", created: 150)] + page.dropFirst()) == 0)
+    try expect(top.arrivals(in: [clip("c5", created: 150)] + page.filter { $0.string("id") != "c5" }) == 1)
+    try expect(PageTop([]).arrivals(in: page) == 8)
+
     drawer.hide()
-    try expect(descendants(content).compactMap { $0 as? Card }.isEmpty)
+    try expect(cards().isEmpty)
     try expect(app.settings.frame.height < 760)
 }
 
@@ -258,7 +364,7 @@ do {
     try verifyKeySetup()
     try verifyProblems()
     try verify(workspace: URL(fileURLWithPath: CommandLine.arguments[1]))
-    print("Synthetic startup, problems, Pesty, SQLCipher, vault, IPC restrictions and drawer checks passed.")
+    print("Synthetic startup, problems, Pesty, SQLCipher, vault, IPC restrictions, thumbnails and drawer checks passed.")
 } catch {
     print(error.localizedDescription)
     exit(1)

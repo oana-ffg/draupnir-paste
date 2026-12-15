@@ -448,6 +448,13 @@ struct IOTests {
             try check(thumbnail.count <= Images.thumbnailBytes && max(width, height) <= Images.thumbnailSide)
         }
         try check(try Images.thumbnail(png).starts(with: [137, 80, 78, 71]))
+
+        // Previews decode only what could be a thumbnail.
+        try check(try Images.preview(Images.thumbnail(png), side: 128).width == 128)
+        do {
+            _ = try Images.preview(claiming(png, width: 600, height: 100), side: 128)
+            throw Check(line: #line)
+        } catch Images.Failure.tooLarge {}
     }
 
     // MARK: Capture
