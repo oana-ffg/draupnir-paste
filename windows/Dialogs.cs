@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Threading;
+using System.Security.Cryptography;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -11,27 +13,49 @@ using QRCoder;
 
 namespace Draupnir;
 
-// Small modal dialogs. Every one goes through Modal, so the hotkey can bring it forward, and
-// every one is kept out of screenshots, as on macOS.
+// All blocking dialogs go through Modal. Protected content requires display affinity.
+// Non-secret confirmations and recovery actions remain usable when Windows refuses it.
 internal static class Dialogs
 {
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowDisplayAffinity(nint hwnd, uint affinity);
 
-    // WDA_EXCLUDEFROMCAPTURE keeps a window out of screenshots and recordings; WDA_NONE ends it.
-    internal static void Protect(nint handle, bool on = true)
+    // WDA_EXCLUDEFROMCAPTURE is required before displaying sensitive content.
+    internal static void Protect(nint handle)
     {
-        if (!SetWindowDisplayAffinity(handle, on ? 0x11u : 0u))
-            throw new InvalidOperationException(on
-                ? "Screen capture exclusion failed. Protected content will remain locked."
-                : "Could not end screen capture exclusion.");
+        if (!SetWindowDisplayAffinity(handle, 0x11u))
+            throw new InvalidOperationException("Screen capture exclusion failed. Protected content will remain locked.");
     }
 
-    internal static nint Handle(Window? window) => window == null ? 0 : new WindowInteropHelper(window).Handle;
+    internal static nint Handle(Window? window) =>
+        new WindowInteropHelper(window ?? Application.Current.MainWindow).EnsureHandle();
+
+    // Independent of Explorer, notifications and foreground permission. Only non-secret
+    // instructions belong here. Never start a nested modal loop or take the paste target.
+    private static Window? attention;
+    internal static void Attention(string text)
+    {
+        attention?.Close();
+        var note = new Window
+        {
+            Title = "Draupnir Paste", ShowActivated = false, ShowInTaskbar = false, Topmost = true,
+            WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, Width = 420,
+            SizeToContent = SizeToContent.Height, Background = Brushes.MidnightBlue,
+            Left = SystemParameters.WorkArea.Left + 18, Top = SystemParameters.WorkArea.Top + 18,
+            Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap, Foreground = Brushes.White, Margin = new Thickness(16) }
+        };
+        attention = note;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(7) };
+        timer.Tick += (_, _) => note.Close();
+        note.Closed += (_, _) => { timer.Stop(); attention = null; };
+        note.MouseLeftButtonDown += (_, _) => note.Close();
+        note.Show();
+        timer.Start();
+    }
 
     internal static bool Confirm(Window? owner, string message, string accept = "Yes", string cancel = "No")
     {
-        var (dialog, stack) = Dialog(owner, "Draupnir Paste");
+        var (dialog, stack) = Dialog(owner, "Draupnir Paste", sensitive: false);
         stack.Children.Add(new TextBlock { Text = message, TextWrapping = TextWrapping.Wrap });
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
             Margin = new Thickness(0, 16, 0, 0) };
@@ -45,13 +69,14 @@ internal static class Dialogs
         return Modal.Show(dialog) == true;
     }
 
-    private static (Window, StackPanel) Dialog(Window? owner, string title)
+    private static (Window, StackPanel) Dialog(Window? owner, string title, bool sensitive = true)
     {
         var stack = new StackPanel { Margin = new Thickness(18) };
         var dialog = new Window
         {
             Title = title, Width = 480, ResizeMode = ResizeMode.NoResize, SizeToContent = SizeToContent.Height,
-            Topmost = true, Content = stack
+            MaxHeight = SystemParameters.WorkArea.Height * 0.9,
+            Topmost = true, Content = new ScrollViewer { Content = stack, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
         };
         if (owner is { IsVisible: true })
         {
@@ -60,21 +85,24 @@ internal static class Dialogs
             dialog.WindowStartupLocation = WindowStartupLocation.CenterOwner;
         }
         else dialog.WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        Protect(new WindowInteropHelper(dialog).EnsureHandle());
+        try
+        {
+            if (Disclosure.Check(sensitive, () => Protect(new WindowInteropHelper(dialog).EnsureHandle())) is { } warning)
+                App.Problems.Report("dialog-exclusion", CoreCode.Error, "Confirmations may appear in screenshots. " + warning,
+                    App.Problems.Dismiss("dialog-exclusion"));
+        }
+        catch { dialog.Close(); throw; }
         return (dialog, stack);
     }
 
-    // concealed: the value is typed into a password box, for pairing codes.
-    internal static string? Input(Window? owner, string title, string initial, bool concealed = false)
+    internal static string? PairingInput(Window owner)
     {
-        var (dialog, stack) = Dialog(owner, title);
-        var box = new TextBox { Text = initial, Padding = new Thickness(6), IsUndoEnabled = !concealed };
+        var (dialog, stack) = Dialog(owner, "Paste the pairing code from your other device");
         var password = new PasswordBox { Padding = new Thickness(6), MaxLength = 8192 };
-        Control field = concealed ? password : box;
-        stack.Children.Add(field);
-        dialog.Loaded += (_, _) => { field.Focus(); box.SelectAll(); };
-        if (!Form(dialog, stack, "Confirm", () => null)) return null;
-        return concealed ? password.Password : box.Text;
+        stack.Children.Add(password);
+        dialog.Loaded += (_, _) => password.Focus();
+        try { return Form(dialog, stack, "Confirm", () => null) ? password.Password : null; }
+        finally { password.Clear(); }
     }
 
     // The length for Generate password, 24 unless the user types another.
@@ -153,9 +181,9 @@ internal static class Dialogs
 
     // The first device's ID and enrollment fingerprint, for the Worker's enroll command. Neither is a
     // secret; the fingerprint is a digest of the bearer token, which is never shown.
-    internal static void Enrollment(Window? owner, DesktopIO io, string id, string digest)
+    internal static void Enrollment(Window? owner, DesktopIO io, string id, string digest, CancellationToken session)
     {
-        var (dialog, stack) = Dialog(owner, "Operator enrollment");
+        var (dialog, stack) = Dialog(owner, "Operator enrollment", sensitive: false);
         stack.Children.Add(new TextBlock
         {
             Text = "On your Worker, run npm run enroll -- followed by the device ID below. Supply the enrollment fingerprint on standard input, then turn on sync.",
@@ -163,13 +191,16 @@ internal static class Dialogs
         });
         stack.Children.Add(new TextBox { Text = id, IsReadOnly = true, Margin = new Thickness(0, 12, 0, 12) });
         stack.Children.Add(new TextBox { Text = digest, IsReadOnly = true, Margin = new Thickness(0, 0, 0, 12) });
-        stack.Children.Add(CopyButton(io, digest, "Copy enrollment fingerprint"));
-        Modal.Show(dialog);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session);
+        var copy = CopyButton(io, digest, "Copy enrollment fingerprint", lifetime.Token);
+        stack.Children.Add(copy);
+        try { session.ThrowIfCancellationRequested(); Modal.Show(dialog); }
+        finally { lifetime.Cancel(); copy.Tag = null; }
     }
 
     // A one-time pairing code as a QR code only (never as selectable text), with the time left
     // until it expires. Copy puts it on the clipboard concealed, cleared after 60 seconds.
-    internal static void Pairing(Window? owner, DesktopIO io, string code, DateTimeOffset expires)
+    internal static void Pairing(Window? owner, DesktopIO io, string code, DateTimeOffset expires, CancellationToken session)
     {
         var (dialog, stack) = Dialog(owner, "Pair another device");
         stack.Children.Add(new TextBlock
@@ -180,11 +211,22 @@ internal static class Dialogs
         });
         var picture = new Image { Source = QrCode(code), Height = 360, Margin = new Thickness(0, 12, 0, 12) };
         var left = new TextBlock { Margin = new Thickness(0, 0, 0, 12) };
-        var copy = CopyButton(io, code, "Copy pairing code");
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(session);
+        using var close = session.Register(() => dialog.Dispatcher.InvokeAsync(() => { if (dialog.IsVisible) dialog.Close(); }));
+        var copy = CopyButton(io, code, "Copy pairing code", lifetime.Token, expires);
+        code = "";
         stack.Children.Add(picture);
         stack.Children.Add(left);
         stack.Children.Add(copy);
         var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        void Clear()
+        {
+            timer.Stop();
+            lifetime.Cancel();
+            picture.Source = null;
+            copy.Tag = null;
+            copy.IsEnabled = false;
+        }
         void Tick()
         {
             var remaining = expires - DateTimeOffset.UtcNow;
@@ -193,41 +235,48 @@ internal static class Dialogs
                 left.Text = $"Expires in {(int)remaining.TotalMinutes}:{remaining.Seconds:00}";
                 return;
             }
-            timer.Stop();
+            Clear();
             picture.Visibility = Visibility.Collapsed;
-            copy.IsEnabled = false;
             left.Text = "This pairing code expired. Close this window and pair again.";
         }
         timer.Tick += (_, _) => Tick();
-        Tick();
         timer.Start();
-        dialog.Closed += (_, _) => timer.Stop();
-        Modal.Show(dialog);
+        Tick();
+        try { session.ThrowIfCancellationRequested(); Modal.Show(dialog); }
+        finally { Clear(); }
     }
 
     private static BitmapImage QrCode(string value)
     {
         using var qr = QRCodeGenerator.GenerateQrCode(value, QRCodeGenerator.ECCLevel.M);
         using var png = new PngByteQRCode(qr);
-        using var stream = new MemoryStream(png.GetGraphic(5));
-        var image = new BitmapImage();
-        image.BeginInit();
-        image.CacheOption = BitmapCacheOption.OnLoad;
-        image.StreamSource = stream;
-        image.EndInit();
-        image.Freeze();
-        return image;
+        byte[] bytes = png.GetGraphic(5);
+        try
+        {
+            using var stream = new MemoryStream(bytes);
+            var image = new BitmapImage();
+            image.BeginInit();
+            image.CacheOption = BitmapCacheOption.OnLoad;
+            image.StreamSource = stream;
+            image.EndInit();
+            image.Freeze();
+            return image;
+        }
+        finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    private static Button CopyButton(DesktopIO io, string value, string label)
+    private static Button CopyButton(DesktopIO io, string value, string label, CancellationToken token, DateTimeOffset? expires = null)
     {
-        var copy = new Button { Content = label, Padding = new Thickness(8) };
+        var copy = new Button { Content = label, Tag = value, Padding = new Thickness(8) };
         copy.Click += async (_, _) =>
         {
             try
             {
-                await io.CopyConcealedAsync(new Content("text", value));
-                copy.Content = "Copied. It clears from the clipboard in 60 seconds.";
+                if (copy.Tag is not string text || expires <= DateTimeOffset.UtcNow) return;
+                await io.CopyConcealedAsync(new Content("text", text), token, expires);
+                if (token.IsCancellationRequested) return;
+                copy.Content = expires == null ? "Copied. It clears from the clipboard in 60 seconds." :
+                    "Copied. It clears in 60 seconds or when the code expires, whichever comes first.";
             }
             catch (Exception ex) { copy.Content = "Copy failed. " + ex.Message; }
         };

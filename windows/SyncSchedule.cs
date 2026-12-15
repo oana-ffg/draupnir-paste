@@ -111,7 +111,12 @@ internal static class SyncReport
         var problems = reply.Problems().Select(problem => (problem.Code,
             problem.Code == ProblemCode.ArchiveOverdue && reply.Number("overdueSince") is > 0 and var since
                 ? ArchiveOverdue(since, reply.Number("serverTime") is > 0 and var relay ? relay : now.ToUnixTimeSeconds())
-                : problem.Message)).ToList();
+                : problem.Code switch
+                {
+                    "attachment_unreadable" => "An attachment could not be prepared for upload or archive confirmation. Draupnir will retry it separately.",
+                    "transfer_failed" => "An attachment download failed. It retries separately, with delays up to 64 minutes. Other items can still sync.",
+                    _ => problem.Message
+                })).ToList();
         if (reply.Number("retryAfter") is > 0 and var wait)
             problems.Add(("rate_limited", $"The sync relay asked Draupnir to wait {Duration(TimeSpan.FromSeconds(wait))} before syncing again."));
         return problems;
@@ -134,4 +139,30 @@ internal static class SyncReport
 
     private static string Duration(TimeSpan span) => span.TotalMinutes >= 2 ? $"{(int)Math.Ceiling(span.TotalMinutes)} minutes"
         : span.TotalSeconds == 1 ? "1 second" : $"{(int)span.TotalSeconds} seconds";
+}
+
+// Keep the earliest requested wake, even if a stale timer tick or more local work arrives.
+// A server floor takes precedence over that wake, including one recovered after a restart.
+internal sealed class SyncWake(TimeProvider clock)
+{
+    private DateTimeOffset? due;
+    internal void Clear() => due = null;
+
+    internal TimeSpan Request(TimeSpan delay, DateTimeOffset floor)
+    {
+        var candidate = clock.GetUtcNow() + delay;
+        if (due == null || candidate < due) due = candidate;
+        return Remaining(floor);
+    }
+
+    internal TimeSpan Remaining(DateTimeOffset floor)
+    {
+        var wait = (due > floor ? due.Value : floor) - clock.GetUtcNow();
+        return wait > TimeSpan.Zero ? wait : TimeSpan.Zero;
+    }
+}
+
+internal static class Retention
+{
+    internal static bool Shorter(int current, int requested) => requested > 0 && (current == 0 || requested < current);
 }

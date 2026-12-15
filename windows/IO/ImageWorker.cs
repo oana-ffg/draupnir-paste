@@ -22,11 +22,6 @@ internal static class ImageWorker
     private const byte Normalize = 1, Clipboard = 2, Preview = 3, Inspect = 4;
     private const int ThumbSide = 512, ThumbLimit = 96 * 1024, InputLimit = 256 * 1024 * 1024 + 128;
     private static readonly TimeSpan ImageTime = TimeSpan.FromSeconds(15), OcrTime = TimeSpan.FromSeconds(20);
-    private static readonly string[] Kinds = ["", "dib", "png", "webp", "jpeg"];
-
-    private static byte KindCode(string kind) => Array.IndexOf(Kinds, kind) is var code and > 0
-        ? (byte)code
-        : throw new InvalidDataException($"Images of kind {kind} cannot be read.");
 
     // Send only the normalized primary frame to the parent. The parent stages it privately
     // before starting another worker on exactly those bytes for the optional work.
@@ -38,7 +33,7 @@ internal static class ImageWorker
         var stored = await worker.ReadAsync(Content.MaxBlob);
         if (kind is not [2 or 4] || stored.Length == 0) throw new InvalidDataException("Invalid stored image.");
         await worker.FinishAsync();
-        return new(Kinds[kind[0]], "", stored);
+        return new(ImagePolicy.InputKind(kind[0]), "", stored);
     }
 
     internal static async Task<ImageDetails> InspectAsync(Content still, Action<Exception> failed, CancellationToken stop)
@@ -104,7 +99,7 @@ internal static class ImageWorker
             var bytes = clip.Data ?? throw new InvalidDataException("The image has no data.");
             try
             {
-                await input.WriteAsync(new[] { mode, KindCode(clip.Kind) }, deadline.Token);
+                await input.WriteAsync(new[] { mode, ImagePolicy.KindCode(clip.Kind) }, deadline.Token);
                 await input.WriteAsync(BitConverter.GetBytes(bytes.Length), deadline.Token);
                 await input.WriteAsync(bytes, deadline.Token);
                 process.StandardInput.Close();
@@ -178,17 +173,24 @@ internal static class ImageWorker
         try
         {
             using var input = Console.OpenStandardInput();
-            int mode = input.ReadByte(), kind = input.ReadByte();
+            int mode = input.ReadByte();
+            string kind = ImagePolicy.InputKind(input.ReadByte());
             byte[] data = await ReadBytesAsync(input, InputLimit, CancellationToken.None);
-            if (kind == 1) data = Content.WrapBitmap(data);
-            else if (kind is not (2 or 3 or 4) || data.Length > InputLimit - 128) return 2;
+            if (kind == "dib") data = Content.WrapBitmap(data);
+            else if (data.Length > InputLimit - 128) return 2;
 
             using var stream = new MemoryStream(data).AsRandomAccessStream();
             var decoder = await BitmapDecoder.CreateAsync(stream);
             if (decoder.PixelWidth == 0 || decoder.PixelHeight == 0 || (ulong)decoder.PixelWidth * decoder.PixelHeight > Content.MaxBitmapPixels) return 3;
             var expected = kind switch
             {
-                1 => BitmapDecoder.BmpDecoderId, 2 => BitmapDecoder.PngDecoderId, 3 => BitmapDecoder.WebpDecoderId, _ => BitmapDecoder.JpegDecoderId
+                "dib" => BitmapDecoder.BmpDecoderId,
+                "png" => BitmapDecoder.PngDecoderId,
+                "webp" => BitmapDecoder.WebpDecoderId,
+                "jpeg" => BitmapDecoder.JpegDecoderId,
+                "heic" => BitmapDecoder.HeifDecoderId,
+                "tiff" => BitmapDecoder.TiffDecoderId,
+                _ => throw new InvalidDataException("Unknown image format.")
             };
             if (decoder.DecoderInformation.CodecId != expected) return 4;
             using var stdout = Console.OpenStandardOutput();
@@ -242,10 +244,10 @@ internal static class ImageWorker
     private static double Scale(BitmapDecoder decoder) =>
         Math.Min(1, Math.Sqrt(ImagePolicy.MaxPixels / ((double)decoder.PixelWidth * decoder.PixelHeight)));
 
-    private static async Task<(byte Kind, byte[] Data)> StoreAsync(BitmapDecoder decoder, int kind)
+    private static async Task<(byte Kind, byte[] Data)> StoreAsync(BitmapDecoder decoder, string kind)
     {
         using var bitmap = await DecodeAsync(decoder, Scale(decoder), BitmapAlphaMode.Straight);
-        return await ImagePolicy.StillAsync(kind == 4, jpeg => jpeg
+        return await ImagePolicy.StillAsync(kind, jpeg => jpeg
             ? EncodeAsync(bitmap, BitmapEncoder.JpegEncoderId, 0.9)
             : EncodeAsync(bitmap, BitmapEncoder.PngEncoderId, boundedPng: true));
     }
@@ -319,6 +321,12 @@ internal static class ImageWorker
         using var stream = new MemoryStream();
         encoder.Save(stream);
         void Failed(Exception ex) => Console.Error.WriteLine("Stopping the image worker failed: " + ex.Message);
+        var tiff = new Imaging.TiffBitmapEncoder();
+        tiff.Frames.Add(Imaging.BitmapFrame.Create(bitmap));
+        using var encoded = new MemoryStream();
+        tiff.Save(encoded);
+        var page = await NormalizeAsync(new Content("tiff", "", encoded.ToArray()), Failed);
+        if (page.Kind != "png" || ImageHeader.Size(page.Data!) is not (800, 170)) return 16;
         var captured = await NormalizeAsync(new Content("dib", "", stream.ToArray()[14..]), Failed);
         var details = await InspectAsync(captured, Failed, CancellationToken.None);
         if (!details.Ocr.Contains("4826") || captured.Kind != "png" || details.Thumb is not { } thumb ||

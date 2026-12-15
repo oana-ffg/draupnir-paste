@@ -35,9 +35,8 @@ internal static class CardTests
         Check(CardText.VaultCard("password") == "Generated password" && CardText.VaultCard("text") == "Protected text", "vault cards");
         Check(CardText.ClassNotice("private") != null && CardText.ClassNotice("secret") != null && CardText.ClassNotice("ordinary") == null,
             "only copies that leave ordinary history are announced");
-        Check(CardText.Grantable("text", false) && CardText.Grantable("url", false), "text can be sent to agents");
-        Check(new[] { "png", "webp", "jpeg", "file" }.All(kind => !CardText.Grantable(kind, false)) && !CardText.Grantable("text", true),
-            "images, files and private clips cannot");
+        var refused = JsonSerializer.SerializeToElement(new { op = "paste-once", outcome = "ok", delivery = "refused", code = "busy" });
+        Check(CardText.Outcome(refused).Contains("busy"), "the shell refusal is distinct from core approval");
         // Expected values from Python's colorsys with the same hue hash as the macOS drawer.
         Check(CardText.DeviceColor("Synthetic") == (255, 115, 197), "device colour");
         Check(CardText.DeviceColor("Ω-device") == (115, 255, 171), "device colour of a non-ASCII label");

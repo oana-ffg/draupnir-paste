@@ -6,6 +6,17 @@ namespace Draupnir;
 
 internal static class ImagePolicy
 {
+    // The byte codes are internal to the image worker. Only PNG and JPEG
+    // are emitted for storage, regardless of the input container.
+    private static readonly string[] Kinds = ["", "dib", "png", "webp", "jpeg", "heic", "tiff"];
+    internal static bool IsImage(string kind) => Array.IndexOf(Kinds, kind) > 0;
+    internal static byte KindCode(string kind) => Array.IndexOf(Kinds, kind) is var code and > 0
+        ? (byte)code
+        : throw new InvalidDataException("Unknown image format.");
+    internal static string InputKind(int code) => code > 0 && code < Kinds.Length
+        ? Kinds[code]
+        : throw new InvalidDataException("Unknown image code.");
+
     internal const int MaxPixels = 24_000_000;
     internal const int MaxDib = MaxPixels * 4 + 124;
 
@@ -19,9 +30,9 @@ internal static class ImagePolicy
 
     // Only freshly encoded pixels can leave the decoder. Never forward the source container,
     // ancillary metadata or additional frames, including when a single frame fits unchanged.
-    internal static async Task<(byte Kind, byte[] Data)> StillAsync(bool jpeg, Func<bool, Task<byte[]>> encode)
+    internal static async Task<(byte Kind, byte[] Data)> StillAsync(string input, Func<bool, Task<byte[]>> encode)
     {
-        if (!jpeg && await encode(false) is { Length: > 0 and <= Content.MaxBlob } png) return (2, png);
+        if (input is not ("jpeg" or "heic") && await encode(false) is { Length: > 0 and <= Content.MaxBlob } png) return (2, png);
         if (await encode(true) is { Length: > 0 and <= Content.MaxBlob } data) return (4, data);
         throw new InvalidDataException("The image exceeds 25 MiB even as JPEG.");
     }

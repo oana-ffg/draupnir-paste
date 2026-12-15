@@ -1,6 +1,8 @@
 using System;
 using System.ComponentModel;
+using System.IO;
 using System.Linq;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Win32;
@@ -10,24 +12,45 @@ namespace Draupnir;
 // Edits to a PATH value that leave every other entry exactly as it was, unexpanded variables included.
 internal static class PathList
 {
-    // Whether value lists folder, ignoring letter case, quotes and a trailing backslash, after
-    // expanding environment variables.
-    internal static bool Contains(string? value, string folder, Func<string, string> expand) =>
-        (value ?? "").Split(';').Any(entry => Same(entry, folder, expand));
+    private static List<string> Entries(string? value)
+    {
+        if (value == null) return [];
+        var entries = new List<string>();
+        int start = 0;
+        bool quoted = false;
+        for (int i = 0; i < value.Length; ++i)
+        {
+            if (value[i] == '"') quoted = !quoted;
+            if (quoted || value[i] != ';') continue;
+            entries.Add(value[start..i]);
+            start = i + 1;
+        }
+        if (quoted) throw new IOException("The PATH has an unmatched quotation mark. Check it in Environment Variables.");
+        entries.Add(value[start..]);
+        return entries;
+    }
 
-    // The value with folder appended, or null when it is listed already.
+    internal static bool Contains(string? value, string folder, Func<string, string> expand) =>
+        Entries(value).Any(entry => Same(entry, folder, expand));
+
     internal static string? Add(string? value, string folder, Func<string, string> expand)
     {
+        if (folder.Length == 0 || folder.IndexOfAny([';', '"', '%']) >= 0)
+            throw new InvalidOperationException("The install folder cannot be represented safely on PATH. Choose a folder without semicolons, quotes or percent signs.");
         if (Contains(value, folder, expand)) return null;
         if (string.IsNullOrEmpty(value)) return folder;
         return value.EndsWith(';') ? value + folder : value + ";" + folder;
     }
 
-    // The value without the entries for folder, or null when none is listed.
-    internal static string? Remove(string? value, string folder, Func<string, string> expand) =>
-        Contains(value, folder, expand)
-            ? string.Join(';', value!.Split(';').Where(entry => !Same(entry, folder, expand)))
-            : null;
+    // Only the exact entry we added, never another spelling or an ambiguous duplicate.
+    internal static string? Remove(string? value, string folder, Func<string, string> expand, bool trailing = false)
+    {
+        var entries = Entries(value);
+        if (!entries.Contains(folder) || entries.Count(entry => Same(entry, folder, expand)) != 1) return null;
+        if (trailing && entries[^1] == folder) entries[^1] = "";
+        else entries.Remove(folder);
+        return string.Join(';', entries);
+    }
 
     private static bool Same(string entry, string folder, Func<string, string> expand)
     {
@@ -42,30 +65,39 @@ internal static class PathList
     }
 }
 
-// The installed CLI's folder on the user PATH (HKCU\Environment\Path). Setup adds it on first
-// install only; from then on the PATH is the user's. The SetUp mark records that it was added
-// once, so a folder missing later was removed by the user: updates do not add it back and no
-// problem asks to, until the user chooses Add CLI to PATH. Uninstall removes the folder and the
-// mark, so a new install starts over. Never uses setx, which truncates long values and expands
-// variables.
+// Setup records an exact entry only when this installation added one. The
+// older SetUp flag alone never proves ownership. Pending broadcasts survive
+// a crash or a hung listener independently of the registry value.
 [SupportedOSPlatform("windows")]
 internal static class CliPath
 {
     private const string Key = "Environment", Name = "Path";
     private const string MachineKey = @"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
-    private const string StateKey = @"Software\Draupnir.Paste", SetUpName = "CliPathSetUp";
+    private const string StateKey = @"Software\Draupnir.Paste", SetUpName = "CliPathSetUp",
+        Entry = "CliPathEntry", Pending = "CliPathBroadcast";
 
-    // Whether a new terminal finds the CLI: folder is on the user or the machine PATH.
+    private sealed record PathValue(string? Text, RegistryValueKind Kind)
+    {
+        internal string Expand(string text) => Kind == RegistryValueKind.ExpandString ? Environment.ExpandEnvironmentVariables(text) : text;
+        internal bool Has(string folder) => PathList.Contains(Text, folder, Expand);
+    }
+
+    private static PathValue Read(RegistryKey? key)
+    {
+        var value = key?.GetValue(Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        if (value == null) return new(null, RegistryValueKind.ExpandString);
+        if (value is not string text || key!.GetValueKind(Name) is not (RegistryValueKind.ExpandString or RegistryValueKind.String))
+            throw new IOException("The PATH in the registry is not text.");
+        return new(text, key.GetValueKind(Name));
+    }
+
     internal static bool Listed(string folder)
     {
         using var user = Registry.CurrentUser.OpenSubKey(Key);
         using var machine = Registry.LocalMachine.OpenSubKey(MachineKey);
-        return new[] { user, machine }.Any(key =>
-            PathList.Contains(key?.GetValue(Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string,
-                folder, Environment.ExpandEnvironmentVariables));
+        return Read(user).Has(folder) || Read(machine).Has(folder);
     }
 
-    // Whether setup or Add CLI to PATH has put the folder on the PATH before.
     internal static bool SetUp
     {
         get
@@ -75,40 +107,60 @@ internal static class CliPath
         }
     }
 
-    // On first install, and when the user chooses Add CLI to PATH.
-    internal static void Add(string folder)
+    private static void Write(RegistryKey key, RegistryKey state, PathValue prior, string? next)
     {
-        bool changed = Change(value => PathList.Add(value, folder, Environment.ExpandEnvironmentVariables));
-        using (var state = Registry.CurrentUser.CreateSubKey(StateKey, writable: true))
-            state.SetValue(SetUpName, 1, RegistryValueKind.DWord);
-        if (changed) Broadcast();
+        if (Read(key) != prior) throw new IOException("The PATH changed. Check it and try again.");
+        state.SetValue(Pending, 1, RegistryValueKind.DWord);
+        if (next == null) key.DeleteValue(Name);
+        else key.SetValue(Name, next, prior.Kind);
+        var actual = Read(key);
+        if (actual.Text != next || next != null && actual.Kind != prior.Kind)
+            throw new IOException("The PATH change could not be verified.");
     }
 
-    // On uninstall.
+    internal static void Add(string folder, bool install = false)
+    {
+        using var state = Registry.CurrentUser.CreateSubKey(StateKey, writable: true);
+        if ((!install || !SetUp) && !Listed(folder))
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(Key, writable: true);
+            var prior = Read(key);
+            if (PathList.Add(prior.Text, folder, prior.Expand) is { } updated)
+            {
+                Write(key, state, prior, updated);
+                string origin = prior.Text == null ? "missing" : prior.Text.EndsWith(';') ? "trailing" : "present";
+                state.SetValue(Entry, new[] { folder, prior.Kind.ToString(), origin }, RegistryValueKind.MultiString);
+            }
+        }
+        state.SetValue(SetUpName, 1, RegistryValueKind.DWord);
+        RetryBroadcast();
+    }
+
     internal static void Remove(string folder)
     {
-        bool changed = Change(value => PathList.Remove(value, folder, Environment.ExpandEnvironmentVariables));
-        bool empty;
-        using (var state = Registry.CurrentUser.OpenSubKey(StateKey, writable: true))
+        using var state = Registry.CurrentUser.OpenSubKey(StateKey, writable: true);
+        if (state == null) return;
+        if (state.GetValue(Entry) is string[] and [var owned, var kind, var origin])
         {
-            state?.DeleteValue(SetUpName, throwOnMissingValue: false);
-            empty = state is { ValueCount: 0, SubKeyCount: 0 };
+            if (!owned.Equals(folder, StringComparison.OrdinalIgnoreCase)) return;
+            using var key = Registry.CurrentUser.OpenSubKey(Key, writable: true);
+            var prior = Read(key);
+            if (key != null && prior.Kind.ToString() == kind &&
+                PathList.Remove(prior.Text, owned, prior.Expand, origin == "trailing") is { } next)
+                Write(key, state, prior, next == "" && origin == "missing" ? null : next);
+            state.DeleteValue(Entry);
         }
-        if (empty) Registry.CurrentUser.DeleteSubKey(StateKey, throwOnMissingSubKey: false);
-        if (changed) Broadcast();
+        state.DeleteValue(SetUpName, throwOnMissingValue: false);
+        RetryBroadcast();
+        if (state is { ValueCount: 0, SubKeyCount: 0 }) Registry.CurrentUser.DeleteSubKey(StateKey, throwOnMissingSubKey: false);
     }
 
-    // Rewrite the user PATH, keeping its value kind; false when it needed no change.
-    private static bool Change(Func<string?, string?> edit)
+    internal static void RetryBroadcast()
     {
-        using var key = Registry.CurrentUser.CreateSubKey(Key, writable: true);
-        var value = key.GetValue(Name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-        if (value is not (null or string)) throw new InvalidOperationException("The user PATH in the registry is not text.");
-        var kind = value == null ? RegistryValueKind.ExpandString : key.GetValueKind(Name);
-        if (edit((string?)value) is not { } next) return false;
-        if (next.Length == 0) key.DeleteValue(Name);
-        else key.SetValue(Name, next, kind);
-        return true;
+        using var state = Registry.CurrentUser.OpenSubKey(StateKey, writable: true);
+        if (state?.GetValue(Pending) is not 1) return;
+        Broadcast();
+        state.DeleteValue(Pending, throwOnMissingValue: false);
     }
 
     // Explorer reloads the environment for programs it starts later; running terminals keep theirs.

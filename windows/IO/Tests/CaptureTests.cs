@@ -105,6 +105,9 @@ internal static class CaptureTests
             CapturePolicy.Paused(settings with { Paused = true }, () => throw new Exception()) &&
             CapturePolicy.Paused(settings with { PauseFullscreen = true }, () => WindowTarget.FullscreenState(2)) &&
             !WindowTarget.FullscreenState(6), "only opt-in presentation and full-screen states pause capture, not quiet time");
+        foreach (var kind in new[] { "heic", "tiff" })
+            Check(new CaptureCopy(new Content(kind, "", [1]), "synthetic", 0).Image,
+                "HEIC and TIFF must use the private normalization queue, never text capture");
         var budget = new ByteBudget(6);
         var result = CapturePolicy.Images([(1u, "png"), (2u, "jpeg"), (3u, "dib")], _ => true,
             format => format == 1 ? new(ReadStatus.Unreadable) : budget.Read(3, () => new byte[3]), budget);

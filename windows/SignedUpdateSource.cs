@@ -23,7 +23,7 @@ internal sealed record UpdateDeadlines(TimeSpan Feed, TimeSpan Package)
 // throws TimeoutException.
 internal sealed class SignedUpdateSource(byte[] key, SemanticVersion installed, HttpClient http, UpdateDeadlines deadlines) : IUpdateSource
 {
-    private const string Releases = "https://github.com/oana-ffg/draupnir-paste/releases/";
+    internal const string Releases = "https://github.com/oana-ffg/draupnir-paste/releases/";
     private const string Feed = Releases + "latest/download/releases.win.json";
     private const int MaxFeed = 1024 * 1024, MaxSignature = 1024;
     private VelopackAsset? offered;
@@ -48,7 +48,7 @@ internal sealed class SignedUpdateSource(byte[] key, SemanticVersion installed, 
             : throw new UpdateRejectedException(UpdateCheck.Feed, "Velopack asked for a package that the signed feed does not offer.");
         // The version text passed the feed's release-version check, so it is the release tag.
         string url = $"{Releases}download/v{asset.Version}/{asset.FileName}";
-        bool accepted = false;
+        verified = null;
         try
         {
             byte[] signature = await WithinAsync(deadlines.Package, asset.FileName, cancelToken, async cancel =>
@@ -56,13 +56,14 @@ internal sealed class SignedUpdateSource(byte[] key, SemanticVersion installed, 
                 await DownloadAsync(url, localFile, asset, progress, cancel);
                 return await FetchSignatureAsync(url, UpdateCheck.PackageSignature, asset.FileName, cancel);
             });
-            UpdateTrust.VerifyPackage(key, asset, localFile, signature);
+            await Task.Run(() => UpdateTrust.VerifyPackage(key, asset, localFile, signature), cancelToken);
+            cancelToken.ThrowIfCancellationRequested();
             verified = (asset, signature);
-            accepted = true;
         }
-        finally
+        catch (Exception ex)
         {
-            if (!accepted) File.Delete(localFile);
+            Reject(localFile, ex);
+            throw;
         }
     }
 
@@ -71,9 +72,27 @@ internal sealed class SignedUpdateSource(byte[] key, SemanticVersion installed, 
     // folder without downloading it, and opens files again by name when it applies them.
     internal void VerifyStaged(VelopackAsset asset, string path)
     {
-        if (verified is not { } done || done.Asset != asset)
-            throw new UpdateRejectedException(UpdateCheck.PackageSignature, $"{asset.FileName} was not downloaded and verified in this check.");
-        UpdateTrust.VerifyPackage(key, asset, path, done.Signature);
+        try
+        {
+            if (verified is not { } done || done.Asset != asset)
+                throw new UpdateRejectedException(UpdateCheck.PackageSignature, $"{asset.FileName} was not downloaded and verified in this check.");
+            UpdateTrust.VerifyPackage(key, asset, path, done.Signature);
+        }
+        catch (Exception ex)
+        {
+            verified = null;
+            Reject(path, ex);
+            throw;
+        }
+    }
+
+    private static void Reject(string path, Exception rejection)
+    {
+        try { File.Delete(path); }
+        catch (Exception cleanup)
+        {
+            throw new AggregateException("Update refused and the rejected file could not be removed.", rejection, cleanup);
+        }
     }
 
     // Runs work under a deadline linked to cancel. Missing the deadline is a TimeoutException, so a

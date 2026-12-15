@@ -1,0 +1,87 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Threading.Tasks;
+using static Draupnir.Bridge.Checks;
+
+namespace Draupnir.Bridge;
+
+// AR-W1 and AR-W10 against the core: how each copy of the keys fits a real database
+// (HistoryCheck, read-only), before and after the database is bound to a vault key.
+internal static class KeysBridge
+{
+    private static WrappedKey Hello() => new([], [], RandomNumberGenerator.GetBytes(256), [], Guid.NewGuid());
+
+    internal static async Task RunAsync(string folder)
+    {
+        string db = Path.Combine(folder, "keys.sqlite");
+        var history = new Keys(RandomNumberGenerator.GetBytes(32), null, null) { Generation = 1 };
+        await Core.CallAsync(new { op = "open", db, blobs = folder, device = "Synthetic", key = history.Key });
+
+        var (secret, publicKey) = await Core.KeypairAsync();
+        using var lease = secret;
+        Require(secret.Bytes.Any(value => value != 0) && publicKey.Length == 32, "Core key pair through the pinned parser");
+        var vault = history with { PublicKey = publicKey, Vault = Hello(), Generation = 2 };
+        var other = history with { PublicKey = RandomNumberGenerator.GetBytes(32), Vault = Hello(), Generation = 3 };
+        var stranger = new Keys(RandomNumberGenerator.GetBytes(32), null, null);
+
+        Require(await HistoryCheck.FitAsync(db, history) == KeyFit.Fits, "Unbound history fits its history key");
+        Require(await HistoryCheck.FitAsync(db, vault) == KeyFit.Unbound, "Vault keys the history is not bound to yet");
+        Require(await HistoryCheck.FitAsync(db, stranger) == KeyFit.WrongHistory, "Another history key");
+
+        await Core.ResetVaultAsync(0, secret);
+        Require(await HistoryCheck.FitAsync(db, vault) == KeyFit.Fits, "The bound vault key fits");
+        Require(await HistoryCheck.FitAsync(db, history) == KeyFit.VaultMissing, "A bound history with no vault key is not first-time setup");
+        Require(await HistoryCheck.FitAsync(db, other) == KeyFit.VaultMismatch, "A different vault key");
+        Require(await HistoryCheck.FitAsync(db, stranger) == KeyFit.WrongHistory, "Another history key, bound");
+
+        // A newer generation whose reset never reached the core loses to the bound one, and an
+        // older backup without a vault never replaces it.
+        string profile = Directory.CreateDirectory(Path.Combine(folder, "profile")).FullName;
+        var protector = new PlainProtector();
+        var file = new DurableFile(Path.Combine(profile, "keys.dat"), protector);
+        foreach (var (keys, suffix) in new[] { (history, "bak"), (vault, "new"), (other, "staged-3-synthetic") })
+            file.WriteNew(KeyStore.Serialize(keys), suffix);
+        var password = new WrappedKey(new byte[16], new byte[12], new byte[32], new byte[16]);
+        var protectedKeys = vault with { Vault = password };
+        Require(!KeyStore.Same(protectedKeys, protectedKeys with { Vault = password with { Tag = RandomNumberGenerator.GetBytes(16) } }),
+            "Distinct wrapping tags cannot be discarded as identical keys");
+        var bad = vault with { Vault = password with { Nonce = null! } };
+        Require(KeyStore.Parse(KeyStore.Serialize(bad)).VaultDamaged, "Damaged wrap loses no history key");
+        byte[] malformed = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { history.Key, PublicKey = "%", Vault = 1 });
+        Require(KeyStore.Parse(malformed).VaultDamaged, "An invalid Vault field cannot destroy a history key");
+        var store = new KeyStore(file.Current, protector, [], _ => throw new InvalidDataException("No legacy copies."));
+        var selection = await store.SelectAsync(HistoryCheck.For(db));
+        Require(selection.Fit == KeyFit.Fits && KeyStore.Same(selection.Keys!, vault), "The binding chooses the key copy");
+        Require(selection.Superseded.Single().Vault!.HelloId == other.Vault!.HelloId, "The unapplied reset is superseded");
+        var unbound = await store.SelectAsync(keys => Task.FromResult(keys.Vault == null ? KeyFit.Fits : KeyFit.Unbound));
+        Require(unbound.Source == file.Backup, "Uncommitted setup never binds on its own after cancellation");
+        file.WriteNew(KeyStore.Serialize(other with { Vault = Hello(), Generation = 4 }), "newer-backup");
+        var restored = await store.SelectAsync(HistoryCheck.For(db));
+        Require(restored.Superseded.Count == 1, "A restored older database must not retire an ordinary newer backup provider");
+        var interrupted = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "interrupted")).FullName, protector);
+        var stage = interrupted.Keys.Stage(vault);
+        var only = await interrupted.Keys.SelectAsync(_ => Task.FromResult(KeyFit.Unbound));
+        Require(only.Keys is { Vault: null, PublicKey: null } && only.Source == stage.Staged, "An uncommitted key alone can recover history but never enroll a Vault");
+        var parked = interrupted.Keys.Commit(only);
+        Require(parked.Count == 1 && File.Exists(parked.Single()), "An unbound key survives for recovery");
+        var legacy = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "legacy")).FullName, protector);
+        File.WriteAllBytes(Path.Combine(legacy.Root, "profile.dat"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new { history.Key, PublicKey = "%", Vault = false, Settings = new Preferences() }));
+        Require(legacy.MigrateLegacy() && (await legacy.Keys.SelectAsync(null)).Keys!.Key.SequenceEqual(history.Key),
+            "Malformed optional legacy wrapper preserves independently readable history");
+        await Core.CallAsync(new { op = "generate" });
+        await Core.CallAsync(new { op = "vaultDisable" });
+        Require(await FailureCode(() => Core.CallAsync(new { op = "generate" })) == CoreCode.VaultUnavailable &&
+            (await Core.CallAsync(new { op = "vaultSummary" })).Number("count") == 1 &&
+            await HistoryCheck.FitAsync(db, vault) == KeyFit.Fits, "Key loss blocks further deposits without erasing entries or binding");
+    }
+
+    // DPAPI is Windows-only; the bridge checks the core, not the encryption.
+    private sealed class PlainProtector : IDataProtector
+    {
+        public byte[] Protect(byte[] data) => [.. data];
+        public byte[] Unprotect(byte[] data) => [.. data];
+    }
+}

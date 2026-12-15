@@ -31,7 +31,7 @@
   <Border Background="#101726" BorderBrush="#40516F" BorderThickness="1" CornerRadius="18" Padding="18,12">
     <Grid>
       <Grid.RowDefinitions>
-        <RowDefinition Height="38"/><RowDefinition Height="48"/><RowDefinition/><RowDefinition Height="26"/>
+        <RowDefinition Height="38"/><RowDefinition Height="48"/><RowDefinition/><RowDefinition Height="Auto" MinHeight="26"/>
       </Grid.RowDefinitions>
       <DockPanel>
         <Ellipse Width="21" Height="21" Stroke="{StaticResource Gold}" StrokeThickness="4"/>
@@ -58,7 +58,7 @@
       <DockPanel Grid.Row="3" VerticalAlignment="Bottom">
         <Button Name="Newer" DockPanel.Dock="Right" Click="ShowNewer" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
         <Button Name="Undo" DockPanel.Dock="Right" Content="Undo  ·  Ctrl+Z" Click="UndoClicked" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
-        <TextBlock Name="Status" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
+        <TextBlock Name="Status" TextWrapping="Wrap" MaxHeight="64" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Grid>
   </Border>

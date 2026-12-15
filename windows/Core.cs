@@ -1,4 +1,6 @@
 using System;
+using System.Buffers;
+using System.Buffers.Text;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -28,9 +30,17 @@ internal static class CoreCode
 }
 
 // A failed core operation. Branch on Code; Message is written for people and never holds clip content.
-internal sealed class CoreException(string code, string message) : Exception(message)
+internal sealed class CoreException(string code, string message, int? currentDays = null) : Exception(code switch
+{
+    "update_required" => "The relay requires a newer Draupnir. Update this app to resume sync.",
+    "worker_outdated" => "The relay does not support sync protocol v2. Update the sync Worker first.",
+    "account_key_mismatch" => "The encryption key does not match this relay account. Check the pairing before syncing again.",
+    "account_unverified" => "The relay has no key check for this account. Sync a previously paired device first.",
+    _ => message
+})
 {
     internal string Code { get; } = code;
+    internal int? CurrentDays { get; } = currentDays;
 }
 
 // The 32-byte vault private key in a pinned array, so no compacting GC leaves a copy behind.
@@ -51,7 +61,35 @@ internal sealed class VaultKey : IDisposable
         finally { CryptographicOperations.ZeroMemory(source); }
     }
 
-    public void Dispose() => CryptographicOperations.ZeroMemory(Bytes);
+    private readonly object gate = new();
+    private bool disposed;
+    private int leases;
+
+    // Disposal closes admission immediately without blocking the dispatcher.
+    // Already admitted native calls finish before their pinned bytes are wiped.
+    internal T Use<T>(Func<byte[], T> invoke)
+    {
+        lock (gate)
+        {
+            if (disposed) throw new OperationCanceledException();
+            leases++;
+        }
+        try { return invoke(Bytes); }
+        finally
+        {
+            lock (gate)
+                if (--leases == 0 && disposed) CryptographicOperations.ZeroMemory(Bytes);
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (gate)
+        {
+            disposed = true;
+            if (leases == 0) CryptographicOperations.ZeroMemory(Bytes);
+        }
+    }
 }
 
 internal static class Core
@@ -88,30 +126,106 @@ internal static class Core
     // serializes these operations and only holds the store during local work.
     public static Task<JsonElement> SyncAsync(object request) => Task.Run(() => Call(request));
 
-    public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
+    public static Task<JsonElement> CallAsync(object request, CancellationToken token = default) => Serialized(() =>
+    {
+        token.ThrowIfCancellationRequested();
+        return Call(request);
+    });
+
+    // Hold the same gate as deposits through the final count, challenge and proof. There is
+    // no ML-KEM key on Windows. The replacement private key never goes through JSON.
+    internal static Task ResetVaultAsync(long expectedEntries, VaultKey key, CancellationToken token = default) => Serialized(() =>
+    {
+        long count = Call(new { op = "vaultSummary" }).GetProperty("count").GetInt64();
+        if (count != expectedEntries) throw new VaultChangedException(count);
+        string id = Call(new { op = "vaultResetChallenge" }).Text("id");
+        token.ThrowIfCancellationRequested();
+        try { return Vault("vaultReset", id, key); }
+        catch (CoreException ex) when (ex.Code == CoreCode.Error)
+        {
+            // The core could have committed before the reply failed. Keep the staged key.
+            throw new IOException("The reset outcome is unknown. Restart Draupnir to check the vault binding.", ex);
+        }
+    });
+
+    // A new vault key pair. The private key goes from the core's reply straight into a pinned
+    // array; it never becomes a managed string, and the core wipes its reply when it is freed.
+    public static Task<(VaultKey Private, byte[] Public)> KeypairAsync() => Serialized(() =>
+    {
+        unsafe
+        {
+            fixed (byte* request = "{\"op\":\"keypair\"}\0"u8)
+            {
+                nint reply = draupnir_call(request);
+                if (reply == 0) throw new CoreException(CoreCode.Error, "The core returned no reply.");
+                try { return ParseKeypair(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)reply)); }
+                finally { draupnir_free(reply); }
+            }
+        }
+    });
+
+    // A `keypair` reply: {"ok":true,"privateKey":<Base64>,"publicKey":<Base64>} or a failure.
+    internal static (VaultKey Private, byte[] Public) ParseKeypair(ReadOnlySpan<byte> reply)
+    {
+        var key = new VaultKey();
+        try
+        {
+            var reader = new Utf8JsonReader(reply);
+            bool ok = false, havePrivate = false;
+            byte[]? publicKey = null;
+            string code = CoreCode.Error, error = "The core's key pair reply is invalid.";
+            while (reader.Read())
+            {
+                if (reader.TokenType != JsonTokenType.PropertyName || reader.CurrentDepth != 1) continue;
+                string name = reader.GetString()!;
+                reader.Read();
+                switch (name)
+                {
+                    case "ok": ok = reader.TokenType == JsonTokenType.True; break;
+                    case "code" when reader.TokenType == JsonTokenType.String: code = reader.GetString()!; break;
+                    case "error" when reader.TokenType == JsonTokenType.String: error = reader.GetString()!; break;
+                    case "publicKey" when reader.TokenType == JsonTokenType.String: publicKey = reader.GetBytesFromBase64(); break;
+                    case "privateKey" when reader.TokenType == JsonTokenType.String && !reader.ValueIsEscaped:
+                        havePrivate = Base64.DecodeFromUtf8(reader.ValueSpan, key.Bytes, out _, out int written) == OperationStatus.Done && written == 32;
+                        break;
+                }
+            }
+            if (!ok) throw new CoreException(code, error);
+            if (!havePrivate || publicKey is not { Length: 32 }) throw new CoreException(CoreCode.Error, "The core's key pair reply is invalid.");
+            return (key, publicKey);
+        }
+        catch
+        {
+            key.Dispose();
+            throw;
+        }
+    }
 
     // `maintain` and `paths` copy and verify files without the core's history lock, so they run
     // outside the gate and never hold up captures, the shelf or agents. A second one meanwhile
     // fails with `busy`.
-    public static Task<JsonElement> FileWorkAsync(object request) => Task.Run(() => Call(request));
+    public static Task<JsonElement> FileWorkAsync(object request, CancellationToken token = default) => Task.Run(() => Call(request), token);
 
     // List, reveal or rescue vault entries through the native entry point, which keeps
     // the private key out of JSON. Pass an empty id to list.
-    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() =>
+    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key, CancellationToken token = default) => Serialized(() =>
     {
-        unsafe
-        {
-            fixed (byte* privateKey = key.Bytes) return Reply(draupnir_vault(operation, id, privateKey, null));
-        }
+        token.ThrowIfCancellationRequested();
+        return Vault(operation, id, key);
+    });
+
+    private static unsafe JsonElement Vault(string operation, string id, VaultKey key) => key.Use(bytes =>
+    {
+        fixed (byte* privateKey = bytes) return Reply(draupnir_vault(operation, id, privateKey, null));
     });
 
     private static unsafe JsonElement Call(object request)
     {
         using var buffer = new MemoryStream();
-        JsonSerializer.Serialize(buffer, request, Options);
-        buffer.WriteByte(0);
         try
         {
+            JsonSerializer.Serialize(buffer, request, Options);
+            buffer.WriteByte(0);
             fixed (byte* bytes = buffer.GetBuffer()) return Reply(draupnir_call(bytes));
         }
         finally { CryptographicOperations.ZeroMemory(buffer.GetBuffer()); }
@@ -124,7 +238,8 @@ internal static class Core
         {
             var value = JsonSerializer.Deserialize<JsonElement>(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)reply));
             if (!value.Flag("ok"))
-                throw new CoreException(value.Text("code") is { Length: > 0 } code ? code : CoreCode.Error, value.Text("error"));
+                throw new CoreException(value.Text("code") is { Length: > 0 } code ? code : CoreCode.Error, value.Text("error"),
+                    value.TryGetProperty("days", out var days) && days.TryGetInt32(out int current) ? current : null);
             return value;
         }
         finally { draupnir_free(reply); }

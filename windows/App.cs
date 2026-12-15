@@ -21,25 +21,34 @@ internal sealed class App : Application
 {
     internal const string StartupProblem = "startup";
     private const string VaultProblem = "vault", SyncProblem = "sync",
-        MaintainProblem = "maintain-failed", UpdateFeedProblem = "updates", UpdatePackageProblem = "update-package", OldHelloKeyProblem = "old-hello-key", CliPathProblem = "cli-path";
+        MaintainProblem = "maintain-failed", UpdateFeedProblem = "updates", UpdatePackageProblem = "update-package", OldHelloKeyProblem = "old-hello-key", CliPathProblem = "cli-path",
+        KeyRepairProblem = "key-repair", HelloCheckProblem = "hello-check";
 
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
     private static TrayIcon? tray;
+    internal static bool CloseMenuForShelf() => tray?.CloseMenuForShelf() == true;
     private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
     private static readonly SyncSchedule sync = new(TimeProvider.System);
     private static readonly HttpClient web = new();
-    private static bool updating, servicesStarted;
+    private static bool updating, servicesStarted, preparing;
+    private static FileStream? profileLock;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
-    internal static Preferences Preferences { get; private set; } = new();
+    internal static Deletions Deletions { get; } = new(item => item.ApplyAsync(), Problems);
+    private static readonly Preferences defaults = new();
+    private static readonly SyncWake wake = new(TimeProvider.System);
+    private static AccountCoordinator? account;
+    internal static AccountCoordinator Account => account ?? throw new InvalidOperationException("Open the clipboard history first.");
+    internal static Preferences Preferences => account?.Value ?? defaults;
     // Set once the history is open; null while startup is blocked by a problem.
     internal static Keys? Keys { get; private set; }
-    internal static bool VaultReady { get; private set; }
+    internal static VaultState Vault { get; private set; }
+    internal static bool VaultReady => Vault == VaultState.Ready;
     internal static string SyncStatus { get; private set; } = "Off";
     // Sync is turned on, paired, and the relay has not rejected this device.
-    internal static bool SyncActive => Preferences.SyncEnabled && Preferences.SyncConfig != null && !sync.Revoked;
-    internal static bool SyncRevoked => sync.Revoked;
+    internal static bool SyncActive => Keys != null && account is { Active: true };
+    internal static bool SyncRevoked => account is { Revoked: true };
 
     [STAThread]
     public static int Main(string[] args)
@@ -50,7 +59,7 @@ internal sealed class App : Application
             // A package is applied only through CheckUpdates, after SignedUpdateSource verified it.
             .SetAutoApplyOnStartup(false)
             // Updates leave the PATH alone: the user may have removed the folder (CliPath).
-            .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder))
+            .OnAfterInstallFastCallback(_ => CliPath.Add(InstallFolder, install: true))
             .OnBeforeUninstallFastCallback(_ => Uninstall())
             .Run();
         // One instance per user, decided before anything touches the history database.
@@ -100,22 +109,23 @@ internal sealed class App : Application
         try
         {
             SecureFolder.Create(store.Root);
+            try { profileLock = store.Lock(); }
+            catch (IOException ex)
+            {
+                throw new IOException("Cannot lock this profile. Close Draupnir in any other Windows session and check the data folder.", ex);
+            }
             drawer = new Drawer();
             MainWindow = drawer;
             tray = new TrayIcon(drawer);
             Problems.Changed += () => Current.Dispatcher.InvokeAsync(() => tray?.Update());
             Problems.Announce += problem => Current.Dispatcher.InvokeAsync(() => tray?.Balloon(problem.Text, warning: true));
-            bool migrated = Migrate();
-            Preferences = LoadPreferences();
-            CheckCliPath();
             var review = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             review.Tick += (_, _) => Problems.Review();
             review.Start();
-            drawer.RegisterShortcut();
             var updates = new DispatcherTimer { Interval = TimeSpan.FromHours(24) };
             updates.Tick += async (_, _) => await CheckUpdates();
             updates.Start();
-            if (migrated) await OpenHistoryAsync();
+            await PrepareAsync();
             await CheckUpdates();
         }
         catch (Exception ex)
@@ -158,25 +168,84 @@ internal sealed class App : Application
         }
     }
 
-    // Split a legacy profile.dat. On failure the old file stays untouched and startup is blocked.
-    private static bool Migrate()
+    // Before open there is exactly one writer. Never let a second problem action,
+    // a stale Settings window or a partially completed move reopen the same core.
+    private static async Task PrepareAsync(bool fresh = false)
     {
+        if (preparing || Keys != null) throw new InvalidOperationException("The profile is already opening or open.");
+        preparing = true;
         try
         {
-            store.MigrateLegacy();
-            return true;
+            if (fresh && !Dialogs.Confirm(null, "Start with an empty clipboard history? Your history, keys, local images, settings and pairing " +
+                "will move together to a dated recovery folder inside the data folder. External folders stay where they are. " +
+                "Nothing is deleted. This device will be unpaired and capture paused. The old device may still need revocation from another device.",
+                "Start fresh", "Cancel")) return;
+            SettingsWindow.CloseForRecovery();
+            if (account != null) account.Changed -= AccountChanged;
+            account = null;
+            Problems.Attach(null);
+            string? aside;
+            try { aside = fresh ? store.MoveAside(DateTime.Now, SecureFolder.Create) : store.ResumeMove(); }
+            catch (Exception ex) when (ProfileError(ex))
+            {
+                Block(CoreCode.StorageUnavailable, "Recovery did not complete. Check the data folder and retry. " + ex.Message, Retry);
+                drawer.RegisterShortcut();
+                return;
+            }
+            if (aside != null)
+            {
+                foreach (var problem in Problems.Current) Problems.Clear(problem.Key);
+                Notice("The old profile was moved to " + aside + ".");
+            }
+            Problems.Attach(store.Incidents);
+            CheckCliPath();
+            try
+            {
+                if (SecureFolder.Shared(store.Root))
+                    Problems.Report("profile-access", CoreCode.Error, "Other accounts may have access to the profile folder. Check its permissions. " + store.Root);
+                else Problems.Clear("profile-access");
+            }
+            catch (Exception ex)
+            {
+                Problems.Report("profile-access", CoreCode.Error, "Check the profile folder permissions. " + ex.Message);
+            }
+            try
+            {
+                store.MigrateLegacy();
+                LoadPreferences();
+            }
+            catch (Exception ex) when (ProfileError(ex))
+            {
+                Block(CoreCode.StorageUnavailable, "Draupnir could not convert or read this profile. " + ex.Message, Retry);
+                Problems.Report("legacy", ProblemCode.HistoryUnreadable, "Keep this profile aside and start with empty history.", StartFresh);
+                drawer.RegisterShortcut();
+                return;
+            }
+            Problems.Clear("legacy");
+            drawer.RegisterShortcut();
+            await OpenHistoryAsync();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or JsonException or InvalidDataException)
-        {
-            Block(CoreCode.StorageUnavailable, "Your profile could not be converted to the new key and settings files. " + ex.Message,
-                new("Try again", async () =>
+        finally { preparing = false; }
+    }
+
+    private static bool ProfileError(Exception ex) => ex is IOException or UnauthorizedAccessException or
+        CryptographicException or JsonException or InvalidDataException or InvalidOperationException or OverflowException;
+
+    private static ProblemAction Retry => new("Try again", () => PrepareAsync());
+    private static ProblemAction StartFresh => new("Start with an empty history…", () => PrepareAsync(fresh: true));
+
+    private static void NeedsUpgrade()
+    {
+        const string message = "A newer version of Draupnir wrote this clipboard history. Update the app to open it.";
+        if (UpdatesUnavailable == null)
+            Block(CoreCode.NewerSchema, message, new("Check for updates", () => CheckUpdates(manual: true)));
+        else
+            Block(CoreCode.NewerSchema, message + " Automatic updates are unavailable in this copy. Install a newer signed release.",
+                new("Open GitHub Releases", () =>
                 {
-                    if (!Migrate()) return;
-                    Preferences = LoadPreferences();
-                    await OpenHistoryAsync();
+                    Process.Start(new ProcessStartInfo(SignedUpdateSource.Releases) { UseShellExecute = true });
+                    return Task.CompletedTask;
                 }));
-            return false;
-        }
     }
 
     // Setup puts draupnir.exe on the user PATH once; say so only when that never happened. A
@@ -186,16 +255,17 @@ internal sealed class App : Application
         if (!Installed) return;
         try
         {
+            CliPath.RetryBroadcast();
             if (CliPath.SetUp || CliPath.Listed(InstallFolder))
             {
                 Problems.Clear(CliPathProblem);
                 return;
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or System.ComponentModel.Win32Exception)
         {
-            Problems.Report(CliPathProblem, CoreCode.Error, "Could not check whether the draupnir command is on your PATH. " + ex.Message,
-                Problems.Dismiss(CliPathProblem));
+            Problems.Report(CliPathProblem, CoreCode.Error, "Could not verify or announce the CLI PATH setting. " + ex.Message,
+                new("Check PATH again", () => { CheckCliPath(); return Task.CompletedTask; }));
             return;
         }
         Problems.Report(CliPathProblem, CoreCode.Error, "The draupnir command is not on your PATH, so terminals and agents cannot find it.",
@@ -219,81 +289,208 @@ internal sealed class App : Application
     // Whether the folder is on the PATH now. Only for an installed copy.
     internal static bool CliPathListed => CliPath.Listed(InstallFolder);
 
-    private static Preferences LoadPreferences()
+    private static void LoadPreferences()
     {
-        var loaded = store.LoadSettings();
-        if (loaded.Value != null) return loaded.Value;
-        if (loaded.Damaged.Count > 0)
-            Problems.Report("settings", CoreCode.StorageUnavailable,
-                "Your settings could not be read, so defaults are in use. Saving settings replaces them.", Problems.Dismiss("settings"));
-        return new();
+        account = new(store, Core.SyncAsync, TimeProvider.System);
+        account.Changed += AccountChanged;
+        AccountChanged();
     }
 
-    // Open the history. Every failure leaves the app running with a problem that says what to do.
+    private static void AccountChanged()
+    {
+        syncTimer.Stop();
+        wake.Clear();
+        sync.Reset();
+        if (!Account.Active)
+        {
+            if (!Account.Revoked) Problems.Clear(SyncProblem);
+            Problems.ReportGroup("sync", []);
+        }
+        SyncStatus = "Off";
+        if (Account.Interrupted)
+            Problems.Report("account", CoreCode.StorageUnavailable,
+                "A pairing change is unresolved. Sync and maintenance are stopped. A remote credential may still exist.",
+                new("Forget pairing…", () => ForgetPairingAsync(null)));
+        else Problems.Clear("account");
+        if (Account.Review)
+            Problems.Report("settings", CoreCode.StorageUnavailable,
+                Account.RecoveryNote + " Capture, sync and maintenance are paused.", new("Review recovered settings…", ReviewAsync));
+        else Problems.Clear("settings");
+        if (Account.Revoked)
+        {
+            SyncStatus = "This device was revoked.";
+            Problems.Report(SyncProblem, CoreCode.Unauthorized,
+                "This device was revoked. Forget the pairing on this device to pair it again.",
+                new("Forget pairing…", () => ForgetPairingAsync(null)));
+        }
+        else if (SyncActive) RequestSync(SyncTrigger.Now);
+    }
+
+    internal static async Task ReviewAsync()
+    {
+        if (Keys == null) throw new InvalidOperationException("Open the clipboard history first.");
+        if (Account.Interrupted) throw new InvalidOperationException("Resolve the interrupted pairing first.");
+        var token = drawer.Session;
+        if (!await ReadStorageAsync()) throw new IOException("Check the active storage folders before reviewing these settings.");
+        var value = Preferences;
+        var origin = value.SyncConfig == null ? "None" : SyncAccount.Origin(value.SyncConfig);
+        async Task<long> Days() => (await Core.CallAsync(new { op = "retention" }, token)).Number("days");
+        long days = await Days();
+        token.ThrowIfCancellationRequested();
+        if (!Dialogs.Confirm(null, $"Review recovered settings\n\n{Account.RecoveryNote}\n\n" +
+            $"Excluded apps\n{string.Join(", ", value.Denylist)}\n\nPairing\n{origin}\nImages\n{value.Blobs}\nArchive\n{value.Archive ?? "Off"}\n" +
+            $"Retention\n{(days == 0 ? "Unlimited" : days + " days")}\n\nResume maintenance, including expiry? Capture, sync and automatic updates stay off until you enable them.",
+            "Accept and resume maintenance", "Keep paused")) return;
+        if (await Days() != days || Preferences != value || !StorageKnown)
+            throw new InvalidOperationException("Settings changed. Review them again.");
+        token.ThrowIfCancellationRequested();
+        Account.ConfirmReview();
+        await MaintainAsync();
+    }
+
+    // Open the history. Each phase fails on its own: choosing the key copy and opening the
+    // database leave the app running with a problem that says what to do; the services started
+    // afterwards report their own failures and never undo an open history (AR-W14).
     private static async Task OpenHistoryAsync()
     {
+        Keys keys;
+        KeySelection? selection = null;
+        bool created = false;
         try
         {
-            var loaded = store.LoadKeys();
-            var keys = loaded.Value;
-            bool created = false;
-            if (keys == null)
+            if (store.MissingDatabase || !store.HasHistory && Preferences.SyncConfig != null)
             {
-                if (store.HasHistory || loaded.Damaged.Count > 0)
+                Block(ProblemCode.HistoryUnreadable, "The history database is missing but other profile data remains. " +
+                    "Restore the complete set and restart, or park it for recovery.", StartFresh);
+                return;
+            }
+            bool exists = store.HasHistory;
+            selection = await store.Keys.SelectAsync(HistoryCheck.For(store.Database));
+            if (selection.Keys == null)
+            {
+                if (exists || selection.Damaged.Count > 0 || selection.Unopenable)
                 {
-                    Block(ProblemCode.HistoryUnreadable, loaded.Damaged.Count > 0
-                        ? "The key file of your clipboard history is damaged, and so are its backups."
+                    Block(ProblemCode.HistoryUnreadable, selection.Unopenable ? "No copy of the history key file opens your clipboard history."
+                        : selection.Damaged.Count > 0 ? "The key file of your clipboard history is damaged, and so are its backups."
                         : "The key file of your clipboard history is missing.", StartFresh);
                     return;
                 }
-                keys = new Keys(RandomNumberGenerator.GetBytes(32), null, null);
-                store.SaveKeys(keys);
+                keys = store.Keys.Create(new Keys(RandomNumberGenerator.GetBytes(32), null, null));
                 created = true;
             }
-            else if (loaded.Source != ProfileSource.Primary) Notice("The history key file was damaged and has been restored from its backup.");
+            else
+            {
+                keys = selection.Keys;
+            }
+        }
+        catch (CoreException ex) when (ex.Code == CoreCode.NewerSchema) { NeedsUpgrade(); return; }
+        catch (Exception ex) when (ex is CoreException || ProfileError(ex))
+        {
+            Block(ex is CoreException core ? core.Code : CoreCode.StorageUnavailable,
+                "Draupnir could not check the key file of your clipboard history. " + ex.Message, Retry);
+            return;
+        }
+        var (vault, lost) = VaultOnOpen(keys, selection);
+        JsonElement reply;
+        try
+        {
             if (Preferences.Blobs == store.Images) SecureFolder.Create(store.Images);
-            var reply = await Core.CallAsync(new { op = "open", db = store.Database, blobs = Preferences.Blobs, archive = Preferences.Archive,
-                key = keys.Key, device = Preferences.Device, publicKey = keys.PublicKey });
-            Keys = keys;
-            Problems.Clear(StartupProblem);
-            ShowVaultState(reply);
-            Problems.ReportGroup("open", reply.Problems());
+            reply = await Core.CallAsync(new { op = "open", db = store.Database, blobs = Preferences.Blobs, archive = Preferences.Archive,
+                key = keys.Key, device = Preferences.Device, publicKey = vault == VaultState.Ready ? keys.PublicKey : null });
+        }
+        catch (CoreException ex) when (ex.Code == CoreCode.NewerSchema)
+        {
+            NeedsUpgrade();
+            return;
+        }
+        catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
+        {
+            Block(ProblemCode.HistoryUnreadable, "The history key file does not open this clipboard history.", StartFresh);
+            return;
+        }
+        catch (Exception ex)
+        {
+            Block(ex is CoreException core ? core.Code : CoreCode.StorageUnavailable,
+                "Draupnir could not open your clipboard history. " + ex.Message, Retry);
+            return;
+        }
+        Keys = keys;
+        Problems.Clear(StartupProblem);
+        if (!created)
+        {
+            try { RepairKeys(selection); }
+            catch (Exception ex) when (ProfileError(ex))
+            {
+                Problems.Report(KeyRepairProblem, CoreCode.StorageUnavailable, "The history opened but its key copies could not be repaired. " +
+                    "Check disk space and restart. " + ex.Message, Problems.Dismiss(KeyRepairProblem));
+            }
+        }
+        ShowVaultState(reply, vault, lost);
+        Problems.ReportGroup("open", reply.Problems());
+        try
+        {
+            await ReadStorageAsync();
+            AccountChanged();
             bool starting = !servicesStarted;
             StartServices();
-            if (created && Problems.Current.FirstOrDefault(problem => problem.Key == VaultProblem) is { } vault && Dialogs.Confirm(null,
-                "Set up the Sensitive Vault? It keeps passwords and keys you copy encrypted behind Windows Hello or your Windows password. " +
-                "Without it they stay on this computer only, masked in the history.", "Set up", "Not now"))
-                await Problems.RunAsync(vault);
+            if (created && Vault == VaultState.NotSetUp && Problems.Current.FirstOrDefault(problem => problem.Key == VaultProblem) is { } offer &&
+                Dialogs.Confirm(null, "Set up the Sensitive Vault? It keeps passwords and keys you copy encrypted behind Windows Hello or your Windows password. " +
+                    "Without it they stay on this computer only, masked in the history.", "Set up", "Not now"))
+                await Problems.RunAsync(offer);
             if (starting)
             {
                 await MaintainAsync();
                 await Identity.RegisterAsync();
             }
         }
-        catch (CoreException ex) when (ex.Code == CoreCode.NewerSchema)
-        {
-            Block(ex.Code, "Your clipboard history was written by a newer version of Draupnir. Update the app to open it.",
-                new("Check for updates", () => CheckUpdates(manual: true)));
-        }
-        catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
-        {
-            Block(ProblemCode.HistoryUnreadable, "The history key file does not open this clipboard history.", StartFresh);
-        }
         catch (Exception ex)
         {
-            Block(ex is CoreException core ? core.Code : CoreCode.StorageUnavailable,
-                "Draupnir could not open your clipboard history. " + ex.Message, new("Try again", OpenHistoryAsync));
+            // The history is open; only a service failed.
+            Problems.Report("services", ex is CoreException core ? core.Code : CoreCode.Error,
+                "Draupnir opened your history, but a background service failed to start. " + ex.Message, Problems.Dismiss("services"));
         }
     }
 
-    private static ProblemAction StartFresh => new("Start with an empty history…", async () =>
+    // Make the chosen key copy current and say what was repaired. Newer key copies of a vault
+    // reset that never committed are set aside, and their unused Windows Hello keys removed.
+    private static void RepairKeys(KeySelection selection)
     {
-        if (!Dialogs.Confirm(null, "Start with an empty clipboard history? The history that cannot be opened and its key files move " +
-            "to a folder named “unreadable-…” in the Draupnir data folder. Nothing is deleted.", "Start fresh", "Cancel")) return;
-        string aside = store.MoveAside(DateTime.Now, images: Preferences.Blobs == store.Images);
-        Notice("The old history was moved to " + aside + ".");
-        await OpenHistoryAsync();
-    });
+        var kept = store.Keys.Commit(selection);
+        foreach (var unused in selection.Superseded)
+            if (unused.Vault?.HelloId is Guid id && id != selection.Keys!.Vault?.HelloId) DeleteHelloKey(id);
+        if (kept.Count == 0 && selection.Damaged.Count == 0 && selection.Source == store.Keys.Path) return;
+        Problems.Report(KeyRepairProblem, CoreCode.StorageUnavailable,
+            $"The history key file was repaired from {Path.GetFileName(selection.Source)}." +
+            (selection.Damaged.Count > 0 ? " Damaged copies: " + string.Join(", ", selection.Damaged) + "." : "") +
+            (kept.Count > 0 ? " Copies that did not fit were set aside in the data folder: " + string.Join(", ", kept.Select(Path.GetFileName)) + "." : ""),
+            Problems.Dismiss(KeyRepairProblem));
+    }
+
+    // How the vault opens: Ready only when this device holds the key the history is bound to and,
+    // for Windows Hello, that key still exists (checked without a prompt). Otherwise the history
+    // opens without a vault key, so new possible secrets stay masked in history (AR-W11).
+    private static (VaultState State, string? Lost) VaultOnOpen(Keys keys, KeySelection? selection)
+    {
+        if (selection?.Fit == KeyFit.VaultMissing)
+            return (VaultState.Lost, selection.VaultDamaged ? "Its key in the key file is damaged." : "The key file no longer holds its key.");
+        if (selection?.Fit == KeyFit.VaultMismatch) return (VaultState.Lost, "The key file holds a different vault key than this history.");
+        if (keys.Vault == null) return (VaultState.NotSetUp, null);
+        if (keys.Vault.HelloId is Guid id)
+        {
+            try
+            {
+                if (!HelloVault.Exists(id)) return (VaultState.Lost, "Its Windows Hello key was removed from this computer.");
+            }
+            catch (System.Security.Cryptography.CryptographicException ex)
+            {
+                // The provider cannot answer now; that is not a lost key.
+                Problems.Report(HelloCheckProblem, CoreCode.Error, "Draupnir could not check the Windows Hello key of the Sensitive Vault. " + ex.Message,
+                    Problems.Dismiss(HelloCheckProblem));
+                return (VaultState.Lost, "Windows Hello could not verify its key. Restart and try again before considering a reset.");
+            }
+        }
+        return (VaultState.Ready, null);
+    }
 
     private static void Block(string code, string message, ProblemAction action)
     {
@@ -301,54 +498,134 @@ internal sealed class App : Application
         Problems.Report(StartupProblem, code, message, action);
     }
 
-    private static void ShowVaultState(JsonElement reply)
+    private static void ShowVaultState(JsonElement reply, VaultState expected, string? lost)
     {
-        VaultReady = reply.Text("vault") == "ready";
-        if (VaultReady)
+        Vault = expected == VaultState.Ready && reply.Text("vault") != "ready" ? VaultState.Lost : expected;
+        switch (Vault)
         {
-            Problems.Clear(VaultProblem);
+            case VaultState.Ready:
+                Problems.Clear(VaultProblem);
+                break;
+            case VaultState.NotSetUp:
+                Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                    "The Sensitive Vault is not set up. Possible secrets are kept on this computer only, masked.",
+                    new("Set up Sensitive Vault…", () => SetUpVaultAsync(null)));
+                break;
+            default:
+                ReportVaultLost(lost ?? reply.Text("vaultReason"));
+                break;
+        }
+    }
+
+    private static void ReportVaultLost(string reason) =>
+        Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+            "The Sensitive Vault cannot be opened on this computer. " + reason + " Its entries cannot be read; possible secrets are kept on " +
+            "this computer only, masked. If you have an earlier copy of keys.dat, put it in the Draupnir data folder and restart Draupnir instead of resetting.",
+            new("Reset Sensitive Vault…", () => SetUpVaultAsync(null)));
+
+    internal static async Task VaultLostAsync(string reason)
+    {
+        Vault = VaultState.Lost;
+        drawer.LockVault();
+        try { await Core.CallAsync(new { op = "vaultDisable" }); }
+        catch (Exception ex)
+        {
+            // Never run capture with a public key we know cannot be decrypted.
+            drawer.Stop();
+            Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                "Could not disable the unusable vault. Clipboard services stopped. Restart Draupnir. " + ex.Message);
             return;
         }
-        bool setUp = Keys?.Vault != null;
-        Problems.Report(VaultProblem, CoreCode.VaultUnavailable, setUp
-                ? "The Sensitive Vault is unavailable. " + reply.Text("vaultReason") + " Possible secrets are kept on this computer only, masked."
-                : "The Sensitive Vault is not set up. Possible secrets are kept on this computer only, masked.",
-            new(setUp ? "Reset Sensitive Vault…" : "Set up Sensitive Vault…", () => SetUpVaultAsync(null)));
+        ReportVaultLost(reason);
     }
 
     // Create a new vault key pair behind Windows Hello or the Windows password and bind it to the
-    // history. An existing vault and its entries are deleted after the person confirms.
+    // history (VaultTransition). The drawer's unlocked session ends either way.
     internal static async Task SetUpVaultAsync(Window? owner)
     {
         var keys = Keys ?? throw new InvalidOperationException("Open the clipboard history first.");
-        if (keys.PublicKey != null)
+        drawer.LockVault();
+        Keys? next;
+        try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner, drawer.Session)); }
+        catch (VaultCommitUncertainException ex)
         {
-            long count = (await Core.CallAsync(new { op = "vaultSummary" })).Number("count");
-            string entries = count == 1 ? "its 1 entry" : $"its {count} entries";
-            if (!Dialogs.Confirm(owner, $"Reset the Sensitive Vault? This deletes {entries} for good. New secrets use a new key.", "Reset", "Cancel"))
-                return;
+            await VaultLostAsync(ex.Message);
+            throw;
         }
-        var pair = await Core.CallAsync(new { op = "keypair" });
-        byte[] secret = pair.GetProperty("privateKey").GetBytesFromBase64();
-        WrappedKey wrapped;
-        try { wrapped = await VaultLock.WrapAsync(secret, owner); }
-        finally { CryptographicOperations.ZeroMemory(secret); }
-        var next = keys with { PublicKey = pair.GetProperty("publicKey").GetBytesFromBase64(), Vault = wrapped };
-        store.SaveKeys(next);
+        if (next == null) return;
+        drawer.LockVault();
         Keys = next;
-        await Core.CallAsync(new { op = "vaultReset", publicKey = next.PublicKey });
-        VaultReady = true;
+        Vault = VaultState.Ready;
         Problems.Clear(VaultProblem);
-        if (keys.Vault?.HelloId is Guid old)
+    }
+
+    private static readonly VaultTransition vaultTransition = new(store.Keys);
+
+    private static void DeleteHelloKey(Guid id)
+    {
+        try { HelloVault.Delete(id); }
+        catch (System.Security.Cryptography.CryptographicException ex)
         {
-            try { HelloVault.Delete(old); }
-            catch (CryptographicException ex)
-            {
-                Problems.Report(OldHelloKeyProblem, CoreCode.Error,
-                    "Windows could not remove the Windows Hello key of the old vault. It can no longer open anything. " + ex.Message,
-                    Problems.Dismiss(OldHelloKeyProblem));
-            }
+            Problems.Report(OldHelloKeyProblem, CoreCode.Error,
+                "Windows could not remove an unused Windows Hello key of the Sensitive Vault. It can no longer open anything. " + ex.Message,
+                Problems.Dismiss(OldHelloKeyProblem));
         }
+    }
+
+    // The steps of a vault setup or reset against the core, Windows Hello and dialogs.
+    private sealed class VaultSetup(Window? owner, CancellationToken token) : IVaultSetup
+    {
+        public async Task<long> CountAsync() => (await Core.CallAsync(new { op = "vaultSummary" }, token)).GetProperty("count").GetInt64();
+
+        public bool Confirm(VaultPlan plan)
+        {
+            token.ThrowIfCancellationRequested();
+            string entries = plan.Entries == 1 ? "its 1 entry" : $"its {plan.Entries} entries";
+            string message = plan.State switch
+            {
+                VaultState.Lost => $"Reset the Sensitive Vault? Its key is missing on this computer, so {entries} cannot be read. " +
+                    $"Resetting permanently removes {entries} from this history. If you have an earlier copy of " +
+                    "keys.dat, cancel, put it in the Draupnir data folder and restart Draupnir instead.",
+                _ => $"Reset the Sensitive Vault? This deletes {entries} for good. New secrets use a new key."
+            };
+            return Dialogs.Confirm(owner, message, plan.Entries > 0 ? $"Delete {plan.Entries} and reset" : "Reset", "Cancel");
+        }
+
+        public Task<(VaultKey Private, byte[] Public)> KeypairAsync() => Core.KeypairAsync();
+
+        public Task<WrappedKey> WrapAsync(VaultKey key)
+        {
+            token.ThrowIfCancellationRequested();
+            return VaultLock.WrapAsync(key.Bytes, owner, token);
+        }
+
+        public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key) =>
+            Core.ResetVaultAsync(expectedEntries, key, token);
+
+        public void DeleteProviderKey(Guid id) => DeleteHelloKey(id);
+    }
+
+    internal static bool StorageKnown { get; private set; }
+
+    internal static async Task<bool> ReadStorageAsync()
+    {
+        StorageKnown = false;
+        try
+        {
+            var paths = await StoragePaths.ReadAsync();
+            StorageKnown = true;
+            Account.SetStorage(paths);
+            Problems.Clear("storage-read");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Problems.Report("storage-read", CoreCode.StorageUnavailable,
+                (StorageKnown ? "Active folders were read, but saving preferences failed. " : "The committed folders could not be confirmed. ") +
+                ex.Message, new("Check folders again", async () => { await ReadStorageAsync(); }));
+            return false;
+        }
+        finally { SettingsWindow.RefreshStorage(); }
     }
 
     private static void StartServices()
@@ -367,6 +644,7 @@ internal sealed class App : Application
     private static void StopDesktop()
     {
         drawer?.Stop();
+        Deletions.DrainAsync().GetAwaiter().GetResult();
         tray?.Dispose();
         tray = null;
     }
@@ -381,26 +659,18 @@ internal sealed class App : Application
     {
         SystemEvents.PowerModeChanged -= PowerChanged;
         StopDesktop();
+        profileLock?.Dispose();
         base.OnExit(e);
     }
 
-    internal static void Save(Preferences settings)
+    internal static void Save(Preferences value)
     {
-        store.SaveSettings(settings);
-        bool changed = Preferences.SyncEnabled != settings.SyncEnabled || Preferences.SyncConfig != settings.SyncConfig;
-        Preferences = settings;
-        Problems.Clear("settings");
-        if (!changed) return;
-        sync.Reset();
-        Problems.Clear(SyncProblem);
-        if (SyncActive) RequestSync(SyncTrigger.Now);
-        else
-        {
-            syncTimer.Stop();
-            SyncStatus = "Off";
-            Problems.ReportGroup("sync", []);
-        }
+        if (Keys == null) throw new InvalidOperationException("Finish opening or recovering the history first.");
+        Account.Save(value);
     }
+
+    // Slots, deliveries and grants affect only Activity. They never wake sync.
+    public static void RefreshActivity() => Current.Dispatcher.InvokeAsync(drawer.RefreshActivity);
 
     // The history changed on this device.
     public static void Refresh() => Current.Dispatcher.InvokeAsync(() =>
@@ -426,11 +696,12 @@ internal sealed class App : Application
     // next batch follows a second later, otherwise in an hour.
     private static async Task MaintainAsync()
     {
+        if (!Account.MaintenanceAllowed) return;
         maintenanceTimer.Stop();
         var next = TimeSpan.FromHours(1);
         try
         {
-            var reply = await Core.FileWorkAsync(new { op = "maintain", syncEnabled = SyncActive });
+            var reply = await Core.FileWorkAsync(new { op = "maintain", syncEnabled = Account.PreservePending });
             var found = reply.Problems();
             Problems.Clear(MaintainProblem);
             Problems.ReportGroup("maintain", found);
@@ -461,38 +732,37 @@ internal sealed class App : Application
     {
         if (delay is not { } wait) return;
         syncTimer.Stop();
-        syncTimer.Interval = wait;
+        syncTimer.Interval = wake.Request(wait, Account.NotBefore);
         syncTimer.Start();
     }
 
     private static async Task SyncAsync()
     {
         syncTimer.Stop();
-        if (!SyncActive || Preferences.SyncConfig is not { } config || !sync.Start()) return;
+        if (!SyncActive) return;
+        var remaining = wake.Remaining(Account.NotBefore);
+        if (remaining > TimeSpan.Zero) { Arm(remaining); return; }
+        wake.Clear();
+        if (!sync.Start()) return;
+        long generation = Account.Generation;
         SyncStatus = "Syncing…";
         try
         {
-            var reply = await Core.SyncAsync(new { op = "sync", config });
-            if (Superseded(config)) return;
+            var reply = await Account.RequestAsync("sync", generation);
+            if (Superseded(generation)) return;
             Problems.Clear(SyncProblem);
             Problems.ReportGroup("sync", SyncReport.Problems(reply, DateTimeOffset.UtcNow));
             SyncStatus = $"Last synced at {DateTime.Now:t}";
             drawer.Refresh();
+            SettingsWindow.HistoryChanged();
             Arm(sync.Succeeded(reply.Flag("more"), SyncReport.RetryAfter(reply)));
         }
         catch (Exception ex)
         {
-            if (Superseded(config)) return;
+            if (Superseded(generation)) return;
             string code = ex is CoreException core ? core.Code : CoreCode.Error;
             var next = sync.Failed(code);
-            if (sync.Revoked)
-            {
-                SyncStatus = "This device was revoked.";
-                Problems.Report(SyncProblem, CoreCode.Unauthorized,
-                    "This device was revoked, so it no longer syncs. Forget the pairing on this device to pair it again.",
-                    new("Forget pairing…", () => ForgetPairingAsync(null)));
-            }
-            else if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
+            if (code == CoreCode.Busy) SyncStatus = "Waiting for another sync request to finish.";
             else
             {
                 SyncStatus = $"Sync failed. Retrying in {next?.TotalSeconds:0} s.";
@@ -503,9 +773,9 @@ internal sealed class App : Application
     }
 
     // The sync settings changed while this sync ran: its result belongs to the old settings.
-    private static bool Superseded(string config)
+    private static bool Superseded(long generation)
     {
-        if (Preferences.SyncEnabled && config == Preferences.SyncConfig) return false;
+        if (SyncActive && Account.Generation == generation) return false;
         var next = sync.Superseded();
         if (SyncActive) Arm(next);
         return true;
@@ -515,15 +785,12 @@ internal sealed class App : Application
     // the relay until another device revokes it.
     internal static async Task ForgetPairingAsync(Window? owner)
     {
-        if (!Dialogs.Confirm(owner, "Forget the pairing on this device? It stops syncing and can be paired again. Its local history stays. " +
-            "Its credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
-        await Core.SyncAsync(new { op = "forgetAccount" });
-        ForgetCredentials();
+        long generation = Account.Generation;
+        var token = drawer.Session;
+        if (!Dialogs.Confirm(owner, "Forget pairing on this device? Its history stays here. Unsent changes wait for the same account. " +
+            "Any remaining credential stays valid on the relay until another device revokes it.", "Forget", "Cancel")) return;
+        await Account.ForgetAsync(generation, session: token);
     }
-
-    // The account is no longer bound here (forgotten, or this device revoked itself).
-    internal static void ForgetCredentials() =>
-        Save(Preferences with { DeviceId = null, EnrollmentDigest = null, SyncConfig = null, SyncEnabled = false });
 
     // Why this copy cannot update itself, or null when it can.
     internal static string? UpdatesUnavailable =>
@@ -566,24 +833,28 @@ internal sealed class App : Application
                 return;
             }
             if (!Dialogs.Confirm(null, $"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
+            string package;
             try
             {
                 string packages = locator.PackagesDir ?? throw new InvalidOperationException("Velopack has no packages folder.");
-                string package = Path.Combine(packages, update.TargetFullRelease.FileName);
+                package = Path.Combine(packages, update.TargetFullRelease.FileName);
                 // Velopack applies a package already in its folder without downloading it, and so
                 // without the checks in SignedUpdateSource; VerifyStaged also catches one it reused.
                 File.Delete(package);
                 await manager.DownloadUpdatesAsync(update);
-                source.VerifyStaged(update.TargetFullRelease, package);
+                Problems.Clear(UpdatePackageProblem);
             }
             catch (Exception ex)
             {
                 ReportUpdate(UpdatePackageProblem, ex);
                 return;
             }
-            Problems.Clear(UpdatePackageProblem);
             StopDesktop();
-            try { manager.ApplyUpdatesAndRestart(update); }
+            try
+            {
+                await Task.Run(() => source.VerifyStaged(update.TargetFullRelease, package));
+                manager.ApplyUpdatesAndRestart(update);
+            }
             catch (Exception ex)
             {
                 tray = new TrayIcon(drawer);

@@ -9,7 +9,7 @@ namespace Draupnir;
 internal sealed record ClipboardRead(Content? Clip, string? Skipped, Content? Alternate = null, int Failures = 0);
 internal sealed record CaptureCopy(Content Clip, string Source, long Created, Content? Alternate = null)
 {
-    internal bool Image => Clip.Kind is "png" or "webp" or "jpeg" or "dib";
+    internal bool Image => ImagePolicy.IsImage(Clip.Kind);
     internal long Bytes => 2L * Clip.Text.Length + (Clip.Data?.Length ?? 0) + (Alternate?.Data?.Length ?? 0);
 }
 

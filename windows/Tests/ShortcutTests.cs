@@ -1,0 +1,68 @@
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using static Draupnir.Bridge.Checks;
+
+namespace Draupnir.Bridge;
+
+internal static class ShortcutTests
+{
+    internal static void Run()
+    {
+        int calls = 0, error = 1409;
+        var ids = new HashSet<int>();
+        int? Register(int id, int mods, int vk)
+        {
+            calls++;
+            Require((mods & 0x4000) != 0 && vk == 'V', "Win32 chord and no-repeat flag");
+            if (error == 0) Require(ids.Add(id), "No duplicate IDs");
+            return error == 0 ? null : error;
+        }
+        var shortcut = new Shortcut(Register, ids.Remove);
+        void Refused(string chord)
+        {
+            try { shortcut.Register(chord); throw new Exception("Unavailable chord succeeded"); }
+            catch (Win32Exception ex) { Require(ex.NativeErrorCode == error, "Actual registration failure retained"); }
+        }
+        Refused("Alt+Win+V");
+        Require(shortcut.Registered == null && ids.Count == 0, "Conflict at startup has no phantom registration");
+        error = 0;
+        shortcut.Register("Ctrl+Alt+V");
+        error = 5;
+        Refused("Alt+Win+V");
+        shortcut.Register("alt+ctrl+v");
+        Require(calls == 3 && ids.Count == 1 && shortcut.Registered == "Ctrl+Alt+V", "Conflict leaves the previous chord live exactly once");
+        Require(shortcut.Release() && ids.Count == 0, "Recording temporarily releases the chord");
+        error = 0;
+        shortcut.Register("Ctrl+Alt+V");
+        shortcut.Register("Alt+Win+V");
+        shortcut.Register("Ctrl+Alt+V");
+        Require(ids.Count == 1 && shortcut.Registered == "Ctrl+Alt+V", "Rollback after a failed save");
+
+        var noErrorCode = new Shortcut((_, _, _) => 0, ids.Remove);
+        try { noErrorCode.Register("Alt+Win+V"); throw new Exception("Failed registration without an error code appeared to succeed"); }
+        catch (Win32Exception ex) { Require(ex.NativeErrorCode == 0 && noErrorCode.Registered == null, "Unknown failure remains a failure"); }
+
+        var blocked = new Shortcut(Register, _ => false);
+        ids.Clear();
+        blocked.Register("Ctrl+Alt+V");
+        Require(!blocked.Register("Alt+Win+V") && !blocked.Release() && blocked.Registered != null,
+            "An unreleased binding is not forgotten during recording");
+        static void Deny() => throw new InvalidOperationException();
+        bool rejected = false;
+        try { Disclosure.Check(true, Deny); }
+        catch (InvalidOperationException) { rejected = true; }
+        Require(rejected && Disclosure.Check(false, Deny) != null && Disclosure.Check(true, () => { }) == null,
+            "Screen exclusion is required for secrets while ordinary recovery remains usable");
+
+        int raises = 0;
+        bool Denied() { raises++; return false; }
+        Require(ShelfActivation.Route(false, null, false, false, false) == ShelfAction.Open, "Normal Settings is modeless");
+        Require(ShelfActivation.Route(true, Denied, true, true, false) == ShelfAction.Security && raises == 0, "Windows Security owns the prompt");
+        Require(ShelfActivation.Route(false, Denied, false, false, false) == ShelfAction.DialogDenied && raises == 1, "Denied picker has visible recovery");
+        Require(ShelfActivation.Route(false, () => true, false, true, true) == ShelfAction.DialogRaised, "Top dialog wins");
+        Require(ShelfActivation.Route(false, null, true, true, true) == ShelfAction.AfterPaste, "Paste is not interrupted");
+        Require(ShelfActivation.Route(false, null, false, true, false) == ShelfAction.RetryFocus, "Second press retries a denied activation");
+        Require(ShelfActivation.Route(false, null, false, true, true) == ShelfAction.Hide, "Only a focused drawer toggles closed");
+    }
+}

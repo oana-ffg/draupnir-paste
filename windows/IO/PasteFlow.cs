@@ -15,10 +15,10 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
     // administrator, and the clip was copied instead because the clipboard had not changed since
     // the paste began. Otherwise the outcome of the paste.
     //
-    // Unrestorable asks for a confirmation bound to this clipboard (pass its Sequence as
-    // consent to paste anyway). If input then fails, remove the offer and report the clear.
+    // Unrestorable asks for a confirmation bound to the snapshot sequence and the exact
+    // reason shown to the user. If input then fails, remove the offer and report the clear.
     // Leave newer copies untouched. The drawer can offer explicit Copy after a refusal.
-    internal async Task<PasteOutcome?> PasteAsync(IPasteTarget? target, ClipboardData payload, bool sensitive, uint? consent, uint expected,
+    internal async Task<PasteOutcome?> PasteAsync(IPasteTarget? target, ClipboardData payload, bool sensitive, (uint Sequence, string Reason)? consent, uint expected,
         Func<Task> dismiss, CancellationToken stop)
     {
         bool handedOver = false;
@@ -35,7 +35,7 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
                 {
                     // A destructive paste can be single-use. It never authorizes a fallback copy.
                     if (elevated) throw ClipboardHost.UnsafeFallback();
-                    if (consent != prior.Sequence)
+                    if (prior.Sequence == 0 || consent != (prior.Sequence, reason))
                         throw new PasteRefusedException(PasteRefusal.Unrestorable, reason) { Sequence = prior.Sequence };
                 }
                 await dismiss();

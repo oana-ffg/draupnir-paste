@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.IO;
+using System.Security.Cryptography;
+using System.Text.Json;
 using System.Threading.Tasks;
 
 namespace Draupnir;
@@ -36,6 +39,69 @@ internal sealed class Problems(TimeProvider clock)
     private readonly Dictionary<string, int> tallies = [];
     private readonly HashSet<string> announced = [];
 
+    private DurableFile? journal;
+    private const string JournalProblem = "incident-store";
+    private sealed record Incident(string Key, string Code, string Message, DateTimeOffset Since, string? Failure, int Count, bool Announced);
+
+    // Restore data, never delegates or commands. Producers replace the temporary
+    // dismissal with their live action when they recheck the condition.
+    internal void Attach(DurableFile? file)
+    {
+        lock (gate)
+        {
+            journal = file;
+            if (file == null) return;
+            try
+            {
+                if (File.Exists(file.Current))
+                {
+                    var existing = file.Read(file.Current, bytes => JsonSerializer.Deserialize<Incident[]>(bytes)!);
+                    if (existing == null || existing.Any(item => item == null || string.IsNullOrEmpty(item.Key) ||
+                        string.IsNullOrEmpty(item.Code) || item.Message == null))
+                        throw new InvalidDataException("The saved problems are damaged.");
+                    foreach (var item in existing)
+                    {
+                        if (items.Any(p => p.Key == item.Key)) continue;
+                        items.Add(new(item.Key, item.Code, item.Message, Dismiss(item.Key), item.Since, item.Failure));
+                        if (item.Count > 0) tallies[item.Key] = item.Count;
+                        if (item.Announced) announced.Add(item.Key);
+                    }
+                }
+                Persist();
+            }
+            catch (Exception ex) when (StorageFailure(ex))
+            {
+                journal = null;
+                StorageError(ex);
+            }
+        }
+        Changed?.Invoke();
+    }
+
+    private static bool StorageFailure(Exception error) => error is IOException or UnauthorizedAccessException or
+        CryptographicException or JsonException or InvalidDataException;
+
+    private void StorageError(Exception ex)
+    {
+        items.RemoveAll(item => item.Key == JournalProblem);
+        items.Add(new(JournalProblem, CoreCode.StorageUnavailable,
+            "Problems might not survive restart. Check the data folder. " + ex.Message, null, clock.GetUtcNow()));
+    }
+
+    private void Persist()
+    {
+        if (journal == null) return;
+        try
+        {
+            byte[] data = JsonSerializer.SerializeToUtf8Bytes(items.Where(item => item.Key != JournalProblem).Select(item =>
+                new Incident(item.Key, item.Code, item.Message, item.Since, item.Failure, tallies.GetValueOrDefault(item.Key), announced.Contains(item.Key))));
+            try { journal.Write(data, keepBackup: false); }
+            finally { CryptographicOperations.ZeroMemory(data); }
+            items.RemoveAll(item => item.Key == JournalProblem);
+        }
+        catch (Exception ex) when (StorageFailure(ex)) { StorageError(ex); }
+    }
+
     internal event Action? Changed;
     internal event Action<Problem>? Announce;
 
@@ -44,30 +110,45 @@ internal sealed class Problems(TimeProvider clock)
         get { lock (gate) return [.. items]; }
     }
 
-    internal void Report(string key, string code, string message, ProblemAction? action = null)
+    internal void Report(string key, string code, string message, ProblemAction? action = null) =>
+        Record(key, code, _ => message, action, counted: false);
+
+    // Counting, changing the incident's code and publishing its message are one
+    // update. Capture and deletion can report the same condition concurrently.
+    internal void Tally(string key, string code, Func<int, string> describe) =>
+        Record(key, code, describe, Dismiss(key), counted: true);
+
+    private void Record(string key, string code, Func<int, string> describe, ProblemAction? action, bool counted)
     {
         lock (gate)
         {
             int index = items.FindIndex(problem => problem.Key == key);
-            if (index < 0) items.Add(new(key, code, message, action, clock.GetUtcNow()));
-            else
+            bool same = index >= 0 && items[index].Code == code;
+            if (!same)
+            {
+                announced.Remove(key);
+                tallies.Remove(key);
+            }
+            int count = counted ? tallies.GetValueOrDefault(key) + 1 : 0;
+            string message = describe(count);
+            if (counted) tallies[key] = count;
+            if (same)
             {
                 var existing = items[index];
-                if (existing.Code == code && existing.Message == message && existing.Action?.Label == action?.Label) return;
-                // A condition that continues keeps its start time, so delayed announcements still fire.
-                items[index] = existing with { Code = code, Message = message, Action = action, Failure = null };
+                if (!counted && existing.Message == message && existing.Action?.Label == action?.Label) return;
+                items[index] = existing with { Message = message, Action = action,
+                    Failure = existing.Message == message ? existing.Failure : null };
             }
+            else
+            {
+                var item = new Problem(key, code, message, action, clock.GetUtcNow());
+                if (index < 0) items.Add(item);
+                else items[index] = item;
+            }
+            Persist();
         }
         Changed?.Invoke();
         Review();
-    }
-
-    // Count an occurrence (for example a copy that could not be saved) under one entry the user dismisses.
-    internal void Tally(string key, string code, Func<int, string> describe)
-    {
-        int count;
-        lock (gate) tallies[key] = count = tallies.GetValueOrDefault(key) + 1;
-        Report(key, code, describe(count), Dismiss(key));
     }
 
     // An action that removes a problem nothing else clears.
@@ -77,11 +158,16 @@ internal sealed class Problems(TimeProvider clock)
         return Task.CompletedTask;
     });
 
+    // Delete, vaultMove and paths can all leave file removals for maintenance.
+    // These are partial reports. Only maintain can declare the backlog clear.
+    internal void Cleanup(IEnumerable<(string Code, string Message)> issues) =>
+        ReportGroup("maintain", issues, partial: true);
+
     // Make the problems of one core reply (open, maintain, sync) the current set for that operation:
     // each stays listed until a later reply of the same operation no longer contains it. A problem
     // is identified by its code (and its place among problems with the same code), so a message
     // that changes from reply to reply, such as a count, updates the entry without announcing it again.
-    internal void ReportGroup(string operation, IEnumerable<(string Code, string Message)> current)
+    internal void ReportGroup(string operation, IEnumerable<(string Code, string Message)> current, bool partial = false)
     {
         string prefix = operation + ":";
         var keys = new HashSet<string>();
@@ -93,6 +179,7 @@ internal sealed class Problems(TimeProvider clock)
             keys.Add(key);
             Report(key, code, message);
         }
+        if (partial) return;
         List<string> stale;
         lock (gate) stale = items.Select(problem => problem.Key).Where(key => key.StartsWith(prefix, StringComparison.Ordinal) && !keys.Contains(key)).ToList();
         foreach (var key in stale) Clear(key);
@@ -102,6 +189,7 @@ internal sealed class Problems(TimeProvider clock)
     internal async Task RunAsync(Problem problem)
     {
         if (problem.Action == null) return;
+        lock (gate) if (!items.Contains(problem)) return;
         try { await problem.Action.Run(); }
         catch (OperationCanceledException)
         {
@@ -111,9 +199,10 @@ internal sealed class Problems(TimeProvider clock)
         {
             lock (gate)
             {
-                int index = items.FindIndex(item => item.Key == problem.Key);
+                int index = items.IndexOf(problem);
                 if (index < 0) return;
                 items[index] = items[index] with { Failure = $"{problem.Action.Label} failed: {ex.Message}" };
+                Persist();
             }
             Changed?.Invoke();
         }
@@ -126,6 +215,7 @@ internal sealed class Problems(TimeProvider clock)
             tallies.Remove(key);
             announced.Remove(key);
             if (items.RemoveAll(problem => problem.Key == key) == 0) return;
+            Persist();
         }
         Changed?.Invoke();
     }
@@ -140,6 +230,7 @@ internal sealed class Problems(TimeProvider clock)
             due = items.Where(problem => !announced.Contains(problem.Key) &&
                 NotifyAfter(problem.Code) is TimeSpan delay && now - problem.Since >= delay).ToList();
             foreach (var problem in due) announced.Add(problem.Key);
+            if (due.Count != 0) Persist();
         }
         foreach (var problem in due) Announce?.Invoke(problem);
     }

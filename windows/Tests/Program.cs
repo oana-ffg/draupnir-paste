@@ -15,19 +15,30 @@ byte[] png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfF
 const string Secret = "-----BEGIN PRIVATE KEY-----\nMIIsynthetic\n-----END PRIVATE KEY-----";
 
 // Each suite runs in a process of its own, because the core opens one database per process.
-// Without arguments both run, and their temporary folder is removed once they have exited.
+// Without arguments all run, and their temporary folder is removed once they have exited.
 switch (args)
 {
     case []:
+        await SessionTests.RunAsync();
+        await IncidentTests.RunAsync();
+        await ShelfCommandTests.RunAsync();
+        await DeletionTests.RunAsync();
+        RecoveryTests.Run();
+        ShortcutTests.Run();
+        await AccountTests.RunAsync();
         return await RunSuitesAsync();
     case ["archive", var archiveFolder]:
         await ArchiveBridge.RunAsync(archiveFolder);
         Console.WriteLine("C# bridge passed archive search, paging, restore and delete.");
         return 0;
+    case ["keys", var keysFolder]:
+        await KeysBridge.RunAsync(keysFolder);
+        Console.WriteLine("C# bridge passed key copies against the vault binding.");
+        return 0;
     case ["history", _]:
         break;
     default:
-        Console.Error.WriteLine("Usage: Bridge [history|archive <empty folder>]");
+        Console.Error.WriteLine("Usage: Bridge [history|archive|keys <empty folder>]");
         return 2;
 }
 
@@ -37,7 +48,7 @@ static async Task<int> RunSuitesAsync()
     try
     {
         int failed = 0;
-        foreach (var suite in new[] { "history", "archive" })
+        foreach (var suite in new[] { "history", "archive", "keys" })
         {
             string folder = Directory.CreateDirectory(Path.Combine(root, suite)).FullName;
             string self = Environment.ProcessPath ?? throw new InvalidOperationException("The test's own path is unknown.");
@@ -78,14 +89,19 @@ var stripped = await Core.CallAsync(new { op = "get", id, mode = "strip" });
 Require(original.GetProperty("item").Text("text") == input, "Literal text changed");
 Require(stripped.GetProperty("item").Text("text") == "Smørrebrød", "Markup conversion failed");
 await Core.CallAsync(new { op = "edit", id, pinned = true, label = "Synthetic" });
-var result = await Core.CallAsync(new { op = "list", board = "Synthetic", query = "mør" });
+var result = await Core.CallAsync(new { op = "list", label = "Synthetic", query = "mør" });
 Require(result.GetProperty("items")[0].Flag("pinned"), "Board query failed");
 // New prefill: typed text saved straight onto a board, pinned.
 var prefill = await Core.CallAsync(new { op = "capture", kind = "text", text = "Synthetic prefill", source = "Draupnir", label = "Synthetic", pinned = true });
-Require(prefill.Text("class") == "ordinary" && (await Core.CallAsync(new { op = "list", board = "Synthetic", query = "prefill" })).GetProperty("items")[0].Flag("pinned"),
+Require(prefill.Text("class") == "ordinary" && (await Core.CallAsync(new { op = "list", label = "Synthetic", query = "prefill" })).GetProperty("items")[0].Flag("pinned"),
     "Prefill on a board");
 Require(await FailureCode(() => Core.CallAsync(new { op = "get", id = Guid.NewGuid().ToString() })) == CoreCode.NotFound, "Missing clip code");
 Require(await FailureCode(() => Core.CallAsync(new { op = "nonsense" })) == CoreCode.Invalid, "Unknown operation code");
+
+// A label that spells a built-in board is an independent, exact filter.
+await Core.CallAsync(new { op = "edit", id, pinned = false, label = "private" });
+var custom = await Core.CallAsync(new { op = "list", board = "all", label = "private" });
+Require(custom.GetProperty("items").EnumerateArray().Single().Text("id") == id, "Built-in label collision");
 
 // Private clips: masked by the shell, on their own board, hidden from searches, declassified on request.
 var possible = await Core.CallAsync(new { op = "capture", kind = "text", text = "Sommer2024!", source = "Synthetic" });
@@ -121,8 +137,14 @@ using (var wrong = VaultKey.Take(new byte[32]))
     Require(await FailureCode(() => Core.VaultAsync("vault", "", wrong)) == CoreCode.Unauthorized, "Wrong key accepted");
 
 // Resetting binds a new key and deletes every entry.
-var replacement = await Core.CallAsync(new { op = "keypair" });
-await Core.CallAsync(new { op = "vaultReset", publicKey = replacement.GetProperty("publicKey").GetBytesFromBase64() });
+var (replacement, _) = await Core.KeypairAsync();
+using (replacement)
+{
+    Require(await FailureCode(() => Core.VaultAsync("vaultReset", "stale", replacement)) == CoreCode.Invalid, "Invalid reset proof accepted");
+    Require((await Core.CallAsync(new { op = "vaultSummary" })).Number("count") == 3, "Failed reset lost entries");
+    await Core.ResetVaultAsync(3, replacement);
+    await Core.VaultAsync("vault", "", replacement);
+}
 Require((await Core.CallAsync(new { op = "vaultSummary" })).Number("count") == 0, "Vault reset kept entries");
 Require(await FailureCode(() => Core.VaultAsync("vault", "", key)) == CoreCode.Unauthorized, "Old key still opens the vault");
 
@@ -141,13 +163,21 @@ Require(unread.Text("class") == "private", "Unread image not private");
 Require((await Core.CallAsync(new { op = "list", board = "private" })).GetProperty("items").EnumerateArray().Any(row => row.Text("id") == unread.Text("id")),
     "Unread image missing from the private board");
 
+Require((await Core.CallAsync(new { op = "privacy", id = unread.Text("id") })).Flag("private") &&
+    (await Core.CallAsync(new { op = "thumbnail", id = unread.Text("id") })).Flag("private"), "Private thumbnail disclosure");
+Require(custom.GetProperty("items")[0].Flag("grantable") &&
+    !images.Single(row => row.Text("id") == image.Text("id")).Flag("grantable"), "Authoritative grant eligibility");
+
 // Send to agent: offered only where the core grants, and Revoke agent access.
 await Core.CallAsync(new { op = "grant", id });
-Require(!CardText.Grantable("png", false) && await FailureCode(() => Core.CallAsync(new { op = "grant", id = image.Text("id") })) == CoreCode.Refused,
+Require(await FailureCode(() => Core.CallAsync(new { op = "grant", id = image.Text("id") })) == CoreCode.Refused,
     "An image was shared with agents");
-Require(!CardText.Grantable("png", true) && await FailureCode(() => Core.CallAsync(new { op = "grant", id = unread.Text("id") })) == CoreCode.Refused,
+Require(await FailureCode(() => Core.CallAsync(new { op = "grant", id = unread.Text("id") })) == CoreCode.Refused,
     "A private clip was shared with agents");
 await Core.CallAsync(new { op = "revokeGrants" });
+var auditRows = (await Core.CallAsync(new { op = "audit" })).GetProperty("items").EnumerateArray();
+Require(ShelfItem.Activity(auditRows, false).Any(item => item.Row.Text("op") == "revokeGrants" && item.Row.Text("outcome") == "ok"),
+    "Grant revocation is visible in Activity");
 
 // Keyset paging returns every clip once.
 for (int i = 0; i < 45; i++)
@@ -167,8 +197,21 @@ Require(seen.Count == seen.Distinct().Count() && seen.Count >= 45, "Keyset pagin
 string imageFolder = Path.Combine(path, "images");
 Directory.CreateDirectory(imageFolder);
 Require((await StoragePaths.ApplyAsync(imageFolder, null)).Count == 0, "Moving the image folder reported problems");
+Require(await StoragePaths.ReadAsync() == new StoragePaths(imageFolder, null), "Committed storage was not read back");
 Require((await Core.CallAsync(new { op = "get", id = image.Text("id") })).GetProperty("item").GetProperty("data").GetBytesFromBase64().SequenceEqual(png),
     "An image was unreadable after the move");
+
+await Core.CallAsync(new { op = "retention", days = 0 });
+try
+{
+    await Core.CallAsync(new { op = "retention", expectedDays = 30, days = 60 });
+    throw new Exception("Stale retention was written.");
+}
+catch (CoreException ex) when (ex.Code == "stale")
+{
+    Require(ex.CurrentDays == 0 && (await Core.CallAsync(new { op = "retention" })).Number("days") == 0,
+        "Stale retention must surface the committed value");
+}
 
 // Maintenance as the shell calls it hourly, and the local unbind behind "Forget pairing".
 var maintained = await Core.CallAsync(new { op = "maintain", syncEnabled = false });

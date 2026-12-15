@@ -8,7 +8,7 @@ namespace Draupnir;
 // reading any of them and installs its own exclusion markers on restore.
 internal static class ClipboardFormats
 {
-    internal const uint Dib = 8, Unicode = 13, EnhancedMetafile = 14, Files = 15, DibV5 = 17;
+    internal const uint Tiff = 6, Dib = 8, Unicode = 13, EnhancedMetafile = 14, Files = 15, DibV5 = 17;
 
     // Registered formats with which apps ask clipboard tools to leave a copy alone, and the one
     // that marks Draupnir's own paste offers.
@@ -30,7 +30,7 @@ internal static class ClipboardFormats
         // handles Windows re-creates from DIB and EMF data (CF_BITMAP, CF_METAFILEPICT, CF_PALETTE),
         // owner display and display formats, the private (0x200–0x2FF) and GDI object (0x300–0x3FF)
         // ranges, and anything else this list does not know.
-        return format is 1 or 4 or 5 or 6 or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 0x81;
+        return format is 1 or 4 or 5 or Tiff or 7 or 8 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 0x81;
     }
 
     // Keep distinct DIB encodings. Offer the richer V5 representation first even when the

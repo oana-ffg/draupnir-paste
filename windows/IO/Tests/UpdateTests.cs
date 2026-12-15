@@ -191,10 +191,20 @@ internal static class UpdateTests
             "a package this check did not download");
 
         // A package changed after it was verified.
-        var changed = File.ReadAllBytes(package);
+        Check(!File.Exists(package), "a rejected staged package is deleted");
+        var changed = (byte[])release.Package.Clone();
         changed[^1] ^= 1;
         File.WriteAllBytes(package, changed);
         await Refused(UpdateCheck.PackageHash, () => Task.Run(() => source.VerifyStaged(update.TargetFullRelease, package)), "a package changed after verification");
+        Check(!File.Exists(package), "a corrupt staged package is deleted");
+
+        // A directory cannot be cleaned up as a file. Both failures must reach the caller.
+        try { again.VerifyStaged(offer.TargetFullRelease, packages); throw new Exception("Staged cleanup failure missing"); }
+        catch (AggregateException ex)
+        {
+            Check(ex.InnerExceptions is [UpdateRejectedException, IOException or UnauthorizedAccessException] && Directory.Exists(packages),
+                "cleanup preserves the original rejection and never removes a directory");
+        }
     }
 
     private static async Task TimesOut(Task operation, string reason)

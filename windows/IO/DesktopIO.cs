@@ -32,7 +32,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         clipboard = new ClipboardHost(new ClipboardWindow(Failed), App.Problems, TimeProvider.System, Failed, Capture.OwnerExcluded);
         flow = new PasteFlow(clipboard, TimeProvider.System, KeysStuck);
         capture = new Capture(clipboard);
-        agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, TimeProvider.System, token), App.Problems);
+        agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, App.RefreshActivity, TimeProvider.System, token), App.Problems);
         SystemEvents.SessionSwitch += SessionChanged;
         SystemEvents.PowerModeChanged += PowerChanged;
     }
@@ -80,7 +80,8 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     internal readonly record struct PasteIntent(uint Sequence, long Generation, CancellationToken Session);
     internal PasteIntent Intent() => new(clipboard.Sequence, ForegroundGeneration, Session);
 
-    internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, uint? consent, PasteIntent intent, Action dismiss) => Task.Run(async () =>
+    internal Task PasteAsync(WindowTarget? target, Content content, bool concealed, (uint Sequence, string Reason)? consent,
+        PasteIntent intent, Action dismiss) => Task.Run(async () =>
     {
         using var request = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, intent.Session);
         var payload = await PayloadAsync(content, request.Token);

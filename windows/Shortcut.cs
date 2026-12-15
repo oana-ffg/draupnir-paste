@@ -7,8 +7,19 @@ using System.Runtime.InteropServices;
 namespace Draupnir;
 
 // The global shelf hotkey, registered on the shelf window (WM_HOTKEY arrives there).
-internal sealed class Shortcut(nint window)
+internal sealed class Shortcut(Func<int, int, int, int?> register, Func<int, bool> release)
 {
+    internal Shortcut(nint window) : this(
+        (id, modifiers, key) => RegisterHotKey(window, id, modifiers, key) ? null : Marshal.GetLastWin32Error(),
+        id => UnregisterHotKey(window, id)) { }
+
+    internal static string Reason(Win32Exception error) => error.NativeErrorCode switch
+    {
+        1409 => "Windows or another application already has this shortcut (1409).",
+        0 => "Windows refused this shortcut without reporting a reason.",
+        _ => $"{error.Message} (Windows error {error.NativeErrorCode})."
+    };
+
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool RegisterHotKey(nint window, int id, int modifiers, int key);
     [DllImport("user32.dll", SetLastError = true)]
@@ -22,6 +33,7 @@ internal sealed class Shortcut(nint window)
     private static readonly (int Flag, string Name)[] Modifiers = [(2, "Ctrl"), (1, "Alt"), (4, "Shift"), (8, "Win")];
     private const int NoRepeat = 0x4000, Typing = 4;
     private int current;
+    private readonly System.Collections.Generic.HashSet<int> stuck = [];
 
     // The shortcut that opens the shelf now, or null when none is registered.
     internal string? Registered { get; private set; }
@@ -44,6 +56,12 @@ internal sealed class Shortcut(nint window)
             _ => 0
         };
         return (Check(modifiers, key), key);
+    }
+
+    internal static bool IsValid(string value)
+    {
+        try { Parse(value); return true; }
+        catch (FormatException) { return false; }
     }
 
     // A recorded key press as a shortcut name: modifiers as ModifierKeys flags, key as a virtual-key code.
@@ -74,9 +92,14 @@ internal sealed class Shortcut(nint window)
     internal bool Register(string shortcut)
     {
         var (modifiers, key) = Parse(shortcut);
-        int next = current == 1 ? 2 : 1;
-        if (!RegisterHotKey(window, next, modifiers, key)) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (Registered == Format(modifiers, key)) return true;
+        // Never reuse an ID that Windows may still own after a failed unregister.
+        int next = 1;
+        while (next == current || stuck.Contains(next)) next++;
+        // Only a successful RegisterHotKey returns null. A false result can lack extended error details.
+        if (register(next, modifiers, key) is int error) throw new Win32Exception(error);
         bool released = Release();
+        if (!released) stuck.Add(current);
         current = next;
         Registered = Format(modifiers, key);
         return released;
@@ -84,9 +107,25 @@ internal sealed class Shortcut(nint window)
 
     internal bool Release()
     {
-        bool released = current == 0 || UnregisterHotKey(window, current);
+        if (current != 0 && !release(current)) return false;
         current = 0;
         Registered = null;
-        return released;
+        return true;
+    }
+}
+
+internal enum ShelfAction { Open, Hide, RetryFocus, DialogRaised, DialogDenied, Security, AfterPaste }
+
+// Shared by WM_HOTKEY and the tray. A visible background window is not an open,
+// focused shelf. A second press there must retry activation, never hide it.
+internal static class ShelfActivation
+{
+    internal static ShelfAction Route(bool security, Func<bool>? modal, bool pasting, bool visible, bool foreground)
+    {
+        if (security) return ShelfAction.Security;
+        if (modal != null) return modal() ? ShelfAction.DialogRaised : ShelfAction.DialogDenied;
+        if (pasting) return ShelfAction.AfterPaste;
+        if (!visible) return ShelfAction.Open;
+        return foreground ? ShelfAction.Hide : ShelfAction.RetryFocus;
     }
 }

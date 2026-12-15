@@ -83,7 +83,7 @@ internal static class PasteTests
         internal readonly List<(Guid Id, string Outcome, string? Code)> Reports = [];
         internal bool FailAudit, Reported;
         internal bool Requested = true;
-        internal int Attempts;
+        internal int Attempts, Activity;
         public Task AuditAsync(Guid id, string outcome, string? code)
         {
             Reports.Add((id, outcome, code));
@@ -120,7 +120,7 @@ internal static class PasteTests
         {
             calls++;
             return Task.FromResult(coreReply);
-        }, desktop, () => changed++, TimeProvider.System, token);
+        }, desktop, () => changed++, () => desktop.Activity++, TimeProvider.System, token);
         return (JsonSerializer.Deserialize<JsonElement>(raw), raw, changed, calls);
     }
 
@@ -178,9 +178,13 @@ internal static class PasteTests
 
         foreach (var op in new[] { "slot.put", "slot.delete" })
         {
-            (_, _, changed, _) = await AskAsync(Request(op), """{"ok":true}""", new Desktop());
-            Check(changed == 1, "slot changes refresh Activity");
+            var slot = new Desktop();
+            (_, _, changed, _) = await AskAsync(Request(op), """{"ok":true}""", slot);
+            Check(changed == 0 && slot.Activity == 1, "slot changes refresh only Activity");
         }
+        var restored = new Desktop();
+        (_, _, changed, _) = await AskAsync(Request("archive.restore"), """{"ok":true}""", restored);
+        Check(changed == 1 && restored.Activity == 0, "archive restoration refreshes history once");
         using var beforeLock = new CancellationTokenSource();
         var locked = new Desktop { Session = beforeLock.Token };
         var lockedReply = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
@@ -188,7 +192,7 @@ internal static class PasteTests
             locked.Session = default;
             beforeLock.Cancel();
             return Task.FromResult(Inject);
-        }, locked, () => { }, TimeProvider.System, default);
+        }, locked, () => throw new Exception("Paste scheduled sync"), () => { }, TimeProvider.System, default);
         Check(locked.Attempts == 0 && locked.Reports.Single() == (Audit, "refused", "refused") &&
             JsonSerializer.Deserialize<JsonElement>(lockedReply).Text("code") == CoreCode.Refused,
             "locking during approval invalidates the paste even if the foreground did not change");
@@ -197,11 +201,11 @@ internal static class PasteTests
         {
             desktop.ForegroundGeneration += 2;
             return Task.FromResult(Inject);
-        }, desktop, () => { }, TimeProvider.System, default);
+        }, desktop, () => throw new Exception("Paste scheduled sync"), () => { }, TimeProvider.System, default);
         Check(desktop.Pasted == null && JsonSerializer.Deserialize<JsonElement>(moved).Text("code") == "target_mismatch",
             "leaving and returning during core approval invalidates the request");
         (reply, raw, changed, _) = await AskAsync(Request("paste-once"), Inject, desktop);
-        Check(reply.Flag("ok") && reply.Text("status") == "restored" && reply.Text("delivery") == "delivered" && changed == 1,
+        Check(reply.Flag("ok") && reply.Text("status") == "restored" && reply.Text("delivery") == "delivered" && changed == 0 && desktop.Activity == 1,
             "a paste reports its status and delivery");
         Check(desktop.Pasted == ("notepad.exe#1234", Secret), "the desktop receives only target and text");
         Private(raw, "paste");
@@ -218,7 +222,7 @@ internal static class PasteTests
         {
             lost.Cancel();
             return Task.FromResult(Inject);
-        }, disconnectedDesktop, () => { }, TimeProvider.System, lost.Token));
+        }, disconnectedDesktop, () => throw new Exception("Paste scheduled sync"), () => { }, TimeProvider.System, lost.Token));
         Check(disconnectedDesktop.Attempts == 0 && disconnectedDesktop.Reports.Single() == (Audit, "refused", "refused"),
             "an approval arriving after disconnect is audited without input");
         var missing = new Desktop();

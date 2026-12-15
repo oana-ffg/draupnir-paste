@@ -24,16 +24,17 @@ internal partial class SettingsWindow : Window
 {
     private static SettingsWindow? open;
     private readonly Drawer drawer;
-    private readonly DesktopIO? io;
+    private System.Threading.CancellationToken command;
+    private readonly DispatcherTimer recordTimeout = new() { Interval = TimeSpan.FromSeconds(15) };
     private bool busy, recording, showingShortcut;
     private int? retention;
+    private long deviceRequest;
     private static Preferences Current => App.Preferences;
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
-    private SettingsWindow(Drawer drawer, DesktopIO? io)
+    private SettingsWindow(Drawer drawer)
     {
         this.drawer = drawer;
-        this.io = io;
         InitializeComponent();
         // Kept out of screenshots, as on macOS.
         try { Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle()); }
@@ -65,10 +66,11 @@ internal partial class SettingsWindow : Window
             ShowStartup();
             ShowCliPath();
         };
+        recordTimeout.Tick += (_, _) => CancelRecording();
         Deactivated += (_, _) => CancelRecording();
         PreviewKeyDown += KeyRecorded;
         // Closing with an invalid device label keeps the window open to say why.
-        Closing += (_, e) => e.Cancel = busy || (!Dispatcher.HasShutdownStarted && !SaveFields());
+        Closing += (_, e) => e.Cancel = !Dispatcher.HasShutdownStarted && (busy || (App.Keys != null && !SaveFields()));
         Closed += (_, _) =>
         {
             CancelRecording();
@@ -79,12 +81,7 @@ internal partial class SettingsWindow : Window
         Loaded += async (_, _) =>
         {
             timer.Start();
-            if (App.Keys != null) Run(async () =>
-            {
-                int days = (int)(await Core.CallAsync(new { op = "retention" })).Number("days");
-                retention = days;
-                Days.Text = days.ToString(CultureInfo.InvariantCulture);
-            });
+            if (App.Keys != null) await ReadDaysAsync();
             await LoadDevicesAsync();
         };
         ShowProblems();
@@ -95,16 +92,27 @@ internal partial class SettingsWindow : Window
         RefreshSync();
     }
 
+    internal static void CloseForRecovery()
+    {
+        if (open?.busy == true) throw new InvalidOperationException("Finish the current Settings action first.");
+        open?.Close();
+    }
+
     // Show the settings window, or bring the open one to the front.
-    internal static void Open(Drawer drawer, DesktopIO? io)
+    internal static void Open(Drawer drawer, bool shortcut = false)
     {
         if (open == null)
         {
-            open = new SettingsWindow(drawer, io);
+            open = new SettingsWindow(drawer);
             open.Show();
         }
-        if (open.WindowState == WindowState.Minimized) open.WindowState = WindowState.Normal;
-        open.Activate();
+        if (!Modal.Activate(open)) Dialogs.Attention("Use Alt+Tab to switch to Draupnir Settings.");
+        if (shortcut)
+        {
+            open.Sections.SelectedIndex = 0;
+            open.ShortcutChoice.BringIntoView();
+            open.ShortcutChoice.Focus();
+        }
     }
 
     private void ShowProblems()
@@ -130,8 +138,10 @@ internal partial class SettingsWindow : Window
 
     private async void Run(Func<Task> task)
     {
-        if (busy) return;
+        if (busy) { Status.Text = "Finish the current action first."; return; }
+        command = drawer.Session;
         busy = true;
+        RefreshSync();
         Status.Text = "Working…";
         try
         {
@@ -148,7 +158,7 @@ internal partial class SettingsWindow : Window
         }
     }
 
-    private DesktopIO Desktop => io ?? throw new InvalidOperationException("Clipboard access is not running.");
+    private DesktopIO Desktop => drawer.Desktop;
 
     // Saves preferences at once. A failure keeps the saved ones and says why.
     private bool Save(Func<Preferences, Preferences> change)
@@ -158,7 +168,7 @@ internal partial class SettingsWindow : Window
             App.Save(change(Current));
             return true;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or InvalidOperationException)
         {
             Status.Text = "The setting could not be saved. " + ex.Message;
             return false;
@@ -191,13 +201,13 @@ internal partial class SettingsWindow : Window
     }
 
     // A shortcut Windows refuses leaves the saved one working and says why.
-    private void UseShortcut(string name)
+    private void UseShortcut(string name, bool suspended = false)
     {
         try { drawer.ChangeShortcut(name); }
         catch (Win32Exception ex)
         {
-            ShowShortcutNote($"{name} is unavailable: {ex.Message} Close the app that uses it, or choose another shortcut.");
-            drawer.RegisterShortcut();
+            ShowShortcutNote($"{name} is unavailable. {Shortcut.Reason(ex)} Choose another shortcut.");
+            if (suspended) drawer.RegisterShortcut();
             ShowShortcut();
             return;
         }
@@ -212,6 +222,8 @@ internal partial class SettingsWindow : Window
     {
         if (recording) return;
         recording = true;
+        recordTimeout.Start();
+        ShortcutChoice.IsEnabled = false;
         drawer.SuspendShortcut();
         RecordButton.Content = "Type the shortcut…";
         ShowShortcutNote("Press the keys together, with Ctrl, Alt or Win. Esc cancels.");
@@ -237,7 +249,7 @@ internal partial class SettingsWindow : Window
             drawer.RegisterShortcut();
             return;
         }
-        UseShortcut(name);
+        UseShortcut(name, suspended: true);
     }
 
     // Esc, leaving Settings or closing it while recording brings the saved shortcut back.
@@ -252,6 +264,8 @@ internal partial class SettingsWindow : Window
     private void StopRecording()
     {
         recording = false;
+        recordTimeout.Stop();
+        ShortcutChoice.IsEnabled = true;
         RecordButton.Content = "Record shortcut…";
     }
 
@@ -290,7 +304,8 @@ internal partial class SettingsWindow : Window
     private void ShowStartup()
     {
         StartupState state;
-        try { state = StartWithWindows.Read(Exe); }
+        bool legacy;
+        try { state = StartWithWindows.Read(Exe).State; legacy = StartWithWindows.LegacyShortcut(); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
             StartAtSignIn.IsEnabled = false;
@@ -299,24 +314,34 @@ internal partial class SettingsWindow : Window
             return;
         }
         StartAtSignIn.IsChecked = state == StartupState.On;
-        StartAtSignIn.IsEnabled = state != StartupState.DisabledInTaskManager;
+        StartAtSignIn.IsEnabled = state is not (StartupState.Unknown or StartupState.DisabledInTaskManager);
         StartupNote.Text = state switch
         {
+            StartupState.Unknown => "Windows has an unrecognized startup entry. Review Startup apps before changing it.",
             StartupState.DisabledInTaskManager => "Turned off in Task Manager › Startup apps. Turn it on there.",
             StartupState.OtherCopy => "Another copy of Draupnir starts with Windows. Checking this box starts this copy instead.",
             _ => ""
         };
+        if (legacy) StartupNote.Text += " Check the existing Draupnir shortcut in the Startup folder. It can run independently.";
         StartupNote.Visibility = StartupNote.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
-    // Applies at once, without a confirmation.
+    // Replacing a different copy is the only Run change requiring confirmation.
     private void ToggleStartup(object sender, RoutedEventArgs e)
     {
         bool on = StartAtSignIn.IsChecked == true;
         try
         {
-            StartWithWindows.Set(on, Exe);
-            Status.Text = on ? "Draupnir starts when you sign in to Windows." : "Draupnir no longer starts with Windows.";
+            var registration = StartWithWindows.Read(Exe);
+            if (on && registration.State == StartupState.OtherCopy &&
+                !Dialogs.Confirm(this, $"Replace this startup command with the current copy?\n{registration.Command}\n\nNew command\n{Exe}"))
+            {
+                ShowStartup();
+                return;
+            }
+            var result = StartWithWindows.Set(on, Exe, registration);
+            Status.Text = !on ? "The startup command was removed." : result.State == StartupState.On
+                ? "Draupnir starts when you sign in to Windows." : "The command was saved. Check its status in Startup apps.";
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
@@ -369,126 +394,187 @@ internal partial class SettingsWindow : Window
         Status.Text = App.VaultReady ? "The Sensitive Vault is ready." : "";
     });
 
-    // Shortening retention can expire history at once, so only that asks first.
+    internal static void HistoryChanged()
+    {
+        if (open is { } window) _ = window.ReadDaysAsync();
+    }
+
+    private async Task ReadDaysAsync()
+    {
+        try
+        {
+            int days = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").GetInt32();
+            if (retention == null || Days.Text == retention.Value.ToString(CultureInfo.InvariantCulture))
+                Days.Text = days.ToString(CultureInfo.InvariantCulture);
+            else if (retention != days) Status.Text = $"Retention changed on another device. The current setting is {days} days (0 means unlimited).";
+            retention = days;
+        }
+        catch (Exception ex) { Status.Text = "Could not read the retention setting. " + ex.Message; }
+    }
+
     private void Retention(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!int.TryParse(Days.Text.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out int days) || days > 36500)
             throw new FormatException("Choose 0 to 36,500 days.");
-        if (days == retention) return;
-        bool shorter = days != 0 && (retention is not { } current || current == 0 || days < current);
-        if (shorter && !Dialogs.Confirm(this, $"Keep regular history for {days} days? Older unpinned, unlabeled history expires now, on your other devices too."))
-            return;
-        await Core.CallAsync(new { op = "retention", days });
-        retention = days;
-        App.Refresh();
-        Status.Text = "Retention saved.";
+        await App.Account.SerializedAsync(async () =>
+        {
+            int current = (await Core.CallAsync(new { op = "retention" })).GetProperty("days").GetInt32();
+            if (days == current) return false;
+            if (Draupnir.Retention.Shorter(current, days) && !Dialogs.Confirm(this,
+                $"Change retention from {(current == 0 ? "unlimited" : current + " days")} to {days} days? Maintenance can expire older unpinned, unlabeled history. The change reaches other devices on sync."))
+                return false;
+            try { await Core.CallAsync(new { op = "retention", days, expectedDays = current }, command); }
+            catch (CoreException ex) when (ex.Code == "stale" && ex.CurrentDays is int actual)
+            {
+                retention = actual;
+                Days.Text = actual.ToString(CultureInfo.InvariantCulture);
+                Status.Text = $"Retention changed to {actual} days (0 means unlimited). Nothing was saved. Review the current value and decide again.";
+                return false;
+            }
+            retention = days;
+            App.Refresh();
+            Status.Text = "Retention saved.";
+            return true;
+        });
     });
 
-    // The folders last applied here; the core cannot report its own yet.
+    internal static void RefreshStorage() => open?.ShowStorage();
+
     private void ShowStorage()
     {
-        BlobsPath.Text = Current.Blobs;
-        ArchivePath.Text = Current.Archive ?? "Off. Expired history is deleted.";
-        ArchiveOff.IsEnabled = GrantButton.IsEnabled = Current.Archive != null;
+        BlobsPath.Text = App.StorageKnown ? Current.Blobs : "Unconfirmed";
+        ArchivePath.Text = App.StorageKnown ? Current.Archive ?? "Off. Expired history is deleted." : "Unconfirmed";
+        ArchiveOff.IsEnabled = GrantButton.IsEnabled = App.StorageKnown && Current.Archive != null;
     }
 
-    private void ChooseBlobs(object sender, RoutedEventArgs e) => Run(async () =>
-    {
-        if (ChooseFolder("Choose a folder for encrypted images") is { } blobs) await MoveStorageAsync(blobs, Current.Archive);
-    });
+    private void ChooseBlobs(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(images: true));
+    private void ChooseArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(images: false));
+    private void TurnOffArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(images: false, disable: true));
 
-    private void ChooseArchive(object sender, RoutedEventArgs e) => Run(async () =>
+    private async Task MoveStorageAsync(bool images, bool disable = false)
     {
-        if (ChooseFolder("Choose a folder for the encrypted archive") is { } archive) await MoveStorageAsync(Current.Blobs, archive);
-    });
-
-    private void TurnOffArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(Current.Blobs, null));
-
-    private string? ChooseFolder(string title)
-    {
-        var picker = new OpenFolderDialog { Title = title };
-        return picker.ShowDialog(this) == true ? picker.FolderName : null;
-    }
-
-    // Behind the same check as a sync credential, as on macOS.
-    private async Task MoveStorageAsync(string blobs, string? archive)
-    {
-        static string Local(string path)
+        if (!await App.ReadStorageAsync()) return;
+        var before = new StoragePaths(Current.Blobs, Current.Archive);
+        string? child = null;
+        bool shared = false;
+        if (!disable)
         {
-            if (!Path.IsPathFullyQualified(path) || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
-                new DriveInfo(path[..1]).DriveType is not (DriveType.Fixed or DriveType.Removable))
-                throw new FormatException("Select a folder on a local disk.");
-            return Path.GetFullPath(path);
+            var picker = new OpenFolderDialog { Title = "Choose a parent folder for a private Draupnir subfolder" };
+            if (Modal.ShowPicker(this, () => picker.ShowDialog(this)) != true) return;
+            string parent = SecureFolder.Local(picker.FolderName);
+            shared = SecureFolder.Shared(parent);
+            child = Path.Combine(parent, images ? "Draupnir Images" : "Draupnir Archive");
+            if (Path.Exists(child)) SecureFolder.RequireEmptyPrivate(child);
         }
-        blobs = Local(blobs);
-        archive = archive == null ? null : Local(archive);
-        string question = archive == null
-            ? "Turn the archive off? Expired history is then deleted. An archive that holds clips cannot be turned off, only moved."
-            : $"Keep encrypted images in {blobs} and the archive in {archive}? Files are copied and checked before the switch.";
+        var after = images ? before with { Blobs = child! } : before with { Archive = child };
+        if (before == after) return;
+        var move = new StorageMove(before, after);
+        move.Validate(ProfileStore.DefaultRoot);
+        if (move.Disabling && !move.MayDisable(await ArchiveClient.SearchAsync("", 1, null)))
+            throw new InvalidOperationException("The archive is not confirmed empty. Reconnect it or move it to another folder.");
+        string question = $"Images now\n{before.Blobs}\nImages after\n{after.Blobs}\n\nArchive now\n{before.Archive ?? "Off"}\nArchive after\n{after.Archive ?? "Off"}\n\n" +
+            (move.Disabling ? "Turn off archiving? Expired history will be deleted." :
+            "Use this private folder? Files are copied and checked before the switch. Existing folder permissions stay unchanged.") +
+            (shared ? "\nOther accounts may have access to the parent folder. Check its permissions before proceeding." : "");
+        command.ThrowIfCancellationRequested();
         if (!Dialogs.Confirm(this, question)) return;
         await AuthenticateAsync();
-        // New folders are created private to this Windows user; existing ones keep their permissions.
-        SecureFolder.Create(blobs);
-        if (archive != null) SecureFolder.Create(archive);
-        var problems = await StoragePaths.ApplyAsync(blobs, archive);
-        App.Save(Current with { Blobs = blobs, Archive = archive });
-        ShowStorage();
-        Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
+        command.ThrowIfCancellationRequested();
+        if (before != await StoragePaths.ReadAsync())
+        {
+            await App.ReadStorageAsync();
+            throw new InvalidOperationException("The storage folders changed. Review them and try again.");
+        }
+        command.ThrowIfCancellationRequested();
+        if (child != null)
+        {
+            var parent = SecureFolder.Local(Path.GetDirectoryName(child)!);
+            if (shared != SecureFolder.Shared(parent))
+                throw new IOException("The destination changed. Review it and try again.");
+            SecureFolder.Create(child);
+            SecureFolder.RequireEmptyPrivate(child);
+        }
+        try
+        {
+            var problems = await StoragePaths.ApplyAsync(after.Blobs, after.Archive, command);
+            App.Problems.Cleanup(problems);
+            Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
+        }
+        finally
+        {
+            if (!await App.ReadStorageAsync()) Status.Text = "Check the storage problem before changing folders again.";
+        }
     }
 
     private void Grant(object sender, RoutedEventArgs e) => Run(async () =>
     {
         if (!Dialogs.Confirm(this, "Allow local agents to search and restore archived history for 15 minutes?")) return;
         await AuthenticateAsync();
-        await Core.CallAsync(new { op = "grantArchive" });
+        await Core.CallAsync(new { op = "grantArchive" }, command);
+        App.RefreshActivity();
         Status.Text = "Archive access granted for 15 minutes.";
     });
 
     private void RefreshSync()
     {
         bool paired = Current.SyncConfig != null;
+        SyncTab.IsEnabled = StorageTab.IsEnabled = App.Keys != null && !busy;
+        if (!App.SyncActive && Devices.Children.Count != 0)
+        {
+            deviceRequest++;
+            Devices.Children.Clear();
+        }
         NewSync.Visibility = paired ? Visibility.Collapsed : Visibility.Visible;
         Paired.Visibility = paired ? Visibility.Visible : Visibility.Collapsed;
         // A revoked device can only forget its pairing.
         var usable = App.SyncRevoked ? Visibility.Collapsed : Visibility.Visible;
-        PairedActions.Visibility = DeviceSection.Visibility = usable;
+        PairedActions.Visibility = usable;
+        DeviceSection.Visibility = PairButton.Visibility = App.SyncActive ? Visibility.Visible : Visibility.Collapsed;
+        NewSync.IsEnabled = PairedActions.IsEnabled = App.Keys != null && !App.Account.Review && !App.Account.Interrupted;
         Enrollment.Visibility = Current.EnrollmentDigest == null ? Visibility.Collapsed : Visibility.Visible;
         SyncStatus.Text = App.SyncRevoked ? "This device was revoked. Forget the pairing on this device to pair it again." : App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nThis device  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
-        VaultButton.Content = App.Keys?.Vault == null ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
+        VaultButton.Content = App.Vault == VaultState.NotSetUp ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
         VaultButton.IsEnabled = App.Keys != null;
     }
 
-    private static string Origin(string config) => Validate(JsonSerializer.Deserialize<JsonElement>(config).Text("url"));
+    // A configuration that cannot be read is dropped when settings load (Preferences.Validated).
+    private static string Origin(string config) => SyncAccount.Origin(config) ?? throw new FormatException("That is not a pairing code.");
 
-    private static string Validate(string address)
+    // A vault that cannot be opened here cannot confirm anyone, so the Windows password does.
+    private async Task AuthenticateAsync()
     {
-        if (!Uri.TryCreate(address, UriKind.Absolute, out var url) || url.Scheme != Uri.UriSchemeHttps ||
-            url.UserInfo.Length != 0 || url.Query.Length != 0 || url.Fragment.Length != 0 || url.AbsolutePath != "/" ||
-            !url.GetLeftPart(UriPartial.Authority).Equals(address.TrimEnd('/'), StringComparison.OrdinalIgnoreCase))
-            throw new FormatException("Enter an HTTPS origin without credentials, path or query.");
-        return url.GetLeftPart(UriPartial.Authority);
+        command.ThrowIfCancellationRequested();
+        try
+        {
+            await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this);
+            command.ThrowIfCancellationRequested();
+        }
+        catch (VaultKeyLostException ex)
+        {
+            command.ThrowIfCancellationRequested();
+            await App.VaultLostAsync(ex.Message);
+            throw;
+        }
     }
-
-    private Task AuthenticateAsync() => VaultLock.VerifyUserAsync(App.Keys?.Vault, this);
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        string url = Validate(Worker.Text.Trim());
+        long generation = App.Account.Generation;
+        string url = SyncAccount.ValidateOrigin(Worker.Text.Trim());
         if (!Dialogs.Confirm(this, $"Create a new encrypted history account for {url}?")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "bootstrap", url });
-        var id = result.Text("deviceId");
-        App.Save(Current with { DeviceId = id, EnrollmentDigest = result.Text("digest"), SyncConfig = result.Text("config"), SyncEnabled = false });
-        Dialogs.Enrollment(this, Desktop, id, result.Text("digest"));
+        await App.Account.EnrollAsync(url, join: false, generation, command);
+        command.ThrowIfCancellationRequested();
+        Dialogs.Enrollment(this, Desktop, Current.DeviceId!, Current.EnrollmentDigest!, command);
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
     private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
     {
         if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
-            Dialogs.Enrollment(this, Desktop, id, digest);
+            Dialogs.Enrollment(this, Desktop, id, digest, command);
         return Task.CompletedTask;
     });
 
@@ -496,33 +582,37 @@ internal partial class SettingsWindow : Window
     // creates this device's own credential and returns the configuration to keep.
     private void Join(object sender, RoutedEventArgs e) => Run(async () =>
     {
-        var code = Dialogs.Input(this, "Paste the pairing code from your other device", "", true)?.Trim();
+        long generation = App.Account.Generation;
+        var code = Dialogs.PairingInput(this)?.Trim();
         if (code == null || !Dialogs.Confirm(this, $"Join the synced history at {Origin(code)}? Sync stays off until you turn it on.")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "join", config = code });
-        App.Save(Current with { DeviceId = result.Text("deviceId"), SyncConfig = result.Text("config"), EnrollmentDigest = null, SyncEnabled = false });
+        await App.Account.EnrollAsync(code, join: true, generation, command);
         Status.Text = "Paired. Turn on sync when you are ready.";
-        await LoadDevicesAsync();
     });
 
     private void ToggleSync(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        long generation = App.Account.Generation;
         if (!Current.SyncEnabled)
         {
             if (!Dialogs.Confirm(this, $"Sync existing and future encrypted history with {Origin(Current.SyncConfig!)}?")) return;
             await AuthenticateAsync();
         }
-        App.Save(Current with { SyncEnabled = !Current.SyncEnabled });
-        Status.Text = Current.SyncEnabled ? "Sync enabled." : "Sync disabled. A request already running may finish.";
+        await App.Account.SetEnabledAsync(!Current.SyncEnabled, generation);
+        Status.Text = Current.SyncEnabled ? "Sync enabled." : "Sync disabled.";
+        if (App.SyncActive) await LoadDevicesAsync();
     });
 
     // A one-time pairing code, valid for ten minutes, shown as a QR code only.
     private void Pair(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        long generation = App.Account.Generation;
         if (!Dialogs.Confirm(this, "Create a one-time pairing code? The device that uses it gets access to your synced history.")) return;
         await AuthenticateAsync();
-        var result = await Core.SyncAsync(new { op = "pair", config = Current.SyncConfig });
-        Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")));
+        var result = await App.Account.RequestAsync("pair", generation, session: command);
+        command.ThrowIfCancellationRequested();
+        Dialogs.Pairing(this, Desktop, result.Text("code"), DateTimeOffset.FromUnixTimeSeconds(result.Number("expires")), command);
+        command.ThrowIfCancellationRequested();
         await LoadDevicesAsync();
     });
 
@@ -532,18 +622,22 @@ internal partial class SettingsWindow : Window
     private async Task LoadDevicesAsync()
     {
         Devices.Children.Clear();
-        if (Current.SyncConfig is not { } config || App.SyncRevoked) return;
+        long request = ++deviceRequest;
+        if (!App.SyncActive) return;
+        long generation = App.Account.Generation;
+        bool Stale() => request != deviceRequest || !App.SyncActive || generation != App.Account.Generation || open != this;
         Devices.Children.Add(new TextBlock { Text = "Loading…", Foreground = Muted });
         try
         {
-            var items = (await Core.SyncAsync(new { op = "devices", config })).GetProperty("items").EnumerateArray().ToList();
-            if (config != Current.SyncConfig) return;
+            var items = (await App.Account.RequestAsync("devices", generation)).GetProperty("items").EnumerateArray().ToList();
+            if (Stale()) return;
             Devices.Children.Clear();
             foreach (var device in items.OrderByDescending(item => item.Flag("current") || IsThisDevice(item.Text("id"))))
                 Devices.Children.Add(DeviceRow(device));
         }
         catch (Exception ex)
         {
+            if (Stale()) return;
             // Shown in place of the list; nothing else depends on it.
             Devices.Children.Clear();
             Devices.Children.Add(new TextBlock { Text = "The devices could not be loaded. " + ex.Message, Foreground = Muted });
@@ -573,14 +667,14 @@ internal partial class SettingsWindow : Window
 
     private async Task RevokeAsync(string id, string name, bool self)
     {
+        long generation = App.Account.Generation;
         string question = self
-            ? "Revoke this device? It stops syncing and forgets its pairing. Its local history stays here."
+            ? "Revoke this device? It stops syncing and forgets its pairing. Its history stays here. Unsent changes wait for the same account."
             : $"Revoke {name}? It can no longer sync. The history already on it stays there.";
         if (!Dialogs.Confirm(this, question, "Revoke", "Cancel")) return;
         await AuthenticateAsync();
-        await Core.SyncAsync(new { op = "revoke", config = Current.SyncConfig, deviceId = id });
-        // Revoking this device also forgot the account in the core.
-        if (self) App.ForgetCredentials();
+        if (self) await App.Account.ForgetAsync(generation, id, command);
+        else await App.Account.RequestAsync("revoke", generation, id, command);
         Status.Text = self ? "This device was revoked and its pairing forgotten." : $"{name} was revoked.";
         await LoadDevicesAsync();
     }

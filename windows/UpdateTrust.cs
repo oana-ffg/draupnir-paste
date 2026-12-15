@@ -86,10 +86,13 @@ internal static partial class UpdateTrust
     // manifests inside it, which decide what Velopack installs.
     internal static void VerifyPackage(byte[] key, VelopackAsset asset, string path, byte[] signatureFile)
     {
-        byte[] data = File.ReadAllBytes(path);
-        if (data.Length != asset.Size)
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long length = file.Length;
+        if (length != asset.Size || length is <= 0 or > MaxPackageSize)
             throw new UpdateRejectedException(UpdateCheck.PackageSize,
-                $"The download of {asset.FileName} has {data.Length} bytes, not the {asset.Size} bytes the signed feed lists.");
+                $"The download of {asset.FileName} has {length} bytes. Expected {asset.Size} bytes within the package size limit.");
+        byte[] data = GC.AllocateUninitializedArray<byte>((int)length);
+        file.ReadExactly(data);
         if (!SHA256.HashData(data).AsSpan().SequenceEqual(Convert.FromHexString(asset.SHA256)))
             throw new UpdateRejectedException(UpdateCheck.PackageHash,
                 $"The download of {asset.FileName} does not match the SHA-256 hash in the signed feed.");
