@@ -175,12 +175,16 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         finally { CryptographicOperations.ZeroMemory(content); }
     }
 
-    // The transition committed: the staged copy becomes current and the backup a second copy of it.
+    // Verify the committed primary independently of making its redundant copy.
     internal void Promote(string staged, Keys keys)
     {
         Verify(staged, keys);
         file.Promote(staged);
         Verify(file.Current, keys);
+    }
+
+    internal void Backup(Keys keys)
+    {
         byte[] content = Serialize(keys);
         try { file.WriteBackup(content); Verify(file.Backup, keys); }
         finally { CryptographicOperations.ZeroMemory(content); }

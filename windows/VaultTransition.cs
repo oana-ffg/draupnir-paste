@@ -11,6 +11,7 @@ internal enum VaultState
     NotSetUp,
     Ready,
     Unverified,
+    RestartRequired,
     // The history is bound to a vault whose private key this device does not have (a missing or
     // different key copy, or a removed Windows Hello key). Its entries cannot be read; new
     // possible secrets stay masked in history. Only an explicit, counted reset replaces it.
@@ -108,12 +109,16 @@ internal interface IVaultSetup
 internal sealed class VaultTransition(KeyStore store)
 {
     private bool running;
+    internal Exception? BackupFailure { get; private set; }
 
     // The new keys, or null when the user declined.
     internal async Task<Keys?> RunAsync(Keys current, VaultState state, IVaultSetup setup)
     {
         if (running) throw new InvalidOperationException("A Sensitive Vault change is already running. Finish that one first.");
+        if (state is VaultState.RestartRequired or VaultState.Unverified)
+            throw new InvalidOperationException("Verify the current key before changing the Sensitive Vault.");
         running = true;
+        BackupFailure = null;
         try
         {
             long entries = await setup.CountAsync();
@@ -146,6 +151,10 @@ internal sealed class VaultTransition(KeyStore store)
                 catch (Exception ex) { throw new VaultCommitUncertainException(ex); }
                 try { store.Promote(staged, next); }
                 catch (Exception ex) { throw new VaultCommitUncertainException(ex); }
+                // The core and the verified primary now agree. A redundant
+                // copy failing must not leave the app using the previous keys.
+                try { store.Backup(next); }
+                catch (Exception ex) { BackupFailure = ex; }
                 if (current.Vault?.HelloId is Guid old) setup.DeleteProviderKey(old);
                 return next;
             }

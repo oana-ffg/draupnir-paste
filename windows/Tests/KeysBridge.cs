@@ -106,6 +106,15 @@ internal static class KeysBridge
             Require(ex.InnerExceptions[0] is CoreException && setup.Deleted == setup.Created.HelloId,
                 "Failed discard preserves the original error and retires the unused provider");
         }
+        var flaky = new PlainProtector();
+        var partial = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "partial")).FullName, flaky);
+        var prior = partial.Keys.Create(vault);
+        var success = new Setup(() => flaky.FailBackup = true);
+        var transition = new VaultTransition(partial.Keys);
+        var applied = await transition.RunAsync(prior, VaultState.Ready, success);
+        Require(transition.BackupFailure is IOException && applied?.Vault?.HelloId == success.Created.HelloId && success.Deleted == prior.Vault!.HelloId &&
+            KeyStore.Same(applied!, partial.Keys.Scan().Intact.Single(c => c.Path == partial.Keys.Path).Keys),
+            "An acknowledged reset with verified current keys survives failure to write its backup");
         var upgrade = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "upgrade")).FullName, protector);
         File.WriteAllBytes(Path.Combine(upgrade.Root, "profile.dat"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
             new { vault.Key, vault.PublicKey, vault.Vault, Settings = new Preferences() }));
@@ -125,7 +134,8 @@ internal static class KeysBridge
     // DPAPI is Windows-only; the bridge checks the core, not the encryption.
     private sealed class PlainProtector : IDataProtector
     {
-        public byte[] Protect(byte[] data) => [.. data];
+        internal bool FailBackup;
+        public byte[] Protect(byte[] data) => FailBackup ? throw new IOException("Synthetic backup fault") : [.. data];
         public byte[] Unprotect(byte[] data) => [.. data];
     }
 }

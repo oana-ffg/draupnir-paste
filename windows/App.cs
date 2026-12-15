@@ -548,7 +548,13 @@ internal sealed class App : Application
 
     internal static async Task VaultLostAsync(string reason)
     {
-        Vault = VaultState.Lost;
+        if (Vault == VaultState.RestartRequired) return;
+        await DisableVaultAsync(VaultState.Lost, reason);
+    }
+
+    private static async Task DisableVaultAsync(VaultState state, string reason)
+    {
+        Vault = state;
         drawer.LockVault();
         try { await Core.CallAsync(new { op = "vaultDisable" }); }
         catch (Exception ex)
@@ -559,7 +565,8 @@ internal sealed class App : Application
                 "Could not disable the unusable vault. Clipboard services stopped. Restart Draupnir. " + ex.Message);
             return;
         }
-        ReportVaultLost(reason);
+        if (state == VaultState.Lost) ReportVaultLost(reason);
+        else Problems.Report(VaultProblem, CoreCode.VaultUnavailable, reason);
     }
 
     // Create a new vault key pair behind Windows Hello or the Windows password and bind it to the
@@ -588,13 +595,17 @@ internal sealed class App : Application
         try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner, drawer.Session)); }
         catch (VaultCommitUncertainException ex)
         {
-            await VaultLostAsync(ex.Message);
+            await DisableVaultAsync(VaultState.RestartRequired, ex.Message);
             throw;
         }
         if (next == null) return;
         drawer.LockVault();
         Keys = next;
         Vault = VaultState.Ready;
+        if (vaultTransition.BackupFailure is { } failure)
+            Problems.Report(KeyRepairProblem, CoreCode.StorageUnavailable,
+                "The new Sensitive Vault key is active, but its backup failed. Check storage and restart to repair it. " + failure.Message,
+                Problems.Dismiss(KeyRepairProblem));
         Problems.Clear(VaultProblem);
     }
 

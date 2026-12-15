@@ -562,11 +562,12 @@ internal partial class SettingsWindow : Window
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
         VaultButton.Content = App.Vault switch
         {
+            VaultState.RestartRequired => "Restart to check Sensitive Vault",
             VaultState.NotSetUp => "Set up Sensitive Vault…",
             VaultState.Unverified => "Check Windows Hello again…",
             _ => "Reset Sensitive Vault…"
         };
-        VaultButton.IsEnabled = App.Keys != null;
+        VaultButton.IsEnabled = App.Vault != VaultState.RestartRequired && App.Keys != null;
     }
 
     // A configuration that cannot be read is dropped when settings load (Preferences.Validated).
