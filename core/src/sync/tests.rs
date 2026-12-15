@@ -1712,6 +1712,7 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("db");
     let mut db = rusqlite::Connection::open(&path)?;
+    store::apply_key(&db, &[9; 32])?;
     db.execute_batch(include_str!("../schema.sql"))?;
     db.execute_batch(
         "INSERT INTO settings VALUES('account','legacy');
@@ -1719,7 +1720,7 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
          INSERT INTO versions(id,nonce,received) VALUES('a','n1',1),('b','n2',0);
          INSERT INTO pending VALUES('c','put','n3');",
     )?;
-    migrate::apply(&mut db, &path)?;
+    migrate::apply(&mut db, &path, &[9; 32])?;
     let versions = db
         .prepare("SELECT id,nonce,received,pinned,label FROM versions ORDER BY id")?
         .query_map([], |r| {

@@ -87,6 +87,18 @@ pub(crate) fn read_attachment(blobs: &Path, key: &[u8; 32], id: &str) -> Result<
     })?;
     decrypt(key, &sealed, id)
 }
+/// Key a SQLCipher connection with the raw history key.
+pub(crate) fn apply_key(db: &Connection, k: &[u8; 32]) -> Result<()> {
+    // Sized once so no reallocation leaves a copy of the key behind.
+    let mut pragma = Zeroizing::new(String::with_capacity(96));
+    pragma.push_str("PRAGMA key = \"x'");
+    for byte in k {
+        write!(pragma, "{byte:02x}")?;
+    }
+    pragma.push_str("'\";");
+    db.execute_batch(&pragma)?;
+    Ok(())
+}
 /// The detector's verdict on a clip's text, OCR and, for markup, its source.
 pub(crate) fn verdict(kind: &str, text: &str, ocr: &str, data: &[u8]) -> Class {
     let markup = if kind == "html" || kind == "rtf" {
@@ -440,14 +452,7 @@ impl Store {
             fs::create_dir_all(parent).map_err(|_| unavailable())?;
         }
         let db = Connection::open_with_flags(path, flags).map_err(|_| unavailable())?;
-        // Sized once so no reallocation leaves a copy of the key behind.
-        let mut pragma = Zeroizing::new(String::with_capacity(96));
-        pragma.push_str("PRAGMA key = \"x'");
-        for byte in k.iter() {
-            write!(pragma, "{byte:02x}")?;
-        }
-        pragma.push_str("'\";");
-        db.execute_batch(&pragma)?;
+        apply_key(&db, &k)?;
         let version: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
         ensure!(!version.is_empty(), "SQLCipher missing");
         // The first read decrypts the first page, so a wrong key stops here.
@@ -469,7 +474,7 @@ impl Store {
     /// history opens with the vault unavailable and the reason in the reply.
     pub fn open(q: &Value) -> Result<(Self, Value)> {
         let (mut db, k) = Self::connect(q, rusqlite::OpenFlags::default())?;
-        let mut problems = migrate::apply(&mut db, Path::new(req(q, "db")?))?;
+        let mut problems = migrate::apply(&mut db, Path::new(req(q, "db")?), &k)?;
         let binding = q["publicKey"]
             .as_str()
             .map(key)

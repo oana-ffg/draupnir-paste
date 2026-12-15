@@ -219,7 +219,7 @@ fn fill(mut file: File, path: &Path, parts: &[&[u8]]) -> Result<()> {
 }
 
 /// Make a new or renamed directory entry durable.
-fn sync_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path.parent().context("storage path has no parent")?)?.sync_all()?;
     Ok(())
