@@ -69,7 +69,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
         Check(opened, "balanced clipboard opens");
         // Windows advertises conversions at CloseClipboard. Synthetic one-byte
         // text stands in for all three encodings. Listing an alias is not a read.
-        if (written && Data.TryGetValue(ClipboardFormats.Unicode, out var text))
+        if (written && !SkipTextConversions && Data.TryGetValue(ClipboardFormats.Unicode, out var text))
         {
             if (Data.TryAdd(16, BitConverter.GetBytes(0x0409))) Sequence++;
             if (Data.TryAdd(1, text?.ToArray())) Sequence++;
@@ -130,18 +130,16 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal void Foreign(byte value, bool sameOwner = false)
     {
         Check(!opened, "another app cannot replace an open clipboard");
-        if (!sameOwner)
-        {
-            Owner?.Destroyed();
-            Owned = false;
-        }
+        // EmptyClipboard notifies the old owner even if the HWND is reused.
+        Owner?.Destroyed();
+        if (!sameOwner) Owned = false;
         Data.Clear();
         Data[13] = [value];
         Sequence++;
         Changed?.Invoke();
     }
 
-    internal bool AdvanceOnRender;
+    internal bool AdvanceOnRender, SkipTextConversions;
 
     internal void Amend(uint format, byte value)
     {

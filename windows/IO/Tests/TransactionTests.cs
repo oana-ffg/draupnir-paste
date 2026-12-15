@@ -64,6 +64,7 @@ internal static class TransactionTests
 
     internal static async Task RunAsync()
     {
+        await TestRun.Portable(nameof(SynthesisMismatch), SynthesisMismatch);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
         await TestRun.Portable(nameof(Generations), Generations);
         await TestRun.Portable(nameof(Faults), Faults);
@@ -143,6 +144,67 @@ internal static class TransactionTests
         }
     }
 
+    private static async Task SynthesisMismatch()
+    {
+        using var missing = new Fixture();
+        missing.Board.SkipTextConversions = true;
+        await Reject<PasteRefusedException>(() => missing.Run());
+        Check(!missing.Target.Sent && missing.Board.Text == 1, "an unexpected zero delta cannot verify an offer");
+
+        foreach (bool wrongDelta in new[] { true, false })
+        {
+            void AlterClose(MemoryClipboard board)
+            {
+                board.Closed = () =>
+                {
+                    if (board.Owner == null) return;
+                    board.Closed = null;
+                    if (wrongDelta) board.Amend(16, 7); // same IDs, one extra increment
+                    else { board.Data.Remove(7u); board.Data[9] = [7]; } // same delta, unexpected ID
+                };
+            }
+
+            using var paste = new Fixture();
+            AlterClose(paste.Board);
+            try { await paste.Run(); throw new Exception("unexpected paste"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(ex.Reason == PasteRefusal.ClipboardChanged && !paste.Target.Sent &&
+                    ex.Cleanup == SettleResult.Done && paste.Board.Text == 1 && paste.Board.Owner is not ClipboardHost.Offer,
+                    "an unverified conversion blocks input and restores the snapshot");
+            }
+            Check(paste.Problems.Current.Single().Key == ClipboardHost.RestoreProblem, "a conversion mismatch is visible");
+
+            foreach (var cleanup in new[] { "lock", "expiry", "quit" })
+            {
+                using var copy = new Fixture();
+                AlterClose(copy.Board);
+                await copy.Host.CopyAsync(Payload(), true, null, default);
+                Check(copy.Board.Text == 2, "the concealed bytes were placed");
+                if (cleanup == "quit") copy.Host.Dispose();
+                else if (cleanup == "lock") await copy.Host.RevokeAsync();
+                else
+                {
+                    var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    copy.Board.Closed = () => closed.TrySetResult();
+                    copy.Clock.AdvanceTo(copy.Clock.Now + ClipboardHost.ConcealedLife);
+                    await closed.Task.Bounded("concealed expiry after synthesis mismatch");
+                }
+                Check(copy.Board.Data.Count == 0 && copy.Problems.Current.Single().Key == ClipboardHost.RestoreProblem &&
+                    copy.Failures == 0, $"{cleanup} withdraws a mismatched concealed copy and reports once");
+            }
+
+            using var blocked = new Fixture();
+            AlterClose(blocked.Board);
+            await blocked.Host.CopyAsync(Payload(), true, null, default);
+            blocked.Board.Busy = true;
+            await blocked.Host.RevokeAsync();
+            Check(blocked.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem), "an occupied clipboard defers cleanup");
+            blocked.Board.Busy = false;
+            Check((await blocked.Snapshot()).Data.Formats.Count == 0, "deferred revocation clears a mismatched copy");
+        }
+    }
+
     private static async Task ClosingGeneration()
     {
         foreach (bool advance in new[] { false, true })
@@ -162,7 +224,7 @@ internal static class TransactionTests
             reading.Board.Closed = () =>
             {
                 reading.Board.Closed = null;
-                reading.Board.Amend(13, 7);
+                reading.Board.Foreign(7, sameOwner: true);
             };
             var snapshot = await reading.Snapshot();
             await reading.Host.RevokeAsync();
@@ -178,10 +240,8 @@ internal static class TransactionTests
         }
         foreach (var competing in new Action<MemoryClipboard>[]
         {
-            b => b.Foreign(7), b => b.Foreign(7, sameOwner: true), b => b.Amend(13, 7), b => b.Amend(0xC456, 7),
-            b => b.QueriedFormats = () => b.Amend(13, 7),
-            // Same sequence delta as three conversions, but one unexpected ID.
-            b => { b.Data.Remove(7u); b.Data[0xC456] = [7]; }
+            b => b.Foreign(7), b => b.Foreign(7, sameOwner: true),
+            b => b.QueriedFormats = () => b.Foreign(7)
         })
         {
             using var f = new Fixture();
@@ -194,6 +254,14 @@ internal static class TransactionTests
             await Reject<PasteRefusedException>(() => f.Run());
             Check(!f.Target.Sent && f.Board.Empties == 1 && f.Board.Data.Values.Any(value => value is [7]),
                 "a competing write between close and sampling cannot be adopted, even with the same HWND");
+        }
+        foreach (uint format in new uint[] { 13, 0xC456 })
+        {
+            using var f = new Fixture();
+            f.Target.VerifyAction = () => f.Board.Amend(format, 7);
+            await Reject<PasteRefusedException>(() => f.Run());
+            Check(!f.Target.Sent && f.Board.Text == 1 && f.Problems.Current.Single().Key == ClipboardHost.RestoreProblem,
+                "adding or rewriting a format without emptying blocks input but leaves the offer ours to restore");
         }
     }
 
@@ -488,7 +556,7 @@ internal static class TransactionTests
         finally { offer.Release(); }
         f.Board.AfterPublish = () => f.Board.Owner!.RenderAll();
         await Reject<PasteRefusedException>(() => f.Run());
-        Check(f.Board.Text == null, "closing does not persist sensitive bytes");
+        Check(f.Board.Text == 1, "closing restores the snapshot without persisting sensitive bytes");
     }
 
     private static async Task Cleanup()
