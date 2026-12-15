@@ -5,6 +5,7 @@ using System.Diagnostics;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.Versioning;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -321,8 +322,29 @@ internal static class WindowsTests
     {
         var problems = new Problems(TimeProvider.System);
         string name = "Draupnir.Tests." + Guid.NewGuid().ToString("N");
-        using (new AgentPipe(name, (request, _) => Task.FromResult(request.Replace("ping", "pong")), problems))
+        using var before = new CancellationTokenSource();
+        using var after = new CancellationTokenSource();
+        int calls = 0;
+        using (var server = new AgentPipe(name, () => before.IsCancellationRequested ? after.Token : before.Token, (request, _) =>
         {
+            calls++;
+            return Task.FromResult(request.Line.Replace("ping", "pong"));
+        }, problems))
+        {
+            async Task Held(Action interrupt)
+            {
+                using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+                await client.ConnectAsync(5000);
+                await client.WriteAsync("ping"u8.ToArray());
+                // Wait for the real listener to consume these bytes before ending the session.
+                await Task.Run(client.WaitForPipeDrain).WaitAsync(Budget);
+                interrupt();
+                await client.WriteAsync("\n"u8.ToArray());
+                var reply = JsonSerializer.Deserialize<JsonElement>(await Framing.ReadLineAsync(client, default).WaitAsync(Budget));
+                Check(!reply.Flag("ok") && reply.Text("code") == CoreCode.Refused && reply.Text("status") == "aborted",
+                    "a held Windows pipe receives a definite refusal");
+            }
+            await Held(before.Cancel);
             for (int connection = 0; connection < 2; connection++)
             {
                 using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -330,13 +352,14 @@ internal static class WindowsTests
                 await client.WriteAsync("""{"op":"ping"}"""u8.ToArray().Append((byte)'\n').ToArray());
                 Check(await Framing.ReadLineAsync(client, default) == """{"op":"pong"}""", "the pipe answers one connection after another");
             }
+            await Held(server.BeginShutdown);
         }
-        Check(problems.Current.Count == 0, "the pipe served both connections without problems");
+        Check(calls == 2 && problems.Current.Count == 0, "only fresh connections dispatch and session changes cause no problem");
 
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var audited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var listener = new AgentPipe(name, async (_, token) =>
+        using var listener = new AgentPipe(name, () => default, async (_, token) =>
         {
             started.SetResult();
             try { await Task.Delay(Timeout.Infinite, token); }

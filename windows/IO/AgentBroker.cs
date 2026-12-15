@@ -37,15 +37,21 @@ internal static class AgentBroker
     private static readonly TimeSpan MaxDeadline = TimeSpan.FromSeconds(60);
 
     // token cancels when Draupnir shuts down or the agent hangs up.
-    internal static async Task<string> RespondAsync(string request, Func<string, Task<string>> core, IAgentDesktop desktop,
+    internal static async Task<string> RespondAsync(AgentRequest request, Func<string, Task<string>> core, IAgentDesktop desktop,
         Action changed, Action activity, TimeProvider clock, CancellationToken token)
     {
+        // The session belongs to the accepted connection, even if the same HWND
+        // is still in front. Compare tokens as well as checking cancellation because
+        // the desktop exchanges the token source before cancelling its predecessor.
+        var session = request.Session;
+        bool Ended() => session.IsCancellationRequested || session != desktop.Session || token.IsCancellationRequested;
+
         string op;
         DateTimeOffset deadline;
         try
         {
             token.ThrowIfCancellationRequested();
-            using var input = JsonDocument.Parse(request, new JsonDocumentOptions { AllowDuplicateProperties = false });
+            using var input = JsonDocument.Parse(request.Line, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = input.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return Failure(CoreCode.Invalid, "The request must be a JSON object.");
             if (Envelope(root, clock.GetUtcNow()) is { } problem) return Failure(CoreCode.Invalid, problem);
@@ -55,20 +61,19 @@ internal static class AgentBroker
             deadline = DateTimeOffset.FromUnixTimeMilliseconds(milliseconds);
         }
         catch (JsonException) { return Failure(CoreCode.Invalid, "The request is not valid JSON."); }
+        if (Ended()) return SessionEnded();
         if (op == "target")
         {
             if (desktop.ForegroundGeneration == null)
                 return Failure(PasteCode.TargetMismatch, "Foreground tracking is unavailable. Restart Draupnir before targeting a window.");
             var target = desktop.ForegroundTarget();
+            if (Ended()) return SessionEnded();
             if (deadline <= clock.GetUtcNow()) return Failure(CoreCode.Expired, "The request deadline passed.");
             return target != null
                 ? JsonSerializer.Serialize(new { ok = true, target })
                 : Failure(PasteCode.TargetMismatch, "No window that can take a paste is in the foreground.");
         }
 
-        // Lock, disconnect and suspend can leave the same HWND in front on resume.
-        // Capture the session before dispatch so a late approval cannot cross that boundary.
-        var session = op == "paste-once" ? desktop.Session : default;
         var generation = desktop.ForegroundGeneration;
         uint sequence = op == "paste-once" ? desktop.ClipboardSequence : 0;
         // The core checks the deadline again when it gets the store lock. Never start a
@@ -80,7 +85,8 @@ internal static class AgentBroker
         // and record a refusal. AgentConnection bounds the pipe wait independently.
         try
         {
-            var pending = core(request);
+            if (Ended()) return SessionEnded();
+            var pending = core(request.Line);
             reply = op == "paste-once" ? await pending : await pending.WaitAsync(left, clock, token);
         }
         catch (TimeoutException) { return Failure(CoreCode.Expired, "The request timed out. Check Activity before retrying."); }
@@ -106,6 +112,7 @@ internal static class AgentBroker
         try
         {
             token.ThrowIfCancellationRequested();
+            if (Ended()) throw new PasteRefusedException(PasteRefusal.Cancelled, "The session ended during approval.");
             if (deadline <= clock.GetUtcNow())
                 throw new PasteRefusedException(PasteRefusal.Expired, "The request expired during approval.");
             if (generation == null || generation != desktop.ForegroundGeneration)
@@ -162,6 +169,8 @@ internal static class AgentBroker
     }
 
     internal static string Failure(string code, string error) => JsonSerializer.Serialize(new { ok = false, code, error });
+
+    internal static string SessionEnded() => Aborted(CoreCode.Refused, "The session ended before the request could run.", false);
 
     // cleanupFailed: something had been written and the previous clipboard could not be put back.
     private static string Aborted(string code, string error, bool cleanupFailed) => cleanupFailed

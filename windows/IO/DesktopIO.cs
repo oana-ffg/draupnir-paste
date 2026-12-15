@@ -32,9 +32,10 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
         clipboard = new ClipboardHost(new ClipboardWindow(Failed), App.Problems, TimeProvider.System, Failed, Capture.OwnerExcluded);
         flow = new PasteFlow(clipboard, TimeProvider.System, KeysStuck);
         capture = new Capture(clipboard);
-        agents = new AgentPipe(pipe, (request, token) => AgentBroker.RespondAsync(request, Core.AgentAsync, this, App.Refresh, App.RefreshActivity, TimeProvider.System, token), App.Problems);
         SystemEvents.SessionSwitch += SessionChanged;
         SystemEvents.PowerModeChanged += PowerChanged;
+        agents = new AgentPipe(pipe, () => Session, (request, token) => AgentBroker.RespondAsync(request,
+            Core.AgentAsync, this, App.Refresh, App.RefreshActivity, TimeProvider.System, token), App.Problems);
     }
 
     private void SessionChanged(object sender, SessionSwitchEventArgs e)
@@ -151,6 +152,7 @@ internal sealed class DesktopIO : IAgentDesktop, IDisposable
     public void Dispose()
     {
         if (stop.IsCancellationRequested) return;
+        agents.BeginShutdown();
         SystemEvents.SessionSwitch -= SessionChanged;
         SystemEvents.PowerModeChanged -= PowerChanged;
         clipboard.BeginShutdown();

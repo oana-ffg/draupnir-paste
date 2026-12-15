@@ -1,8 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Pipes;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -21,6 +23,8 @@ internal static class PasteTests
         await TransactionTests.RunAsync();
         Timings();
         await AgentAsync();
+        await HeldConnectionsAsync();
+        await IdleListenerAsync();
         await WipeFramesAsync();
         await ReplyDeadlineAsync();
         var problems = new Problems(new ManualClock());
@@ -134,7 +138,7 @@ internal static class PasteTests
         CancellationToken token = default)
     {
         int changed = 0, calls = 0;
-        string raw = await AgentBroker.RespondAsync(request, _ =>
+        string raw = await AgentBroker.RespondAsync(new(request, desktop.Session), _ =>
         {
             calls++;
             return Task.FromResult(coreReply);
@@ -185,11 +189,17 @@ internal static class PasteTests
         Check(reply.Flag("ok") && reply.Text("target") == "notepad.exe#1234" && calls == 0, "target is answered by the shell");
         var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
         var slow = new Desktop { Querying = () => clock.Now += TimeSpan.FromSeconds(30) };
-        string late = await AgentBroker.RespondAsync(Request("target"), _ => throw new Exception(), slow,
+        string late = await AgentBroker.RespondAsync(new(Request("target"), slow.Session), _ => throw new Exception(), slow,
             () => { }, () => { }, clock, default);
         var expiredTarget = JsonSerializer.Deserialize<JsonElement>(late);
         Check(expiredTarget.Text("code") == CoreCode.Expired && !expiredTarget.TryGetProperty("target", out _),
             "a query that outlives its deadline cannot return a window");
+        using var querying = new CancellationTokenSource();
+        var rotated = new Desktop { Session = querying.Token };
+        rotated.Querying = () => rotated.Session = default; // between exchanging the token and cancelling the old one
+        (reply, _, _, calls) = await AskAsync(Request("target"), "unused", rotated);
+        Check(reply.Text("code") == CoreCode.Refused && !reply.TryGetProperty("target", out _) && calls == 0,
+            "a query crossing a session change cannot return the new foreground");
         foreach (string invalid in new[]
         {
             """{"op":"target","deadline":1}""",
@@ -251,7 +261,7 @@ internal static class PasteTests
         Check(changed == 1 && restored.Activity == 0, "archive restoration refreshes history once");
         using var beforeLock = new CancellationTokenSource();
         var locked = new Desktop { Session = beforeLock.Token };
-        var lockedReply = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        var lockedReply = await AgentBroker.RespondAsync(new(Request("paste-once"), locked.Session), _ =>
         {
             locked.Session = default;
             beforeLock.Cancel();
@@ -261,7 +271,7 @@ internal static class PasteTests
             JsonSerializer.Deserialize<JsonElement>(lockedReply).Text("code") == CoreCode.Refused,
             "locking during approval invalidates the paste even if the foreground did not change");
         var desktop = new Desktop();
-        var moved = await AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        var moved = await AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session), _ =>
         {
             desktop.ForegroundGeneration += 2;
             return Task.FromResult(Inject);
@@ -282,7 +292,7 @@ internal static class PasteTests
         Private(raw, "audit failure");
         using var lost = new CancellationTokenSource();
         var disconnectedDesktop = new Desktop();
-        await Reject<OperationCanceledException>(() => AgentBroker.RespondAsync(Request("paste-once"), _ =>
+        await Reject<OperationCanceledException>(() => AgentBroker.RespondAsync(new(Request("paste-once"), disconnectedDesktop.Session), _ =>
         {
             lost.Cancel();
             return Task.FromResult(Inject);
@@ -347,6 +357,100 @@ internal static class PasteTests
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
     }
 
+    private static async Task HeldConnectionsAsync()
+    {
+        foreach (var op in new[] { "paste-once", "target", "slot.put", "slot.get", "slot.delete", "stage" })
+        {
+            using var original = new CancellationTokenSource();
+            using var next = new CancellationTokenSource();
+            using var stop = new CancellationTokenSource();
+            string name = Guid.NewGuid().ToString("N");
+            using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            int dispatches = 0, changes = 0;
+            var desktop = new Desktop { Session = original.Token, Querying = () => dispatches++ };
+            Task<string> Answer(AgentRequest request, CancellationToken token) => AgentBroker.RespondAsync(request, _ =>
+            {
+                dispatches++;
+                return Task.FromResult(op == "paste-once" ? Inject : """{"ok":true}""");
+            }, desktop, () => changes++, () => desktop.Activity++, TimeProvider.System, token);
+
+            async Task Exchange(string boundary, Action? duringRead)
+            {
+                int before = dispatches, audits = desktop.Reports.Count, attempts = desktop.Attempts;
+                int refreshes = changes + desktop.Activity;
+                using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+                var accepted = AgentConnection.AcceptAsync(pipe, () => desktop.Session, stop.Token);
+                await client.ConnectAsync(5000);
+                var connection = await accepted.WaitAsync(TimeSpan.FromSeconds(3));
+                var frame = JsonNode.Parse(Request(op))!.AsObject();
+                if (op.StartsWith("slot.", StringComparison.Ordinal)) frame["name"] = "note";
+                if (op is "paste-once" or "stage" or "slot.put") frame["text"] = "a note";
+                if (op is "paste-once" or "stage" or "slot.put" or "slot.delete") frame["purpose"] = "session check";
+                if (op == "paste-once") frame["target"] = desktop.Foreground;
+                await client.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(frame));
+                // The server starts the read synchronously. Withhold the terminator until the boundary.
+                var serving = connection.ServeAsync(Answer);
+                Check(!serving.IsCompleted, "the incomplete request is still in flight");
+                duringRead?.Invoke();
+                await client.WriteAsync("\n"u8.ToArray());
+                string raw;
+                try { raw = await Framing.ReadLineAsync(client, default).WaitAsync(TimeSpan.FromSeconds(3)); }
+                finally
+                {
+                    client.Dispose();
+                    await serving;
+                    pipe.Disconnect();
+                }
+
+                var reply = JsonSerializer.Deserialize<JsonElement>(raw);
+                if (duringRead == null)
+                {
+                    Check(reply.Flag("ok") && dispatches == before + 1, $"fresh {op} after rotation runs exactly once");
+                    return;
+                }
+                Check(!reply.Flag("ok") && reply.Text("code") == CoreCode.Refused && reply.Text("status") == "aborted" &&
+                    dispatches == before && desktop.Attempts == attempts && desktop.Reports.Count == audits &&
+                    changes + desktop.Activity == refreshes && !desktop.Reported,
+                    $"{op} held across {boundary} must be refused without dispatch, audit or refresh");
+                Private(raw, boundary);
+            }
+
+            await Exchange("lock", () => { desktop.Session = next.Token; original.Cancel(); });
+            await Exchange("fresh", null);
+            // Revoke exchanges the source before it signals cancellation.
+            using var replacement = new CancellationTokenSource();
+            await Exchange("session exchange", () => desktop.Session = replacement.Token);
+            next.Cancel();
+            await Exchange("shutdown", stop.Cancel);
+        }
+    }
+
+    private static async Task IdleListenerAsync()
+    {
+        using var idle = new CancellationTokenSource();
+        using var fresh = new CancellationTokenSource();
+        string name = Guid.NewGuid().ToString("N");
+        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        var rearmed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var accepting = AgentConnection.AcceptAsync(pipe, () =>
+        {
+            if (!idle.IsCancellationRequested) return idle.Token;
+            rearmed.TrySetResult();
+            return fresh.Token;
+        }, default);
+        idle.Cancel();
+        await rearmed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await client.ConnectAsync(5000);
+        var connection = await accepting.WaitAsync(TimeSpan.FromSeconds(3));
+        var serving = connection.ServeAsync((request, _) => Task.FromResult(request.Session == fresh.Token ? "fresh" : "stale"));
+        await Framing.WriteLineAsync(client, "request", default);
+        string reply = await Framing.ReadLineAsync(client, default).WaitAsync(TimeSpan.FromSeconds(3));
+        Check(reply == "fresh", "an idle listener accepts the next session's first request");
+        client.Dispose();
+        await serving;
+    }
+
     private static async Task DisconnectDuringApprovalAsync(bool stopping)
     {
         var peer = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -359,7 +463,7 @@ internal static class PasteTests
         var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(peer.Task), async token =>
         {
             using var registration = token.Register(() => cancelled.TrySetResult());
-            return await AgentBroker.RespondAsync(Request("paste-once"), _ => approval.Task, desktop,
+            return await AgentBroker.RespondAsync(new(Request("paste-once"), desktop.Session), _ => approval.Task, desktop,
                 () => { }, () => { }, TimeProvider.System, token);
         }, stop.Token);
         if (stopping) stop.Cancel();
@@ -410,13 +514,13 @@ internal static class PasteTests
         var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
         string request = Request("target");
         clock.Now += TimeSpan.FromSeconds(30);
-        string expired = await AgentBroker.RespondAsync(request, _ => throw new Exception(), new Desktop(),
+        string expired = await AgentBroker.RespondAsync(new(request, default), _ => throw new Exception(), new Desktop(),
             () => { }, () => { }, clock, default);
         using var pipe = new MemoryStream();
         var peer = new TaskCompletionSource<PeerEnd>();
         TimeSpan budget = default;
         clock.Scheduled = due => budget = due;
-        var writing = AgentConnection.ReplyAsync(pipe, expired, peer.Task, clock, default);
+        var writing = AgentConnection.ReplyAsync(pipe, expired, peer.Task, clock);
         Check(JsonSerializer.Deserialize<JsonElement>(pipe.ToArray()).Text("code") == CoreCode.Expired && !writing.IsCompleted,
             "even a request past its deadline can write a refusal and wait for EOF");
         Check(budget == TimeSpan.FromSeconds(1), "only a second is reserved for reply and EOF");

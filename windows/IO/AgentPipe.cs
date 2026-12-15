@@ -19,18 +19,21 @@ internal sealed class AgentPipe : IDisposable
 {
     private const string Problem = "agent-pipe";
     internal const string ConnectionProblem = "agent-connection";
-    private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(5), FirstRetry = TimeSpan.FromSeconds(1),
+    private static readonly TimeSpan FirstRetry = TimeSpan.FromSeconds(1),
         LastRetry = TimeSpan.FromSeconds(30);
     private readonly string name;
-    private readonly Func<string, CancellationToken, Task<string>> respond;
+    private readonly Func<CancellationToken> currentSession;
+    private readonly Func<AgentRequest, CancellationToken, Task<string>> respond;
     private readonly Problems problems;
     private readonly CancellationTokenSource stop = new();
     private readonly Task listener;
 
     // respond answers one request; its token cancels on shutdown, timeout or disconnect.
-    internal AgentPipe(string name, Func<string, CancellationToken, Task<string>> respond, Problems problems)
+    internal AgentPipe(string name, Func<CancellationToken> currentSession,
+        Func<AgentRequest, CancellationToken, Task<string>> respond, Problems problems)
     {
         this.name = name;
+        this.currentSession = currentSession;
         this.respond = respond;
         this.problems = problems;
         listener = Task.Run(SuperviseAsync);
@@ -69,41 +72,21 @@ internal sealed class AgentPipe : IDisposable
     // Answer one connection. Failures of a single connection are counted, and the pipe stays up.
     private async Task ServeAsync(NamedPipeServerStream pipe)
     {
-        await pipe.WaitForConnectionAsync(stop.Token);
+        var connection = await AgentConnection.AcceptAsync(pipe, currentSession, stop.Token);
         try
         {
             using var self = Process.GetCurrentProcess();
             if (!GetNamedPipeClientSessionId(pipe.SafePipeHandle, out uint session))
                 throw new IOException("Windows could not identify the client session.", new Win32Exception(Marshal.GetLastPInvokeError()));
             if (session != self.SessionId) throw new InvalidDataException("The agent is in another Windows session.");
-            string request;
-            using (var reading = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
-            {
-                reading.CancelAfter(ReadBudget);
-                request = await Framing.ReadLineAsync(pipe, reading.Token);
-            }
-            using var watching = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            var peer = AgentConnection.ObserveAsync(pipe.ReadAsync(new byte[1].AsMemory(), watching.Token).AsTask());
-            try
-            {
-                string reply = await AgentConnection.RespondAsync(peer, token => AnswerAsync(request, token), stop.Token);
-                if (Content.Utf8.GetByteCount(reply) >= Framing.Limit)
-                    reply = AgentBroker.Failure(CoreCode.TooLarge, "The reply exceeds the agent message limit.");
-                await AgentConnection.ReplyAsync(pipe, reply, peer, TimeProvider.System, stop.Token);
-            }
-            finally
-            {
-                // A read from this connection must never consume the next client's request.
-                watching.Cancel();
-                await peer;
-            }
+            await connection.ServeAsync(AnswerAsync);
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { Failed("An agent connection timed out."); }
         catch (Exception ex) when (ex is IOException or InvalidDataException) { Failed("An agent connection failed. " + ex.Message); }
         finally { pipe.Disconnect(); }
     }
 
-    private async Task<string> AnswerAsync(string request, CancellationToken token)
+    private async Task<string> AnswerAsync(AgentRequest request, CancellationToken token)
     {
         try { return await respond(request, token); }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
@@ -135,11 +118,12 @@ internal sealed class AgentPipe : IDisposable
         finally { LocalFree(descriptor); }
     }
 
+    internal void BeginShutdown() => stop.Cancel();
+
     // Stop listening and wait for the listener, so a new pipe can take the name.
     public void Dispose()
     {
-        if (stop.IsCancellationRequested) return;
-        stop.Cancel();
+        BeginShutdown();
         AgentConnection.Drain(listener, problems, TimeSpan.FromSeconds(7));
     }
 
