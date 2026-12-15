@@ -31,6 +31,35 @@ struct ConcealedCopy: Equatable {
     let expires: Date
 }
 
+/// A provider may never return. Keep at most one read outstanding per
+/// reader, never wait twice for it, and never use a late result. Snapshots
+/// and local capture have separate readers so either can still make progress.
+final class PasteboardReader {
+    private let queue: DispatchQueue
+    private let available = DispatchSemaphore(value: 1)
+
+    init(_ label: String) {
+        queue = DispatchQueue(label: label, qos: .userInitiated)
+    }
+
+    private final class Read<Value> {
+        let done = DispatchSemaphore(value: 0)
+        var value: Value?
+    }
+
+    func run<Value>(within seconds: TimeInterval, _ body: @escaping () -> Value) -> Value? {
+        guard available.wait(timeout: .now()) == .success else { return nil }
+        let read = Read<Value>()
+        queue.async { [available] in
+            read.value = autoreleasepool(invoking: body)
+            available.signal()
+            read.done.signal()
+        }
+        guard read.done.wait(timeout: .now() + seconds) == .success else { return nil }
+        return read.value
+    }
+}
+
 /// The clipboard as it was before a paste, so it can be put back. Each flavour
 /// is judged by whether it can be restored, never by its type name: anything
 /// readable within the budgets is kept verbatim, including other apps'
@@ -108,44 +137,17 @@ struct ClipboardSnapshot {
         guard (access ?? .of(board)) == .allowed else { return Self(changeCount: changeCount, contents: .failure(.noAccess)) }
         let current = own.flatMap { $0.generation == changeCount ? $0 : nil }
         let tooSlow = Self(changeCount: changeCount, contents: .failure(.tooSlow))
-        guard Reader.claim() else { return tooSlow }
-        let reading = Reader()
-        Reader.queue.async {
-            reading.result = Result {
-                try read(board.name, own: current, byteBudget: byteBudget, timeBudget: timeBudget)
-            }.mapError { $0 as? Unrestorable ?? .providerGone }
-            Reader.release()
-            reading.done.signal()
-        }
-        guard reading.done.wait(timeout: .now() + timeBudget + Reader.margin) == .success,
-              let result = reading.result else { return tooSlow }
+        // A little room for calls around the final flavour read.
+        guard let result = reader.run(within: timeBudget + 0.25, {
+            Result { try read(board.name, own: current, byteBudget: byteBudget, timeBudget: timeBudget) }
+                .mapError { $0 as? Unrestorable ?? .providerGone }
+        }) else { return tooSlow }
         var isOwn = false
         if case .success(let read) = result { isOwn = read.own }
         return Self(changeCount: changeCount, contents: result.map(\.items), concealedCopy: isOwn ? current : nil)
     }
 
-    /// One snapshot read at a time, off the caller's queue.
-    private final class Reader {
-        static let queue = DispatchQueue(label: "Draupnir.snapshot", qos: .userInitiated)
-        /// Room for the calls around the last flavour read, which the time budget checks only afterwards.
-        static let margin: TimeInterval = 0.25
-        private static let lock = NSLock()
-        private static var busy = false
-
-        static func claim() -> Bool {
-            lock.withLock {
-                guard !busy else { return false }
-                busy = true
-                return true
-            }
-        }
-
-        static func release() { lock.withLock { busy = false } }
-
-        let done = DispatchSemaphore(value: 0)
-        /// Written before `done` is signalled, read only after.
-        var result: Result<(items: [[Flavor]], own: Bool), Unrestorable>?
-    }
+    private static let reader = PasteboardReader("Draupnir.snapshot")
 
     private typealias Listing = [(id: PasteboardItemID, flavors: [(name: String, flags: PasteboardFlavorFlags)])]
 
@@ -173,14 +175,17 @@ struct ClipboardSnapshot {
     /// translated flavour flagged SystemTranslated and Promised (0x300); macOS
     /// makes those itself, so their flags say nothing about the copy.
     private static func protects(_ flavor: (name: String, flags: PasteboardFlavorFlags)) -> Bool {
-        !flavor.flags.contains(.systemTranslated)
-            && (flavor.flags.contains(.notSaved) || Clipboard.protected.contains(.init(flavor.name)))
+        Clipboard.protected.contains(.init(flavor.name))
+            || (!flavor.flags.contains(.systemTranslated) && flavor.flags.contains(.notSaved))
     }
 
     /// Whether protected content is exactly Draupnir's own concealed copy `own`.
     private static func isOwn(_ listing: Listing, _ own: ConcealedCopy?, in reference: Pasteboard) -> Bool {
         guard let own, listing.count == 1, let item = listing.first,
-              item.flavors.filter(protects).map(\.name) == [NSPasteboard.PasteboardType.concealed.rawValue] else { return false }
+              item.flavors.filter(protects).map(\.name) == [NSPasteboard.PasteboardType.concealed.rawValue],
+              [NSPasteboard.PasteboardType.concealed, .transaction].allSatisfy({ marker in
+                  item.flavors.contains { $0.name == marker.rawValue && $0.flags.isEmpty }
+              }) else { return false }
         var data: CFData?
         guard PasteboardCopyItemFlavorData(reference, item.id, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
                                            &data) == noErr, let data else { return false }

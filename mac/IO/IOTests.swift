@@ -61,12 +61,16 @@ struct IOTests {
         /// Answers only through the main thread, as AppKit serves other processes' requests.
         let needsMain: Bool
         private(set) var requests = 0
+        private let lock = NSLock()
+        private var done = false
+        var finished: Bool { lock.withLock { done } }
         init(_ value: String?, delay: TimeInterval = 0, needsMain: Bool = false) {
             self.value = value
             self.delay = delay
             self.needsMain = needsMain
         }
         func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            defer { lock.withLock { done = true } }
             requests += 1
             if needsMain && !Thread.isMainThread { DispatchQueue.main.sync {} }
             if delay > 0 { Thread.sleep(forTimeInterval: delay) }
@@ -81,6 +85,8 @@ struct IOTests {
         guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
         try check(PasteboardClear(reference) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData, []) == noErr)
+        try check(PasteboardPutItemFlavor(reference, item, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
+                                          text("synthetic transaction") as CFData, []) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
                                           .notSaved) == noErr)
     }
@@ -164,6 +170,10 @@ struct IOTests {
         }
         try notSavedConcealed(board)
         try check(try snapshot(board, access: .allowed).unrestorable == .protected)
+
+        // Even a matching transaction cannot override an explicit Carbon not-saved flag.
+        let protected = ConcealedCopy(transaction: "synthetic transaction", generation: board.changeCount, expires: .now + 60)
+        try check(try snapshot(board, access: .allowed, own: protected).unrestorable == .protected)
 
         // Draupnir's own concealed copy is restorable while it is current and tracked.
         let secret = try Paste.copy(PasteContent(["kind": "text", "text": "password"]), concealed: true, to: board)
@@ -693,7 +703,7 @@ struct IOTests {
             ("agent", nil), ("agent", "has space"), ("agent", ""), ("agent", String(repeating: "a", count: 65)),
             ("agent", 7), ("requestId", nil), ("requestId", "not-a-uuid"), ("deadline", nil),
             ("deadline", "soon"), ("deadline", NSNumber(value: 1_005_000.5)), ("deadline", NSNumber(value: true)),
-            ("deadline", NSNumber(value: clock + 60_001)),
+            ("deadline", NSNumber(value: clock + 60_001)), ("deadline", NSNumber(value: UInt64.max)),
         ]
         for (key, value) in malformed {
             var bad = request
@@ -918,7 +928,15 @@ struct IOTests {
         try copy(text("secret", [("org.nspasteboard.ConcealedType", Data())]))
         try copy(text("transient", [("de.petermaurer.TransientPasteboardType", Data())]))
         try copy(text("from a helper", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
+        try copy(text("permitted first marker", [("org.nspasteboard.source", Data("com.example.editor".utf8))])
+            + text("excluded second", [("org.nspasteboard.source", Data("com.example.vault".utf8))]))
         front = vault
+        let excluded = Provider("com.example.editor"), source = NSPasteboardItem()
+        try check(source.setDataProvider(excluded, forTypes: [.source]))
+        board.clearContents()
+        try check(board.writeObjects([source]))
+        try offMain { queue.sync { watcher.poll() } }
+        try check(excluded.requests == 0)
         try copy(text("from the vault app"))
         try copy(text("with an empty marker", [("org.nspasteboard.source", Data())]))
         try copy(text("naming an allowed helper", [("org.nspasteboard.source", Data("com.example.editor".utf8))]))
@@ -968,6 +986,19 @@ struct IOTests {
         let remote = try requests(1)[0]
         try check(remote["text"] as? String == "phone two" && remote["remote"] as? Bool == true
                   && remote["source"] as? String == "Universal Clipboard")
+
+        // A local lazy provider may need the main thread too. Block it until
+        // poll returns and require a reported skip instead of a hung paste.
+        let local = Provider("local late", needsMain: true)
+        try lazy(board, local)
+        queue.sync { watcher.poll() }
+        guard case .skipped(.localTimeout) = try lock.withLock({ () throws -> ClipboardWatcher.Event in
+            guard events.count == 1 else { throw Check(line: #line) }
+            return events.removeFirst()
+        }) else { throw Check(line: #line) }
+        let limit = Date.now + 3
+        while !local.finished && Date.now < limit { _ = RunLoop.main.run(mode: .default, before: limit) }
+        try check(local.finished)
 
         // A transfer that stalls (here: a provider waiting for the main thread,
         // which this test keeps busy) is given up after a hard limit and
@@ -1171,6 +1202,47 @@ struct IOTests {
         try check(aborted.wait(timeout: .now() + 5) == .success)
     }
 
+    private static func remoteInterleavings() throws {
+        let board = board(), queue = DispatchQueue(label: "test.remote")
+        var secure = false, tasks: [() -> Void] = [], timers: [() -> Void] = []
+        let lock = NSLock()
+        var delivered = 0, timeouts = 0
+        let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: nil, name: nil) },
+            fullscreen: { false }, secureInput: { secure }, access: { _ in .allowed }, ocr: { _ in "" },
+            schedule: { _, task in timers.append(task) }, transferRead: { tasks.append($0) }) { event in
+            lock.withLock {
+                if case .captured = event { delivered += 1 }
+                if case .skipped(.remoteTimeout) = event { timeouts += 1 }
+            }
+        }
+        queue.sync { watcher.options.paused = false; watcher.poll() }
+        func remote(_ value: String) throws {
+            try write(board, [[("public.utf8-plain-text", text(value)), ("com.apple.is-remote-clipboard", Data())]])
+            queue.sync { watcher.poll(); timers.removeLast()() }
+        }
+        try remote("first")
+        // A decision made before the remote read does not survive Secure Input.
+        queue.sync { secure = true }
+        tasks.removeFirst()()
+        queue.sync {}
+        queue.sync { secure = false }
+        try remote("second")
+        // A newer local provider must not be touched by an old remote read.
+        let newer = Provider("local")
+        try lazy(board, newer)
+        tasks.removeFirst()()
+        queue.sync {}
+        try check(newer.requests == 0)
+        try remote("stalled")
+        queue.sync { timers.removeLast()() }
+        try remote("also waiting")
+        queue.sync { timers.removeLast()() }
+        try check(lock.withLock { timeouts == 2 })
+        tasks.removeFirst()()
+        queue.sync {}
+        try check(watcher.drain(within: .seconds(2)) && lock.withLock { delivered == 0 })
+    }
+
     private static func auditTests() throws {
         let board = board()
         var reports = [[String: Any]](), problems = [String](), attempts = 0
@@ -1201,6 +1273,7 @@ struct IOTests {
         do {
             try auditTests()
             try snapshotTests()
+            try remoteInterleavings()
             try pasteTests()
             try concealedCopyTests()
             try contentTests()

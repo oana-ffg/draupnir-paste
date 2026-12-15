@@ -145,9 +145,9 @@ final class MacIO {
         else { return refusal("invalid", "requestId must be a UUID") }
         // JSON true and 1.5 are numbers to Foundation, but not deadlines.
         guard let number = request["deadline"] as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(), !CFNumberIsFloatType(number)
+              CFGetTypeID(number) != CFBooleanGetTypeID(), !CFNumberIsFloatType(number),
+              let deadline = Int64(exactly: number)
         else { return refusal("invalid", "deadline must be whole Unix milliseconds") }
-        let deadline = number.int64Value
         guard deadline <= now() + maxDeadlineAhead else { return refusal("invalid", "deadline too far ahead") }
         let expired = refusal("expired", "the request deadline passed before Draupnir could run it")
         guard now() <= deadline else { return expired }

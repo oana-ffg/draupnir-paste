@@ -79,12 +79,10 @@ enum Clipboard {
         }
     }
 
-    /// The copy to keep, or nil when there is nothing to keep: an empty
-    /// clipboard or an excluded copy. Throws `Unsupported` for content
+    /// The items admitted by the watcher. Returns nil for an empty clipboard. Throws `Unsupported` for content
     /// Draupnir does not read.
-    static func read(_ board: NSPasteboard) throws -> Clip? {
-        guard let items = board.pasteboardItems, let item = items.first,
-              items.allSatisfy({ excluded.isDisjoint(with: $0.types) }) else { return nil }
+    static func read(_ items: [NSPasteboardItem]) throws -> Clip? {
+        guard let item = items.first else { return nil }
         if item.types.contains(.fileURL) {
             // URL parsing only. Never resolve a path, load an icon, or stat a copied file.
             let paths = items.compactMap { value -> String? in

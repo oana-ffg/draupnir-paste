@@ -198,6 +198,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             case .unsupported: skip("In a format Draupnir does not keep.")
             case .backlog: skip("Arrived while earlier images were still being saved.")
             case .unknownOrigin: skip("Copied while no app could be named, so excluded apps could not be checked.")
+            case .localTimeout: skip("An app took too long to supply a copy. Copy it again.")
             case .remoteTimeout: skip("A Universal Clipboard copy took too long to arrive.")
             }
         case .access(.allowed), .access(.undecided): problems.clear(.clipboard)
