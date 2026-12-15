@@ -103,11 +103,9 @@ actor Thumbnails {
             return stored.data
         } catch let failure as CoreError where failure.code == .notFound {
             // The preview really is missing. Only now fetch the original.
-            struct Fetched: Decodable { let item: Clip }
-            let item = try bridge.call("get", ["id": id], as: Fetched.self).item
-            guard item.id == id, !item.isPrivate else { throw masked }
-            guard let original = item.data else { throw Problem("This clip contains no image.") }
-            let thumbnail = try ImageCapture.thumbnail(original: original)
+            let item = try bridge.attachment(id)
+            guard item.id == id, !item.isPrivate, Clip.imageKinds.contains(item.kind) else { throw masked }
+            let thumbnail = try ImageCapture.thumbnail(original: item.data)
             try Task.checkCancellation()
             try bridge.call("setThumbnail", ["id": id, "data": thumbnail.base64EncodedString()])
             try checkPrivacy(id)

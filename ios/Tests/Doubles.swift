@@ -72,12 +72,21 @@ final class Faults: @unchecked Sendable {
     private var planned: [String: CoreError] = [:]
 
     var bridge: Bridge {
-        Bridge { [self] request in
-            let op = (try JSONSerialization.jsonObject(with: request) as? [String: Any])?["op"] as? String ?? ""
+        Bridge(send: { [self] request, attachment in
+            let fields = try JSONSerialization.jsonObject(with: request) as? [String: Any]
+            let op = fields?["op"] as? String ?? ""
+            if op == "capture", let kind = fields?["kind"] as? String, Clip.imageKinds.contains(kind) {
+                Tests.expect(fields?["data"] == nil && attachment != nil, "Capture duplicated an image as JSON")
+            }
             if let failure = lock.withLock({ planned.removeValue(forKey: op) }) { throw failure }
-            return try Bridge.native.send(request)
-        }
+            return try Bridge.native.send(request, attachment)
+        }, attachment: { [self] id in
+            if let failure = lock.withLock({ planned.removeValue(forKey: "attachment") }) { throw failure }
+            return try Bridge.native.attachment(id)
+        })
     }
+
+    func clear(_ op: String) { lock.withLock { planned[op] = nil } }
 
     /// The next call of `op` fails with this error.
     func failNext(_ op: String, _ failure: CoreError) { lock.withLock { planned[op] = failure } }

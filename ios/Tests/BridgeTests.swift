@@ -114,13 +114,15 @@ extension Tests {
         let photos = try await core.page(query: "", board: .all, after: nil, limit: 2)
         expect(photos.count == 2 && photos.allSatisfy { $0.kind == "jpeg" && $0.isImage && $0.hasThumbnail })
         for photo in photos {
-            guard let data = try await core.item(photo.id, mode: "original").data else { fatalError("Missing image") }
+            rig.faults.failNext("get", CoreError(code: .error, message: "Must not use JSON to read images"))
+            guard let data = try await core.item(photo, mode: "original").data else { fatalError("Missing image") }
             expect(data.count <= ImageCapture.maxBytes)
             let stored = facts(data)
             expect(stored.type == UTType.jpeg.identifier && stored.width * stored.height <= ImageCapture.maxPixels)
             expect(stored.width * stored.height <= 12_500_000, "Conversion exceeded the working pixel budget")
             expect(stored.width > 3900 && stored.height > 2900)
         }
+        rig.faults.clear("get")
         return photos
     }
 
@@ -179,7 +181,7 @@ extension Tests {
         expect(imported.allSatisfy { (written...finished).contains($0.created) })
         expect(imported.filter(\.isImage).count == 1)
         var found: [String] = []
-        for clip in imported where !clip.isImage { found.append(try await core.item(clip.id, mode: "original").text) }
+        for clip in imported where !clip.isImage { found.append(try await core.item(clip, mode: "original").text) }
         expect(found.sorted() == texts.sorted())
         // The import ID is kept: the same files again add nothing.
         for (file, bytes) in zip(files, stored) { try bytes.write(to: file) }
@@ -229,7 +231,7 @@ extension Tests {
         let known = Set(start.map(\.id))
         let added = try await everything(core).filter { !known.contains($0.id) }
         expect(added.count == 1 && added[0].isPrivate)
-        expect(try await core.item(added[0].id, mode: "original").text == text)
+        expect(try await core.item(added[0], mode: "original").text == text)
 
         // A change while a share's import is under way.
         rig.recognition.script(.success("Coffee 4.50"))
@@ -489,11 +491,11 @@ extension Tests {
         let made = try await thumbnails.image(for: clip)
         expect(made.width == 256 && made.height == 512)
         expect(try await core.page(query: "", board: .all, after: nil).first { $0.id == id }?.hasThumbnail == true)
-        expect(try await core.item(id, mode: "original").data == png)
+        expect(try await core.item(clip, mode: "original").data == png)
         // A stale row says no thumbnail. A re-fetch must use the stored
         // preview even when getting the original is impossible.
         let faults = Faults()
-        faults.failNext("get", CoreError(code: .storageUnavailable, message: "No original"))
+        faults.failNext("attachment", CoreError(code: .storageUnavailable, message: "No original"))
         let stale = Thumbnails(bridge: faults.bridge)
         expect(try await stale.image(for: clip).width == 256)
         await stale.clear()
@@ -542,8 +544,10 @@ extension Tests {
         expect(try await core.page(query: "", board: .label("private"), after: nil).map(\.id) == [id])
         expect(try await core.page(query: "", board: .private, after: nil).allSatisfy(\.isPrivate))
         reject(.refused) { try Bridge.native.call("edit", ["id": id, "pinned": true, "label": secret]) }
-        let plain = try await core.item(id, mode: "plain")
-        let stripped = try await core.item(id, mode: "strip")
+        reject(.invalid) { _ = try Bridge.native.attachment(id) }
+        reject(.notFound) { _ = try Bridge.native.attachment(UUID().uuidString) }
+        let plain = try await core.item(found[0], mode: "plain")
+        let stripped = try await core.item(found[0], mode: "strip")
         expect(plain.text == text && stripped.text == "Hello from a café")
         expect(try await core.delete(id).isEmpty)
         expect(try await core.page(query: "café", board: .all, after: nil).isEmpty)

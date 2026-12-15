@@ -42,34 +42,65 @@ struct CoreProblem: Decodable, Hashable, Sendable {
     let message: String
 }
 
-/// The native bridge: one JSON request, one JSON reply. The core serializes
-/// calls itself, so any thread may call. Request and reply buffers are
-/// overwritten after use, since they can hold clip content and credentials.
-/// Tests replace `send` to run the app's logic without the Rust core.
+/// Image and rich-text bytes are borrowed for capture, or owned by one
+/// Rust allocation for the lifetime of the returned Data. Only metadata
+/// and small thumbnails travel through JSON.
 struct Bridge: Sendable {
     struct Empty: Decodable {}
+    struct Attachment: Sendable {
+        let id, kind: String
+        let isPrivate: Bool
+        let data: Data
+    }
 
-    let send: @Sendable (Data) throws -> Data
+    let send: @Sendable (Data, Data?) throws -> Data
+    let attachment: @Sendable (String) throws -> Attachment
 
-    static let native = Bridge { request in
+    private final class Buffer {
+        var bytes = DraupnirBytes()
+        deinit { draupnir_bytes_free(&bytes) }
+    }
+
+    private static func response(_ pointer: UnsafeMutablePointer<CChar>?) throws -> Data {
+        guard let pointer else { throw Problem("Draupnir's core is unavailable.") }
+        defer { draupnir_free(pointer) }
+        return Data(bytes: pointer, count: strlen(pointer))
+    }
+
+    static let native = Bridge(send: { request, attachment in
         var request = request
         request.append(0)
         defer { request.resetBytes(in: request.indices) }
-        let response = request.withUnsafeBytes { draupnir_call($0.baseAddress!.assumingMemoryBound(to: CChar.self)) }
-        guard let response else { throw Problem("Draupnir's core is unavailable.") }
-        let reply = Data(bytes: response, count: strlen(response))
-        draupnir_free(response)
-        return reply
-    }
+        return try request.withUnsafeBytes { bytes in
+            let json = bytes.baseAddress!.assumingMemoryBound(to: CChar.self)
+            guard let attachment else { return try response(draupnir_call(json)) }
+            return try attachment.withUnsafeBytes { data in
+                try response(draupnir_capture_bytes(json, data.bindMemory(to: UInt8.self).baseAddress, data.count))
+            }
+        }
+    }, attachment: { id in
+        struct Header: Decodable { let id, kind: String; let `private`: Bool }
+        let owner = Buffer()
+        var reply = try id.withCString { try response(draupnir_get_bytes($0, &owner.bytes)) }
+        defer { reply.resetBytes(in: reply.indices) }
+        if let failure = try CoreError(reply: reply) { throw failure }
+        let header = try JSONDecoder().decode(Header.self, from: reply)
+        guard header.id == id, let pointer = owner.bytes.data, owner.bytes.length > 0 else {
+            throw Problem("The attachment could not be verified.")
+        }
+        let data = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: pointer), count: owner.bytes.length,
+                        deallocator: .custom { [owner] _, _ in withExtendedLifetime(owner) {} })
+        return Attachment(id: header.id, kind: header.kind, isPrivate: header.private, data: data)
+    })
 
     @discardableResult
     func call<Reply: Decodable>(_ op: String, _ fields: [String: Any] = [:],
-                                as _: Reply.Type = Empty.self) throws -> Reply {
+                                attachment: Data? = nil, as _: Reply.Type = Empty.self) throws -> Reply {
         var request = fields
         request["op"] = op
         var data = try JSONSerialization.data(withJSONObject: request)
         defer { data.resetBytes(in: data.indices) }
-        var reply = try send(data)
+        var reply = try send(data, attachment)
         defer { reply.resetBytes(in: reply.indices) }
         if let failure = try CoreError(reply: reply) { throw failure }
         return try JSONDecoder().decode(Reply.self, from: reply)
@@ -91,18 +122,19 @@ enum Board: Equatable, Sendable {
 }
 
 struct Clip: Decodable, Identifiable, Sendable {
-    let id, kind, text, device, source, label, agent, purpose: String
+    let id, kind, device, source, label, agent, purpose: String
+    var text: String
     let created: Int64
     let pinned, remote: Bool
     /// A possible secret: kept on this device only, never synced, shown masked.
-    let isPrivate: Bool
+    var isPrivate: Bool
     /// A stored preview exists.
     let hasThumbnail: Bool
-    /// The full content, only in `get` replies.
-    let data: Data?
+    /// An original attachment fetched separately by ID.
+    var data: Data?
 
     private enum CodingKeys: String, CodingKey {
-        case id, kind, text, device, source, label, agent, purpose, created, pinned, remote, data
+        case id, kind, text, device, source, label, agent, purpose, created, pinned, remote
         case isPrivate = "private", hasThumbnail = "thumb"
     }
 
@@ -160,7 +192,6 @@ struct Capture: Sendable {
     var fields: [String: Any] {
         var fields: [String: Any] = ["importId": importId, "source": source, "created": created, "kind": kind]
         if let text { fields["text"] = text }
-        if let data { fields["data"] = data.base64EncodedString() }
         if let thumbnail { fields["thumb"] = thumbnail.base64EncodedString() }
         if let ocr { fields["ocr"] = ocr }
         if isPrivate { fields["private"] = true }
@@ -251,9 +282,33 @@ actor Core {
         return try bridge.call("boards", as: Boards.self).labels
     }
 
-    func item(_ id: String, mode: String) throws -> Clip {
+    func item(_ row: Clip, mode: String) throws -> Clip {
         struct Fetched: Decodable { let item: Clip }
-        return try bridge.call("get", ["id": id, "mode": mode], as: Fetched.self).item
+        func fetch(_ mode: String) throws -> Clip {
+            let item = try bridge.call("get", ["id": row.id, "mode": mode], as: Fetched.self).item
+            guard item.id == row.id, item.kind == (mode == "original" ? row.kind : "text") else {
+                throw Problem("This item changed. Refresh history and try again.")
+            }
+            return item
+        }
+        let rich = row.kind == "html" || row.kind == "rtf"
+        guard mode == "original", row.isImage || rich else { return try fetch(mode) }
+        var result = row
+        // Rich text may have only a plain fallback. Keep both when available.
+        if rich {
+            let plain = try fetch("plain")
+            result.text = plain.text
+            result.isPrivate = result.isPrivate || plain.isPrivate
+        }
+        do {
+            let blob = try bridge.attachment(row.id)
+            guard blob.id == row.id, blob.kind == row.kind else { throw Problem("The attachment changed.") }
+            result.isPrivate = result.isPrivate || blob.isPrivate
+            result.data = blob.data
+        } catch let failure as CoreError where rich && failure.code == .invalid && !result.text.isEmpty {
+            return result
+        }
+        return result
     }
 
     func edit(_ id: String, pinned: Bool, label: String) throws {
@@ -466,7 +521,7 @@ actor Core {
         catch CocoaError.fileReadNoSuchFile { return .discarded }
         if let fence, try fence != outbox.generation() { return .held }
         struct Captured: Decodable { let id: String?; let `class`: String; let duplicate: Bool? }
-        let captured = try bridge.call("capture", capture.fields, as: Captured.self)
+        let captured = try bridge.call("capture", capture.fields, attachment: capture.data, as: Captured.self)
         approved.remove(Outbox.id(of: url))
         // Replaying the same import ID only completes cleanup. A duplicate
         // with an ID reconciled the existing clip and reports its new class.

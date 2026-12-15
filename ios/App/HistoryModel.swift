@@ -348,7 +348,7 @@ final class HistoryModel: ObservableObject {
         defer { copying = false }
         if clip.isPrivate { guard await unlock() else { return } }
         do {
-            let item = try await core.item(clip.id, mode: mode)
+            let item = try await core.item(clip, mode: mode)
             guard active else { throw Problem("Return to Draupnir to copy this item.") }
             var representations: [String: Any] = [:]
             if !item.text.isEmpty { representations[UTType.utf8PlainText.identifier] = item.text }
