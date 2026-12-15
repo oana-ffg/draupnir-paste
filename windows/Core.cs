@@ -114,9 +114,10 @@ internal static class Core
         finally { Gate.Release(); }
     }
 
-    public static Task<string> AgentAsync(string request) => Serialized(() =>
+    public static Task<string> AgentAsync(string request, Func<string?>? beforeDispatch = null) => Serialized(() =>
     {
         if (request.Contains('\0')) throw new InvalidDataException("Invalid agent request.");
+        if (beforeDispatch?.Invoke() is { } refusal) return refusal;
         nint reply = draupnir_agent(request);
         try { return Marshal.PtrToStringUTF8(reply) ?? throw new InvalidDataException("Missing reply."); }
         finally { if (reply != 0) draupnir_free(reply); }
