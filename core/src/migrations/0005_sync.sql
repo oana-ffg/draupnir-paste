@@ -1,5 +1,9 @@
 -- Sync review fixes. Version 5.
 
+-- Authenticated reference to the immutable envelope. NULL for records
+-- acquired by older software, until the first verified rescan or upload.
+ALTER TABLE versions ADD COLUMN content TEXT;
+
 -- Fields a queued upload changes (1 date, 2 pin, 4 label). In a merge with a
 -- concurrent remote version the others take the remote value. NULL for
 -- uploads queued before: they merge without dropping a pin or label.
