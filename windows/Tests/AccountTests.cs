@@ -142,11 +142,41 @@ internal static class AccountTests
         Require(blocked.Interrupted && !blocked.Active, "Failed self-revoke save cannot re-enable traffic after restart");
     }
 
+    private static async Task EnrollmentAsync(string folder)
+    {
+        var profile = new ProfileStore(folder, new Protector());
+        var first = Paired();
+        string digest = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        bool accepted = false;
+        AccountCoordinator Open() => new(profile, request =>
+        {
+            if (JsonSerializer.SerializeToElement(request).Text("op") == "bootstrap")
+                return Task.FromResult(JsonSerializer.SerializeToElement(new { config = first.SyncConfig, deviceId = first.DeviceId, digest }));
+            if (!accepted) throw new CoreException(CoreCode.Unauthorized, "Rejected.");
+            return Task.FromResult(JsonSerializer.SerializeToElement(new { items = Array.Empty<string>() }));
+        }, TimeProvider.System);
+        var account = Open();
+        await account.EnrollAsync("https://example.test", false, account.Generation);
+        await account.SetEnabledAsync(true, account.Generation);
+        string code = await FailureCode(() => account.RequestAsync("sync", account.Generation));
+        account = Open();
+        Require(!account.Revoked && !account.Active && !account.Value.SyncEnabled && account.Value.EnrollmentDigest == digest &&
+            code == "not_enrolled", "A premature enable must leave the fingerprint and re-enable action available");
+        await account.SetEnabledAsync(true, account.Generation);
+        accepted = true;
+        await account.RequestAsync("devices", account.Generation);
+        accepted = false;
+        account = Open();
+        Require(await FailureCode(() => account.RequestAsync("sync", account.Generation)) == CoreCode.Unauthorized &&
+            Open().Revoked, "Only a previously accepted first-device credential is revoked");
+    }
+
     internal static async Task RunAsync()
     {
         var root = Directory.CreateTempSubdirectory("Account-");
         try
         {
+            await EnrollmentAsync(root.CreateSubdirectory("enrollment").FullName);
             await FailedWritesAsync(root.CreateSubdirectory("write-faults").FullName);
             var profile = new ProfileStore(root.FullName, new Protector());
             var paired = profile.SaveSettings(Paired());

@@ -15,6 +15,7 @@ internal sealed record AccountLedger
     public HashSet<string> Forgotten { get; init; } = [];
     public HashSet<string> Revoked { get; init; } = [];
     public Dictionary<string, DateTimeOffset> Retry { get; init; } = [];
+    public string? Accepted { get; init; }
     public string? Disabled { get; init; }
     public string? Pending { get; init; }
 }
@@ -36,6 +37,7 @@ internal sealed class AccountCoordinator
     internal long Generation { get; private set; }
     internal bool Review => Value.ReviewRequired;
     internal bool Revoked => credential != null && ledger.Revoked.Contains(credential);
+    internal bool Enrolling => Value.EnrollmentDigest != null && credential != ledger.Accepted && !Revoked;
     internal bool Interrupted => ledger.Pending != null;
     internal bool MaintenanceAllowed => !Review && !Interrupted && !closing;
     internal bool Active => MaintenanceAllowed && !Revoked && Value.SyncEnabled && credential != null;
@@ -173,12 +175,25 @@ internal sealed class AccountCoordinator
             try { reply = await call(new { op, config = Value.SyncConfig, deviceId }); }
             catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
             {
+                if (Enrolling)
+                {
+                    Generation++;
+                    Value = Value with { SyncEnabled = false };
+                    Record(ledger with { Disabled = token });
+                    try { Value = store.SaveSettings(Value); }
+                    finally { Changed?.Invoke(); }
+                    throw new CoreException("not_enrolled", "Enroll the device ID and fingerprint on the Worker, then enable sync again.");
+                }
                 ledger.Revoked.Add(token);
                 Generation++;
                 Record(ledger);
                 Changed?.Invoke();
                 throw;
             }
+            // A throttled pull may not have reached authentication. A server
+            // timestamp proves the pull succeeded before a subsequent throttle.
+            if (Enrolling && (op != "sync" || reply.Number("serverTime") > 0 || SyncReport.RetryAfter(reply) == null))
+                Record(ledger with { Accepted = token });
             // Even a superseded request can carry a server restriction for this account.
             if (SyncReport.RetryAfter(reply) is { } wait)
             {

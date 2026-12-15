@@ -324,6 +324,8 @@ internal sealed class App : Application
                 new("Forget pairing…", () => ForgetPairingAsync(null)));
         }
         else if (SyncActive) RequestSync(SyncTrigger.Now);
+        else if (Account.Enrolling)
+            SyncStatus = "Enroll the device ID and fingerprint on the Worker before enabling sync.";
     }
 
     internal static async Task ReviewAsync()

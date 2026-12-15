@@ -577,11 +577,11 @@ internal partial class SettingsWindow : Window
         Status.Text = "Enroll on the Worker before enabling sync.";
     });
 
-    private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(() =>
+    private void ShowEnrollment(object sender, RoutedEventArgs e) => Run(async () =>
     {
+        await AuthenticateAsync();
         if (Current.EnrollmentDigest is { } digest && Current.DeviceId is { } id)
             Dialogs.Enrollment(this, Desktop, id, digest, command);
-        return Task.CompletedTask;
     });
 
     // The pairing code (or a full configuration from a recovery copy) is only the input: the core
