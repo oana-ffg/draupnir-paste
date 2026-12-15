@@ -21,7 +21,7 @@ internal sealed class App : Application
 {
     internal const string StartupProblem = "startup";
     private const string VaultProblem = "vault", SyncProblem = "sync",
-        MaintainProblem = "maintain-failed", UpdateProblem = "updates", OldHelloKeyProblem = "old-hello-key", CliPathProblem = "cli-path";
+        MaintainProblem = "maintain-failed", UpdateFeedProblem = "updates", UpdatePackageProblem = "update-package", OldHelloKeyProblem = "old-hello-key", CliPathProblem = "cli-path";
 
     private static readonly ProfileStore store = new(ProfileStore.DefaultRoot, new UserDataProtector());
     private static Drawer drawer = null!;
@@ -514,10 +514,11 @@ internal sealed class App : Application
 
     // Why this copy cannot update itself, or null when it can.
     internal static string? UpdatesUnavailable =>
-        UpdateTrust.Unavailable(UpdateTrust.EmbeddedKey, VelopackLocator.Current.CurrentlyInstalledVersion);
+        UpdateTrust.Unavailable(UpdateTrust.EmbeddedKey, VelopackLocator.Current.CurrentlyInstalledVersion, VelopackLocator.Current.IsPortable);
 
     // Check the signed GitHub feed and, after the person agrees, install a verified package. Any
-    // failed check leaves the installed version and a problem that names the check.
+    // failed check leaves the installed version and a problem that names the check. A refused
+    // package stays listed until a package verifies or no update is offered.
     internal static async Task CheckUpdates(bool manual = false)
     {
         if (updating || (!manual && !Preferences.Updates)) return;
@@ -526,43 +527,67 @@ internal sealed class App : Application
             if (manual) Notice(reason);
             return;
         }
-        var locator = VelopackLocator.Current;
         updating = true;
         try
         {
-            var manager = new UpdateManager(new SignedUpdateSource(UpdateTrust.EmbeddedKey!, locator.CurrentlyInstalledVersion!, web));
-            var update = await manager.CheckForUpdatesAsync();
-            Problems.Clear(UpdateProblem);
+            var locator = VelopackLocator.Current;
+            SignedUpdateSource source;
+            UpdateManager manager;
+            UpdateInfo? update;
+            try
+            {
+                source = new SignedUpdateSource(UpdateTrust.EmbeddedKey!, locator.CurrentlyInstalledVersion!, web, UpdateDeadlines.Default);
+                manager = new UpdateManager(source);
+                update = await manager.CheckForUpdatesAsync();
+            }
+            catch (Exception ex)
+            {
+                ReportUpdate(UpdateFeedProblem, ex);
+                return;
+            }
+            Problems.Clear(UpdateFeedProblem);
             if (update == null)
             {
+                Problems.Clear(UpdatePackageProblem);
                 if (manual) Notice("This version is up to date.");
                 return;
             }
             if (!Dialogs.Confirm(null, $"Download version {update.TargetFullRelease.Version} from GitHub and restart now?")) return;
-            // Velopack applies a package already in its folder without downloading it, and so
-            // without the checks in SignedUpdateSource.
-            string packages = locator.PackagesDir ?? throw new InvalidOperationException("Velopack has no packages folder.");
-            File.Delete(Path.Combine(packages, update.TargetFullRelease.FileName));
-            await manager.DownloadUpdatesAsync(update);
+            try
+            {
+                string packages = locator.PackagesDir ?? throw new InvalidOperationException("Velopack has no packages folder.");
+                string package = Path.Combine(packages, update.TargetFullRelease.FileName);
+                // Velopack applies a package already in its folder without downloading it, and so
+                // without the checks in SignedUpdateSource; VerifyStaged also catches one it reused.
+                File.Delete(package);
+                await manager.DownloadUpdatesAsync(update);
+                source.VerifyStaged(update.TargetFullRelease, package);
+            }
+            catch (Exception ex)
+            {
+                ReportUpdate(UpdatePackageProblem, ex);
+                return;
+            }
+            Problems.Clear(UpdatePackageProblem);
             StopDesktop();
             try { manager.ApplyUpdatesAndRestart(update); }
-            catch
+            catch (Exception ex)
             {
                 tray = new TrayIcon(drawer);
                 drawer.RegisterShortcut();
                 if (servicesStarted) drawer.Start();
-                throw;
+                ReportUpdate(UpdatePackageProblem, ex);
             }
-        }
-        catch (UpdateRejectedException ex)
-        {
-            Problems.Report(UpdateProblem, CoreCode.Error, "Update refused. " + ex.Message + " The installed version stays.",
-                new("Check again", () => CheckUpdates(manual: true)));
-        }
-        catch (Exception ex)
-        {
-            Problems.Report(UpdateProblem, CoreCode.Error, "Update failed. " + ex.Message, Problems.Dismiss(UpdateProblem));
         }
         finally { updating = false; }
     }
+
+    // Every update failure can be retried; a refusal keeps the installed version.
+    private static void ReportUpdate(string key, Exception ex) =>
+        Problems.Report(key, CoreCode.Error, ex switch
+        {
+            UpdateRejectedException => "Update refused. " + ex.Message + " The installed version stays.",
+            TimeoutException => "Update stopped. " + ex.Message + " Try again later.",
+            _ => "Update failed. " + ex.Message
+        }, new("Check again", () => CheckUpdates(manual: true)));
 }

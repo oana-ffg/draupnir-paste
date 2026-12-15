@@ -1,19 +1,22 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Xml;
+using System.Xml.Linq;
 using Org.BouncyCastle.Crypto.Parameters;
 using Velopack;
 
 namespace Draupnir;
 
 // The checks a Windows update must pass, in order (docs/releases.md, "Update trust").
-internal enum UpdateCheck { FeedSignature, Feed, PackageSize, PackageHash, PackageSignature }
+internal enum UpdateCheck { FeedSignature, Feed, PackageSize, PackageHash, PackageSignature, PackageManifest }
 
 // An update failed one of the checks. Message names what failed, for the problems list.
 internal sealed class UpdateRejectedException(UpdateCheck check, string message) : Exception(message)
@@ -27,6 +30,10 @@ internal static partial class UpdateTrust
     internal const string PackageId = "Draupnir.Paste";
     // Far above a real package; bounds what a signed but faulty feed can make the app download.
     internal const long MaxPackageSize = 512L * 1024 * 1024;
+    // vpk's manifests are under 4 KiB.
+    private const int MaxManifest = 64 * 1024;
+    // Where vpk puts the manifest again for the installed app; Velopack reads the version from it.
+    private const string InstalledManifest = "lib/app/sq.version";
 
     // The key from the csproj's UpdatePublicKey metadata, or null when the build has none.
     internal static byte[]? EmbeddedKey => ParseKey(typeof(UpdateTrust).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
@@ -35,10 +42,10 @@ internal static partial class UpdateTrust
     // Standard padded Base64 of exactly 32 bytes, as Sparkle's generate_keys -p prints it.
     internal static byte[]? ParseKey(string? text) => text != null && KeyText().IsMatch(text) ? Convert.FromBase64String(text) : null;
 
-    // Why this copy cannot update itself, or null when it can.
-    internal static string? Unavailable(byte[]? key, SemanticVersion? installed) =>
+    // Why this copy cannot update itself, or null when it can. A portable copy has a version too.
+    internal static string? Unavailable(byte[]? key, SemanticVersion? installed, bool portable) =>
         key == null ? "This build has no update signing key, so it cannot verify updates and does not look for them."
-        : installed == null ? "This copy was not installed with Draupnir's setup program, so it cannot update itself."
+        : installed == null || portable ? "This copy was not installed with Draupnir's setup program, so it cannot update itself."
         : null;
 
     // Check the feed's signature over its raw bytes. Runs before anything parses the feed.
@@ -75,7 +82,8 @@ internal static partial class UpdateTrust
         }
     }
 
-    // Check a downloaded package against its entry in the verified feed and its own signature.
+    // Check a downloaded package against its entry in the verified feed, its own signature and the
+    // manifests inside it, which decide what Velopack installs.
     internal static void VerifyPackage(byte[] key, VelopackAsset asset, string path, byte[] signatureFile)
     {
         byte[] data = File.ReadAllBytes(path);
@@ -88,7 +96,55 @@ internal static partial class UpdateTrust
         if (!Verify(key, data, Signature(signatureFile, UpdateCheck.PackageSignature, asset.FileName)))
             throw new UpdateRejectedException(UpdateCheck.PackageSignature,
                 $"The signature of {asset.FileName} does not match this build's update key.");
+        VerifyManifests(asset, data);
     }
+
+    // A release must install as the app and version its signed feed entry names: Velopack reads
+    // the first .nuspec it finds, and the installed copy reads lib/app/sq.version.
+    private static void VerifyManifests(VelopackAsset asset, byte[] package)
+    {
+        try
+        {
+            using var zip = new ZipArchive(new MemoryStream(package), ZipArchiveMode.Read);
+            var manifests = zip.Entries.Where(entry => entry.FullName.EndsWith(".nuspec", StringComparison.OrdinalIgnoreCase)).ToList();
+            if (manifests is not [{ FullName: PackageId + ".nuspec" } manifest])
+                throw BadManifest(asset, $"it must hold one manifest, {PackageId}.nuspec, at its root");
+            // Windows ignores case and zip tools write either slash, so all of these would become the same file.
+            if (zip.Entries.Where(entry => entry.FullName.Replace('\\', '/').Equals(InstalledManifest, StringComparison.OrdinalIgnoreCase))
+                    .ToList() is not [var installed])
+                throw BadManifest(asset, $"it must hold one {InstalledManifest}");
+            foreach (var entry in new[] { manifest, installed })
+            {
+                var (id, version) = Manifest(entry);
+                if (id != PackageId || !VersionText().IsMatch(version) || SemanticVersion.Parse(version) != asset.Version)
+                    throw BadManifest(asset, $"{entry.FullName} names {id} {version}, not {PackageId} {asset.Version} as the signed feed does");
+            }
+        }
+        catch (Exception ex) when (ex is InvalidDataException or XmlException)
+        {
+            throw BadManifest(asset, "its manifest cannot be read");
+        }
+    }
+
+    // The id and version of a NuGet manifest, in any nuspec schema; no DTDs.
+    private static (string Id, string Version) Manifest(ZipArchiveEntry entry)
+    {
+        if (entry.Length > MaxManifest) throw new InvalidDataException("The manifest is too large.");
+        using var reader = XmlReader.Create(entry.Open(), new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = MaxManifest
+        });
+        var root = XDocument.Load(reader).Root;
+        var metadata = root?.Name.LocalName == "package" ? root.Elements().Where(element => element.Name.LocalName == "metadata").ToList() : [];
+        if (metadata is not [var fields]) throw new InvalidDataException("The manifest has no metadata.");
+        string Single(string name) => fields.Elements().Where(element => element.Name.LocalName == name).ToList() is [var field]
+            ? field.Value.Trim()
+            : throw new InvalidDataException($"The manifest needs one {name}.");
+        return (Single("id"), Single("version"));
+    }
+
+    private static UpdateRejectedException BadManifest(VelopackAsset asset, string detail) =>
+        new(UpdateCheck.PackageManifest, $"{asset.FileName} was refused: {detail}.");
 
     // A .sig file: one line of standard padded Base64 for a 64-byte signature, then a newline.
     private static byte[] Signature(byte[] file, UpdateCheck check, string what)
