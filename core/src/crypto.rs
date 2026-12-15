@@ -1,6 +1,6 @@
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::Aead};
+use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::AeadInPlace};
 use crypto_box::{PublicKey, SecretKey};
 use rand::{RngCore, rngs::OsRng};
 use serde_json::{Value, json};
@@ -27,32 +27,34 @@ pub fn pair() -> Value {
 pub fn encrypt(k: &[u8; 32], data: &[u8], context: &str) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];
     OsRng.fill_bytes(&mut nonce);
-    let mut result = nonce.to_vec();
-    let cipher = XChaCha20Poly1305::new(k.into());
-    result.extend(
-        cipher
-            .encrypt(
-                XNonce::from_slice(&nonce),
-                chacha20poly1305::aead::Payload {
-                    msg: data,
-                    aad: context.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow::anyhow!("encryption failed"))?,
-    );
-    Ok(result)
+    // Keep only one attachment-sized allocation besides the caller's bytes.
+    // The wire layout remains nonce || ciphertext || tag.
+    let mut result = Zeroizing::new(Vec::with_capacity(data.len() + 40));
+    result.extend_from_slice(&nonce);
+    result.extend_from_slice(data);
+    let tag = XChaCha20Poly1305::new(k.into())
+        .encrypt_in_place_detached(
+            XNonce::from_slice(&nonce),
+            context.as_bytes(),
+            &mut result[24..],
+        )
+        .map_err(|_| anyhow::anyhow!("encryption failed"))?;
+    result.extend_from_slice(&tag);
+    Ok(std::mem::take(&mut *result))
 }
 pub fn decrypt(k: &[u8; 32], data: &[u8], context: &str) -> Result<Vec<u8>> {
     ensure!(data.len() >= 40, "truncated ciphertext");
+    let (body, tag) = data.split_at(data.len() - 16);
+    let mut result = Zeroizing::new(body[24..].to_vec());
     XChaCha20Poly1305::new(k.into())
-        .decrypt(
-            XNonce::from_slice(&data[..24]),
-            chacha20poly1305::aead::Payload {
-                msg: &data[24..],
-                aad: context.as_bytes(),
-            },
+        .decrypt_in_place_detached(
+            XNonce::from_slice(&body[..24]),
+            context.as_bytes(),
+            &mut result,
+            tag.into(),
         )
-        .map_err(|_| anyhow::anyhow!("authentication failed"))
+        .map_err(|_| anyhow::anyhow!("authentication failed"))?;
+    Ok(std::mem::take(&mut *result))
 }
 pub fn seal(public: [u8; 32], data: &[u8]) -> Result<Vec<u8>> {
     PublicKey::from(public)
