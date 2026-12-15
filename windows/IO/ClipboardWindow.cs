@@ -81,7 +81,6 @@ internal sealed class ClipboardWindow : IClipboardSystem
     public nint OwnerWindow => NativeClipboard.Owner;
     public bool Owned => NativeClipboard.Owner == Handle;
     public bool InUse => NativeClipboard.InUse;
-    public uint Requester() => NativeClipboard.Requester();
     public uint Register(string name) => NativeClipboard.Register(name);
     public bool TryOpen() => NativeClipboard.TryOpen(Handle);
     public bool Close() => NativeClipboard.Close();

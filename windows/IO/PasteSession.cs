@@ -36,8 +36,10 @@ internal enum Settlement
 
 internal enum SettleResult
 {
-    // The settlement was written.
+    // The clipboard was restored or the confirmed clip was kept.
     Done,
+    // Draupnir successfully removed the offer over an unrestorable clipboard.
+    Cleared,
     // Someone else replaced the offer; it was left alone.
     Superseded,
     // The settlement could not be written; a sensitive offer was cleared instead.
@@ -48,7 +50,6 @@ internal enum SettleResult
 
 internal interface IPasteTarget
 {
-    uint ProcessId { get; }
     // A target that runs with higher privileges than Draupnir cannot receive its keystrokes.
     bool Elevated();
     // activate: bring the target forward and wait until it is in front. Otherwise it must already
@@ -106,7 +107,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
         IPasteTarget target, bool activate, DateTimeOffset deadline, CancellationToken token)
     {
         var settlement = prior.Unrestorable == null ? Settlement.Restore : sensitive ? Settlement.Clear : Settlement.Keep;
-        var offer = clipboard.Prepare(prior, payload, sensitive, target.ProcessId);
+        var offer = clipboard.Prepare(prior, payload, sensitive);
         try
         {
             token.ThrowIfCancellationRequested();
@@ -137,11 +138,16 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
                 }
                 finally
                 {
+                    // Consent to paste and keep a clip does not authorize Copy if input fails.
                     if (!sent && settlement == Settlement.Keep) settlement = Settlement.Clear;
                     cleanup = await clipboard.SettleAsync(offer, settlement, timings.Restore);
                 }
             }
             catch (PasteRefusedException ex) when (!sent) { throw ex.After(cleanup); }
+            catch (OperationCanceledException) when (!sent && cleanup == SettleResult.Cleared)
+            {
+                throw new PasteRefusedException(PasteRefusal.Cancelled, "The paste was cancelled.", cleanup);
+            }
             catch (OperationCanceledException) when (!sent && cleanup is SettleResult.Failed or SettleResult.Pending)
             {
                 throw new PasteRefusedException(PasteRefusal.Expired, "The paste was cancelled and the clipboard could not be restored.", cleanup);
@@ -149,7 +155,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
             return new(cleanup switch
             {
                 SettleResult.Done when settlement == Settlement.Keep => "kept",
-                SettleResult.Done when settlement == Settlement.Clear => "cleared",
+                SettleResult.Cleared => "cleared",
                 SettleResult.Done => "restored",
                 SettleResult.Superseded => "superseded",
                 _ => "restore_failed"

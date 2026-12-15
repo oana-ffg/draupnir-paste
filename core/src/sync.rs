@@ -554,12 +554,18 @@ impl Store {
 
     /// Write `id`'s attachment again, encrypted for `new_id`.
     fn copy_attachment(&self, id: &str, new_id: &str) -> Result<()> {
-        let bytes = store::read_attachment(&self.db, &self.blobs, &self.key, id)?;
+        let bytes = Zeroizing::new(store::read_attachment(
+            &self.db,
+            &self.blobs,
+            &self.key,
+            id,
+        )?);
         archive::stage(
             &self.db,
             &store::attachment(&self.db, &self.blobs, id)?.with_file_name(new_id),
-            &[&encrypt(&self.key, &bytes, new_id)?],
-        )
+            &encrypt(&self.key, &bytes, new_id)?,
+        )?;
+        Ok(())
     }
 
     /// Give a clip a new ID, moving its attachment. Commits with `tx`'s other
@@ -683,13 +689,13 @@ impl Store {
         Ok(())
     }
 
-    /// Make a clip local-only inside the caller's transaction, for example
+    /// Make a clip private inside the caller's transaction, for example
     /// when it is reclassified as private or moved to the vault. Uploads still
     /// queued for it are dropped. If it may have reached the relay, a signed
     /// deletion removes it there and on every peer, archives included, and the
     /// archived copy here goes now. Even an unacknowledged put may already
     /// be in flight, so treat syncable history as potentially replicated.
-    /// Call it before removing the clip or after changing its class:
+    /// Call it before removing the clip or to demote it in place:
     /// `Store::withdraw(&tx, self.archive.as_deref(), id)`.
     pub(crate) fn withdraw(
         tx: &rusqlite::Connection,
@@ -703,7 +709,10 @@ impl Store {
                  UNION ALL SELECT 1 FROM pending WHERE id=?1",
             )?
             .exists([id])?;
-        tx.execute("UPDATE clips SET syncable=0,hoardable=0 WHERE id=?", [id])?;
+        tx.execute(
+            "UPDATE clips SET private=1,visible=0,seen=0,syncable=0,hoardable=0 WHERE id=?",
+            [id],
+        )?;
         tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
             let root = archive.context("archive unconfigured")?;
@@ -810,12 +819,40 @@ impl Store {
         Ok(())
     }
 
+    /// A snapshot or a rejected upload may be the only indication that
+    /// the relay retired this ID. Keep the stale version until rekeying
+    /// succeeds. In particular, never send a metadata edit against it.
+    fn retire_or_defer(&mut self, root: &[u8; 32], id: &str) -> Result<()> {
+        match self.retired(root, id) {
+            Ok(()) => {
+                self.db.execute("DELETE FROM versions WHERE id=?", [id])?;
+            }
+            Err(error) if reason(&error) == Some(STORAGE) => {
+                self.db
+                    .execute("UPDATE versions SET stale=1 WHERE id=?", [id])?;
+                if self.blobs_ready()
+                    || self
+                        .db
+                        .prepare("SELECT 1 FROM clips WHERE id=? AND spooled>0")?
+                        .exists([id])?
+                {
+                    self.defer_upload(id)?;
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     fn finish_snapshot(&mut self, root: &[u8; 32]) -> Result<()> {
         let restore = self.setting("restore")?.is_some();
         let gone = self
             .db
-            .prepare("SELECT id FROM versions WHERE stale")?
-            .query_map([], |r| r.get::<_, String>(0))?
+            .prepare(
+                "SELECT id FROM versions v WHERE stale AND (?1 OR NOT EXISTS(
+                SELECT 1 FROM pending p WHERE p.id=v.id AND p.retry_at>?2))",
+            )?
+            .query_map(params![restore, now()], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in gone {
             if restore {
@@ -828,15 +865,10 @@ impl Store {
                 if local {
                     store::queue_put(&self.db, &id, 0)?;
                 }
+                self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
             } else {
-                match self.retired(root, &id) {
-                    Ok(()) => {}
-                    // A reissue needs its attachment. Finish it next time.
-                    Err(error) if reason(&error) == Some(STORAGE) => continue,
-                    Err(error) => return Err(error),
-                }
+                self.retire_or_defer(root, &id)?;
             }
-            self.db.execute("DELETE FROM versions WHERE id=?", [&id])?;
         }
         self.db
             .execute("DELETE FROM settings WHERE k='restore'", [])?;
@@ -851,33 +883,31 @@ impl Store {
 
     fn finish_upload(&mut self, root: &[u8; 32], upload: &Upload, accepted: bool) -> Result<()> {
         if !accepted {
-            self.retired(root, &upload.id)?;
+            return self.retire_or_defer(root, &upload.id);
         }
         let tx = self.db.transaction()?;
         tx.execute(
             "DELETE FROM pending WHERE id=? AND nonce=?",
             params![upload.id, upload.nonce],
         )?;
-        if accepted {
-            // Whatever was set aside for this ID is older than this version.
-            tx.execute("DELETE FROM unapplied WHERE id=?", [&upload.id])?;
-            if upload.cipher.is_some() {
-                tx.execute(
-                    "INSERT INTO versions(id,nonce,content) VALUES(?1,?2,?3)
+        // Whatever was set aside for this ID is older than this version.
+        tx.execute("DELETE FROM unapplied WHERE id=?", [&upload.id])?;
+        if upload.cipher.is_some() {
+            tx.execute(
+                "INSERT INTO versions(id,nonce,content) VALUES(?1,?2,?3)
                      ON CONFLICT(id) DO UPDATE SET nonce=?2,stale=0,received=0,content=?3",
-                    params![
-                        upload.id,
-                        upload.nonce,
-                        serde_json::to_string(&upload.content)?
-                    ],
-                )?;
-            } else {
-                tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
-                    params![upload.id, now()],
-                )?;
-            }
+                params![
+                    upload.id,
+                    upload.nonce,
+                    serde_json::to_string(&upload.content)?
+                ],
+            )?;
+        } else {
+            tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
+            tx.execute(
+                "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
+                params![upload.id, now()],
+            )?;
         }
         tx.commit()?;
         Ok(())
@@ -1003,6 +1033,15 @@ impl Store {
         self.put_setting("cursor", &cursor.to_string())
     }
 
+    fn defer_upload(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE pending SET failures=failures+1,retry_at=?2+(60<<min(failures,6))
+             WHERE id=?1 AND op='put'",
+            params![id, now()],
+        )?;
+        Ok(())
+    }
+
     /// The next pending operation, except those in `skip`. Uploads that keep
     /// meeting conflicts go last. Attachments wait while
     /// their storage is offline; text still syncs. Operations on the history
@@ -1019,7 +1058,7 @@ impl Store {
                  WHERE (p.op='delete' OR v.content IS NOT NULL OR ?1 OR c.spooled>0 OR NOT coalesce(c.blob,0)) AND p.retry_at<=?3
                  AND p.nonce NOT IN (SELECT value FROM json_each(?2))
                  AND NOT EXISTS(SELECT 1 FROM detached d WHERE d.id=p.id)
-                 AND (p.op='delete' OR ((c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
+                 AND (p.op='delete' OR (NOT coalesce(v.stale,0) AND (c.syncable OR (p.expired_created IS NOT NULL AND v.nonce IS NOT NULL))
                    AND NOT EXISTS(SELECT 1 FROM unapplied u WHERE u.id=p.id)))
                  ORDER BY p.op='delete' DESC,p.conflicts>2,p.failures,coalesce(c.blob,0),p.conflicts,p.rowid
                  LIMIT 1",
@@ -1047,11 +1086,7 @@ impl Store {
         match self.prepare_upload(root, &id, &nonce, &op) {
             Ok(upload) => Ok(Preparation::Ready(upload)),
             Err(error) if reason(&error).is_some() => {
-                self.db.execute(
-                    "UPDATE pending SET failures=failures+1,retry_at=?2+(60<<min(failures,6))
-                     WHERE id=?1",
-                    params![id, now()],
-                )?;
+                self.defer_upload(&id)?;
                 Ok(Preparation::Deferred)
             }
             Err(error) => Err(error),
@@ -1062,13 +1097,30 @@ impl Store {
     // remove are known to be unpinned and unlabelled. A concurrent change
     // to the other field still wins.
     fn merge_expired(&self, id: &str, value: &mut Value) -> Result<()> {
-        if let Some((edits,created,grace))=self.db.query_row(
-            "SELECT edits,expired_created,expired_grace FROM pending WHERE id=? AND op='put' AND expired_created IS NOT NULL",
-            [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?))).optional()? {
-            if edits & store::EDIT_PIN!=0 {value["pinned"]=json!(false);}
-            if edits & store::EDIT_LABEL!=0 {value["label"]=json!("");}
-            value["created"]=json!(created.max(value["created"].as_i64().unwrap_or_default()));
-            value["grace"]=json!(grace.max(value["grace"].as_i64().unwrap_or_default()));
+        let remaining = self
+            .db
+            .query_row(
+                "SELECT edits,expired_created,expired_grace FROM pending
+             WHERE id=? AND op='put' AND expired_created IS NOT NULL",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((edits, created, grace)) = remaining {
+            if edits & store::EDIT_PIN != 0 {
+                value["pinned"] = json!(false);
+            }
+            if edits & store::EDIT_LABEL != 0 {
+                value["label"] = json!("");
+            }
+            value["created"] = json!(created.max(value["created"].as_i64().unwrap_or_default()));
+            value["grace"] = json!(grace.max(value["grace"].as_i64().unwrap_or_default()));
         }
         Ok(())
     }
@@ -1856,15 +1908,26 @@ impl<'h, H: Host> Session<'h, H> {
                 None => return Err(error),
             },
         };
-        let (quarantined,overdue)=self.host.store(|db|{
+        let (quarantined, overdue) = self.host.store(|db| {
             if db.clock_skewed()? {
-                report.problems.push(problem("clock_skew","This device's clock differs from the relay's by more than an hour. Local expiry is paused until a sync confirms the time."));
+                report.problems.push(problem(
+                    "clock_skew",
+                    "This device's clock differs from the relay's by more than an hour. \
+                     Local expiry is paused until a sync confirms the time.",
+                ));
             }
-            let overdue=db.setting("overdueSince")?.map(|v|v.parse::<i64>()).transpose()?;
+            let overdue = db
+                .setting("overdueSince")?
+                .map(|v| v.parse::<i64>())
+                .transpose()?;
             if overdue.is_some() {
-                report.problems.push(problem("archive_overdue","The relay last reported items more than two days overdue for archiving. It deletes unconfirmed items 14 days after they fall due."));
+                report.problems.push(problem(
+                    "archive_overdue",
+                    "The relay last reported items more than two days overdue for archiving. \
+                     It deletes unconfirmed items 14 days after they fall due.",
+                ));
             }
-            Ok((db.sync_problems(&mut report.problems)?,overdue))
+            Ok((db.sync_problems(&mut report.problems)?, overdue))
         })?;
         let mut out = json!({
             "more":more,"problems":report.problems,"quarantined":quarantined,
@@ -2155,10 +2218,17 @@ impl<'h, H: Host> Session<'h, H> {
                 upload.expected.as_deref(),
             )? {
                 Push::MissingContent => {
-                    self.host.store(|db|{
-                        db.db.execute("UPDATE versions SET content=NULL WHERE id=? AND nonce=?",params![upload.id,upload.expected])?;
+                    self.host.store(|db| {
+                        db.db.execute(
+                            "UPDATE versions SET content=NULL WHERE id=? AND nonce=?",
+                            params![upload.id, upload.expected],
+                        )?;
                         if !db.has_clip(&upload.id)? {
-                            db.db.execute("INSERT OR REPLACE INTO unapplied(id,nonce,cursor,reason,version,at) VALUES(?,?,0,'missing_blob',?,?)",params![upload.id,upload.expected,env!("CARGO_PKG_VERSION"),now()])?;
+                            db.db.execute(
+                                "INSERT OR REPLACE INTO unapplied(id,nonce,cursor,reason,version,at)
+                                 VALUES(?,?,0,'missing_blob',?,?)",
+                                params![upload.id, upload.expected, env!("CARGO_PKG_VERSION"), now()],
+                            )?;
                         }
                         Ok(())
                     })?;

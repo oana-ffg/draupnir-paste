@@ -587,6 +587,10 @@ test("metadata edits keep exactly the current object, reset preservation and nev
   await call("push", { ...edit, key }, 400);
   await call("push", { ...edit, cipher: key32() }, 400);
   await call("push", { ...edit, metadata: "bad!" }, 400);
+  await bucket.put(key, bytes.subarray(1));
+  await call("push", edit, 410);
+  assert.equal((await db.prepare("SELECT nonce FROM history").first()).nonce, nonce);
+  await bucket.put(key, bytes);
   await call("push", edit);
   await call("push", edit);
   await call("push", { ...edit, nonce: id() }, 409);

@@ -156,6 +156,27 @@ fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((blobs, archive))
 }
 
+/// Both configured roots are canonical. Compare with the canonical spool
+/// too, since SQLite and the OS can spell the database folder differently.
+fn check_storage_roots(db: &Connection, blobs: &Path, archive: Option<&Path>) -> Result<()> {
+    let spool = store::spool(db)?;
+    let reserved = match fs::canonicalize(&spool) {
+        Ok(path) => path,
+        Err(e) if e.kind() == ErrorKind::NotFound => spool,
+        Err(e) => {
+            return Err(anyhow::Error::from(e).context(Coded {
+                code: sync::STORAGE,
+                message: "Cannot check the local attachment spool. Check directory access.".into(),
+            }));
+        }
+    };
+    check(
+        !blobs.starts_with(&reserved) && !archive.is_some_and(|path| path.starts_with(&reserved)),
+        "invalid",
+        "The attachment spool is reserved.",
+    )
+}
+
 pub(super) fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode storage path")
 }
@@ -234,25 +255,43 @@ pub(super) fn sync_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a new file while holding the lock: one attachment of a capture.
-pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+/// Charge any new encrypted attachment before writing its first byte,
+/// including temporary repairs and rekeys. Until the row switches, the
+/// original and the staged file both consume space.
+pub(super) fn stage(db: &Connection, path: &Path, sealed: &[u8]) -> Result<i64> {
     check(!claimed(db, path)?, "busy", CLEANUP_BUSY)?;
+    let size = if path.parent() == Some(store::spool(db)?.as_path()) {
+        let size = sealed.len() as i64;
+        check(
+            store::spool_used(db)? <= store::SPOOL_LIMIT - size,
+            sync::STORAGE,
+            "The local attachment spool is full. Reconnect storage.",
+        )?;
+        size
+    } else {
+        0
+    };
     let file = create(path)?;
-    defer(db, path)?;
-    fill(file, path, parts)
+    db.execute(
+        "INSERT INTO garbage(path,spooled) VALUES(?,?)
+         ON CONFLICT(path) DO UPDATE SET spooled=excluded.spooled",
+        params![path_str(path)?, size],
+    )?;
+    fill(file, path, &[sealed])?;
+    Ok(size)
 }
 
 /// Replace a file's content while holding the lock: written beside it and
 /// renamed over it, so a crash leaves the old or the new file whole and at
 /// most a journalled leftover.
-pub(super) fn replace(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+pub(super) fn replace(db: &Connection, path: &Path, sealed: &[u8]) -> Result<()> {
     let name = path.file_name().context("storage path has no name")?;
     let written = path.with_file_name(format!(
         "{}.{}",
         name.to_string_lossy(),
         uuid::Uuid::new_v4()
     ));
-    stage(db, &written, parts)?;
+    stage(db, &written, sealed)?;
     fs::rename(&written, path)?;
     sync_dir(path)?;
     retain(db, &written)
@@ -1208,12 +1247,7 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         .unwrap_or_else(PoisonError::into_inner);
     let (blobs, archive) = directory_paths(q)?;
     session.with(|store| {
-        let spool = store::spool(&store.db)?;
-        check(
-            blobs != spool && archive.as_ref() != Some(&spool),
-            "invalid",
-            "The attachment spool is reserved.",
-        )?;
+        check_storage_roots(&store.db, &blobs, archive.as_deref())?;
         // Claims of an interrupted run; this one holds the file work lock.
         store
             .db
@@ -1255,7 +1289,10 @@ fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
         };
         for (src, dest) in remaining {
             let file = reserve(&session, &dest)?;
-            copy_verified(&src, file, &dest)?;
+            copy_verified(&src, file, &dest).context(Coded {
+                code: sync::STORAGE,
+                message: "Could not copy and verify all files. Check both drives. The previous storage locations are still in use.".into(),
+            })?;
             copied.insert((src, dest));
         }
     }
@@ -1340,24 +1377,28 @@ fn restore<S: Shared>(shared: &S, id: &str, reader: Reader) -> Result<Value> {
 
 impl Store {
     pub fn storage_paths(db: &Connection, q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
-        // An iOS app group container may move between launches.
-        if cfg!(target_os = "ios") {
-            return directory_paths(q);
-        }
-        // Paths saved by the migration transaction take precedence over a stale UI preference.
-        if let Some(paths) = db
-            .query_row("SELECT v FROM settings WHERE k='paths'", [], |r| {
+        // A committed move takes precedence over stale desktop preferences.
+        // On iOS the app group container may move between launches.
+        let desktop = !cfg!(target_os = "ios");
+        let saved = if desktop {
+            db.query_row("SELECT v FROM settings WHERE k='paths'", [], |r| {
                 r.get::<_, String>(0)
             })
             .optional()?
-        {
-            return Ok(serde_json::from_str(&paths)?);
+        } else {
+            None
+        };
+        let paths = match &saved {
+            Some(value) => serde_json::from_str(value)?,
+            None => directory_paths(q)?,
+        };
+        check_storage_roots(db, &paths.0, paths.1.as_deref())?;
+        if desktop && saved.is_none() {
+            db.execute(
+                "INSERT INTO settings VALUES('paths',?)",
+                [serde_json::to_string(&paths)?],
+            )?;
         }
-        let paths = directory_paths(q)?;
-        db.execute(
-            "INSERT INTO settings VALUES('paths',?)",
-            [serde_json::to_string(&paths)?],
-        )?;
         Ok(paths)
     }
 
@@ -1843,6 +1884,39 @@ impl Store {
 mod tests {
     use super::*;
     #[test]
+    fn spool_is_reserved_at_open_and_on_path_changes() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let root = home.path();
+        let db = root.join("history");
+        let spool = root.join("history.spool");
+        let mut options = json!({"db":db,"blobs":spool,"device":"test","key":b64([42;32])});
+        assert_eq!(
+            code_of(&Store::open(&options).err().context("unexpected open")?),
+            "invalid"
+        );
+        options["blobs"] = json!(root.join("blobs"));
+        let (mut store, _) = Store::open(&options)?;
+        assert_eq!(
+            code_of(
+                &store
+                    .paths(&json!({"blobs":store.blobs,"archive":spool}))
+                    .unwrap_err()
+            ),
+            "invalid"
+        );
+        assert_eq!(
+            code_of(
+                &store
+                    .paths(&json!({"blobs":spool.join("subdir")}))
+                    .unwrap_err()
+            ),
+            "invalid"
+        );
+        assert_ne!(store.blobs, spool);
+        Ok(())
+    }
+
+    #[test]
     fn failed_move_never_cleans_unvisited_destinations() -> Result<()> {
         let (root, mut store, _) = archived_store()?;
         store.capture(
@@ -1854,11 +1928,12 @@ mod tests {
         let moves = store.moves(&dest, store.archive.as_deref())?;
         fs::rename(&moves[0].0, root.path().join("unreadable"))?;
         fs::write(&moves[1].1, b"already here")?;
-        assert!(
-            store
-                .paths(&json!({"blobs":dest,"archive":store.archive}))
-                .is_err()
-        );
+        let original = store.blobs.clone();
+        let failed = store
+            .paths(&json!({"blobs":dest,"archive":store.archive}))
+            .unwrap_err();
+        assert_eq!(code_of(&failed), sync::STORAGE);
+        assert_eq!(store.blobs, original);
         store.maintain(&json!({"syncEnabled":true}))?;
         assert_eq!(fs::read(&moves[1].1)?, b"already here");
         Ok(())

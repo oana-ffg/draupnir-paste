@@ -35,7 +35,6 @@ internal sealed class WindowTarget : IPasteTarget
     private Func<bool>? Unchanged { get; init; }
 
     internal string Id => Name + "#" + Handle.ToInt64().ToString(CultureInfo.InvariantCulture);
-    uint IPasteTarget.ProcessId => Pid;
 
     internal bool Same(WindowTarget other) => Handle == other.Handle && Pid == other.Pid && Started == other.Started;
 

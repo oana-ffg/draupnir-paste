@@ -49,8 +49,6 @@ internal interface IClipboardSystem : IDisposable
     bool Owned { get; }
     // Whether any app holds the clipboard open.
     bool InUse { get; }
-    // The process of the window that has the clipboard open, or 0 when it was opened without one.
-    uint Requester();
     uint Register(string name);
 
     // Clipboard thread, with the clipboard open by TryOpen; Set also inside Render.

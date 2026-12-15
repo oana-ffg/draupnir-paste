@@ -15,18 +15,19 @@ internal static class TransactionTests
 
     private sealed class Target(MemoryClipboard board) : IPasteTarget
     {
-        internal Action? Focus, Prepared, VerifyAction, AfterSend;
+        internal Action? Focus, Prepared, VerifyAction, BeforeSend, AfterSend;
         internal bool Higher, Sent;
         internal bool Released = true;
-        internal uint? Reader = 42;
+        internal uint? Reader = FrameProcess;
         internal byte? Received;
-        public uint ProcessId => 42;
+        internal const uint FrameProcess = 42;
         public bool Elevated() => Higher;
         public Task FocusAsync(bool activate, CancellationToken token) { Focus?.Invoke(); return Task.CompletedTask; }
         public void PrepareInput() => Prepared?.Invoke();
         public void Verify() => VerifyAction?.Invoke();
         public bool SendPaste()
         {
+            BeforeSend?.Invoke();
             Sent = true;
             if (Reader is { } process) Received = board.Request(process);
             AfterSend?.Invoke();
@@ -65,11 +66,13 @@ internal static class TransactionTests
     {
         await Generations();
         await Faults();
+        await ExplicitCopy();
         await CopyLifetime();
         await Protection();
         await Rendering();
         await Cleanup();
         await Fallback();
+        await DestructivePaste();
     }
 
     private static async Task Generations()
@@ -110,14 +113,51 @@ internal static class TransactionTests
         unexpected.Target.VerifyAction = () => throw new InvalidOperationException("target failed");
         await Reject<InvalidOperationException>(() => unexpected.Run());
         Check(unexpected.Board.Text == 1, "an unexpected exception also restores");
-        using var copy = new Fixture();
-        copy.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
-        await Reject<PasteRefusedException>(() => copy.Flow.CopyAsync(PrepareCopy, true, default));
-        Check(copy.Board.Text == 1, "a failed explicit copy also rolls back");
+        using var fallback = new Fixture();
+        fallback.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
+        await Reject<PasteRefusedException>(() => fallback.Host.CopyAsync(Payload(), true, fallback.Board.Sequence, default));
+        Check(fallback.Board.Text == 1 && fallback.Board.Reads.Contains(13u) &&
+            fallback.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1,
+            "a failed elevated fallback restores the previous clipboard under the same open");
         using var failed = new Fixture();
         failed.Board.Fail = (attempt, format) => attempt >= 2 && format == 13;
         Check((await failed.Run()).Status == "restore_failed" && failed.Board.Data.Count == 0 && failed.Failures == 2,
             "failure on both restoration attempts clears the partial write");
+    }
+
+    private static async Task ExplicitCopy()
+    {
+        foreach (bool concealed in new[] { false, true })
+        {
+            using var f = new Fixture();
+            f.Board.Data[0xC456] = null;
+            await f.Flow.CopyAsync(PrepareCopy, concealed, default);
+            Check(f.Board.Reads.Count == 0 && f.Board.Text == 2, "explicit Copy never reads the previous owner's delayed formats");
+
+            using var failed = new Fixture();
+            failed.Board.Fail = (attempt, format) => attempt == 1 && format == 0xC123;
+            await Reject<PasteRefusedException>(() => failed.Flow.CopyAsync(PrepareCopy, concealed, default));
+            Check(failed.Board.Reads.Count == 0 && failed.Board.Data.Count == 0 && failed.Board.Empties == 2 &&
+                failed.Problems.Current.Any(p => p.Key == ClipboardHost.RestoreProblem),
+                "a failed explicit Copy clears partial data and reports the loss");
+        }
+
+        foreach (bool superseded in new[] { false, true })
+        {
+            using var busy = new Fixture();
+            busy.Board.Fail = (attempt, format) => attempt == 1 ? format == 0xC123 : format == 0;
+            try
+            {
+                await busy.Flow.CopyAsync(PrepareCopy, true, default);
+                throw new Exception("expected a failed copy");
+            }
+            catch (PasteRefusedException ex) { Check(ex.CleanupFailed, "a blocked clear remains visible"); }
+            busy.Board.Fail = null;
+            if (superseded) busy.Board.Foreign(7);
+            await busy.Snapshot();
+            Check(superseded ? busy.Board.Text == 7 : busy.Board.Data.Count == 0,
+                "a deferred clear only removes the partial copy it owns");
+        }
     }
 
     private static async Task CopyLifetime()
@@ -132,8 +172,10 @@ internal static class TransactionTests
                 return false;
             };
             await Reject<OperationCanceledException>(() => f.Flow.CopyAsync(PrepareCopy, concealed, cancellation.Token));
-            Check(f.Board.Text == 1 && f.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1,
-                "cancellation during the final format rolls back before close");
+            Check(f.Board.Data.Count == 0 && f.Board.Reads.Count == 0 &&
+                f.Board.Writes.Select(w => w.Opening).Distinct().Count() == 1 &&
+                f.Problems.Current.Any(p => p.Key == ClipboardHost.RestoreProblem),
+                "cancellation during the final format clears the partial copy and reports the loss");
             int writes = f.Board.Empties;
             await Reject<OperationCanceledException>(() => f.Flow.CopyAsync(PrepareCopy, concealed, cancellation.Token));
             Check(f.Board.Empties == writes, "pre-cancelled copies never empty the clipboard");
@@ -168,8 +210,9 @@ internal static class TransactionTests
         }
         catch (PasteRefusedException ex)
         {
-            Check(ex is { Reason: PasteRefusal.Expired, Cleanup: SettleResult.Done } && prepared.Board.Text == 1,
-                "expiry during Set rolls back the partial publication");
+            Check(ex is { Reason: PasteRefusal.Expired, Cleanup: SettleResult.Done } && prepared.Board.Data.Count == 0 &&
+                prepared.Problems.Current.Any(p => p.Key == ClipboardHost.RestoreProblem),
+                "expiry during Set clears the partial publication and reports the loss");
         }
         foreach (int seconds in new[] { 5, 120 })
         {
@@ -233,7 +276,9 @@ internal static class TransactionTests
         await Reject<PasteRefusedException>(() => f.Flow.AgentPasteAsync(f.Target, Payload(), f.Board.Sequence, f.Clock.Now.AddSeconds(10), default));
         Check(!f.Target.Sent && f.Board.Text == 1, "an early reader invalidates even ordinary agent text");
         f.Target.Reader = 88;
-        Check(!(await f.Run()).Delivered && f.Target.Received == null, "a known foreign reader cannot claim or materialize protected text");
+        Check((await f.Run()) is { Status: "restored", Delivery: "delivered" } &&
+            f.Board.LastReader == 88 && f.Board.LastReader != Target.FrameProcess && f.Target.Received == 2 && f.Board.Text == 1,
+            "a helper in a different process can read the sensitive offer after arming");
         f.Target.Reader = 0;
         f.Target.Released = false;
         Check((await f.Run()) is { Status: "restored", Delivery: "delivered" } && f.Stuck == 1 && f.Board.Text == 1,
@@ -307,7 +352,7 @@ internal static class TransactionTests
             Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
         }
         using var revoked = new Fixture();
-        var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true, 42);
+        var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true);
         try
         {
             await revoked.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
@@ -350,6 +395,84 @@ internal static class TransactionTests
         try { await denied.Run(); throw new Exception("expected a refusal"); }
         catch (PasteRefusedException ex) { Check(ex.CleanupFailed, "refusal and failed cleanup are both reported"); }
         Check(denied.Board.Request(42) == null, "deferred cleanup stops serving requests immediately");
+    }
+
+    private static async Task DestructivePaste()
+    {
+        foreach (bool sensitive in new[] { false, true })
+        {
+            using var f = new Fixture();
+            f.Board.Excluded = true;
+            Task<PasteOutcome?> Confirmed(CancellationToken token = default) =>
+                f.Flow.PasteAsync(f.Target, Payload(), sensitive, f.Board.Sequence, f.Board.Sequence, () => Task.CompletedTask, token);
+
+            var blocked = new PasteRefusedException(PasteRefusal.InputBlocked, "Blocked input.");
+            f.Target.BeforeSend = () => throw blocked;
+            try { await Confirmed(); throw new Exception("expected input refusal"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(!f.Target.Sent && f.Board.Data.Count == 0 && ex.Reason == PasteRefusal.InputBlocked &&
+                    !ex.CleanupFailed && ex.Cleanup == SettleResult.Cleared && ex.Message != blocked.Message,
+                    "an aborted destructive paste clears its offer and tells the user the clipboard was emptied");
+            }
+
+            f.Board.Foreign(3);
+            f.Target.BeforeSend = () => { f.Board.Foreign(7); throw blocked; };
+            try { await Confirmed(); throw new Exception("expected input refusal after replacement"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(f.Board.Text == 7 && ex.Cleanup == SettleResult.Superseded && ex.Message == blocked.Message,
+                    "a newer copy survives and the refusal does not claim the clipboard was emptied");
+            }
+
+            f.Target.BeforeSend = () =>
+            {
+                int failures = 2;
+                f.Board.Fail = (_, format) => format == 0 && failures-- > 0;
+                throw blocked;
+            };
+            try { await Confirmed(); throw new Exception("expected input refusal with a retried clear"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(ex.Cleanup == SettleResult.Cleared && f.Board.Data.Count == 0,
+                    "the last successful clear is reported even after two failures");
+            }
+
+            f.Board.Foreign(6);
+            f.Target.BeforeSend = () =>
+            {
+                f.Board.Fail = (_, format) => format == 0;
+                throw blocked;
+            };
+            try { await Confirmed(); throw new Exception("expected input refusal with a blocked clear"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(ex.CleanupFailed && ex.Cleanup == SettleResult.Pending && ex.Message == blocked.Message,
+                    "a pending cleanup never claims the clipboard is empty");
+            }
+            f.Board.Fail = null;
+            await f.Snapshot();
+            Check(f.Board.Data.Count == 0, "delayed cleanup removes the aborted offer");
+
+            f.Board.Foreign(5);
+            f.Target.BeforeSend = null;
+            using var cancel = new CancellationTokenSource();
+            f.Target.VerifyAction = cancel.Cancel;
+            try { await Confirmed(cancel.Token); throw new Exception("expected cancelled paste"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(!f.Target.Sent && f.Board.Data.Count == 0 &&
+                    ex is { Reason: PasteRefusal.Cancelled, Cleanup: SettleResult.Cleared },
+                    "cancellation after replacing unrestorable data also surfaces the empty clipboard");
+            }
+
+            f.Target.VerifyAction = null;
+            f.Board.Foreign(4);
+            var outcome = await f.Run(sensitive);
+            Check(f.Target.Sent && f.Target.Received == 2 &&
+                (sensitive ? outcome.Status == "cleared" && f.Board.Data.Count == 0 : outcome.Status == "kept" && f.Board.Text == 2),
+                "after input, only the ordinary confirmed clip remains as a copy");
+        }
     }
 
     private static async Task Fallback()
