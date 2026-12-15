@@ -28,6 +28,9 @@ internal static class SessionTests
             Require((await VaultAccess.CheckHelloAsync(check, () => throw new VaultKeyLostException("gone"))).State == VaultState.Lost,
                 "Interactive confirmation distinguishes a removed key");
         }
+        Require(VaultAccess.PromptOwner(0, _ => throw new Exception()) == 0 &&
+            VaultAccess.PromptOwner(42, _ => false) == 0 && VaultAccess.PromptOwner(42, _ => true) == 42,
+            "A Windows Security prompt never belongs to a hidden HWND");
         var clock = new Clock();
         var session = new SessionBoundary(clock);
         var auth = session.Token;

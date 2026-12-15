@@ -23,6 +23,9 @@ internal sealed class VaultKeyLostException(string message, Exception? inner = n
 
 internal static class VaultAccess
 {
+    internal static nint PromptOwner(nint handle, Func<nint, bool> visible) =>
+        handle != 0 && visible(handle) ? handle : 0;
+
     // Silent Passport checks are advisory. Only an interactive open can establish
     // that the provider key is actually gone.
     internal static async Task<(VaultState State, string? Reason)> CheckHelloAsync(Func<bool> exists,

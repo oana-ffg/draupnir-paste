@@ -28,7 +28,7 @@ internal static class Dialogs
     }
 
     internal static nint Handle(Window? window) =>
-        new WindowInteropHelper(window ?? Application.Current.MainWindow).EnsureHandle();
+        window is { IsVisible: true } ? new WindowInteropHelper(window).Handle : 0;
 
     // Independent of Explorer, notifications and foreground permission. Only non-secret
     // instructions belong here. Never start a nested modal loop or take the paste target.
