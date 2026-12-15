@@ -781,10 +781,11 @@ mod tests {
         q["agent"] = json!(token());
         assert_eq!(failure(call(&mut store, q.clone())), "refused");
         q["agent"] = json!("dev");
-        // Invisible characters are removed; the visible purpose is kept.
+        // Invisible characters are removed; the visible purpose, including
+        // the joiner inside an emoji sequence, is kept.
         q["purpose"] = json!("Fix \u{202e}typo\u{200b} 👩\u{200d}💻");
         call(&mut store, q.clone())?;
-        assert_eq!(audit(&store)["purpose"], "Fix typo 👩💻");
+        assert_eq!(audit(&store)["purpose"], "Fix typo 👩\u{200d}💻");
         q["purpose"] = json!("two\nlines");
         assert_eq!(failure(call(&mut store, q.clone())), "invalid");
         q["purpose"] = json!(token());
