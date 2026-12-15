@@ -47,6 +47,28 @@
 ["ordinary", "const re = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+$/;"]
 ["ordinary", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"]
 
+# Code found in widely used libraries while measuring false positives.
+["ordinary", "let password = authority.password().map(decode_userinfo).transpose()?;"]
+["ordinary", "        self.password = Some(v.to_string());"]
+["ordinary", "write!(w, \"Proxy-Authorization: Basic {}\\r\\n\", creds)?;"]
+["ordinary", "detail = kind == \"password\" ? \"Generated password\" : \"Protected item\""]
+["ordinary", "const headers = { Authorization: \"Bearer \" + auth.token };"]
+["ordinary", "`f(password=password)` passes the variable through."]
+["ordinary", "def extract(self, member, path=None, pwd=None):"]
+["ordinary", "password = \":****\""]
+["ordinary", "help=\"Specify a proxy in the form scheme://[user:passwd@]proxy.server:port.\""]
+["ordinary", "\"secret\": \"㊙\","]
+["ordinary", "\"integrity\": \"sha512-48OysfSW3MkQY1XjkhkpPkgrEkOvgfoyHzA2eyX5wpzFpijC02uWigv3hkNdJdT3C7ybW/U17yYHXeR68pLeww==\""]
+["ordinary", "{\"hash\": \"sha256=fd7f4dfa8190e014013b9f08f3e973f4e4c26ffd179a204895533a7254813a70\"}"]
+["ordinary", "<img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==\">"]
+["ordinary", "The `password:` key reads as `password:` after folding."]
+["ordinary", "\"pbkdf2-password\": \"1.2.1\","]
+["ordinary", "\"gtoken\": \"^7.0.0\""]
+["ordinary", "this.credentials = { refresh_token: 'jwt-placeholder', expiry_date: 1 };"]
+["ordinary", "\"id_token\": \"HEADER.PAYLOAD.SIGNATURE\","]
+["ordinary", "{ Authorization: 'Bearer <access_token_value>' }"]
+["ordinary", "\"postscriptName\": \"NotoSansKayahLi-Regular\","]
+
 # Former false positives: prose and labels.
 ["ordinary", "The Bearer authentication scheme is described in RFC 6750."]
 ["ordinary", "Note: the password: field must not be empty."]
@@ -176,6 +198,10 @@
 ["secret", "\"Authorization\": \"Bearer 8f3k2Lm9Qx7Wp1Zr\""]
 ["secret", "Authorization: Bearer abcdefghijkl"]
 ["secret", "Bearer 8f3k2Lm9Qx7Wp1Zr"]
+["secret", "{'password': 'Hunter22!'}"]
+["secret", "\"password\": \"MyPassword123!\""]
+["secret", "wifi password = Hunter22!"]
+["secret", "postgres://app:Xk9mPq2vL7@db.internal:5432/app"]
 
 # Signatures that were already detected; keep.
 ["secret", "TOKEN=abc"]
