@@ -49,6 +49,7 @@ The export is only read. Pinboards are imported first, so a clip keeps its board
 - When the history key is missing for an existing database, or does not open it (`unauthorized`), Draupnir offers **Move Aside and Start Fresh**: the database and its `-journal`, `-wal` and `-shm` files are renamed to `history.db.moved-<date>-<time>…` (never deleted), then a new history opens.
 - `newer_schema`: Draupnir explains that a newer version wrote the history and quits without touching it. Other failures offer Try Again or Quit.
 - A Keychain failure reading the sync setting leaves sync off with a problem; the app runs. A shortcut that cannot be registered is a problem with a way to choose another.
+- The drawer shortcut is never ignored: with Settings open it opens the drawer, and while a dialog waits for an answer it brings that dialog to the front.
 
 ## Problems (Mac)
 

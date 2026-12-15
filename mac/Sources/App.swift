@@ -57,7 +57,13 @@ final class App: NSObject, NSApplicationDelegate {
     }()
 
     func toggleDrawer() {
-        guard ready, NSApp.modalWindow == nil else { return }
+        // While a dialog waits for an answer, the shortcut brings it to the front instead.
+        if let dialog = NSApp.modalWindow {
+            NSApp.activate()
+            dialog.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard ready else { return }
         if drawer == nil { drawer = Drawer(self) }
         drawer?.toggle()
     }
