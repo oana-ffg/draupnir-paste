@@ -81,7 +81,7 @@ internal static class NativeClipboard
 
     // A listed format's bytes. GlobalSize returns 0 both for an empty block and on failure, so the
     // last error tells an empty placeholder from data that cannot be read.
-    internal static FormatRead Read(uint format, long limit)
+    internal static FormatRead Read(uint format, long limit, ByteBudget? budget = null)
     {
         nint handle = GetClipboardData(format);
         if (handle == 0) return new(ReadStatus.Unreadable);
@@ -97,6 +97,7 @@ internal static class NativeClipboard
         nuint size = GlobalSize(handle);
         if (size == 0) return new(Marshal.GetLastPInvokeError() == 0 ? ReadStatus.Empty : ReadStatus.Unreadable);
         if (size > (nuint)Math.Min(limit, int.MaxValue)) return new(ReadStatus.TooLarge);
+        if (budget != null) return budget.Read((int)size, () => Copy(handle, (int)size));
         return Copy(handle, (int)size) is { } bytes ? new(ReadStatus.Data, bytes) : new(ReadStatus.Unreadable);
     }
 
@@ -150,7 +151,7 @@ internal static class NativeClipboard
     // The clipboard formats of a clip. An image arrives converted to PNG and CF_DIBV5.
     internal static ClipboardData Payload(Content clip, ConvertedImage? image)
     {
-        if (image != null) return new([(Png, image.Png), (ClipboardFormats.DibV5, image.Dib)]);
+        if (image != null) return image.Payload(Png);
         var formats = new List<(uint, byte[])>();
         if (clip.Data is { Length: > 0 } data)
         {
@@ -178,7 +179,7 @@ internal static class NativeClipboard
     }
 
     // Read a new copy for the history. A rich format that cannot be read keeps the plain text.
-    internal static ClipboardRead Capture()
+    internal static ClipboardRead Capture(ByteBudget images)
     {
         if (Excluded()) return new(null, null);
         if (IsClipboardFormatAvailable(ClipboardFormats.Files))
@@ -222,7 +223,7 @@ internal static class NativeClipboard
             (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib") })
         {
             if (!IsClipboardFormatAvailable(format)) continue;
-            var bytes = Read(format, kind == "dib" ? BitmapLimit : EncodedLimit);
+            var bytes = Read(format, kind == "dib" ? BitmapLimit : EncodedLimit, images).Data;
             return bytes == null ? new(null, "an image over the size limit") : new(new(kind, "", bytes), null);
         }
         return new(null, null);

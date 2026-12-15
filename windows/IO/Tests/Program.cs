@@ -7,6 +7,15 @@ using Draupnir;
 
 using static Draupnir.Tests.Expect;
 
+if (args is ["--job-child"])
+{
+    if (!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("DRAUPNIR_DISPOSABLE_RUNNER") != "1")
+        throw new InvalidOperationException("The test worker only runs on a disposable Windows runner.");
+    Console.WriteLine("ready");
+    await Console.In.ReadLineAsync();
+    return;
+}
+
 var fragment = Content.Utf8.GetBytes("<b>Æ Ω 𐐷</b>");
 var full = Content.HtmlClipboard(fragment);
 Check(Content.HtmlFragment(full).AsSpan().SequenceEqual(fragment), "HTML byte offsets");
@@ -49,10 +58,23 @@ await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitm
 await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 0, 300, 40 + 1200 + 4))));
 await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 0, 0, 40 + 1024))));
 
+var single = new ByteBudget(20);
+Check(single.Read(21, () => throw new Exception("allocated too early")).Status == ReadStatus.TooLarge, "reserve before copying");
+Check(single.Read(20, () => null).Status == ReadStatus.Unreadable, "a failed lock returns its reservation");
+Throws<IOException>(() => single.Read(20, () => throw new IOException()), "failed allocation");
+Check(single.Read(20, () => new byte[20]).Status == ReadStatus.Data && !single.TryTake(long.MaxValue), "claims survive successful reads");
+var still = await ImagePolicy.StillAsync(false, jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [1, 2]));
+Check(still is (2, [1, 2]), "a still is built from the primary frame encoder");
+Check(await ImagePolicy.StillAsync(false, jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [])) is (4, [9]), "oversized PNG becomes JPEG");
+await Reject<InvalidDataException>(() => ImagePolicy.StillAsync(true, _ => Task.FromResult(Array.Empty<byte>())));
+using (var oversized = new MemoryStream(new byte[Content.MaxBlob + 1]))
+{
+    var fallback = new ConvertedImage(ImagePolicy.OptionalPng(oversized), Dib.V5(1, 1, new byte[4]));
+    Check(fallback.Payload(123).Formats is [(ClipboardFormats.DibV5, _)], "an oversized PNG leaves the bounded bitmap available");
+}
+Check(ImagePolicy.Size(64 * 1024 * 1024, 1, 0.6) == (ImagePolicy.MaxPixels, 1u), "very thin images fit the pixel cap");
 var budget = new ByteBudget(100);
-Check(budget.TryTake(150), "one image over the queue limit is admitted when nothing waits");
-Check(!budget.TryTake(1), "nothing more is admitted while over the limit");
-budget.Return(150);
+Check(!budget.TryTake(150), "a single oversized image must be refused even with an empty queue");
 Check(budget.TryTake(60) && budget.TryTake(40) && !budget.TryTake(1), "images share the limit");
 budget.Return(40);
 Check(budget.TryTake(40), "returned bytes are admitted again");

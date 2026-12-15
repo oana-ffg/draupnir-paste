@@ -66,10 +66,11 @@ internal sealed class Capture : IDisposable
                     else if (result.Clip is not { } clip) continue;
                     else if (clip.Kind is "png" or "webp" or "jpeg" or "dib")
                     {
-                        if (!queued.TryTake(clip.Data!.Length))
-                            Skipped($"An image from {source} was not saved because the images copied before it are still being read.");
-                        else if (!images.Writer.TryWrite(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+                        if (!images.Writer.TryWrite(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds())))
+                        {
+                            queued.Return(clip.Data!.Length);
                             throw new InvalidOperationException("The image queue is closed.");
+                        }
                     }
                     else await StoreAsync(new(clip, source, DateTimeOffset.UtcNow.ToUnixTimeSeconds()));
                 }
@@ -86,7 +87,7 @@ internal sealed class Capture : IDisposable
 
     // Clipboard thread, clipboard open. Null: nothing to do (a newer change follows, or the copy
     // came from Draupnir itself or from an excluded app).
-    private static (ClipboardRead Read, string Source)? Read(uint sequence, Preferences preferences)
+    private (ClipboardRead Read, string Source)? Read(uint sequence, Preferences preferences)
     {
         if (NativeClipboard.Sequence != sequence) return null;
         nint owner = NativeClipboard.Owner;
@@ -95,7 +96,7 @@ internal sealed class Capture : IDisposable
         if (process == Environment.ProcessId) return null;
         string source = SourceName(process);
         if (Excluded(source, preferences)) return null;
-        return (NativeClipboard.Capture(), source);
+        return (NativeClipboard.Capture(queued), source);
     }
 
     private static string SourceName(uint process) => (process == 0 ? null : WindowTarget.ProcessName(process)) ?? "Unknown";

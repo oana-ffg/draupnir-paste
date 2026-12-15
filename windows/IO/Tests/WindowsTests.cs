@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Linq;
 using System.Runtime.Versioning;
@@ -21,9 +22,33 @@ internal static class WindowsTests
 
     internal static async Task RunAsync()
     {
+        await JobAsync();
         await WindowAsync();
         await ClipboardAsync();
         await PipeAsync();
+    }
+
+    private static async Task JobAsync()
+    {
+        var start = new ProcessStartInfo(Environment.ProcessPath!)
+        {
+            UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, CreateNoWindow = true
+        };
+        if (System.IO.Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(typeof(WindowsTests).Assembly.Location);
+        start.ArgumentList.Add("--job-child");
+        using var child = Process.Start(start) ?? throw new Exception("Test worker did not start.");
+        try
+        {
+            using (WorkerJob.Attach(child))
+            {
+                Check(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15)) == "ready" && !child.HasExited,
+                    "the test worker is waiting on its pipe");
+            }
+            await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            Check(child.HasExited, "closing the only job handle stops a blocked worker");
+        }
+        finally { if (!child.HasExited) child.Kill(); }
     }
 
     private static async Task WindowAsync()
@@ -112,7 +137,7 @@ internal static class WindowsTests
                 return true;
             }, Budget, default);
             await host.CopyAsync(Text("Draupnir test: concealed"), true, null, default);
-            var read = await reader.LockedAsync(NativeClipboard.Capture, Budget, default);
+            var read = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(read.Clip == null && read.Skipped == null, "a concealed copy is skipped by clipboard tools");
             var timed = await host.SnapshotAsync(Budget, default);
             Check(timed.ConcealedUntil != null && Unicode(timed.Data) == "Draupnir test: concealed", "owned concealment survives a snapshot");
