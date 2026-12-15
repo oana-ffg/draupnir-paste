@@ -1187,6 +1187,61 @@ struct IOTests {
         return shortest
     }
 
+    private static func connectClient(_ socketURL: URL) throws -> FileHandle {
+        let client = socket(AF_UNIX, SOCK_STREAM, 0)
+        try check(client >= 0)
+        var address = sockaddr_un()
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: socketURL.path.utf8) }
+        let connected = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        try check(connected == 0)
+        return FileHandle(fileDescriptor: client, closeOnDealloc: true)
+    }
+
+    /// Send only the end of a request after the session changes. Waiting for
+    /// accept makes this independent of listener scheduling and the backlog.
+    private static func heldConnections(_ directory: URL) throws {
+        let lock = try InstanceLock(directory: directory)
+        let socketURL = directory.appendingPathComponent("agent.sock")
+        let accepted = DispatchSemaphore(value: 0)
+        let pasteboard = board()
+        let generation = pasteboard.changeCount
+        let mutex = NSLock()
+        var dispatched = 0
+        let io = MacIO(board: pasteboard, agent: { _ in
+            mutex.withLock { dispatched += 1 }
+            return Data(#"{"ok":true}"#.utf8)
+        }, capture: { _ in }, agentProblem: { fatalError($0) }, audit: { _ in
+            fatalError("A request refused before dispatch has no approval to audit")
+        })
+        try io.listen(lock) { accepted.signal() }
+        func request(_ op: String, duringRead: () -> Void) throws -> String {
+            let client = try connectClient(socketURL)
+            let fields: [String: Any] = ["op": op, "agent": "fixture", "purpose": "check",
+                                         "requestId": UUID().uuidString, "text": "test", "target": "Test#1",
+                                         "deadline": Int64(Date().timeIntervalSince1970 * 1000) + 5000]
+            try client.write(contentsOf: JSONSerialization.data(withJSONObject: fields))
+            try check(accepted.wait(timeout: .now() + 2) == .success)
+            duringRead()
+            try client.write(contentsOf: Data([10]))
+            guard let data = try client.readToEnd(), !data.isEmpty,
+                  let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Check(line: #line) }
+            return reply["ok"] as? Bool == true ? "ok" : reply["code"] as? String ?? "invalid"
+        }
+        let locked = try request("paste-once") { io.clearConcealed() }
+        let fresh = try request("history") {}
+        let stopped = try request("stage") { io.stop() }
+        guard locked == "refused", fresh == "ok", stopped == "refused" else {
+            throw Failure("Held across lock: \(locked), fresh: \(fresh), held across stop: \(stopped)")
+        }
+        try check(mutex.withLock { dispatched } == 1 && pasteboard.changeCount == generation)
+    }
+
     private static func socketTests(_ directory: URL) throws {
         let lock = try InstanceLock(directory: directory)
         do {
@@ -1197,7 +1252,7 @@ struct IOTests {
         let swapped = DispatchSemaphore(value: 0)
         let disconnected = DispatchSemaphore(value: 0)
         let aborted = DispatchSemaphore(value: 0)
-        let service = try AgentSocket(lock: lock, requestBudget: .seconds(1), handle: { request, deadline, connected in
+        let echo: AgentSocket.Handler = { request, deadline, connected in
             if request == Data("expire".utf8) {
                 // Refuse only after the actual request deadline.
                 try check(DispatchSemaphore(value: 0).wait(timeout: deadline) == .timedOut)
@@ -1223,37 +1278,23 @@ struct IOTests {
                 }
             }
             return request
-        }, report: { fatalError($0) })
+        }
+        let service = try AgentSocket(lock: lock, requestBudget: .seconds(1), handler: { echo }, report: { fatalError($0) })
         defer { withExtendedLifetime(service) {} }
         for (url, expected) in [(directory, 0o700), (socketURL, 0o600)] {
             let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
             try check(attributes[.posixPermissions] as? Int == expected)
         }
-        func connectClient() throws -> FileHandle {
-            let client = socket(AF_UNIX, SOCK_STREAM, 0)
-            try check(client >= 0)
-            var address = sockaddr_un()
-            address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-            address.sun_family = sa_family_t(AF_UNIX)
-            withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: socketURL.path.utf8) }
-            let connected = withUnsafePointer(to: &address) {
-                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    connect(client, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-                }
-            }
-            try check(connected == 0)
-            return FileHandle(fileDescriptor: client, closeOnDealloc: true)
-        }
         let request = Data("{\"op\":\"target\"}\n".utf8)
-        let handle = try connectClient()
+        let handle = try connectClient(socketURL)
         try handle.write(contentsOf: request)
         try check(try handle.readToEnd() == request)
-        let late = try connectClient()
+        let late = try connectClient(socketURL)
         try late.write(contentsOf: Data("expire\n".utf8))
         guard let data = try late.readToEnd(), !data.isEmpty,
               let reply = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Check(line: #line) }
         try check(reply["code"] as? String == "expired" && reply["status"] as? String == "aborted")
-        let peer = try connectClient()
+        let peer = try connectClient(socketURL)
         try peer.write(contentsOf: Data("cancel\n".utf8))
         try check(swapped.wait(timeout: .now() + 5) == .success)
         try peer.close()
@@ -1347,6 +1388,8 @@ struct IOTests {
         readerIfNeeded()
         defer { boards.forEach { $0.releaseGlobally() } }
         do {
+            let directory = try socketDirectory(among: Array(CommandLine.arguments.dropFirst()))
+            try heldConnections(directory.deletingLastPathComponent().appendingPathComponent("held"))
             try auditTests()
             try snapshotGeneration()
             try snapshotTests()
@@ -1359,7 +1402,7 @@ struct IOTests {
             try imageTests()
             try watcherProtection()
             try watcherTests()
-            try socketTests(socketDirectory(among: Array(CommandLine.arguments.dropFirst())))
+            try socketTests(directory)
             print("Snapshots, paste delivery and restore, content formats, paste keys, targets, images, OCR helper, capture and IPC passed.")
         } catch {
             print("IO test failed:", error)

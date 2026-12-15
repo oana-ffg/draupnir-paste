@@ -23,14 +23,16 @@ final class MacIO {
     private var concealedCopy: ConcealedCopy?
     private let sessionLock = NSLock()
     private var session = 0
+    private var stopped = false
     private weak var activeDelivery: PasteDelivery?
 
     func track(_ delivery: PasteDelivery) {
         sessionLock.withLock { activeDelivery = delivery }
     }
 
-    private func endSession() {
+    private func endSession(stopping: Bool = false) {
         let active = sessionLock.withLock {
+            if stopping { stopped = true }
             session += 1
             return activeDelivery
         }
@@ -40,7 +42,7 @@ final class MacIO {
     /// A queued write or an in-progress preflight must not publish after a lock.
     private func sessionCheck() -> () -> Bool {
         let start = sessionLock.withLock { session }
-        return { self.sessionLock.withLock { self.session == start } }
+        return { self.sessionLock.withLock { !self.stopped && self.session == start } }
     }
 
     /// `capture` receives capture requests on a background queue, in copy
@@ -61,10 +63,13 @@ final class MacIO {
     }
 
     /// Answer agents on the socket in the locked data directory.
-    func listen(_ lock: InstanceLock) throws {
-        server = try AgentSocket(lock: lock, handle: { [weak self] data, deadline, connected in
-            guard let self else { throw AgentSocket.Failure.connection }
-            return try self.handle(data, deadline: deadline, connected: connected)
+    func listen(_ lock: InstanceLock, accepted: @escaping () -> Void = {}) throws {
+        server = try AgentSocket(lock: lock, accepted: accepted, handler: { [weak self] in
+            let valid = self?.sessionCheck()
+            return { [weak self] data, deadline, connected in
+                guard let self, let valid else { throw AgentSocket.Failure.connection }
+                return try self.handle(data, deadline: deadline, valid: valid, connected: connected)
+            }
         }, report: agentProblem)
     }
 
@@ -81,7 +86,7 @@ final class MacIO {
     /// without OCR, as private). Waits a bounded time; what is left then is
     /// logged, because the app is going away.
     func stop() {
-        endSession()
+        endSession(stopping: true)
         timer?.cancel()
         timer = nil
         server = nil
@@ -260,14 +265,16 @@ final class MacIO {
         }
     }
 
-    private func handle(_ data: Data, deadline: DispatchTime, connected: () -> Bool) throws -> Data {
+    private func handle(_ data: Data, deadline: DispatchTime, valid: () -> Bool, connected: () -> Bool) throws -> Data {
         guard let request = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw AgentSocket.Failure.connection
         }
+        let ended = Paste.Abort(.refused, "The session ended before the request could run.")
+        guard valid() else { return try JSONSerialization.data(withJSONObject: ended.refusal) }
         if request["op"] as? String == "target" {
-            return try JSONSerialization.data(withJSONObject: Self.answerTarget(request, query: target))
+            let answer = Self.answerTarget(request, query: target)
+            return try JSONSerialization.data(withJSONObject: valid() ? answer : ended.refusal)
         }
-        let valid = sessionCheck()
         let response = agent(data)
         guard let reply = try JSONSerialization.jsonObject(with: response) as? [String: Any]
         else { throw AgentSocket.Failure.connection }
@@ -277,6 +284,7 @@ final class MacIO {
             return try JSONSerialization.data(withJSONObject: Paste.Abort(.invalid, "Invalid paste approval.").refusal)
         }
         let result = try attempt(auditID: id) {
+            guard valid() else { throw ended }
             guard reply["ok"] as? Bool == true, reply["inject"] as? Bool == true,
                   let target = reply["target"] as? String, let text = reply["text"] as? String
             else { throw Paste.Abort(.invalid, "Invalid paste request.") }
@@ -287,7 +295,8 @@ final class MacIO {
             // Text Input Sources answer only on the main thread, which never waits on this queue.
             let key = DispatchQueue.main.sync { KeyLayout.pasteKey() }
             return try boardQueue.sync {
-                try inject(PasteContent(["kind": "text", "text": text]), target: target,
+                guard valid() else { throw ended }
+                return try inject(PasteContent(["kind": "text", "text": text]), target: target,
                            protection: reply["concealed"] as? Bool == true ? .secret : .concealed, prepared: nil,
                            allowUnrestorable: false,
                            key: key, deadline: min(deadline, requested ?? deadline), valid: valid, connected: connected)
