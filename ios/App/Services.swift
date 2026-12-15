@@ -10,7 +10,7 @@ struct Services: Sendable {
     let journal: SyncJournal
     let clock: any WallClock
     /// The shared outbox. The app initializes it; the extension never does.
-    let outbox: @Sendable () throws -> Outbox
+    let outbox: OutboxStore
     /// The history folder and its key.
     let history: HistoryStore
     let recognize: @Sendable (CGImage) throws -> String

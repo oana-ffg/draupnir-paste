@@ -32,7 +32,7 @@ extension Tests {
             let provider = NSItemProvider()
             provider.registerFileRepresentation(for: type, openInPlace: true) { completion in
                 do {
-                    if rotate { try outbox.rotateGeneration() }
+                    if rotate { try Outbox.rotateGeneration(in: outbox.directory) }
                     completion(url, true, nil)
                 } catch { completion(nil, false, error) }
                 return nil

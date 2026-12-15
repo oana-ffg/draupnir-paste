@@ -7,7 +7,7 @@ struct Problems {
     }
 
     enum Action: Hashable {
-        case retryImports, syncNow, forgetPairing, setHistoryAside, acknowledge
+        case resetSharing(OutboxKeyMissing), retryImports, syncNow, forgetPairing, setHistoryAside, acknowledge
     }
 
     struct Entry: Hashable {

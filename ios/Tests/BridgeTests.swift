@@ -29,7 +29,7 @@ extension Tests {
         let faults = Faults()
         let preferences = MemoryPreferences()
         let core = Core(bridge: faults.bridge, preferences: preferences,
-                        outbox: { outbox },
+                        outbox: outbox.store,
                         history: HistoryStore(directory: { directory }, read: { key },
                                               create: { fatalError("Unexpected key creation") }),
                         recognize: { try recognition.recognize($0) })

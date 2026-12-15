@@ -22,7 +22,7 @@ extension Tests {
         let generation = try outbox.generation()
         try outbox.ensureGeneration()
         expect(try generation != nil && outbox.generation() == generation)
-        try outbox.rotateGeneration()
+        try Outbox.rotateGeneration(in: directory)
         expect(try outbox.generation() != generation)
 
         // Headers this version cannot vouch for are refused.
@@ -72,7 +72,7 @@ extension Tests {
         try Data([1]).write(to: fresh)
         try FileManager.default.setAttributes([.modificationDate: Date.now.addingTimeInterval(-2 * 3600)],
                                               ofItemAtPath: stale.path)
-        try outbox.removeStalePartials()
+        try Outbox.removeStalePartials(in: directory)
         expect(!FileManager.default.fileExists(atPath: stale.path))
         expect(try FileManager.default.fileExists(atPath: fresh.path) && outbox.entries().count == 3)
     }

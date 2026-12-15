@@ -55,15 +55,15 @@ struct Outbox: Sendable {
     }
 
     /// Start a new pairing generation. Shares begun before it are held.
-    func rotateGeneration() throws {
+    static func rotateGeneration(in directory: URL) throws {
         let value = SymmetricKey(size: .bits128).withUnsafeBytes { $0.map { String(format: "%02x", $0) }.joined() }
-        try Data(value.utf8).write(to: generationFile, options: [.atomic, .completeFileProtection])
+        try Data(value.utf8).write(to: directory.appending(path: "generation"), options: [.atomic, .completeFileProtection])
     }
 
     /// Only the app repairs missing or malformed fences. A fresh value
     /// keeps every share from before the damage out of automatic import.
     func ensureGeneration() throws {
-        if try generation(repairing: true) == nil { try rotateGeneration() }
+        if try generation(repairing: true) == nil { try Self.rotateGeneration(in: directory) }
     }
 
     func entries() throws -> [URL] {
@@ -82,7 +82,7 @@ struct Outbox: Sendable {
 
     /// Remove partial files the extension left behind when iOS stopped it
     /// mid-share.
-    func removeStalePartials() throws {
+    static func removeStalePartials(in directory: URL) throws {
         let key = URLResourceKey.contentModificationDateKey
         for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])
         where url.pathExtension == "partial" {

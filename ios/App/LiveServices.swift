@@ -12,7 +12,7 @@ extension Services {
             try Storage.folder(.applicationSupportDirectory, name: "DraupnirSync").appending(path: "state.json")
         },
         clock: SystemTime(),
-        outbox: { try Storage.outbox(initialize: true) },
+        outbox: Storage.outbox,
         history: HistoryStore(directory: { try Storage.folder(.applicationSupportDirectory, name: "Draupnir") },
                               read: { try Secret.history.read() }, create: { try Secret.history.key(create: true) }),
         recognize: ImageCapture.recognize,

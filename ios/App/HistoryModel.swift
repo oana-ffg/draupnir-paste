@@ -251,7 +251,7 @@ final class HistoryModel: ObservableObject {
 
     func paste(_ providers: [NSItemProvider]) async {
         do {
-            let outbox = try services.outbox()
+            let outbox = try services.outbox.open(initialize: true)
             let result = await Input.enqueue(providers, outbox: outbox, source: .paste)
             if let refusal = result.refusal { failure = "Queued \(result.saved) of \(providers.count). \(refusal)" }
         } catch { failure = Outbox.describe(error) }
@@ -268,6 +268,12 @@ final class HistoryModel: ObservableObject {
     private func imported(_ work: () async throws -> ImportReport) async {
         do { await record(try await work()) }
         catch is CancellationError { return }
+        catch let missing as OutboxKeyMissing {
+            waiting = ImportReport()
+            problems.set(.imports, [Problems.Entry(code: "outbox_key_missing",
+                message: "The key for the encrypted sharing queue is missing. Retry before discarding unreadable shares.",
+                actions: [.retryImports, .resetSharing(missing)])])
+        }
         catch {
             problems.set(.imports, [Problems.Entry(code: SyncSchedule.code(of: error).rawValue,
                                                    message: "Shares could not be imported. " + readable(error),
@@ -296,6 +302,13 @@ final class HistoryModel: ObservableObject {
             message = parts.joined(separator: ". ")
             await coordinator.changed()
         }
+    }
+
+    func resetSharing(_ confirmed: OutboxKeyMissing) async {
+        guard active && services.system.protectedDataAvailable else { return }
+        do { try await core.resetSharing(confirmed) }
+        catch { failure = "Could not reset sharing. " + readable(error) }
+        await retryImports()
     }
 
     func retryImports() async {

@@ -3,6 +3,11 @@ import CryptoKit
 import Foundation
 
 extension Outbox {
+    var store: OutboxStore {
+        OutboxStore(directory: { directory }, read: { key.withUnsafeBytes { Data($0) } },
+                    create: { fatalError("Unexpected outbox key creation") })
+    }
+
     func enqueue(_ input: InputStream, kind: Kind, source: Source) throws {
         try enqueue(input, kind: kind, source: source, generation: generation())
     }

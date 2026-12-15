@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var model: HistoryModel
     @State private var movingHistory = false
+    @State private var resetting: OutboxKeyMissing?
     @State private var scanning = false
     @State private var manual = ""
     @State private var restoring = false
@@ -15,35 +16,7 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                if let failure = model.failure {
-                    Section {
-                        Text(failure).foregroundStyle(.orange)
-                        Button("Dismiss") { model.failure = nil }
-                    }
-                }
-                if !model.problems.all.isEmpty {
-                    Section("Problems") {
-                        ForEach(model.problems.all, id: \.self) { entry in
-                            VStack(alignment: .leading, spacing: 8) {
-                                Text(verbatim: entry.code).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                Text(verbatim: entry.message)
-                                if !entry.actions.isEmpty {
-                                    HStack(spacing: 20) {
-                                        ForEach(entry.actions, id: \.self) { action($0) }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                waitingShares
-                sync
-                if model.account != nil && model.sync.pending == nil { devices }
-                Section("Shares") {
-                    Text("Shares and pastes stay encrypted on this device until Draupnir imports them. Possible secrets are kept on this device only, masked. Detection can miss sensitive content.")
-                }
-            }
+            settings
             .navigationTitle("Settings")
             .toolbar { Button("Done") { dismiss() } }
             .task { await model.loadDevices() }
@@ -75,6 +48,13 @@ struct SettingsView: View {
             } message: {
                 Text("The encrypted history and images stay together on this device. They cannot be read without their old key. Draupnir starts a new history and keeps your sync settings.")
             }
+            .alert("Reset sharing?", isPresented: Binding(get: { resetting != nil }, set: { if !$0 { resetting = nil } }),
+                   presenting: resetting) { missing in
+                Button("Discard and reset", role: .destructive) { Task { await model.resetSharing(missing) } }
+                Button("Cancel", role: .cancel) {}
+            } message: { missing in
+                Text("Permanently discard \(missing.files.count) unreadable queued or incomplete file(s) and create a new sharing key? Saved history stays intact.")
+            }
             .alert("Discard shares?", isPresented: Binding(get: { discarding != nil }, set: { if !$0 { discarding = nil } }),
                    presenting: discarding) { ids in
                 Button("Discard", role: .destructive) { Task { await model.discard(ids) } }
@@ -86,6 +66,38 @@ struct SettingsView: View {
         }
     }
 
+    private var settings: some View {
+        Form {
+            if let failure = model.failure {
+                Section {
+                    Text(failure).foregroundStyle(.orange)
+                    Button("Dismiss") { model.failure = nil }
+                }
+            }
+            if !model.problems.all.isEmpty {
+                Section("Problems") {
+                    ForEach(model.problems.all, id: \.self) { entry in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(verbatim: entry.code).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Text(verbatim: entry.message)
+                            if !entry.actions.isEmpty {
+                                HStack(spacing: 20) {
+                                    ForEach(entry.actions, id: \.self) { action($0) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            waitingShares
+            sync
+            if model.account != nil && model.sync.pending == nil { devices }
+            Section("Shares") {
+                Text("Shares and pastes stay encrypted on this device until Draupnir imports them. Possible secrets are kept on this device only, masked. Detection can miss sensitive content.")
+            }
+        }
+    }
+
     @ViewBuilder
     private func action(_ action: Problems.Action) -> some View {
         switch action {
@@ -93,6 +105,8 @@ struct SettingsView: View {
             Button("Dismiss") { Task { await model.acknowledge() } }.buttonStyle(.borderless)
         case .setHistoryAside:
             Button("Move history aside…") { movingHistory = true }.buttonStyle(.borderless)
+        case .resetSharing(let missing):
+            Button("Reset sharing…", role: .destructive) { resetting = missing }.buttonStyle(.borderless)
         case .retryImports:
             Button("Retry import") { Task { await model.retryImports() } }.buttonStyle(.borderless)
         case .syncNow:

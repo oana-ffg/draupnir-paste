@@ -244,13 +244,13 @@ actor Core {
 
     let bridge: Bridge
     private let preferences: any Preferences
-    private let outbox: @Sendable () throws -> Outbox
+    private let outbox: OutboxStore
     private let history: HistoryStore
     private let recognize: @Sendable (CGImage) throws -> String
     private var opened = false
 
     init(bridge: Bridge, preferences: any Preferences,
-         outbox: @escaping @Sendable () throws -> Outbox,
+         outbox: OutboxStore,
          history: HistoryStore,
          recognize: @escaping @Sendable (CGImage) throws -> String) {
         self.bridge = bridge
@@ -420,7 +420,7 @@ actor Core {
 
     /// Remove exactly these waiting shares.
     func discard(_ ids: Set<String>) throws {
-        try outbox().discard(ids)
+        try outbox.open(initialize: true).discard(ids)
         var attempts = try attemptCounts()
         for id in ids { attempts[id] = nil }
         try preferences.encode(attempts, forKey: Self.attemptsKey)
@@ -431,13 +431,20 @@ actor Core {
     /// instead of joining the next account's history. It runs between
     /// captures, which check the generation on this actor.
     func beginPairingChange() throws {
-        try outbox().rotateGeneration()
+        try Outbox.rotateGeneration(in: outbox.directory())
+    }
+
+    func resetSharing(_ confirmed: OutboxKeyMissing) throws {
+        try outbox.reset(confirmed)
+        approved.removeAll()
+        retries.removeAll()
+        preferences.set(nil, forKey: Self.attemptsKey)
     }
 
     private nonisolated func importPass(skipping previous: [WaitingShare]) async throws -> ImportReport {
-        let outbox = try outbox()
+        let outbox = try outbox.open(initialize: true)
         var report = ImportReport()
-        do { try outbox.removeStalePartials() }
+        do { try Outbox.removeStalePartials(in: outbox.directory) }
         catch { report.cleanup = Outbox.describe(error) }
         let skipped = Dictionary(uniqueKeysWithValues: previous.map { ($0.id, $0) })
         for url in try outbox.entries() {

@@ -34,6 +34,7 @@ struct Tests {
         let directory = URL(filePath: CommandLine.arguments[1], directoryHint: .isDirectory)
         try await damagedJournal(directory)
         try await interruptedActivation(directory)
+        try await lostSharingKey(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)
