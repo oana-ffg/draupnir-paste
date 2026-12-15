@@ -193,6 +193,10 @@ internal static class AccountTests
             var account = Open();
             Require(account.Review && account.Value.Paused && !account.Active && !account.MaintenanceAllowed,
                 "Backup cannot restore capture, sync or maintenance");
+            bool refused = false;
+            try { account.Save(account.Value with { Updates = true }); }
+            catch (InvalidOperationException) { refused = true; }
+            Require(refused && !account.Value.Updates && !Open().Value.Updates, "Automatic updates require review");
             account.Save(account.Value with { Device = "Changed" });
             account = Open();
             Require(account.Review && !account.Active, "Saving an unrelated preference cannot bypass review");

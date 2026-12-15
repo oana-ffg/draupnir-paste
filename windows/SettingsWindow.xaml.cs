@@ -541,6 +541,7 @@ internal partial class SettingsWindow : Window
 
     private void RefreshSync()
     {
+        Updates.IsEnabled = App.Keys != null && !App.Account.Review && App.UpdatesUnavailable == null;
         bool paired = Current.SyncConfig != null;
         SyncTab.IsEnabled = StorageTab.IsEnabled = App.Keys != null && !busy;
         if (!App.SyncActive && Devices.Children.Count != 0)

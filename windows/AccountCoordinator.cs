@@ -142,8 +142,8 @@ internal sealed class AccountCoordinator
     internal void Save(Preferences value)
     {
         if (value.SyncConfig != Value.SyncConfig || value.SyncEnabled != Value.SyncEnabled ||
-            value.ReviewRequired != Review || (Review && !value.Paused))
-            throw new InvalidOperationException("Review recovered settings before resuming capture or changing the pairing.");
+            value.ReviewRequired != Review || (Review && (!value.Paused || value.Updates)))
+            throw new InvalidOperationException("Review recovered settings before resuming capture, enabling updates or changing the pairing.");
         Value = store.SaveSettings(value);
     }
 
