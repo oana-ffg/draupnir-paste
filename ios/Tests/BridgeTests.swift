@@ -82,13 +82,16 @@ extension Tests {
         try stored.write(to: ordinary)
         let replay = try await core.drain()
         expect(try replay.saved == 1 && replay.failed.isEmpty && outbox.entries().isEmpty)
-        let all = try await core.page(query: "", board: "all", after: nil)
+        let all = try await core.page(query: "", board: .all, after: nil)
         expect(all.filter { $0.text == text }.count == 1)
-        let hidden = try await core.page(query: "", board: "private", after: nil)
+        let hidden = try await core.page(query: "", board: .private, after: nil)
         expect(hidden.count == 1 && hidden[0].isPrivate && hidden[0].masked.hasPrefix("••••••"))
         expect(!hidden[0].masked.contains("PRIVATE"))
         // Searches never show possible secrets.
-        expect(try await core.page(query: "PRIVATE", board: "all", after: nil).isEmpty)
+        expect(try await core.page(query: "PRIVATE", board: .all, after: nil).isEmpty)
+        for word in ["M", "PRIVATE"] {
+            expect(try await core.page(query: word, board: .private, after: nil).isEmpty)
+        }
         return hidden.map(\.id)
     }
 
@@ -107,7 +110,7 @@ extension Tests {
         let report = try await core.drain()
         expect(report.failed.isEmpty && report.saved + report.kept == 2, "\(report)")
         expect(try outbox.entries().isEmpty)
-        let photos = try await core.page(query: "", board: "all", after: nil, limit: 2)
+        let photos = try await core.page(query: "", board: .all, after: nil, limit: 2)
         expect(photos.count == 2 && photos.allSatisfy { $0.kind == "jpeg" && $0.isImage && $0.hasThumbnail })
         for photo in photos {
             guard let data = try await core.item(photo.id, mode: "original").data else { fatalError("Missing image") }
@@ -124,7 +127,7 @@ extension Tests {
     /// Every clip in history, private ones included (the `all` board shows
     /// them without a query).
     static func everything(_ core: Core) async throws -> [Clip] {
-        try await core.page(query: "", board: "all", after: nil, limit: 200)
+        try await core.page(query: "", board: .all, after: nil, limit: 200)
     }
 
     /// Delete what a test added, so later tests start from the same history.
@@ -163,8 +166,6 @@ extension Tests {
         let finished = Int64(Date.now.timeIntervalSince1970)
         let files = try outbox.entries()
         let stored = try files.map { try Data(contentsOf: $0) }
-        // Imported in a later second than written, so a fresh date would show.
-        try await Task.sleep(for: .milliseconds(1200))
         // Text recognition now finds nothing sensitive in the image.
         rig.recognition.script(.success("Coffee 4.50"))
         let report = try await core.drain()
@@ -184,7 +185,15 @@ extension Tests {
         let replayed = try await everything(core)
         expect(replay.kept == 4 && replay.failed.isEmpty && replayed.count == start.count + 4)
 
-        // Positive control: the same shares written today are ordinary.
+        // A new import ID still reconciles against the private copy.
+        for text in texts { try outbox.enqueue(InputStream(data: Data(text.utf8)), kind: .text, source: .share) }
+        try outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
+        let duplicates = try await core.drain()
+        expect(duplicates.kept == 4 && duplicates.saved == 0 && duplicates.failed.isEmpty)
+        expect(try await everything(core).count == start.count + 4)
+        try await removeAdded(core, keeping: start)
+
+        // Positive control without the protected duplicates.
         for text in texts { try outbox.enqueue(InputStream(data: Data(text.utf8)), kind: .text, source: .share) }
         try outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
         let current = try await core.drain()
@@ -341,7 +350,7 @@ extension Tests {
         let report = try await core.drain()
         rig.recognition.script(nil)
         expect(report.kept == 1 && report.saved == 0 && report.failed.isEmpty)
-        guard let image = try await core.page(query: "", board: "private", after: nil).first(where: \.isImage)
+        guard let image = try await core.page(query: "", board: .private, after: nil).first(where: \.isImage)
         else { fatalError("Missing unchecked image") }
         let hidden = kept + [image.id]
         let queue = try queued(database, key: key)
@@ -353,7 +362,7 @@ extension Tests {
         let after = try queued(database, key: key)
         expect(after.syncable[image.id] == true && after.pending.contains(image.id))
         for id in kept { expect(!after.pending.contains(id)) }
-        let listed = try await core.page(query: "", board: "all", after: nil).first { $0.id == image.id }
+        let listed = try await core.page(query: "", board: .all, after: nil).first { $0.id == image.id }
         expect(listed?.isPrivate == false)
     }
 
@@ -374,9 +383,12 @@ extension Tests {
             }
             defer { sqlite3_finalize(statement) }
             var result: [(String, Int64)] = []
-            while sqlite3_step(statement) == SQLITE_ROW {
+            var step = sqlite3_step(statement)
+            while step == SQLITE_ROW {
                 result.append((String(cString: sqlite3_column_text(statement, 0)), sqlite3_column_int64(statement, 1)))
+                step = sqlite3_step(statement)
             }
+            guard step == SQLITE_DONE else { throw Problem("Incomplete queue query.") }
             return result
         }
         // SQLCipher, not the system SQLite, answers.
@@ -396,7 +408,7 @@ extension Tests {
                                                "label": "Paging", "created": base + Int64(index / 2)])
         }
         func fetch(_ cursor: Clip?, _ limit: Int) async throws -> [Clip] {
-            try await core.page(query: "", board: "Paging", after: cursor, limit: limit)
+            try await core.page(query: "", board: .label("Paging"), after: cursor, limit: limit)
         }
         var all = Pager()
         while all.more { try await all.load(Core.pageSize, fetch: fetch) }
@@ -422,14 +434,14 @@ extension Tests {
                                                "label": "Second", "created": second])
         }
         func same(_ cursor: Clip?, _ limit: Int) async throws -> [Clip] {
-            try await core.page(query: "", board: "Second", after: cursor, limit: limit)
+            try await core.page(query: "", board: .label("Second"), after: cursor, limit: limit)
         }
         var crowded = Pager()
         try await crowded.load(100, fetch: same)
         guard let cursor = crowded.cursor else { fatalError("No cursor after a full page") }
         expect(try await core.delete(cursor.id).isEmpty)
         for _ in 0..<3 where crowded.more { try await crowded.load(Core.pageSize, fetch: same) }
-        let remaining = Set(try await core.page(query: "", board: "Second", after: nil, limit: 200).map(\.id))
+        let remaining = Set(try await core.page(query: "", board: .label("Second"), after: nil, limit: 200).map(\.id))
         expect(remaining.count == 114 && remaining.isSubset(of: Set(crowded.clips.map(\.id))))
         expect(Set(crowded.clips.map(\.id)).count == crowded.clips.count && !crowded.more)
         for clip in all.clips + crowded.clips where clip.id != anchor.id && clip.id != cursor.id {
@@ -449,12 +461,12 @@ extension Tests {
         struct Captured: Decodable { let id: String }
         let id = try Bridge.native.call("capture", ["kind": "png", "source": "Test", "data": png.base64EncodedString()],
                                  as: Captured.self).id
-        guard let clip = try await core.page(query: "", board: "all", after: nil).first(where: { $0.id == id })
+        guard let clip = try await core.page(query: "", board: .all, after: nil).first(where: { $0.id == id })
         else { fatalError("Missing image clip") }
         expect(!clip.hasThumbnail)
         let made = try await thumbnails.image(for: clip)
         expect(made.width == 256 && made.height == 512)
-        expect(try await core.page(query: "", board: "all", after: nil).first { $0.id == id }?.hasThumbnail == true)
+        expect(try await core.page(query: "", board: .all, after: nil).first { $0.id == id }?.hasThumbnail == true)
         expect(try await core.item(id, mode: "original").data == png)
         expect(try await core.delete(id).isEmpty)
         let cached = try await thumbnails.image(for: clip)
@@ -463,7 +475,7 @@ extension Tests {
         let damaged = try Bridge.native.call("capture", ["kind": "png", "source": "Test",
                                                   "data": Data(png.prefix(64)).base64EncodedString()],
                                       as: Captured.self).id
-        guard let broken = try await core.page(query: "", board: "all", after: nil).first(where: { $0.id == damaged })
+        guard let broken = try await core.page(query: "", board: .all, after: nil).first(where: { $0.id == damaged })
         else { fatalError("Missing damaged clip") }
         for _ in 0..<2 {
             do {
@@ -477,16 +489,19 @@ extension Tests {
 
     static func editing(_ core: Core) async throws {
         let text = "**Hello** from a café"
-        guard let id = try await core.page(query: "", board: "all", after: nil).first(where: { $0.text == text })?.id
+        guard let id = try await core.page(query: "", board: .all, after: nil).first(where: { $0.text == text })?.id
         else { fatalError("Missing text clip") }
         try await core.edit(id, pinned: true, label: "Examples")
-        let found = try await core.page(query: "café", board: "Examples", after: nil)
+        let found = try await core.page(query: "café", board: .label("Examples"), after: nil)
         expect(try await core.labels().contains("Examples") && found.count == 1 && found[0].pinned)
-        reject(.invalid) { try Bridge.native.call("edit", ["id": id, "pinned": true, "label": "Private"]) }
+        try await core.edit(id, pinned: false, label: "private")
+        expect(try await core.page(query: "", board: .label("private"), after: nil).map(\.id) == [id])
+        expect(try await core.page(query: "", board: .private, after: nil).allSatisfy(\.isPrivate))
+        reject(.refused) { try Bridge.native.call("edit", ["id": id, "pinned": true, "label": secret]) }
         let plain = try await core.item(id, mode: "plain")
         let stripped = try await core.item(id, mode: "strip")
         expect(plain.text == text && stripped.text == "Hello from a café")
         expect(try await core.delete(id).isEmpty)
-        expect(try await core.page(query: "café", board: "all", after: nil).isEmpty)
+        expect(try await core.page(query: "café", board: .all, after: nil).isEmpty)
     }
 }

@@ -4,6 +4,8 @@ options:
     iOS: "17.0"
 settings:
   base:
+    # Neither target provides App Intents. Skip Xcode's unused metadata pass.
+    LM_SKIP_METADATA_EXTRACTION: YES
     SWIFT_VERSION: "6.0"
     # Cargo.toml holds the version. CURRENT_PROJECT_VERSION is derived from it
     # (major·10000 + minor·100 + patch); scripts/release.py versions checks both.

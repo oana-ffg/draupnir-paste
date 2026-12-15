@@ -4,11 +4,10 @@ import UniformTypeIdentifiers
 
 @MainActor
 final class HistoryModel: ObservableObject {
-    /// Boards the app provides; a label may not take these names.
-    static let builtInBoards = ["all", "pinned", "staged", "private", "vault", "archive", "activity"]
-
     @Published var query = ""
-    @Published var board = "all"
+    @Published var board: Board = .all {
+        didSet { if board == .private { query = "" } }
+    }
     @Published private(set) var labels: [String] = []
     @Published private(set) var clips: [Clip] = []
     @Published private(set) var ready = false
@@ -37,7 +36,7 @@ final class HistoryModel: ObservableObject {
     private var generation = 0
     /// The shown pages and the query and board they belong to.
     private var pager = Pager()
-    private var shown: (query: String, board: String)?
+    private var shown: (query: String, board: Board)?
     private var nextSync = Date.distantFuture
     private var nextMaintenance = Date.distantPast
     private var schedule = SyncSchedule()
@@ -203,7 +202,7 @@ final class HistoryModel: ObservableObject {
                 pager = fresh
                 labels = boards
                 shown = (search, filter)
-                if !Self.builtInBoards.contains(board) && !boards.contains(board) { board = "all" }
+                if case .label(let name) = board, !boards.contains(name) { board = .all }
             }
             clips = pager.clips
             hasMore = pager.more

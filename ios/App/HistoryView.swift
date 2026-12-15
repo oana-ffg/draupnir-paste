@@ -140,16 +140,16 @@ private struct HistoryView: View {
     private var boards: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
-                board("all", "History")
-                board("pinned", "Pinned")
-                ForEach(model.labels, id: \.self) { board($0, $0) }
-                board("staged", "Staged")
-                board("private", "Private")
+                board(.all, "History")
+                board(.pinned, "Pinned")
+                ForEach(model.labels, id: \.self) { board(.label($0), "#\($0)") }
+                board(.staged, "Staged")
+                board(.private, "Private")
             }.padding()
         }
     }
 
-    private func board(_ id: String, _ title: String) -> some View {
+    private func board(_ id: Board, _ title: String) -> some View {
         let selected = id == model.board
         return Button {
             model.board = id
@@ -312,8 +312,7 @@ private struct EditView: View {
                         Task { await model.edit(clip, pinned: pinned, label: value) }
                         dismiss()
                     }
-                    .disabled(trimmed.utf8.count > 128
-                              || (trimmed != clip.label && HistoryModel.builtInBoards.contains(trimmed.lowercased())))
+                    .disabled(trimmed.utf8.count > 128)
                 }
             }
             .onAppear { pinned = clip.pinned; label = clip.label }

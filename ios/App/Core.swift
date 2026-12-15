@@ -76,6 +76,20 @@ struct Bridge: Sendable {
     }
 }
 
+enum Board: Equatable, Sendable {
+    case all, pinned, staged, `private`, label(String)
+
+    var filter: [String: String] {
+        switch self {
+        case .all: ["board": "all"]
+        case .pinned: ["board": "pinned"]
+        case .staged: ["board": "staged"]
+        case .private: ["board": "private"]
+        case .label(let name): ["label": name]
+        }
+    }
+}
+
 struct Clip: Decodable, Identifiable, Sendable {
     let id, kind, text, device, source, label, agent, purpose: String
     let created: Int64
@@ -223,9 +237,11 @@ actor Core {
     }
 
     /// One keyset page, newest first, older than `cursor`.
-    func page(query: String, board: String, after cursor: Clip?, limit: Int = pageSize) throws -> [Clip] {
+    func page(query: String, board: Board, after cursor: Clip?, limit: Int = pageSize) throws -> [Clip] {
         struct Page: Decodable { let items: [Clip] }
-        var fields: [String: Any] = ["query": query, "board": board, "limit": limit]
+        var fields: [String: Any] = board.filter
+        fields["query"] = query
+        fields["limit"] = limit
         if let cursor { fields["before"] = ["created": cursor.created, "id": cursor.id] }
         return try bridge.call("list", fields, as: Page.self).items
     }
