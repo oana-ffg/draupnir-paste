@@ -446,3 +446,26 @@ extension Tests {
         expect(rig.relay.last == "sync")
     }
 }
+
+extension Tests {
+    @MainActor
+    static func pausedDeviceRetry(_ root: URL) async throws {
+        for code: CoreError.Code in [.workerOutdated, .updateRequired] {
+            let rig = try ModelRig(root)
+            let model = try await rig.paired()
+            await model.configure(.disable)
+            rig.calls.fail("devices", code)
+            await model.loadDevices(explicit: true)
+            expect(model.sync.stop?.code == code.rawValue)
+            let restarted = rig.model()
+            await restarted.activate()
+            await restarted.loadDevices()
+            expect(restarted.sync.canCheckDevices && rig.relay == ["devices"])
+            try rig.devices()
+            await restarted.loadDevices(explicit: true)
+            expect(rig.relay == ["devices", "devices"])
+            expect(restarted.sync.devices?.confirmed == true && !restarted.sync.enabled)
+            expect(try restarted.sync.stop == nil && rig.journal.load()?.stop == nil)
+        }
+    }
+}

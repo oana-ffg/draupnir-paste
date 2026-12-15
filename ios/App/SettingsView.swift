@@ -240,7 +240,7 @@ struct SettingsView: View {
             }
             if model.loadingDevices { ProgressView() }
             Button("Check devices on relay") { Task { await model.loadDevices(explicit: true) } }
-                .disabled(model.loadingDevices || model.sync.stop != nil)
+                .disabled(model.loadingDevices || !model.sync.canCheckDevices)
         } header: {
             Text("Devices")
         } footer: {

@@ -43,6 +43,7 @@ struct Tests {
         try await firstSharingKey(directory)
         try await cleanupAfterKeep(directory)
         try await scannerDelivery(directory)
+        try await pausedDeviceRetry(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)

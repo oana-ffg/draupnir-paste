@@ -107,9 +107,9 @@ struct SyncSchedule: Equatable, Sendable {
         case .unauthorized:
             return "The relay no longer accepts this device. It may have been revoked. Try again, or forget the pairing on this device and pair it again."
         case .updateRequired:
-            return "This relay requires a newer Draupnir. Update the app, then try Sync now."
+            return "This relay requires a newer Draupnir. Update the app and retry the request."
         case .workerOutdated:
-            return "The sync relay needs a protocol update. Ask its operator to update it, then try Sync now."
+            return "The sync relay needs a protocol update. Ask its operator to update it and retry the request."
         case .accountKeyMismatch:
             return "This sync key does not match the account. Check your pairing with a trusted device."
         case .accountUnverified:

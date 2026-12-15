@@ -29,6 +29,12 @@ actor SyncCoordinator {
         var lastSynced: Date?
         var more = false
         var devices: DeviceList?
+
+        var canCheckDevices: Bool {
+            guard let stop else { return true }
+            return !enabled && [CoreError.Code.workerOutdated.rawValue, CoreError.Code.updateRequired.rawValue]
+                .contains(stop.code)
+        }
     }
 
     private let core: Core
@@ -234,7 +240,7 @@ actor SyncCoordinator {
         let expected = state.device
         await exclusive {
             guard !Task.isCancelled, available, expected == state.device, let connection,
-                  state.stop == nil, explicit || state.enabled else { return }
+                  explicit ? current().canCheckDevices : (state.enabled && state.stop == nil) else { return }
             // Explicit device administration must remain usable to revoke
             // a lost phone, even when history sync is throttled.
             guard explicit || schedule.allowed(at: now) else { return }
@@ -248,6 +254,12 @@ actor SyncCoordinator {
                     throw Problem("The relay returned inconsistent device identities.")
                 }
                 status.devices = DeviceList(items: items, confirmed: true)
+                // A verified, user-requested device reply also proves a
+                // protocol update succeeded. Keep history sync paused.
+                if state.stop != nil {
+                    state.stop = nil
+                    persist()
+                }
             } catch { deviceFailure(error) }
         }
         return current()
