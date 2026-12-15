@@ -259,9 +259,12 @@ internal sealed class ProfileStore
         {
             var legacy = JsonSerializer.Deserialize<LegacyProfile>(plain) ?? throw new InvalidDataException("The legacy profile is empty.");
             var migrated = LegacyKeys(plain);
-            var existing = Keys.Scan().Intact;
+            var (existing, damaged) = Keys.Scan();
             if (legacy.Settings == null || legacy.Settings.Denylist == null) throw new InvalidDataException("Missing legacy preferences.");
-            if (existing.Count == 0) Keys.Create(migrated);
+            // The intact legacy file remains authoritative until both replacements
+            // read back. Commit preserves unreadable remnants of an interrupted write.
+            if (existing.Count == 0)
+                Keys.Commit(new(migrated with { Generation = 1 }, KeyFit.Fits, Legacy, false, damaged, []));
             else if (existing.Any(copy => !copy.Keys.Key.AsSpan().SequenceEqual(migrated.Key)))
                 throw new InvalidDataException("keys.dat and profile.dat hold different history keys.");
             if (!Keys.Scan().Intact.Any(copy => copy.Keys.Key.AsSpan().SequenceEqual(migrated.Key)))

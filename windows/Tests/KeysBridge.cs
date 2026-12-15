@@ -71,6 +71,15 @@ internal static class KeysBridge
             new { history.Key, PublicKey = "%", Vault = false, Settings = new Preferences() }));
         Require(legacy.MigrateLegacy() && (await legacy.Keys.SelectAsync(null)).Keys!.Key.SequenceEqual(history.Key),
             "Malformed optional legacy wrapper preserves independently readable history");
+        var upgrade = new ProfileStore(Directory.CreateDirectory(Path.Combine(folder, "upgrade")).FullName, protector);
+        File.WriteAllBytes(Path.Combine(upgrade.Root, "profile.dat"), System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+            new { vault.Key, vault.PublicKey, vault.Vault, Settings = new Preferences() }));
+        File.WriteAllBytes(upgrade.Keys.Path + ".tmp-" + Guid.NewGuid().ToString("N"), []);
+        Require(upgrade.MigrateLegacy() && !upgrade.MigrateLegacy(), "A truncated write must not block an intact legacy profile");
+        var recovered = await upgrade.Keys.SelectAsync(HistoryCheck.For(db));
+        Require(recovered.Fit == KeyFit.Fits && recovered.Keys?.Vault?.HelloId == vault.Vault!.HelloId &&
+            File.Exists(upgrade.Keys.Path + ".bak") && File.Exists(Path.Combine(upgrade.Root, "profile.dat.migrated")) &&
+            Directory.GetFiles(upgrade.Root, "keys.dat.kept-damaged-*").Length == 1, "Recover two verified copies and quarantine the truncation");
         await Core.CallAsync(new { op = "generate" });
         await Core.CallAsync(new { op = "vaultDisable" });
         Require(await FailureCode(() => Core.CallAsync(new { op = "generate" })) == CoreCode.VaultUnavailable &&
