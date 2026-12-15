@@ -613,8 +613,10 @@ impl Http for Link {
 
 /// One device: its own history and stored credentials.
 struct Node {
-    dir: tempfile::TempDir,
+    // Fields drop in declaration order. Windows needs SQLite closed
+    // before TempDir can remove the history database.
     store: RefCell<Store>,
+    dir: tempfile::TempDir,
     relay: Rc<Relay>,
     config: RefCell<Option<String>>,
 }
