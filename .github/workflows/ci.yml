@@ -114,16 +114,23 @@ jobs:
           if-no-files-found: error
           retention-days: 10
       - run: cargo test --workspace --release --locked
+        id: core
+      # The suites below are independent of each other. Run each one that can run, so a
+      # single native run reports every failing suite. The job still fails if any does.
       - run: dotnet run --project windows/IO/Tests/Tests.csproj -c Release
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
       - run: dotnet run --project windows/Tests/Bridge.csproj -c Release
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
       - name: Build Velopack packages
         id: packages
+        if: ${{ !cancelled() && steps.core.outcome == 'success' }}
         env:
           BUILD_VERSION: ${{ needs.version.outputs.build }}
         run: ./windows/pack.ps1 -Version $env:BUILD_VERSION
       # The macOS job checks the notices against the dependency graphs; this checks them against
       # every file the release ships, including Velopack's programs.
       - name: Check that THIRD_PARTY_NOTICES.txt covers the published files
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: python -B scripts/notices.py --check-publish
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -132,6 +139,7 @@ jobs:
           if-no-files-found: error
           retention-days: 10
       - name: Test unpackaged OCR on a synthetic image
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         timeout-minutes: 3
         run: |
           $start = Get-Date
