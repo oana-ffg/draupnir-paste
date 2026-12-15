@@ -3459,3 +3459,55 @@ fn declassified_history_archives_locally_without_sync_or_when_detached() -> Resu
     a.store(|s| s.archive_restore(&archived, archive::Reader::Owner))?;
     Ok(())
 }
+
+#[test]
+fn a_peer_deletion_retires_the_live_second_replacement_on_the_relay() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b.dir.path().join("archive")})))?;
+    let x = a.capture(
+        json!({"kind":"text","text":"should stay deleted","created":now()-35*DAY,"source":"app"}),
+    );
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.sync()?;
+    // Hop 1: X expires; A reissues as Y (lineage Y -> X).
+    relay_advance_and_sweep(&relay);
+    a.native("edit", json!({"id":x,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let y = replacement_id(&a.root(), &x);
+    assert!(relay.row(&y).is_some());
+    // Hop 2: A unpins Y, Y expires and its tombstone is pruned while B is offline.
+    a.native("edit", json!({"id":y,"pinned":false,"label":""}))?;
+    a.execute_sql(
+        "UPDATE clips SET created=?,grace=0 WHERE id=?",
+        params![now() - 35 * DAY, y],
+    );
+    a.sync()?;
+    relay.state.borrow_mut().history.get_mut(&y).unwrap().anchor =
+        Some(round_up_to_day(now() - 40 * DAY));
+    relay.state.borrow_mut().history.get_mut(&y).unwrap().grace = 0;
+    relay_advance_and_sweep(&relay);
+    relay.prune();
+    // A pins Y offline -> reissues as Z (lineage Z -> Y -> X).
+    a.native("edit", json!({"id":y,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let z = replacement_id(&a.root(), &y);
+    assert!(relay.row(&z).is_some());
+    // B (which archived X and never saw Y) manually deletes X from archive!
+    b.native("archiveDelete", json!({"id":x}))?;
+    b.sync()?;
+    // A pulls Deleted(X): only A knows the link from X to Z.
+    a.sync()?;
+    assert!(!a.has(&z));
+    assert!(relay.row(&z).unwrap().deleted);
+    // B syncs again and new device C joins: neither can recover the deleted clip.
+    b.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    c.sync()?;
+    assert!(!b.has(&z));
+    assert!(!c.has(&z));
+    Ok(())
+}

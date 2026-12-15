@@ -1433,6 +1433,11 @@ impl Store {
                 "DELETE FROM pending WHERE id=? AND (?2 OR op!='delete')",
                 params![member, member == id],
             )?;
+            // This device may be the only one that saw an intermediate
+            // replacement. Its proof must reach peers that missed the link.
+            if member != id {
+                store::ensure_deletion(&tx, member)?;
+            }
             tx.execute("DELETE FROM versions WHERE id=?", [member])?;
             tx.execute(
                 "INSERT OR REPLACE INTO tombstones VALUES(?,1,?)",
