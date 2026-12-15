@@ -1399,7 +1399,10 @@ mod tests {
             failure(db.capture(&image(json!("yes")), Origin::Native)),
             "invalid"
         );
-        // Only the capturing shell can ask; text that is a secret still goes further.
+        // Only the capturing shell can ask: the flag is ignored for other origins.
+        let staged = json!({"kind":"text","text":"staged words","source":"agent","private":true});
+        assert_eq!(db.capture(&staged, Origin::Local)?["class"], "ordinary");
+        // Text that is a secret still goes further.
         let secret =
             json!({"kind":"text","text":"AKIAIOSFODNN7EXAMPLE","source":"editor","private":true});
         assert_eq!(db.capture(&secret, Origin::Native)?["class"], "secret");

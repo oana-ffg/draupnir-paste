@@ -20,16 +20,49 @@ Measure the total working set and its private portion separately on a live insta
 
 ## First launch
 
-New profiles use Windows Hello where configured. Enter a PIN or use biometrics only in the Windows Security prompt. Windows protects a device-specific RSA key. The Passport provider can reject OAEP, so the profile uses RSA-PKCS#1 v1.5 solely to wrap a random local vault key. Keep this operation inaccessible to the network and agent APIs. Revisit OAEP when supported across target providers. Draupnir tests an authenticated decrypt before saving the local vault. It never receives your PIN. Cancel to leave setup without capturing data. Removing your Windows Hello keys can make existing vault entries inaccessible.
+The first launch creates the history key without a prompt, then offers to set up the Sensitive Vault. Without a vault, possible secrets stay on this device as masked private clips, and the problem list offers **Set up Sensitive Vault…** until it exists. Settings › Storage sets up or resets the vault later; resetting deletes its entries after confirmation and removes the old Windows Hello key.
 
-For machines without Hello, setup offers Windows account password protection. Existing password profiles retain that method. Windows verifies the current SID with an interactive logon, and Draupnir uses PBKDF2-HMAC-SHA256 with a random salt and AES-GCM. The password is never saved. A Windows password change can lock a password-protected vault. This build has no key rotation or recovery flow.
+The vault uses Windows Hello where configured. Enter a PIN or use biometrics only in the Windows Security prompt. Windows protects a device-specific RSA key. The Passport provider can reject OAEP, so the profile uses RSA-PKCS#1 v1.5 solely to wrap a random local vault key. Keep this operation inaccessible to the network and agent APIs. Revisit OAEP when supported across target providers. Draupnir tests an authenticated decrypt before saving the vault key. It never receives your PIN. Removing your Windows Hello keys makes existing vault entries inaccessible; reset the vault to continue.
 
-Both modes use current-user DPAPI for local profile storage and require an interactive vault unlock for pairing and enrollment. Vault entries and generated passwords remain on this device. A clip explicitly rescued into ordinary history becomes eligible for sync. The vault locks when the drawer closes or after one minute. Screen capture exclusion is best effort, and protected views refuse to open if Windows rejects it.
+Where Hello is not set up, the vault can use the Windows account password instead. Existing password vaults retain that method. Windows verifies the current SID with an interactive logon, and Draupnir uses PBKDF2-HMAC-SHA256 with a random salt and AES-GCM. The password is never saved. A Windows password change can lock a password-protected vault.
 
-Use **Alt+Win+V** to open the shelf or use the tray icon. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings. The initial enrollment fingerprint is available there again if enrollment is interrupted. Pairing codes contain credentials. Share them only with trusted devices.
+Sync pairing, enrollment and enabling sync ask for the vault's authentication, or for the Windows password when no vault exists. Vault entries and generated passwords remain on this device. A clip explicitly rescued into ordinary history becomes eligible for sync. The vault locks when the drawer closes or after one minute without a dialog open. Screen capture exclusion is best effort, protected views refuse to open if Windows rejects it, and it ends when the vault locks.
+
+## Profile files
+
+`%LOCALAPPDATA%\Draupnir\Data` is created readable only by the current user and SYSTEM, as are new image and archive folders chosen in Settings. Both profile files use current-user DPAPI.
+
+- `keys.dat` holds the history key and the wrapped vault key. It is written only at creation and when the vault is set up or reset.
+- `settings.dat` holds preferences and the sync credential.
+
+Each write goes to `<file>.new` with write-through, then the current file becomes `<file>.bak` before the new one replaces it. Loading uses the first readable copy of the file, its backup and the pending write, and repairs the file from it. A legacy `profile.dat` is split into both files once and kept as `profile.dat.migrated`.
+
+If no copy of the key file can be read, the history is never replaced silently: the problem list explains it and offers **Start with an empty history…**, which moves the old history, its key files and the default image folder into `unreadable-<date>` in the data folder. A history written by a newer version asks for an update instead.
+
+## Using the shelf
+
+Use **Alt+Win+V** to open the shelf on the monitor under the pointer, or use the tray icon; either way it pastes into the last window you used. The shortcut always responds: while a Draupnir dialog is open it brings that dialog forward, and it opens the shelf after a running paste. Settings is an ordinary window. If the shortcut cannot be registered, the problem list says so. Run the CLI from the same signed-in user session. Set up [optional history sync](../docs/sync.md) from Settings. The initial enrollment fingerprint is available there again if enrollment is interrupted. Pairing codes contain credentials. Share them only with trusted devices.
+
+The shelf keeps the selected clip selected while the history changes, and shows **N new** instead of reordering the cards; select it or press F5 to show them. More cards load as you scroll. Private clips appear masked with **Show**, **Not a secret** and **Move to Vault**.
+
+## Pasting and copying
+
+Enter pastes the selected clip into the window you were using, then puts the previous clipboard back. The clip is offered with delayed rendering, Ctrl+V is typed with the key that types "v" in that window's keyboard layout, and the previous clipboard returns 150 ms after the window asks for the clip (or after 2 seconds if it never asks). Everything on the previous clipboard comes back as it was, other apps' markers included, except formats Windows re-creates by itself and OLE plumbing; the restore stays out of Windows clipboard history and Cloud Clipboard. If something on it cannot be read back, or it holds more than 64 MiB, the shelf says so, and a second Enter pastes and leaves the clip on the clipboard. Images paste as PNG and CF_DIBV5.
+
+If the window cannot take the paste (it runs as administrator, it lost focus, or Windows blocks the keystroke), the clip is copied instead and a notification says "Ready to paste: press Ctrl+V". **Copy** makes an ordinary copy. Private and Vault clips are pasted single-use and kept out of clipboard history; their Copy clears itself after 60 seconds if it is still on the clipboard, and nothing is restored over it.
+
+An agent `paste-once` never activates a window and refuses instead of copying: `refused` for an elevated or changed target or a clipboard that cannot be put back, `busy` while another app holds the clipboard, `expired` after the request deadline.
+
+Copies made in other apps are saved unless the app is excluded in Settings (common password managers are excluded by default) or marks the copy as excluded. Copies made in Draupnir's own windows are never saved. **Pause in full-screen apps** (off by default) uses the full-screen state Windows reports for games, videos and presentations. Copies that could not be saved are counted in the problems list.
+
+Images are saved as the app copied them (PNG, JPEG or WebP; bitmaps become PNG), reduced to 24 megapixels and 25 MiB when larger, with a preview of at most 512 px. A short-lived worker process decodes them, then reads their text for search. If the text cannot be read (OCR fails or takes over 20 seconds), the image is still saved but kept on this computer only, masked, and the problems list says why. Images waiting to be read may total 128 MiB; images copied beyond that are skipped and counted. Images synced without a preview get one the first time the shelf shows them.
+
+## Problems
+
+Failures that need attention are listed in the tray menu, above the commands, and at the top of Settings, each with its action. The tray icon shows a badge while any exist. Each new problem raises one notification, sync failures only after six hours and storage problems after a day.
 
 ## OCR and verification
 
 Unsigned builds run [local Tesseract OCR](IO/OCR-NOTICES.md) in a short-lived worker. To enable native Windows OCR, pass `-IdentityCertificateThumbprint` to the packaging script with a trusted code-signing certificate available in the current user's personal store and Windows SDK MakeAppx and SignTool on PATH. This signs the optional external-location identity package only. The identity is registered at app startup. OCR workers started after successful registration can use Windows.Media.Ocr. No model downloads occur at runtime.
 
-The synthetic `--test-ocr` and `--benchmark` modes run on the published executable without opening the real profile or reading the clipboard. The latter creates a synthetic encrypted database and measures opening and hiding the shelf. It writes `result.txt` under a unique temporary benchmark directory and exits nonzero over 100 MiB working set. This measures the WPF and SQLCipher baseline, excluding the live listener, tray, IPC, sync and OCR. Windows CI runs these checks. Interactive focus restoration, elevation, clipboard exclusions, OS password authentication, screen capture exclusion and signed package registration also require verification on a Windows desktop.
+The synthetic `--test-ocr` mode captures a generated bitmap through the image worker and checks its OCR text, stored PNG, preview and paste conversion. It and `--benchmark` run on the published executable without opening the real profile or reading the clipboard. The latter creates a synthetic encrypted database and measures opening and hiding the shelf. It writes `result.txt` under a unique temporary benchmark directory and exits nonzero over 100 MiB working set. This measures the WPF and SQLCipher baseline, excluding the live listener, tray, IPC, sync and OCR. Windows CI runs these checks. `IO/Tests` exercises the real clipboard and agent pipe only when `CI=true`, because it briefly replaces the clipboard. Interactive focus restoration, elevation, clipboard exclusions, OS password authentication, screen capture exclusion and signed package registration also require verification on a Windows desktop.

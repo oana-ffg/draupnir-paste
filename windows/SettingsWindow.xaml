@@ -24,6 +24,7 @@
   </Window.Resources>
   <DockPanel Margin="18">
     <TextBlock DockPanel.Dock="Bottom" Name="Status" Foreground="#FFCE73"/>
+    <StackPanel DockPanel.Dock="Top" Name="ProblemList" Margin="0,0,0,12"/>
     <TabControl Background="#101726" BorderBrush="#40516F" Padding="16">
       <TabItem Header="General">
         <ScrollViewer VerticalScrollBarVisibility="Auto">
@@ -53,6 +54,8 @@
               <Button Content="Allow CLI archive access for 15 min" Click="Grant"/>
             </WrapPanel>
             <TextBlock Text="Pinning or labeling an item prevents automatic expiration. Vault items expire after 30 days regardless of these settings." Foreground="#A9B6CE"/>
+            <TextBlock Text="Sensitive Vault"/>
+            <Button Name="VaultButton" Click="SetUpVault" HorizontalAlignment="Left"/>
           </StackPanel>
         </ScrollViewer>
       </TabItem>
