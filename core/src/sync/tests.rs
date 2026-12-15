@@ -3581,3 +3581,37 @@ fn journal_drain_authenticates_the_spool_before_reserving() -> Result<()> {
     assert!(!blobs.join(id).exists());
     Ok(())
 }
+
+#[test]
+fn legacy_pending_unpin_survives_expiry_without_overriding_concurrent_protection() -> Result<()> {
+    for concurrent in [false, true] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let id = a.capture(json!({"kind":"text","text":"old pinned","source":"app","pinned":true,"created":now()-52*DAY}));
+        a.sync()?;
+        b.sync()?;
+        // Simulate a v1-queued unpin (pending.edits IS NULL) before local expiry while sync is off.
+        b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+        b.execute_sql("UPDATE pending SET edits=NULL WHERE id=?", [&id]);
+        b.execute_sql(
+            "UPDATE clips SET grace=? WHERE id=?",
+            params![now() - 1, id],
+        );
+        b.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+
+        assert!(!b.has(&id));
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 1);
+        b.execute_sql("UPDATE versions SET content=NULL", []);
+        if concurrent {
+            a.native("edit", json!({"id":id,"pinned":true,"label":"New"}))?;
+            a.sync()?;
+        }
+        b.sync()?;
+        a.sync()?;
+        assert_eq!(relay.row(&id).unwrap().keep, concurrent);
+        assert_eq!(a.query::<bool>("SELECT pinned FROM clips"), concurrent);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    Ok(())
+}

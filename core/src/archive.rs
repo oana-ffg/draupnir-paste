@@ -658,7 +658,7 @@ pub(super) fn remove_clip(
                     &format!(
                         "UPDATE {table} SET (expired_created,expired_grace)=
                      (SELECT created,grace FROM clips WHERE id=?1)
-                     WHERE id=?1 AND op='put' AND edits!=0 AND (
+                     WHERE id=?1 AND op='put' AND coalesce(edits,1)!=0 AND (
                        EXISTS(SELECT 1 FROM versions WHERE id=?1) OR
                        EXISTS(SELECT 1 FROM detached WHERE id=?1))"
                     ),

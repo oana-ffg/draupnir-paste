@@ -1132,13 +1132,16 @@ impl Store {
     // Maintenance has removed the active contents. The fields it can
     // remove are known to be unpinned and unlabelled. A concurrent change
     // to the other field still wins.
-    fn merge_expired(&self, id: &str, value: &mut Value) -> Result<()> {
+    // A legacy edit has no field mask. Only clear protection on the very
+    // version that was edited. A newer pin or label always survives.
+    fn merge_expired(&self, id: &str, nonce: &str, value: &mut Value) -> Result<()> {
         let remaining = self
             .db
             .query_row(
-                "SELECT edits,expired_created,expired_grace FROM pending
-             WHERE id=? AND op='put' AND expired_created IS NOT NULL",
-                [id],
+                "SELECT coalesce(p.edits,CASE WHEN v.nonce=?2 THEN ?3 ELSE 0 END),
+                    p.expired_created,p.expired_grace FROM pending p LEFT JOIN versions v USING(id)
+                 WHERE p.id=?1 AND p.op='put' AND p.expired_created IS NOT NULL",
+                params![id, nonce, store::EDIT_ALL],
                 |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
@@ -1459,7 +1462,7 @@ impl Store {
     ) -> Result<()> {
         let (mut data, content) =
             self.decode_version(root, id, nonce, retention, cipher, metadata)?;
-        self.merge_expired(id, &mut data)?;
+        self.merge_expired(id, nonce, &mut data)?;
         // A replacement names the capture it replaces, which only a device
         // of this account can do.
         let replaces = match data.as_object_mut().and_then(|o| o.remove("replaces")) {
@@ -2229,7 +2232,7 @@ impl<'h, H: Host> Session<'h, H> {
                                 change.metadata.as_deref(),
                             )
                         {
-                            db.merge_expired(&id, &mut data)?;
+                            db.merge_expired(&id, &expected, &mut data)?;
                             return Ok(Some(db.seal_upload(
                                 root,
                                 &id,
