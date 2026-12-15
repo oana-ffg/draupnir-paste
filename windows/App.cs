@@ -201,6 +201,16 @@ internal sealed class App : Application
             CheckCliPath();
             try
             {
+                if (SecureFolder.Shared(store.Root))
+                    Problems.Report("profile-access", CoreCode.Error, "Other accounts may have access to the profile folder. Check its permissions. " + store.Root);
+                else Problems.Clear("profile-access");
+            }
+            catch (Exception ex)
+            {
+                Problems.Report("profile-access", CoreCode.Error, "Check the profile folder permissions. " + ex.Message);
+            }
+            try
+            {
                 store.MigrateLegacy();
                 LoadPreferences();
             }
@@ -587,10 +597,27 @@ internal sealed class App : Application
         public void DeleteProviderKey(Guid id) => DeleteHelloKey(id);
     }
 
-    internal static async Task ReadStorageAsync()
+    internal static bool StorageKnown { get; private set; }
+
+    internal static async Task<bool> ReadStorageAsync()
     {
-        var paths = await StoragePaths.ReadAsync();
-        Account.SetStorage(paths);
+        StorageKnown = false;
+        try
+        {
+            var paths = await StoragePaths.ReadAsync();
+            StorageKnown = true;
+            Account.SetStorage(paths);
+            Problems.Clear("storage-read");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Problems.Report("storage-read", CoreCode.StorageUnavailable,
+                (StorageKnown ? "Active folders were read, but saving preferences failed. " : "The committed folders could not be confirmed. ") +
+                ex.Message, new("Check folders again", async () => { await ReadStorageAsync(); }));
+            return false;
+        }
+        finally { SettingsWindow.RefreshStorage(); }
     }
 
     private static void StartServices()

@@ -63,10 +63,10 @@
             </WrapPanel>
             <TextBlock Text="Pinning or labeling an item prevents automatic expiration. Vault items expire after 30 days regardless of these settings." Foreground="#A9B6CE"/>
             <TextBlock Text="Encrypted image folder"/>
-            <TextBlock Name="BlobsPath" Foreground="#A9B6CE" Margin="0"/>
+            <TextBlock Name="BlobsPath" TextWrapping="Wrap" Foreground="#A9B6CE" Margin="0"/>
             <Button Content="Change…" Click="ChooseBlobs" HorizontalAlignment="Left"/>
             <TextBlock Text="Encrypted archive folder"/>
-            <TextBlock Name="ArchivePath" Foreground="#A9B6CE" Margin="0"/>
+            <TextBlock Name="ArchivePath" TextWrapping="Wrap" Foreground="#A9B6CE" Margin="0"/>
             <WrapPanel>
               <Button Content="Change…" Click="ChooseArchive"/>
               <Button Name="ArchiveOff" Content="Turn off…" Click="TurnOffArchive"/>

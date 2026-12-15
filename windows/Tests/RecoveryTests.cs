@@ -15,6 +15,19 @@ internal static class RecoveryTests
 
     internal static void Run()
     {
+        var old = new StoragePaths("/work/images", null);
+        var move = new StorageMove(old, new("/work/elsewhere", null));
+        Require(move.ImagesChanged && !move.Disabling && move.After.Archive == null, "Image destination change with archive already off");
+        var archive = new StorageMove(new("/work/images", "/work/archive"), old);
+        Require(archive.Disabling && !archive.ImagesChanged && !archive.MayDisable(new([new("active", 1, default)], []))
+            && !archive.MayDisable(new([], [(CoreCode.StorageUnavailable, "offline")])) && archive.MayDisable(new([], [])),
+            "Only a verified empty archive can be disabled");
+        foreach (var invalid in new[] { "/work/images/inside", "/work/IMAGES", "/work", "/profile/data" })
+        {
+            try { new StorageMove(old, new(old.Blobs, invalid)).Validate("/profile"); throw new Exception("Overlapping move allowed"); }
+            catch (FormatException) { Require(invalid.Length > 0, "Overlapping folders refused"); }
+        }
+        move.Validate("/profile");
         string[] names = ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm", "keys.dat.bak",
             "settings.dat", "profile.dat", "accounts.dat", "history.sqlite.spool", "images"];
         for (int stop = 1; stop <= names.Length; stop++)
@@ -54,6 +67,9 @@ internal static class RecoveryTests
                 var fresh = new AccountCoordinator(restart, _ => throw new Exception("relay contact"), TimeProvider.System);
                 Require(!fresh.Active && fresh.Value.SyncConfig == null && fresh.Value.Paused && fresh.Review && !restart.HasHistory &&
                     restart.ResumeMove() == null, "Old account stays parked after interrupted recovery");
+                Directory.CreateDirectory(Path.Combine(store.Root, "settings.dat"));
+                try { fresh.SetStorage(move.After); throw new Exception("Could not simulate failed preferences write"); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Require(fresh.Value.Blobs == move.After.Blobs, "Display reflects committed folders on preference failure"); }
                 File.WriteAllText(restart.Database + "-wal", "orphan");
                 Require(restart.HasHistory && restart.MissingDatabase, "Orphan sidecars block fresh history creation");
             }

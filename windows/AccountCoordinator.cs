@@ -111,7 +111,17 @@ internal sealed class AccountCoordinator
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    internal void SetStorage(StoragePaths paths) => Value = Value with { Blobs = paths.Blobs, Archive = paths.Archive };
+    private bool storageDirty;
+
+    internal void SetStorage(StoragePaths paths)
+    {
+        storageDirty |= Value.Blobs != paths.Blobs || Value.Archive != paths.Archive;
+        if (!storageDirty) return;
+        // A failed preference write must never roll back the displayed database paths.
+        Value = Value with { Blobs = paths.Blobs, Archive = paths.Archive };
+        Value = store.SaveSettings(Value);
+        storageDirty = false;
+    }
 
     internal void Save(Preferences value)
     {

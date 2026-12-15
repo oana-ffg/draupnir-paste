@@ -427,56 +427,71 @@ internal partial class SettingsWindow : Window
         });
     });
 
-    // The committed folders read from the database at open and after a switch.
+    internal static void RefreshStorage() => open?.ShowStorage();
+
     private void ShowStorage()
     {
-        BlobsPath.Text = Current.Blobs;
-        ArchivePath.Text = Current.Archive ?? "Off. Expired history is deleted.";
-        ArchiveOff.IsEnabled = GrantButton.IsEnabled = Current.Archive != null;
+        BlobsPath.Text = App.StorageKnown ? Current.Blobs : "Unconfirmed";
+        ArchivePath.Text = App.StorageKnown ? Current.Archive ?? "Off. Expired history is deleted." : "Unconfirmed";
+        ArchiveOff.IsEnabled = GrantButton.IsEnabled = App.StorageKnown && Current.Archive != null;
     }
 
-    private void ChooseBlobs(object sender, RoutedEventArgs e) => Run(async () =>
-    {
-        if (ChooseFolder("Choose a folder for encrypted images") is { } blobs) await MoveStorageAsync(blobs, Current.Archive);
-    });
+    private void ChooseBlobs(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(images: true));
+    private void ChooseArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(images: false));
+    private void TurnOffArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(images: false, disable: true));
 
-    private void ChooseArchive(object sender, RoutedEventArgs e) => Run(async () =>
+    private async Task MoveStorageAsync(bool images, bool disable = false)
     {
-        if (ChooseFolder("Choose a folder for the encrypted archive") is { } archive) await MoveStorageAsync(Current.Blobs, archive);
-    });
-
-    private void TurnOffArchive(object sender, RoutedEventArgs e) => Run(() => MoveStorageAsync(Current.Blobs, null));
-
-    private string? ChooseFolder(string title)
-    {
-        var picker = new OpenFolderDialog { Title = title };
-        return Modal.ShowPicker(this, () => picker.ShowDialog(this)) == true ? picker.FolderName : null;
-    }
-
-    // Behind the same check as a sync credential, as on macOS.
-    private async Task MoveStorageAsync(string blobs, string? archive)
-    {
-        static string Local(string path)
+        if (!await App.ReadStorageAsync()) return;
+        var before = new StoragePaths(Current.Blobs, Current.Archive);
+        string? child = null;
+        bool shared = false;
+        if (!disable)
         {
-            if (!Path.IsPathFullyQualified(path) || !char.IsAsciiLetter(path[0]) || path[1] != ':' ||
-                new DriveInfo(path[..1]).DriveType is not (DriveType.Fixed or DriveType.Removable))
-                throw new FormatException("Select a folder on a local disk.");
-            return Path.GetFullPath(path);
+            var picker = new OpenFolderDialog { Title = "Choose a parent folder for a private Draupnir subfolder" };
+            if (Modal.ShowPicker(this, () => picker.ShowDialog(this)) != true) return;
+            string parent = SecureFolder.Local(picker.FolderName);
+            shared = SecureFolder.Shared(parent);
+            child = Path.Combine(parent, images ? "Draupnir Images" : "Draupnir Archive");
+            if (Path.Exists(child)) SecureFolder.RequireEmptyPrivate(child);
         }
-        blobs = Local(blobs);
-        archive = archive == null ? null : Local(archive);
-        string question = archive == null
-            ? "Turn the archive off? Expired history is then deleted. An archive that holds clips cannot be turned off, only moved."
-            : $"Keep encrypted images in {blobs} and the archive in {archive}? Files are copied and checked before the switch.";
+        var after = images ? before with { Blobs = child! } : before with { Archive = child };
+        if (before == after) return;
+        var move = new StorageMove(before, after);
+        move.Validate(ProfileStore.DefaultRoot);
+        if (move.Disabling && !move.MayDisable(await ArchiveClient.SearchAsync("", 1, null)))
+            throw new InvalidOperationException("The archive is not confirmed empty. Reconnect it or move it to another folder.");
+        string question = $"Images now\n{before.Blobs}\nImages after\n{after.Blobs}\n\nArchive now\n{before.Archive ?? "Off"}\nArchive after\n{after.Archive ?? "Off"}\n\n" +
+            (move.Disabling ? "Turn off archiving? Expired history will be deleted." :
+            "Use this private folder? Files are copied and checked before the switch. Existing folder permissions stay unchanged.") +
+            (shared ? "\nOther accounts may have access to the parent folder. Check its permissions before proceeding." : "");
+        command.ThrowIfCancellationRequested();
         if (!Dialogs.Confirm(this, question)) return;
         await AuthenticateAsync();
-        // New folders are created private to this Windows user; existing ones keep their permissions.
-        SecureFolder.Create(blobs);
-        if (archive != null) SecureFolder.Create(archive);
-        var problems = await StoragePaths.ApplyAsync(blobs, archive);
-        await App.ReadStorageAsync();
-        ShowStorage();
-        Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
+        command.ThrowIfCancellationRequested();
+        if (before != await StoragePaths.ReadAsync())
+        {
+            await App.ReadStorageAsync();
+            throw new InvalidOperationException("The storage folders changed. Review them and try again.");
+        }
+        command.ThrowIfCancellationRequested();
+        if (child != null)
+        {
+            var parent = SecureFolder.Local(Path.GetDirectoryName(child)!);
+            if (shared != SecureFolder.Shared(parent))
+                throw new IOException("The destination changed. Review it and try again.");
+            SecureFolder.Create(child);
+            SecureFolder.RequireEmptyPrivate(child);
+        }
+        try
+        {
+            var problems = await StoragePaths.ApplyAsync(after.Blobs, after.Archive, command);
+            Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
+        }
+        finally
+        {
+            if (!await App.ReadStorageAsync()) Status.Text = "Check the storage problem before changing folders again.";
+        }
     }
 
     private void Grant(object sender, RoutedEventArgs e) => Run(async () =>

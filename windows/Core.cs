@@ -204,7 +204,7 @@ internal static class Core
     // `maintain` and `paths` copy and verify files without the core's history lock, so they run
     // outside the gate and never hold up captures, the shelf or agents. A second one meanwhile
     // fails with `busy`.
-    public static Task<JsonElement> FileWorkAsync(object request) => Task.Run(() => Call(request));
+    public static Task<JsonElement> FileWorkAsync(object request, CancellationToken token = default) => Task.Run(() => Call(request), token);
 
     // List, reveal or rescue vault entries through the native entry point, which keeps
     // the private key out of JSON. Pass an empty id to list.
