@@ -5,9 +5,11 @@ import hashlib
 import io
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 from typing import ClassVar
@@ -104,105 +106,302 @@ class Throwaway:
         return base64.b64encode(openssl(*command)).decode()
 
 
-class WindowsUpdateSigning(unittest.TestCase):
+def nuspec(version="0.2.0", **changes):
+    """A package manifest in the form vpk 1.2.161 writes."""
+    fields = {
+        "id": "Draupnir.Paste",
+        "title": "Draupnir Paste",
+        "description": "Draupnir Paste",
+        "authors": "Draupnir contributors",
+        "version": version,
+        "channel": "win",
+        "mainExe": "Draupnir.Paste.exe",
+        "os": "win",
+        "rid": "win-x64",
+        "runtimeDependencies": "net10-x64-desktop,vcredist143-x64",
+        "shortcutLocations": "Desktop,StartMenuRoot",
+        "machineArchitecture": "x64",
+        **changes,
+    }
+    body = "".join(f"<{name}>{value}</{name}>\n" for name, value in fields.items() if value)
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<package xmlns="http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd">\n'
+        f"<metadata>\n{body}</metadata>\n</package>"
+    ).encode()
+
+
+class Candidate:
+    """A Windows candidate laid out as vpk 1.2.161 writes it, with stand-in binaries."""
+
+    def __init__(self, directory, key, root, version="0.2.0"):
+        self.version = version
+        self.files = {
+            role: directory / name for role, name in release.windows_asset_names(version).items()
+        }
+        self.app = {
+            "Draupnir.Paste.exe": b"MZ app",
+            "Draupnir.Paste.dll": b"MZ assembly " + release.update_key_attribute(key) + b" end",
+            "draupnir.exe": b"MZ cli",
+            "draupnir_paste_core.dll": b"MZ core",
+            "Squirrel.exe": b"MZ updater",
+            "Draupnir Paste_ExecutionStub.exe": b"MZ launcher",
+            "tessdata/eng.traineddata": os.urandom(256),
+            **{text: (root / text).read_bytes() for text in release.SHIPPED_TEXTS},
+        }
+        self.write_package()
+        for name in release.WINDOWS_UNPUBLISHED:
+            (directory / name).write_text("{}")
+
+    def write_package(self, manifest=None, installed=None, app=None, extra=()):
+        manifest = manifest or nuspec(self.version)
+        entries = [
+            ("[Content_Types].xml", b"<Types/>"),
+            ("Draupnir.Paste.nuspec", manifest),
+            ("setup.ico", b"icon"),
+            *(("lib/app/" + name, data) for name, data in (app or self.app).items()),
+            ("lib/app/sq.version", installed or manifest),
+            ("_rels/.rels", b"<Relationships/>"),
+            *extra,
+        ]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # duplicate entry names are a test case
+            with zipfile.ZipFile(self.files["package"], "w") as bundle:
+                for name, data in entries:
+                    bundle.writestr(name, data)
+        self.write_setup()
+        self.write_portable()
+        self.write_feed()
+
+    def write_setup(self, appended=None):
+        package = self.files["package"].read_bytes() if appended is None else appended
+        head, tail = b"MZ setup " + os.urandom(64), os.urandom(64)
+        offset = len(head) + 16 + len(release.SETUP_BUNDLE_SIGNATURE) + len(tail)
+        header = struct.pack("<qq", offset, len(package)) + release.SETUP_BUNDLE_SIGNATURE
+        self.files["setup"].write_bytes(head + header + tail + package)
+
+    def write_portable(self, **changes):
+        app = dict(self.app)
+        files = {
+            ".portable": b"",
+            "Update.exe": app.pop("Squirrel.exe"),
+            "Draupnir Paste.exe": app.pop("Draupnir Paste_ExecutionStub.exe"),
+            "current/sq.version": nuspec(self.version),
+            **{"current/" + name: data for name, data in app.items()},
+            **changes,
+        }
+        with zipfile.ZipFile(self.files["portable"], "w") as bundle:
+            for name, data in files.items():
+                if data is not None:
+                    bundle.writestr(name, data)
+
+    def asset(self):
+        data = self.files["package"].read_bytes()
+        return {
+            "PackageId": "Draupnir.Paste",
+            "Version": self.version,
+            "Type": "Full",
+            "FileName": self.files["package"].name,
+            "SHA1": hashlib.sha1(data).hexdigest().upper(),
+            "SHA256": hashlib.sha256(data).hexdigest().upper(),
+            "Size": len(data),
+        }
+
+    def write_feed(self, text=None, **changes):
+        asset = {key: value for key, value in {**self.asset(), **changes}.items() if value != DROP}
+        feed = text or json.dumps({"Assets": [asset]}, separators=(",", ":"))
+        self.files["feed"].write_text(feed)
+
+
+DROP = object()
+
+
+class WindowsCandidate(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        for text in release.SHIPPED_TEXTS:
+            (self.root / text).write_text(f"committed {text}\n")
         self.updates = self.root / "windows"
         self.updates.mkdir()
         self.key = Throwaway(self.root)
-        self.package = self.updates / "Draupnir.Paste-0.2.0-full.nupkg"
-        self.package.write_bytes(os.urandom(4096))
-        self.write_feed()
+        self.candidate = Candidate(self.updates, self.key.public, self.root)
 
-    def write_feed(self, **changes):
-        asset = {
-            "PackageId": "Draupnir.Paste",
-            "Version": "0.2.0",
-            "Type": "Full",
-            "FileName": self.package.name,
-            "SHA1": hashlib.sha1(self.package.read_bytes()).hexdigest().upper(),
-            "SHA256": hashlib.sha256(self.package.read_bytes()).hexdigest().upper(),
-            "Size": self.package.stat().st_size,
-        }
-        feed = {"Assets": [{**asset, **changes}]}
-        (self.updates / release.WINDOWS_FEED).write_text(json.dumps(feed))
-
-    def signed(self):
-        files = release.windows_updates(self.updates, "0.2.0")
-        release.sign_updates(files, self.key.sign)
+    def check(self):
+        files = release.windows_candidate(self.updates, "0.2.0")
+        release.check_windows_package(files["package"], "0.2.0", self.key.public, self.root)
+        release.check_setup_bundle(files["setup"], files["package"])
+        release.check_portable(files["portable"], files["package"])
         return files
 
-    def test_feed_and_packages_are_signed_and_verified(self):
-        files = self.signed()
-        self.assertEqual([path.name for path in files], [release.WINDOWS_FEED, self.package.name])
-        for path in files:
-            signature = (self.updates / (path.name + ".sig")).read_text()
+    def refused(self, pattern="."):
+        return self.assertRaisesRegex(SystemExit, pattern)
+
+    def test_vpk_layout_passes(self):
+        files = self.check()
+        self.assertEqual(files, self.candidate.files)
+
+    def test_signed_updates_verify(self):
+        updates = [self.candidate.files["feed"], self.candidate.files["package"]]
+        release.sign_updates(updates, self.key.sign)
+        for path in updates:
+            signature = release.signature_path(path).read_text()
             self.assertTrue(signature.endswith("\n"))
             self.assertEqual(len(base64.b64decode(signature[:-1], validate=True)), 64)
-        release.verify_updates(files, self.key.public)
+        release.verify_updates(updates, self.key.public)
+        with self.refused("does not verify"):
+            release.verify_updates(updates, Throwaway(self.root).public)
+        for path in updates:
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.subTest(file=path.name), self.refused("does not verify"):
+                release.verify_updates(updates, self.key.public)
+            path.write_bytes(original)
+        release.signature_path(updates[1]).write_text("not base64\n")
+        with self.refused("signature of"):
+            release.verify_updates(updates, self.key.public)
+        release.signature_path(updates[1]).unlink()
+        with self.refused("Missing signature"):
+            release.verify_updates(updates, self.key.public)
 
-    def test_tampered_files_are_rejected(self):
-        for target in (release.WINDOWS_FEED, self.package.name):
-            with self.subTest(file=target):
-                files = self.signed()
-                original = (self.updates / target).read_bytes()
-                (self.updates / target).write_bytes(original + b" ")
-                with self.assertRaisesRegex(SystemExit, "does not verify"):
-                    release.verify_updates(files, self.key.public)
-                (self.updates / target).write_bytes(original)
-                for path in files:
-                    release.signature_path(path).unlink()
+    def test_exact_file_set(self):
+        (self.updates / "RELEASES").unlink()
+        self.check()
+        for name in ("Draupnir.Paste-0.1.0-delta.nupkg", "Draupnir.Paste-0.1.0-full.nupkg", "x"):
+            (self.updates / name).write_bytes(b"x")
+            with self.subTest(extra=name), self.refused("Unexpected"):
+                self.check()
+            (self.updates / name).unlink()
+        self.candidate.files["setup"].unlink()
+        with self.refused("lacks"):
+            self.check()
 
-    def test_other_key_and_missing_signature_are_rejected(self):
-        files = self.signed()
-        with self.assertRaisesRegex(SystemExit, "does not verify"):
-            release.verify_updates(files, Throwaway(self.root).public)
-        release.signature_path(self.package).unlink()
-        with self.assertRaisesRegex(SystemExit, "Missing signature"):
-            release.verify_updates(files, self.key.public)
-
-    def test_malformed_signature_is_rejected(self):
-        files = self.signed()
-        release.signature_path(self.package).write_text("not base64\n")
-        with self.assertRaisesRegex(SystemExit, "signature of"):
-            release.verify_updates(files, self.key.public)
-
-    def test_feed_must_describe_the_packages(self):
+    def test_feed_must_describe_exactly_the_package(self):
+        asset = self.candidate.asset()
         for changes in (
+            {"PackageId": "Other.App"},
+            {"PackageId": DROP},
+            {"Version": "0.1.0"},
+            {"Version": "0.2.0-ci.1.gabc"},
+            {"Type": "Delta"},
+            {"FileName": "./" + asset["FileName"]},
+            {"SHA1": "short"},
+            {"SHA1": DROP},
+            {"SHA256": asset["SHA256"].lower()},
             {"SHA256": "0" * 64},
             {"Size": 1},
-            {"Version": "0.1.0"},
-            {"FileName": "../" + self.package.name},
-            {"FileName": "missing.nupkg"},
+            {"Size": float(asset["Size"])},
+            {"Size": str(asset["Size"])},
+            {"NotesMarkdown": "unexpected"},
         ):
             with self.subTest(changes=changes):
-                self.write_feed(**changes)
-                with self.assertRaises(SystemExit):
-                    release.windows_updates(self.updates, "0.2.0")
-        self.write_feed()
-        (self.updates / "Unlisted-0.2.0-delta.nupkg").write_bytes(b"x")
-        with self.assertRaisesRegex(SystemExit, "listed"):
-            release.windows_updates(self.updates, "0.2.0")
+                self.candidate.write_feed(**changes)
+                with self.refused(release.WINDOWS_FEED):
+                    self.check()
+        twice = json.dumps({"Assets": [asset, asset]})
+        for text in (twice, '{"Assets": []}', "{", "[]"):
+            with self.subTest(feed=text[:40]):
+                self.candidate.write_feed(text)
+                with self.refused(release.WINDOWS_FEED):
+                    self.check()
+        # Parsers disagree on repeated keys: Python keeps the last, others the first or refuse.
+        body = json.dumps(asset)
+        self.candidate.write_feed('{"Assets": [{"Version": "0.1.0", ' + body[1:] + "]}")
+        with self.refused("repeats a key"):
+            self.check()
 
-    def test_windows_package_embeds_key_and_notices(self):
-        dll = ("lib/app/Draupnir.Paste.dll", b"MZ UpdatePublicKey " + self.key.public.encode())
-        notices = (f"lib/app/{release.NOTICES}", b"notices")
-        for entries, valid in (
-            ([dll, notices], True),
-            ([dll], False),
-            ([(dll[0], b"MZ UpdatePublicKey "), notices], False),
+    def test_package_manifest_must_match_the_feed(self):
+        # The reviewer's reproduction: a feed for 0.2.0 around a package that installs 0.1.0.
+        for manifest in (
+            nuspec("0.1.0"),
+            nuspec(id="Other.App"),
+            nuspec(channel="beta"),
+            nuspec(mainExe="Other.exe"),
+            nuspec(rid="win-arm64"),
+            nuspec(version=""),
+            nuspec().replace(b"<version>", b"<version>0.2.0</version><version>"),
+            b"<package>",
         ):
-            with self.subTest(entries=[name for name, _ in entries]):
-                with zipfile.ZipFile(self.package, "w") as bundle:
-                    for name, data in entries:
-                        bundle.writestr(name, data)
-                if valid:
-                    release.check_windows_package(self.package, self.key.public)
-                else:
-                    with self.assertRaises(SystemExit):
-                        release.check_windows_package(self.package, self.key.public)
+            with self.subTest(manifest=manifest[-160:]):
+                self.candidate.write_package(manifest)
+                with self.refused("manifest"):
+                    self.check()
+        self.candidate.write_package(installed=nuspec("0.1.0"))
+        with self.refused("installed manifest"):
+            self.check()
+
+    def check_package(self):
+        release.check_windows_package(
+            self.candidate.files["package"], "0.2.0", self.key.public, self.root
+        )
+
+    def test_package_structure(self):
+        for extra, reason in (
+            ([("lib/app/Other.nuspec", nuspec())], "exactly the manifest"),
+            ([("lib/app/UPPER.NUSPEC", nuspec())], "exactly the manifest"),
+            ([("../escape.txt", b"x")], "unsafe"),
+            ([("lib/app/../../escape.txt", b"x")], "unsafe"),
+            ([("C:/escape.txt", b"x")], "unsafe"),
+            ([("lib\\app\\escape.txt", b"x")], "unsafe"),
+            ([("lib/app/Draupnir.exe", b"MZ other")], "repeats"),
+            ([("lib/app/draupnir.exe", b"MZ other")], "repeats"),
+        ):
+            with self.subTest(extra=extra[0][0]):
+                self.candidate.write_package(extra=extra)
+                with self.refused(reason):
+                    self.check_package()
+        for name in (*release.WINDOWS_APP_FILES, *release.SHIPPED_TEXTS):
+            app = {key: value for key, value in self.candidate.app.items() if key != name}
+            with self.subTest(missing=name):
+                self.candidate.write_package(app=app)
+                with self.refused("lacks"):
+                    self.check_package()
+
+    def test_bundled_texts_must_be_the_committed_bytes(self):
+        for text in release.SHIPPED_TEXTS:
+            with self.subTest(text=text):
+                self.candidate.write_package(app={**self.candidate.app, text: b"stale\n"})
+                with self.refused(f"{text} differs"):
+                    self.check()
+
+    def test_assembly_must_embed_exactly_the_committed_key(self):
+        other = Throwaway(self.root).public
+        attribute = release.update_key_attribute(self.key.public)
+        for assembly in (
+            b"MZ no key",
+            b"MZ " + release.update_key_attribute(other),
+            b"MZ plain text " + self.key.public.encode(),
+            b"MZ " + attribute + release.update_key_attribute(other),
+        ):
+            with self.subTest(assembly=assembly[:40]):
+                app = {**self.candidate.app, "Draupnir.Paste.dll": assembly}
+                self.candidate.write_package(app=app)
+                with self.refused("update key"):
+                    self.check()
+
+    def test_setup_must_install_exactly_the_package(self):
+        package = self.candidate.files["package"].read_bytes()
+        for appended in (package[:-1], package + b"x", b"PK other package"):
+            with self.subTest(size=len(appended)):
+                self.candidate.write_setup(appended)
+                with self.refused("does not install"):
+                    self.check()
+        self.candidate.files["setup"].write_bytes(b"MZ no bundle")
+        with self.refused("bundle header"):
+            self.check()
+
+    def test_portable_must_mirror_the_package(self):
+        for changes in (
+            {"current/draupnir.exe": b"MZ other"},
+            {"current/extra.dll": b"MZ extra"},
+            {".portable": None},
+            {"Update.exe": b"MZ other updater"},
+        ):
+            with self.subTest(changes=list(changes)):
+                self.candidate.write_portable(**changes)
+                with self.refused("Portable"):
+                    self.check()
 
 
 class Versions(unittest.TestCase):
@@ -298,7 +497,11 @@ class ReleaseChecks(unittest.TestCase):
     def test_mac_candidate(self):
         key = base64.b64encode(b"k" * 32).decode()
         app = self.root / "Draupnir.app"
-        (app / "Contents/Resources").mkdir(parents=True)
+        resources = app / "Contents/Resources"
+        resources.mkdir(parents=True)
+        for text in release.SHIPPED_TEXTS:
+            (self.root / text).write_text(f"committed {text}\n")
+            (resources / text).write_text(f"committed {text}\n")
         info = {
             "CFBundleShortVersionString": "0.2.0",
             "CFBundleVersion": "200",
@@ -306,18 +509,25 @@ class ReleaseChecks(unittest.TestCase):
             "SURequireSignedFeed": True,
             "SUVerifyUpdateBeforeExtraction": True,
         }
+        release.check_mac_candidate(app, info, "0.2.0", key, self.root)
         for change in (
             {"CFBundleShortVersionString": "0.2.0-ci.1.gabc"},
             {"CFBundleVersion": "1"},
             {"SUPublicEDKey": ""},
             {"SURequireSignedFeed": False},
+            {"SUVerifyUpdateBeforeExtraction": False},
         ):
             with self.subTest(change=change), self.assertRaises(SystemExit):
-                release.check_mac_candidate(app, {**info, **change}, "0.2.0", key)
-        with self.assertRaisesRegex(SystemExit, "notices"):
-            release.check_mac_candidate(app, info, "0.2.0", key)
-        (app / "Contents/Resources" / release.NOTICES).write_text("notices")
-        release.check_mac_candidate(app, info, "0.2.0", key)
+                release.check_mac_candidate(app, {**info, **change}, "0.2.0", key, self.root)
+        for text in release.SHIPPED_TEXTS:
+            with self.subTest(text=text):
+                (resources / text).write_text("stale\n")
+                with self.assertRaisesRegex(SystemExit, f"{text} differs"):
+                    release.check_mac_candidate(app, info, "0.2.0", key, self.root)
+                (resources / text).unlink()
+                with self.assertRaisesRegex(SystemExit, f"{text} differs"):
+                    release.check_mac_candidate(app, info, "0.2.0", key, self.root)
+                (resources / text).write_text(f"committed {text}\n")
 
     def test_appcast_build(self):
         feed = (

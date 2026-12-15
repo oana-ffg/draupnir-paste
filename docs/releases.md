@@ -93,8 +93,11 @@ Repeat with `windows` for the other key. `release.py draft` repeats the comparis
 5. On a clean checkout of that exact commit, run `python3 scripts/release.py draft "$RUN_ID"` with `RUN_ID` set to the numeric Actions run ID. Before asking you to type the tag, the script checks:
    - the version copies agree, no release, draft or tag exists for the version, and the build number exceeds the one in the latest published appcast;
    - GitHub's SHA-256 digests of both artifacts;
-   - the macOS candidate's version, build number and `SUPublicEDKey`, Sparkle's mandatory signature settings and the bundled notices;
-   - that `releases.win.json` lists exactly the downloaded packages with matching size and SHA-256, and that each package embeds the committed key and the notices;
+   - the macOS candidate's version, build number and `SUPublicEDKey`, Sparkle's mandatory signature settings, and that its bundled notices are the committed bytes;
+   - that the Windows candidate holds exactly the files `vpk` writes: `releases.win.json`, one `Draupnir.Paste-X.Y.Z-full.nupkg`, `Draupnir.Paste-win-Setup.exe` and `Draupnir.Paste-win-Portable.zip`, plus Velopack's unpublished `assets.win.json` and legacy `RELEASES`;
+   - that `releases.win.json` lists only that package, as `Draupnir.Paste`, the release version, type `Full`, its exact file name, size, SHA-1 and SHA-256;
+   - that the package is a well-formed archive with safe, unique entry names and exactly one manifest, `Draupnir.Paste.nuspec`, whose id, version, channel, main executable and runtime match, and that its installed copy `lib/app/sq.version` is identical. The app assembly must carry exactly one `UpdatePublicKey` attribute holding the committed Windows key, and the bundled notices must be the committed bytes;
+   - that `Setup.exe` carries exactly that package where Velopack's bundle header points, and that the portable ZIP holds the package's files in Velopack's portable layout;
    - that the Keychain key equals the committed key.
 
    It then signs nested executables and the app, submits it to Apple (printing the submission ID even when Apple rejects it), staples the ticket, checks Gatekeeper, creates and verifies the [Sparkle feed and archive signatures](https://sparkle-project.org/documentation/publishing/), signs and verifies the Windows feed and packages, and uploads everything to a **draft**. The staging directory under `target` includes the provisioning profile. Keep it private. If the script fails after creating a draft, delete it with `gh release delete vX.Y.Z` and run the script again.

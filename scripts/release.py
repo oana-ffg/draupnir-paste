@@ -10,6 +10,7 @@ import plistlib
 import re
 import select
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,31 @@ APP = BUILD / "Build/Products/Release/Draupnir.app"
 # platform only. The private halves live in the signing Mac's Keychain under these accounts.
 ACCOUNTS = {"mac": "draupnir-paste-mac", "windows": "draupnir-paste-windows"}
 NOTICES = "THIRD_PARTY_NOTICES.txt"
-WINDOWS_FEED = "releases.win.json"
+# Texts every distributed app carries byte for byte as committed.
+SHIPPED_TEXTS = (NOTICES,)
+PACKAGE_ID = "Draupnir.Paste"
+WINDOWS_CHANNEL = "win"
+WINDOWS_FEED = f"releases.{WINDOWS_CHANNEL}.json"
+# vpk also writes its build cache and a legacy Squirrel feed. Releases publish neither.
+WINDOWS_UNPUBLISHED = {f"assets.{WINDOWS_CHANNEL}.json", "RELEASES"}
+# Files the Windows package must contain under lib/app, besides the shipped texts.
+WINDOWS_APP_FILES = (
+    f"{PACKAGE_ID}.exe",
+    f"{PACKAGE_ID}.dll",
+    "draupnir.exe",
+    "draupnir_paste_core.dll",
+)
+# The Windows client refuses larger packages too.
+MAX_PACKAGE_SIZE = 512 * 1024**2
+NUSPEC = "{http://schemas.microsoft.com/packaging/2010/07/nuspec.xsd}"
+# Velopack's updater and launcher inside lib/app, which the portable layout moves to the root.
+UPDATER = "Squirrel.exe"
+STUB_SUFFIX = "_ExecutionStub.exe"
+# Velopack's SetupBundle marker: the package offset and length (two little-endian int64)
+# precede it, and the package is appended to the end of Setup.exe.
+SETUP_BUNDLE_SIGNATURE = bytes.fromhex(
+    "94f0b17b6893e02937eb34ef53aae7d42b54f5707ef5d6f57854983e5e94ed7d"
+)
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 # DER prefix of an Ed25519 SubjectPublicKeyInfo. The raw 32-byte key follows it.
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
@@ -181,46 +206,185 @@ def verify_updates(files, key):
         verify_signature(key, path, signature_path(path).read_text().strip())
 
 
-def windows_updates(directory, version):
-    """Return the feed and the packages it lists, after checking it describes them exactly."""
-    feed = directory / WINDOWS_FEED
-    require(feed.is_file(), f"Missing {WINDOWS_FEED}")
-    assets = json.loads(feed.read_bytes())["Assets"]
-    packages = []
-    for asset in assets:
-        package = directory / asset["FileName"]
-        require(
-            package.parent == directory and package.suffix == ".nupkg" and package.is_file(),
-            f"{WINDOWS_FEED} lists a missing package",
-        )
-        with package.open("rb") as file:
-            digest = hashlib.file_digest(file, "sha256").hexdigest()
-        require(
-            asset["SHA256"].lower() == digest and asset["Size"] == package.stat().st_size,
-            f"{WINDOWS_FEED} does not match {package.name}",
-        )
-        packages.append(package)
-    require(
-        any(asset["Version"] == version and asset["Type"] == "Full" for asset in assets),
-        f"{WINDOWS_FEED} lacks the full {version} package",
-    )
-    require(
-        {p.name for p in packages} == {p.name for p in directory.glob("*.nupkg")},
-        f"Every package must be listed in {WINDOWS_FEED}",
-    )
-    return [feed, *packages]
+def windows_asset_names(version):
+    """The files a Windows release publishes, by role, as vpk names them."""
+    return {
+        "feed": WINDOWS_FEED,
+        "package": f"{PACKAGE_ID}-{version}-full.nupkg",
+        "setup": f"{PACKAGE_ID}-{WINDOWS_CHANNEL}-Setup.exe",
+        "portable": f"{PACKAGE_ID}-{WINDOWS_CHANNEL}-Portable.zip",
+    }
 
 
-def check_windows_package(package, key):
+def windows_candidate(directory, version):
+    """Return the CI Windows output's published files by role, after checking the file set."""
+    names = windows_asset_names(version)
+    present = {path.name for path in directory.iterdir()}
+    missing = set(names.values()) - present
+    require(not missing, f"The Windows candidate lacks {sorted(missing)}")
+    unexpected = present - set(names.values()) - WINDOWS_UNPUBLISHED
+    require(not unexpected, f"Unexpected files in the Windows candidate: {sorted(unexpected)}")
+    files = {role: directory / name for role, name in names.items()}
+    check_windows_feed(files["feed"], files["package"], version)
+    return files
+
+
+def strict_json(data, what):
+    """Parse JSON, refusing duplicate keys, which parsers resolve differently."""
+
+    def unique(pairs):
+        keys = [key for key, _ in pairs]
+        require(len(keys) == len(set(keys)), f"{what} repeats a key")
+        return dict(pairs)
+
+    try:
+        return json.loads(data, object_pairs_hook=unique)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise SystemExit(f"{what} is not valid JSON") from None
+
+
+def check_windows_feed(feed, package, version):
+    """The feed must describe exactly the one full package, as vpk writes it."""
+    assets = strict_json(feed.read_bytes(), WINDOWS_FEED)
+    require(
+        isinstance(assets, dict)
+        and list(assets) == ["Assets"]
+        and isinstance(assets["Assets"], list)
+        and len(assets["Assets"]) == 1,
+        f"{WINDOWS_FEED} must list exactly one package",
+    )
+    (asset,) = assets["Assets"]
+    data = package.read_bytes()
+    require(0 < len(data) <= MAX_PACKAGE_SIZE, f"{package.name} has an implausible size")
+    expected = {
+        "PackageId": PACKAGE_ID,
+        "Version": version,
+        "Type": "Full",
+        "FileName": package.name,
+        "SHA1": hashlib.sha1(data).hexdigest().upper(),
+        "SHA256": hashlib.sha256(data).hexdigest().upper(),
+        "Size": len(data),
+    }
+    require(
+        isinstance(asset, dict) and asset == expected and type(asset["Size"]) is int,
+        f"{WINDOWS_FEED} does not describe {package.name} exactly: expected {expected}, found {asset}",
+    )
+
+
+def safe_entry(name):
+    """A relative zip entry name that cannot escape the folder it is extracted to."""
+    parts = name.removesuffix("/").split("/")
+    return not (
+        name.startswith("/") or "\\" in name or ":" in name or any(p in ("", ".", "..") for p in parts)
+    )
+
+
+def check_nuspec(data, version):
+    """The package manifest Velopack installs from must name this app and version."""
+    try:
+        root = ET.fromstring(data)
+    except ET.ParseError:
+        raise SystemExit("The Windows package manifest is not valid XML") from None
+    require(root.tag == NUSPEC + "package", "Unexpected Windows package manifest")
+    metadata = root.findall(NUSPEC + "metadata")
+    require(len(metadata) == 1, "The Windows package manifest needs exactly one metadata element")
+    expected = {
+        "id": PACKAGE_ID,
+        "version": version,
+        "channel": WINDOWS_CHANNEL,
+        "mainExe": f"{PACKAGE_ID}.exe",
+        "os": "win",
+        "rid": "win-x64",
+    }
+    for name, value in expected.items():
+        found = [element.text for element in metadata[0].findall(NUSPEC + name)]
+        require(found == [value], f"The Windows package manifest has {name} {found}, not {value!r}")
+
+
+def update_key_attribute(key):
+    """AssemblyMetadata("UpdatePublicKey", key) as an ECMA-335 custom attribute blob: prolog,
+    two length-prefixed UTF-8 strings, no named arguments."""
+    name, value = b"UpdatePublicKey", key.encode()
+    return b"\x01\x00" + bytes([len(name)]) + name + bytes([len(value)]) + value + b"\x00\x00"
+
+
+def check_windows_package(package, version, key, root=Path(".")):
+    """Check the signed package's structure, identity, key and bundled texts."""
     with zipfile.ZipFile(package) as bundle:
-        require(f"lib/app/{NOTICES}" in bundle.namelist(), "Windows app lacks third-party notices")
+        entries = bundle.namelist()
         require(
-            key.encode() in bundle.read("lib/app/Draupnir.Paste.dll"),
-            "Windows app does not embed the committed update key",
+            len({name.lower() for name in entries}) == len(entries),
+            "The Windows package repeats an entry",
         )
+        require(all(map(safe_entry, entries)), "The Windows package has an unsafe entry name")
+        # Velopack reads the first entry that ends in .nuspec; there must be no choice.
+        manifests = [name for name in entries if name.lower().endswith(".nuspec")]
+        require(
+            manifests == [f"{PACKAGE_ID}.nuspec"],
+            f"Expected exactly the manifest {PACKAGE_ID}.nuspec, found {manifests}",
+        )
+        app = {name.removeprefix("lib/app/") for name in entries if name.startswith("lib/app/")}
+        missing = {*WINDOWS_APP_FILES, "sq.version", *SHIPPED_TEXTS} - app
+        require(not missing, f"The Windows package lacks {sorted(missing)}")
+        nuspec = bundle.read(manifests[0])
+        # The installed copy of the manifest, which the app reads its version from.
+        require(
+            bundle.read("lib/app/sq.version") == nuspec,
+            "The Windows package's installed manifest differs from its package manifest",
+        )
+        check_nuspec(nuspec, version)
+        for text in SHIPPED_TEXTS:
+            require(
+                bundle.read(f"lib/app/{text}") == (root / text).read_bytes(),
+                f"The Windows package's {text} differs from the committed file",
+            )
+        assembly = bundle.read(f"lib/app/{PACKAGE_ID}.dll")
+    attribute = update_key_attribute(key)
+    require(
+        assembly.count(attribute[: 3 + len(b"UpdatePublicKey")]) == 1 and attribute in assembly,
+        "The Windows app does not embed exactly the committed update key",
+    )
 
 
-def check_mac_candidate(app, info, version, key):
+def check_setup_bundle(setup, package):
+    """Setup.exe must carry exactly the signed package, where Velopack's bundle header says."""
+    data = setup.read_bytes()
+    at = data.find(SETUP_BUNDLE_SIGNATURE)
+    require(at >= 16, f"{setup.name} has no Velopack bundle header")
+    offset, length = struct.unpack("<qq", data[at - 16 : at])
+    require(
+        0 < offset and offset + length == len(data) and data[offset:] == package.read_bytes(),
+        f"{setup.name} does not install exactly {package.name}",
+    )
+
+
+def check_portable(portable, package):
+    """The portable ZIP must hold the package's app files in Velopack's portable layout."""
+    with zipfile.ZipFile(package) as source, zipfile.ZipFile(portable) as copy:
+        app = {
+            name.removeprefix("lib/app/"): name
+            for name in source.namelist()
+            if name.startswith("lib/app/") and not name.endswith("/")
+        }
+        stubs = [name for name in app if name.endswith(STUB_SUFFIX)]
+        require(len(stubs) == 1 and UPDATER in app, f"{package.name} lacks Velopack's launcher")
+        expected = {
+            ".portable": None,
+            "Update.exe": app.pop(UPDATER),
+            stubs[0].removesuffix(STUB_SUFFIX) + ".exe": app.pop(stubs[0]),
+            **{"current/" + name: entry for name, entry in app.items()},
+        }
+        found = [name for name in copy.namelist() if not name.endswith("/")]
+        require(
+            sorted(found) == sorted(expected),
+            f"{portable.name} does not have the package's files",
+        )
+        for name, entry in expected.items():
+            content = b"" if entry is None else source.read(entry)
+            require(copy.read(name) == content, f"{portable.name} differs from {package.name}: {name}")
+
+
+def check_mac_candidate(app, info, version, key, root=Path(".")):
     require(
         info["CFBundleShortVersionString"] == version
         and info["CFBundleVersion"] == str(build_number(version)),
@@ -232,7 +396,12 @@ def check_mac_candidate(app, info, version, key):
         and info["SUVerifyUpdateBeforeExtraction"],
         "Expected the committed update key and mandatory Sparkle signature checks",
     )
-    require((app / "Contents/Resources" / NOTICES).is_file(), "macOS app lacks third-party notices")
+    for text in SHIPPED_TEXTS:
+        shipped = app / "Contents/Resources" / text
+        require(
+            shipped.is_file() and shipped.read_bytes() == (root / text).read_bytes(),
+            f"The macOS app's {text} differs from the committed file",
+        )
 
 
 def appcast_build(feed):
@@ -484,11 +653,12 @@ def draft(number):
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     require(info["SUFeedURL"] == feed, "Unexpected feed URL in the candidate")
     check_mac_candidate(app, info, version, keys["mac"])
-    updates = windows_updates(windows, version)
-    for package in updates[1:]:
-        check_windows_package(package, keys["windows"])
-    files = sorted(windows.glob("*"))
-    require(any(p.match("*Setup.exe") for p in files), "Incomplete Windows package")
+    candidate = windows_candidate(windows, version)
+    check_windows_package(candidate["package"], version, keys["windows"])
+    check_setup_bundle(candidate["setup"], candidate["package"])
+    check_portable(candidate["portable"], candidate["package"])
+    updates = [candidate["feed"], candidate["package"]]
+    files = [candidate[role] for role in ("setup", "portable", "feed", "package")]
     sparkle = work / "sparkle"
     run("mac/sparkle.sh", sparkle)
     tools = sparkle / "bin"
