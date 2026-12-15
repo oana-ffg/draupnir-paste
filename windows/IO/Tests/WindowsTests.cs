@@ -220,6 +220,9 @@ internal static class WindowsTests
         Check(Unicode((await reader.SnapshotAsync(Budget, default)).Data) == "human copy",
             "the elevated fallback cannot overwrite a newer generation");
         await host.CopyAsync(Text("concealed"), true, null, default);
+        await Reject<PasteRefusedException>(() => reader.CopyAsync(Text("fallback"), true, reader.Sequence, default));
+        Check(Unicode((await host.SnapshotAsync(Budget, default)).Data) == "concealed",
+            "the fallback refuses a foreign protected clipboard even when its generation still matches");
         await host.RevokeAsync();
         Check((await host.SnapshotAsync(Budget, default)).Data.Formats.Count == 0, "session lock clears a concealed copy");
     }

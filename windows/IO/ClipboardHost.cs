@@ -375,6 +375,9 @@ internal sealed class ClipboardHost : IDisposable
     // How a restored snapshot is owned: our own concealed copy comes back with its remaining time.
     private Placed Placement(ClipboardSnapshot prior) => prior.ConcealedUntil is { } expires ? new Copied(expires) : new Restored();
 
+    internal static PasteRefusedException UnsafeFallback() =>
+        new(PasteRefusal.Elevated, "The target runs as administrator and the clipboard cannot be restored. Nothing was copied.");
+
     internal static PasteRefusedException CopyExpired() =>
         new(PasteRefusal.Expired, "The copy expired before it could be placed on the clipboard.");
 
@@ -394,6 +397,7 @@ internal sealed class ClipboardHost : IDisposable
                 if (expected is { } sequence && system.Sequence != sequence)
                     throw new PasteRefusedException(PasteRefusal.ClipboardChanged, "The clipboard changed, so Draupnir did not replace it.");
                 var prior = Snapshot();
+                if (expected != null && prior.Unrestorable != null) throw UnsafeFallback();
                 var transaction = Prepare(prior, new ClipboardData([]), concealed, 0);
                 try
                 {

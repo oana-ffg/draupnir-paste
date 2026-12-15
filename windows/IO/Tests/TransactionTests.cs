@@ -349,7 +349,13 @@ internal static class TransactionTests
         f.Board.Data[f.Board.Register(ClipboardFormats.ExcludeName)] = [];
         await Reject<PasteRefusedException>(() => Paste(f.Target, old));
         Check(f.Board.Text == 5, "destructive consent cannot travel to a newer clipboard");
-        Check(await Paste(f.Target, f.Board.Sequence) == null && f.Board.Text == 2 && (await f.Snapshot()).ConcealedUntil != null,
+        await Reject<PasteRefusedException>(() => Paste(f.Target, f.Board.Sequence));
+        Check(f.Board.Text == 5 && !f.Target.Sent, "consent to a single paste cannot authorize a timed copy over protected content");
+        f.Board.Foreign(6);
+        await Reject<PasteRefusedException>(() => Paste(f.Target, dismiss: () => f.Board.Excluded = true));
+        Check(f.Board.Text == 6, "a newly excluded clipboard cannot be overwritten by fallback");
+        f.Board.Excluded = false;
+        Check(await Paste(f.Target) == null && f.Board.Text == 2 && (await f.Snapshot()).ConcealedUntil != null,
             "only a verified elevated target can receive a timed fallback copy");
     }
 }
