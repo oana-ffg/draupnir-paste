@@ -586,9 +586,9 @@ internal partial class Drawer : Window
         {
             string name = pane switch
             {
-                Pane.Board => board!, Pane.Pinned => "pinned", Pane.Staged => "staged", Pane.Private => "private", _ => "all"
+                Pane.Pinned => "pinned", Pane.Staged => "staged", Pane.Private => "private", _ => "all"
             };
-            var reply = await Core.CallAsync(new { op = "list", board = name, query = query.Length > 0 ? query : null,
+            var reply = await Core.CallAsync(new { op = "list", board = name, label = pane == Pane.Board ? board : null, query = query.Length > 0 ? query : null,
                 limit = ShelfList.PageSize, before });
             // A clip waiting for its undo period is already gone from the person's view.
             return reply.GetProperty("items").EnumerateArray().Select(ShelfItem.From)
@@ -683,7 +683,7 @@ internal partial class Drawer : Window
         if (pane == Pane.Vault) return BodyText(CardText.VaultCard(row.Text("kind")));
         if (pane == Pane.Activity)
             return BodyText(item.Id.StartsWith("slot:", StringComparison.Ordinal)
-                ? $"Slot {row.Text("name")}{(row.Flag("concealed") ? "  ·  concealed" : "")}\n{row.Number("bytes")} bytes"
+                ? $"Slot {row.Text("name")}\n{row.Number("bytes")} bytes"
                 : $"{row.Text("op")}  ·  {(row.Text("outcome") is { Length: > 0 } outcome ? outcome : "running")}\n{row.Text("item")}");
         if (row.Flag("private")) return BodyText(CardText.PrivateMask(row.Text("kind"), row.Text("text")));
         if (!CardText.IsImage(row.Text("kind"))) return BodyText(row.Text("text"));

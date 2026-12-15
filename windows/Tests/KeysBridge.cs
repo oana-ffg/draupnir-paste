@@ -20,7 +20,8 @@ internal static class KeysBridge
         await Core.CallAsync(new { op = "open", db, blobs = folder, device = "Synthetic", key = history.Key });
 
         var (secret, publicKey) = await Core.KeypairAsync();
-        using (secret) Require(secret.Bytes.Any(value => value != 0) && publicKey.Length == 32, "Core key pair through the pinned parser");
+        using var lease = secret;
+        Require(secret.Bytes.Any(value => value != 0) && publicKey.Length == 32, "Core key pair through the pinned parser");
         var vault = history with { PublicKey = publicKey, Vault = Hello(), Generation = 2 };
         var other = history with { PublicKey = RandomNumberGenerator.GetBytes(32), Vault = Hello(), Generation = 3 };
         var stranger = new Keys(RandomNumberGenerator.GetBytes(32), null, null);
@@ -29,7 +30,7 @@ internal static class KeysBridge
         Require(await HistoryCheck.FitAsync(db, vault) == KeyFit.Unbound, "Vault keys the history is not bound to yet");
         Require(await HistoryCheck.FitAsync(db, stranger) == KeyFit.WrongHistory, "Another history key");
 
-        await Core.CallAsync(new { op = "vaultReset", publicKey });
+        await Core.ResetVaultAsync(0, secret);
         Require(await HistoryCheck.FitAsync(db, vault) == KeyFit.Fits, "The bound vault key fits");
         Require(await HistoryCheck.FitAsync(db, history) == KeyFit.VaultMissing, "A bound history with no vault key is not first-time setup");
         Require(await HistoryCheck.FitAsync(db, other) == KeyFit.VaultMismatch, "A different vault key");

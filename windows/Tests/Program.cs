@@ -82,14 +82,19 @@ var stripped = await Core.CallAsync(new { op = "get", id, mode = "strip" });
 Require(original.GetProperty("item").Text("text") == input, "Literal text changed");
 Require(stripped.GetProperty("item").Text("text") == "Smørrebrød", "Markup conversion failed");
 await Core.CallAsync(new { op = "edit", id, pinned = true, label = "Synthetic" });
-var result = await Core.CallAsync(new { op = "list", board = "Synthetic", query = "mør" });
+var result = await Core.CallAsync(new { op = "list", label = "Synthetic", query = "mør" });
 Require(result.GetProperty("items")[0].Flag("pinned"), "Board query failed");
 // New prefill: typed text saved straight onto a board, pinned.
 var prefill = await Core.CallAsync(new { op = "capture", kind = "text", text = "Synthetic prefill", source = "Draupnir", label = "Synthetic", pinned = true });
-Require(prefill.Text("class") == "ordinary" && (await Core.CallAsync(new { op = "list", board = "Synthetic", query = "prefill" })).GetProperty("items")[0].Flag("pinned"),
+Require(prefill.Text("class") == "ordinary" && (await Core.CallAsync(new { op = "list", label = "Synthetic", query = "prefill" })).GetProperty("items")[0].Flag("pinned"),
     "Prefill on a board");
 Require(await FailureCode(() => Core.CallAsync(new { op = "get", id = Guid.NewGuid().ToString() })) == CoreCode.NotFound, "Missing clip code");
 Require(await FailureCode(() => Core.CallAsync(new { op = "nonsense" })) == CoreCode.Invalid, "Unknown operation code");
+
+// A label that spells a built-in board is an independent, exact filter.
+await Core.CallAsync(new { op = "edit", id, pinned = false, label = "private" });
+var custom = await Core.CallAsync(new { op = "list", board = "all", label = "private" });
+Require(custom.GetProperty("items").EnumerateArray().Single().Text("id") == id, "Built-in label collision");
 
 // Private clips: masked by the shell, on their own board, hidden from searches, declassified on request.
 var possible = await Core.CallAsync(new { op = "capture", kind = "text", text = "Sommer2024!", source = "Synthetic" });
@@ -125,8 +130,14 @@ using (var wrong = VaultKey.Take(new byte[32]))
     Require(await FailureCode(() => Core.VaultAsync("vault", "", wrong)) == CoreCode.Unauthorized, "Wrong key accepted");
 
 // Resetting binds a new key and deletes every entry.
-var replacement = await Core.CallAsync(new { op = "keypair" });
-await Core.CallAsync(new { op = "vaultReset", publicKey = replacement.GetProperty("publicKey").GetBytesFromBase64() });
+var (replacement, _) = await Core.KeypairAsync();
+using (replacement)
+{
+    Require(await FailureCode(() => Core.VaultAsync("vaultReset", "stale", replacement)) == CoreCode.Invalid, "Invalid reset proof accepted");
+    Require((await Core.CallAsync(new { op = "vaultSummary" })).Number("count") == 3, "Failed reset lost entries");
+    await Core.ResetVaultAsync(3, replacement);
+    await Core.VaultAsync("vault", "", replacement);
+}
 Require((await Core.CallAsync(new { op = "vaultSummary" })).Number("count") == 0, "Vault reset kept entries");
 Require(await FailureCode(() => Core.VaultAsync("vault", "", key)) == CoreCode.Unauthorized, "Old key still opens the vault");
 
@@ -171,6 +182,7 @@ Require(seen.Count == seen.Distinct().Count() && seen.Count >= 45, "Keyset pagin
 string imageFolder = Path.Combine(path, "images");
 Directory.CreateDirectory(imageFolder);
 Require((await StoragePaths.ApplyAsync(imageFolder, null)).Count == 0, "Moving the image folder reported problems");
+Require(await StoragePaths.ReadAsync() == new StoragePaths(imageFolder, null), "Committed storage was not read back");
 Require((await Core.CallAsync(new { op = "get", id = image.Text("id") })).GetProperty("item").GetProperty("data").GetBytesFromBase64().SequenceEqual(png),
     "An image was unreadable after the move");
 

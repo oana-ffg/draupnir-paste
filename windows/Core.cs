@@ -30,7 +30,14 @@ internal static class CoreCode
 }
 
 // A failed core operation. Branch on Code; Message is written for people and never holds clip content.
-internal sealed class CoreException(string code, string message) : Exception(message)
+internal sealed class CoreException(string code, string message) : Exception(code switch
+{
+    "update_required" => "The relay requires a newer Draupnir. Update this app to resume sync.",
+    "worker_outdated" => "The relay does not support sync protocol v2. Update the sync Worker first.",
+    "account_key_mismatch" => "The encryption key does not match this relay account. Check the pairing before syncing again.",
+    "account_unverified" => "The relay has no key check for this account. Sync a previously paired device first.",
+    _ => message
+})
 {
     internal string Code { get; } = code;
 }
@@ -92,9 +99,15 @@ internal static class Core
 
     public static Task<JsonElement> CallAsync(object request) => Serialized(() => Call(request));
 
-    // Several calls with no other call in between, for a check and the change that depends on
-    // it: captures, agents and the drawer wait until work returns.
-    public static Task<T> ExclusiveAsync<T>(Func<Func<object, JsonElement>, T> work) => Serialized(() => work(Call));
+    // Hold the same gate as deposits through the final count, challenge and proof. There is
+    // no ML-KEM key on Windows. The replacement private key never goes through JSON.
+    internal static Task ResetVaultAsync(long expectedEntries, VaultKey key) => Serialized(() =>
+    {
+        long count = Call(new { op = "vaultSummary" }).GetProperty("count").GetInt64();
+        if (count != expectedEntries) throw new VaultChangedException(count);
+        string id = Call(new { op = "vaultResetChallenge" }).Text("id");
+        return Vault("vaultReset", id, key);
+    });
 
     // A new vault key pair. The private key goes from the core's reply straight into a pinned
     // array; it never becomes a managed string, and the core wipes its reply when it is freed.
@@ -156,13 +169,15 @@ internal static class Core
 
     // List, reveal or rescue vault entries through the native entry point, which keeps
     // the private key out of JSON. Pass an empty id to list.
-    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() =>
+    public static Task<JsonElement> VaultAsync(string operation, string id, VaultKey key) => Serialized(() => Vault(operation, id, key));
+
+    private static JsonElement Vault(string operation, string id, VaultKey key)
     {
         unsafe
         {
             fixed (byte* privateKey = key.Bytes) return Reply(draupnir_vault(operation, id, privateKey, null));
         }
-    });
+    }
 
     private static unsafe JsonElement Call(object request)
     {

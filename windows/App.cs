@@ -298,6 +298,7 @@ internal sealed class App : Application
         Problems.ReportGroup("open", reply.Problems());
         try
         {
+            await ReadStorageAsync();
             bool starting = !servicesStarted;
             StartServices();
             if (created && Vault == VaultState.NotSetUp && Problems.Current.FirstOrDefault(problem => problem.Key == VaultProblem) is { } offer &&
@@ -455,14 +456,16 @@ internal sealed class App : Application
 
         public Task<WrappedKey> WrapAsync(VaultKey key) => VaultLock.WrapAsync(key.Bytes, owner);
 
-        public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key) => Core.ExclusiveAsync(call =>
-        {
-            long entries = call(new { op = "vaultSummary" }).Number("count");
-            if (entries != expectedEntries) throw new VaultChangedException(entries);
-            return call(new { op = "vaultReset", publicKey });
-        });
+        public Task CommitAsync(long expectedEntries, byte[] publicKey, VaultKey key) =>
+            Core.ResetVaultAsync(expectedEntries, key);
 
         public void DeleteProviderKey(Guid id) => DeleteHelloKey(id);
+    }
+
+    internal static async Task ReadStorageAsync()
+    {
+        var paths = await StoragePaths.ReadAsync();
+        Preferences = Preferences with { Blobs = paths.Blobs, Archive = paths.Archive };
     }
 
     private static void StartServices()

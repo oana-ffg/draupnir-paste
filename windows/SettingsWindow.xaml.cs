@@ -384,7 +384,7 @@ internal partial class SettingsWindow : Window
         Status.Text = "Retention saved.";
     });
 
-    // The folders last applied here; the core cannot report its own yet.
+    // The committed folders read from the database at open and after a switch.
     private void ShowStorage()
     {
         BlobsPath.Text = Current.Blobs;
@@ -431,7 +431,7 @@ internal partial class SettingsWindow : Window
         SecureFolder.Create(blobs);
         if (archive != null) SecureFolder.Create(archive);
         var problems = await StoragePaths.ApplyAsync(blobs, archive);
-        App.Save(Current with { Blobs = blobs, Archive = archive });
+        await App.ReadStorageAsync();
         ShowStorage();
         Status.Text = string.Join(" ", problems.Select(problem => problem.Message).Prepend("Storage folders updated."));
     }
