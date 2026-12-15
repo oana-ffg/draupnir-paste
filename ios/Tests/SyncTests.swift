@@ -469,3 +469,25 @@ extension Tests {
         }
     }
 }
+
+extension Tests {
+    @MainActor
+    static func interruptedJournalForget(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        _ = try await rig.paired()
+        try Data("{".utf8).write(to: rig.journal.location())
+        let model = rig.model()
+        await model.activate()
+        expect(model.sync.unreadable != nil)
+        rig.pairing.fail(.forget)
+        await model.configure(.forget)
+        expect(try rig.journal.load()?.pending?.change == .forgetting && rig.pairing.read() != nil)
+        expect(model.sync.unreadable == nil && model.sync.pendingFailure != nil,
+               "A committed Forget intent still reports its replaced journal as unreadable")
+        expect(model.problems.all.map(\.code) == ["pairing_unfinished"])
+        expect(model.problems.all.flatMap(\.actions) == [.forgetPairing])
+        await model.configure(.forget)
+        expect(try model.sync.pending == nil && model.problems.all.isEmpty && rig.pairing.read() == nil)
+        expect(rig.relay.isEmpty)
+    }
+}

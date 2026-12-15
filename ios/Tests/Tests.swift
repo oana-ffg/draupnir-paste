@@ -48,6 +48,7 @@ struct Tests {
         try await dismissedFirstLoad(directory)
         try await supersededFirstLoad(directory)
         try await interruptedOpenRetry(directory)
+        try await interruptedJournalForget(directory)
         try await privacy(directory)
         try await offAndStopped(directory)
         try await timingAndHealth(directory)

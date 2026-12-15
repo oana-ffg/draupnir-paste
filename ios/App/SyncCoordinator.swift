@@ -407,6 +407,7 @@ actor SyncCoordinator {
             }
             loaded = true
             damagedJournal = false
+            status.unreadable = nil
             do { try await forgetLocally() }
             catch {
                 status.pendingFailure = "Forgetting the pairing did not finish. " + readable(error)
