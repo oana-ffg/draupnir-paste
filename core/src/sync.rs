@@ -740,9 +740,14 @@ impl Store {
         if let Some(blob) = protected {
             return self.reissue(root, id, blob);
         }
-        // An unsigned expiry never cancels a local manual deletion.
-        self.db
-            .execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
+        // An unsigned expiry never cancels a manual deletion. Edits on
+        // a private import stay with the local copy until clearance can
+        // reissue it, or remove_clip discards the copy and its edits.
+        self.db.execute(
+            "DELETE FROM pending WHERE id=?1 AND op='put' AND NOT EXISTS(
+                SELECT 1 FROM clips WHERE id=?1 AND remote AND private AND NOT syncable)",
+            [id],
+        )?;
         self.db.execute("DELETE FROM versions WHERE id=?", [id])?;
         let archived = self
             .db
@@ -751,12 +756,13 @@ impl Store {
             && self.archive.is_some();
         if self.may_expire(id)? && !archived {
             self.delete_remote(id, false)?;
-        } else if self.has_clip(id)? {
-            self.db.execute(
-                "INSERT OR IGNORE INTO tombstones VALUES(?,0,?)",
-                params![id, now()],
-            )?;
         }
+        // delete_remote leaves private copies for local maintenance,
+        // even when their retention has already elapsed.
+        self.db.execute(
+            "INSERT OR IGNORE INTO tombstones SELECT id,0,?2 FROM clips WHERE id=?1",
+            params![id, now()],
+        )?;
         Ok(())
     }
 

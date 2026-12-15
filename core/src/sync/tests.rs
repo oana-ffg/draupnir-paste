@@ -1487,6 +1487,90 @@ fn private_clearance_while_detached_keeps_the_peers_pin_and_the_local_label() ->
     Ok(())
 }
 
+fn expire_while_private(relay: &Relay, b: &Node, id: &str) -> Result<()> {
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.state.borrow_mut().time = now();
+    assert!(relay.row(id).unwrap().expired);
+    let head = relay.head();
+    b.sync()?;
+    assert_eq!(relay.head(), head);
+    assert!(b.has(id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM tombstones WHERE NOT manual"),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn private_edits_survive_relay_expiry_and_merge_into_the_peers_replacement() -> Result<()> {
+    for pin_here in [true, false] {
+        let (relay, a, b, id) = private_import()?;
+        let pin = json!({"id":id,"pinned":true,"label":""});
+        let label = json!({"id":id,"pinned":false,"label":"Keep"});
+        let (local, peer) = if pin_here { (pin, label) } else { (label, pin) };
+        b.native("edit", local)?;
+        expire_while_private(&relay, &b, &id)?;
+        a.native("edit", peer)?;
+        a.sync()?;
+        let replacement = replacement_id(&a.root(), &id);
+        b.sync()?;
+        assert!(b.has(&replacement) && b.has(&id));
+        b.native("declassify", json!({"id":id}))?;
+        b.sync()?;
+        a.sync()?;
+        for node in [&a, &b] {
+            assert!(node.has(&replacement) && !node.has(&id));
+            assert!(
+                node.query::<bool>("SELECT pinned AND label='Keep' AND declassified FROM clips")
+            );
+            assert_eq!(node.query::<i64>("SELECT count(*) FROM pending"), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn private_edits_end_with_local_removal_after_relay_expiry() -> Result<()> {
+    for (manual, detached) in [(true, false), (false, false), (false, true)] {
+        let (relay, a, b, id) = private_import()?;
+        b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        if !manual {
+            b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+            // Local retention and grace have both elapsed before the pull.
+            b.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+        }
+        expire_while_private(&relay, &b, &id)?;
+        assert_eq!(
+            b.query::<i64>(
+                "SELECT count(*) FROM pending WHERE op='put' AND expired_created IS NULL"
+            ),
+            1
+        );
+        let head = relay.head();
+        if detached {
+            b.call("forgetAccount", json!({}))?;
+            assert_eq!(b.query::<i64>("SELECT count(*) FROM parked"), 1);
+        }
+        if manual {
+            b.native("delete", json!({"id":id}))?;
+        } else {
+            b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+        }
+        assert!(!b.has(&id));
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM parked"), 0);
+        if detached {
+            b.join(s(&a.call("pair", json!({}))?, "code"))?;
+        }
+        b.sync()?;
+        assert_eq!(relay.head(), head);
+    }
+    Ok(())
+}
+
 #[test]
 fn classification_keeps_a_private_import_local_until_cleared_after_peer_deletion() -> Result<()> {
     let (relay, a, b, id) = private_import()?;
