@@ -707,7 +707,8 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             visible,syncable,hoardable,blob,private,digest,declassified)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 id,
                 clip.kind,
@@ -726,7 +727,9 @@ impl Store {
                 syncable,
                 blob,
                 private,
-                digest
+                digest,
+                // A rescue is the user's "Not a secret" for a vault entry.
+                origin == Origin::Rescue
             ],
         )?;
         if blob {
@@ -840,7 +843,7 @@ impl Store {
         // Agent visibility is never widened after capture. The user can still
         // share the clip with an explicit grant.
         if tx.execute(
-            "UPDATE clips SET private=0,syncable=?2,hoardable=?2 WHERE id=?1 AND private",
+            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 WHERE id=?1 AND private",
             params![id, syncable],
         )? == 1
             && syncable

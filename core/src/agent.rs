@@ -181,6 +181,12 @@ impl Replies {
     }
 }
 
+/// Whether agents may read a clip, with the clip's date and text, or why not.
+enum Readable {
+    Yes(i64, Zeroizing<String>),
+    No(&'static str, &'static str),
+}
+
 /// Identity of a request apart from its delivery fields, so a retry is
 /// recognised and a reused ID with different content is not.
 fn fingerprint(q: &Value) -> Result<[u8; 32]> {
@@ -436,10 +442,16 @@ impl Store {
                         "invalid",
                         "search terms are limited to 256 bytes",
                     )?;
-                    Ok((
-                        self.archive_search(&json!({"query":query}), archive::Reader::Agent)?,
-                        String::new(),
-                    ))
+                    let found =
+                        self.archive_search(&json!({"query":query}), archive::Reader::Agent)?;
+                    let ids = found["items"]
+                        .as_array()
+                        .context("invalid archive search reply")?
+                        .iter()
+                        .map(|item| s(item, "id"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    Ok((found, ids))
                 } else {
                     let id = uuid::Uuid::parse_str(req(q, "id")?)
                         .map_err(|_| coded("invalid", "invalid archive ID"))?
@@ -469,36 +481,15 @@ impl Store {
                 ids.push(id.clone());
             }
         }
-        // Rich text is read as its plain-text representation.
-        let mut read = self.db.prepare(
-            "SELECT created,kind,text,private FROM clips WHERE id=?1
-             AND length(CAST(text AS BLOB)) BETWEEN 1 AND ?2",
-        )?;
         let mut items = Vec::new();
         let mut shown = Vec::new();
         for id in ids {
             if requested.is_some_and(|wanted| wanted != id) {
                 continue;
             }
-            let Some((created, kind, text, private)) = read
-                .query_row(params![id, MAX_HISTORY_TEXT], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        Zeroizing::new(r.get::<_, String>(2)?),
-                        r.get::<_, bool>(3)?,
-                    ))
-                })
-                .optional()?
-            else {
+            let Readable::Yes(created, text) = self.readable(&id)? else {
                 continue;
             };
-            if private
-                || !store::READABLE.contains(&kind.as_str())
-                || policy::classify(&text) != Class::Ordinary
-            {
-                continue;
-            }
             let clean = policy::visible(&text);
             if requested.is_some() {
                 return Ok((json!({"item":{"id":id,"created":created,"text":clean}}), id));
@@ -534,25 +525,56 @@ impl Store {
     }
 
     fn shareable(&self, id: &str) -> Result<()> {
-        let (kind, text, private): (String, Zeroizing<String>, bool) = store::found(
-            self.db.query_row(
-                "SELECT kind,text,private FROM clips WHERE id=?",
-                [id],
-                |r| Ok((r.get(0)?, Zeroizing::new(r.get(1)?), r.get(2)?)),
-            ),
-            "clip",
-        )?;
-        check(!private, "refused", "private clips cannot be shared")?;
-        check(
-            store::READABLE.contains(&kind.as_str()),
-            "refused",
-            "only text can be shared",
-        )?;
-        check(
-            policy::classify(&text) == Class::Ordinary,
-            "refused",
-            "this clip may contain a secret and cannot be shared",
-        )
+        match self.readable(id)? {
+            Readable::Yes(..) => Ok(()),
+            Readable::No(code, message) => Err(coded(code, message)),
+        }
+    }
+
+    /// Whether agents may read a clip's text, granted or recent: one rule for
+    /// grants and reads. Rich text is read as its plain-text representation.
+    /// The user's "Not a secret" overrides the detector; it never widens
+    /// recency visibility, so such a clip reaches agents only by a grant.
+    fn readable(&self, id: &str) -> Result<Readable> {
+        let Some((created, kind, size, text, private, declassified)) = self
+            .db
+            .query_row(
+                "SELECT created,kind,length(CAST(text AS BLOB)),
+                   CASE WHEN length(CAST(text AS BLOB))<=?2 THEN text ELSE '' END,
+                   private,declassified
+                 FROM clips WHERE id=?1",
+                params![id, MAX_HISTORY_TEXT],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        Zeroizing::new(r.get::<_, String>(3)?),
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(Readable::No("not_found", "clip not found"));
+        };
+        Ok(if private {
+            Readable::No("refused", "private clips are never shared with agents")
+        } else if !store::READABLE.contains(&kind.as_str()) {
+            Readable::No("refused", "only text can be shared")
+        } else if size == 0 {
+            Readable::No("refused", "this clip has no text to share")
+        } else if size > MAX_HISTORY_TEXT {
+            Readable::No("too_large", "text over 128 KiB cannot be shared")
+        } else if !declassified && policy::classify(&text) != Class::Ordinary {
+            Readable::No(
+                "refused",
+                "this clip may contain a secret; mark it not a secret first",
+            )
+        } else {
+            Readable::Yes(created, text)
+        })
     }
 
     pub fn grant_archive(&mut self) -> Result<Value> {
@@ -1011,11 +1033,6 @@ mod tests {
     #[test]
     fn private_and_secret_clips_never_reach_agents() -> Result<()> {
         let (_dir, mut store) = test_store();
-        let rescued = store.capture(
-            &json!({"kind":"text","source":"editor","text":TEST_SECRET}),
-            Origin::Rescue,
-        )?;
-        assert_eq!(failure(store.native("grant", &rescued)), "refused");
         let private = store.capture(
             &json!({"kind":"text","source":"editor","text":format!("{TEST_SECRET}\nmore")}),
             Origin::Native,
@@ -1031,9 +1048,7 @@ mod tests {
         assert_eq!(failure(store.native("grant", &private)), "refused");
         // Even a forced grant and visibility flag cannot disclose it.
         store.db.execute("UPDATE clips SET visible=1", [])?;
-        for id in [id, req(&rescued, "id")?] {
-            store.grants.insert(id.into(), now() + WINDOW);
-        }
+        store.grants.insert(id.into(), now() + WINDOW);
         assert_eq!(
             call(&mut store, json!({"op":"history","agent":"dev"}))?["items"],
             json!([])
@@ -1042,6 +1057,77 @@ mod tests {
             failure(call(&mut store, json!({"op":"get","agent":"dev","id":id}))),
             "not_found"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn grants_and_reads_share_one_rule_and_honour_not_a_secret() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let get =
+            |store: &mut Store, id: &Value| call(store, json!({"op":"get","agent":"dev","id":id}));
+        // Text agents cannot receive cannot be granted either.
+        let large = json!({"kind":"text","source":"editor","remote":true,
+            "text":"normal text ".repeat(12_000)});
+        let large = store.native("capture", &large)?["id"].clone();
+        assert_eq!(
+            failure(store.native("grant", &json!({"id":large}))),
+            "too_large"
+        );
+        assert_eq!(audit(&store)["outcome"], "too_large");
+        assert_eq!(failure(get(&mut store, &large)), "not_found");
+        // "Not a secret" lets the user share a password-shaped clip by a
+        // grant, never through recency.
+        let shaped = json!({"kind":"text","source":"editor","text":"Huginn2026!"});
+        let shaped = store.native("capture", &shaped)?;
+        assert_eq!(shaped["class"], "private");
+        let id = shaped["id"].clone();
+        assert_eq!(failure(store.native("grant", &json!({"id":id}))), "refused");
+        store.native("declassify", &json!({"id":id}))?;
+        assert_eq!(failure(get(&mut store, &id)), "not_found");
+        store.native("grant", &json!({"id":id}))?;
+        assert_eq!(get(&mut store, &id)?["item"]["text"], "Huginn2026!");
+        // A rescue from the vault is the same declaration.
+        let keys = pair();
+        store.public = Some(key(req(&keys, "publicKey")?)?);
+        let vaulted = json!({"kind":"text","source":"editor","text":TEST_SECRET});
+        let vaulted = store.native("capture", &vaulted)?;
+        let rescued = store.native(
+            "rescue",
+            &json!({"privateKey":keys["privateKey"],"id":vaulted["id"]}),
+        )?;
+        assert_eq!(failure(get(&mut store, &rescued["id"])), "not_found");
+        store.native("grant", &json!({"id":rescued["id"]}))?;
+        assert_eq!(
+            get(&mut store, &rescued["id"])?["item"]["text"],
+            TEST_SECRET
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_search_audits_the_ids_it_returns() -> Result<()> {
+        let (root, mut store) = test_store();
+        store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+        let mut ids = Vec::new();
+        for text in ["archived alpha note", "archived beta note"] {
+            let clip = store.native(
+                "capture",
+                &json!({"kind":"text","source":"editor","text":text}),
+            )?;
+            store.archive_one(req(&clip, "id")?)?;
+            ids.push(s(&clip, "id").to_owned());
+        }
+        store.native("grantArchive", &json!({}))?;
+        let search = json!({"op":"archive.search","agent":"dev","query":"archived"});
+        let found = call(&mut store, search)?;
+        let returned: Vec<_> = found["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| s(item, "id"))
+            .collect();
+        assert_eq!(returned.len(), 2);
+        assert_eq!(audit(&store)["item"], returned.join(","));
         Ok(())
     }
 

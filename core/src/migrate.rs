@@ -9,6 +9,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (3, include_str!("migrations/0003_sync.sql")),
     (4, include_str!("migrations/0004_archive.sql")),
     (5, include_str!("migrations/0005_sync.sql")),
+    (6, include_str!("migrations/0006_core.sql")),
 ];
 const BACKUP_DAYS: u64 = 7;
 
