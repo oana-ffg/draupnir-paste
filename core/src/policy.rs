@@ -355,6 +355,9 @@ fn bearer(text: &str) -> bool {
 /// `f(password=password)`) is not a credential.
 fn assignment(text: &str) -> Class {
     let mut verdict = Class::Ordinary;
+    // The end of the current line, found once per line so that many
+    // assignments on one long line stay linear.
+    let mut line_end = 0;
     for found in ASSIGNMENT.captures_iter(text) {
         let key = &found["key"];
         let value = &found["value"];
@@ -375,7 +378,8 @@ fn assignment(text: &str) -> Class {
         if found.name("close").is_some() && !matches!(preceding, Some('"' | '\'')) {
             continue;
         }
-        let rest = &text[found.name("value").map_or(text.len(), |m| m.end())..];
+        let value_end = found.name("value").map_or(text.len(), |m| m.end());
+        let rest = &text[value_end..];
         if let Some(inner) = quoted(value) {
             // `"Bearer " + token`: the literal only starts an expression.
             if placeholder(inner)
@@ -406,8 +410,18 @@ fn assignment(text: &str) -> Class {
         }
         let secret = if sep == "=" {
             let tight = found["before"].is_empty() && found["after"].is_empty();
-            let literal_context = at_line_start || matches!(preceding, Some('?' | '&'));
-            (literal_context && tight) || credential_like(bare)
+            // Line starts, query strings and `Server=…;Password=…;`.
+            let literal_context = at_line_start || matches!(preceding, Some('?' | '&' | ';'));
+            // `token = parent2;`, `token = a ? b : c;` and `token = !other`:
+            // in code, credentials are quoted literals.
+            if line_end < value_end {
+                line_end = rest.find('\n').map_or(text.len(), |i| value_end + i);
+            }
+            let statement = !tight
+                && (value.ends_with(';')
+                    || text[value_end..line_end].trim_end().ends_with(';')
+                    || value.starts_with('!'));
+            (literal_context && tight) || (!statement && credential_like(bare))
         } else if let Some(typed) = TYPED_LITERAL.captures(rest) {
             // `token: String = "…"`: the annotation names a type, the
             // literal after it is the value.
@@ -420,9 +434,13 @@ fn assignment(text: &str) -> Class {
             }
             true
         } else {
-            let annotation = value.contains(['<', '>', '[', ']', '&', '|', '(', ')'])
-                || value.ends_with([',', ';'])
-                || TYPES.contains(&bare.to_ascii_lowercase().as_str());
+            // `token: str`, `token: Option<String>,`, `token: string|null`
+            // and `key: Ed25519Key;` name types. References, tuples and
+            // arrays are already code.
+            let annotation = TYPES.contains(&bare.to_ascii_lowercase().as_str())
+                || value
+                    .find(['<', '|', ',', ';'])
+                    .is_some_and(|end| type_name(&value[..end]));
             let literal_context = at_line_start || matches!(preceding, Some('"' | '\''));
             !annotation && literal_context && credential_like(bare)
         };
@@ -431,6 +449,16 @@ fn assignment(text: &str) -> Class {
         }
     }
     verdict
+}
+
+/// A type name: built in (`str`, `u64`) or a path made of words (`Option`,
+/// `std::sync::Arc`, `Ed25519Key`).
+fn type_name(name: &str) -> bool {
+    TYPES.contains(&name.to_ascii_lowercase().as_str())
+        || (name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b':')
+            && identifier_ish(name))
 }
 
 /// Type names that follow a `name:` annotation in Rust, Python, TypeScript,
@@ -487,7 +515,7 @@ fn code(value: &str) -> bool {
     ["(", "::", "[", "${", "$(", "{{", "://"]
         .iter()
         .any(|syntax| value.contains(syntax))
-        || value.starts_with(['&', '*', '>', '/', '~'])
+        || value.starts_with(['&', '*', '>', '/', '~', ':'])
         || value.starts_with("./")
         || member_access
         || KEYWORDS.contains(&value.to_ascii_lowercase().as_str())
@@ -1514,6 +1542,7 @@ mod tests {
             ),
             ("repeated assignments", "password=\"".repeat(MIB / 10)),
             ("type annotations", "token: String = \"".repeat(MIB / 17)),
+            ("spaced assignments", "token = abc1 ".repeat(MIB / 13)),
             (
                 "links",
                 "https://example.org/a1B2c3D4e5F6g7H8i9J0 ".repeat(MIB / 41),

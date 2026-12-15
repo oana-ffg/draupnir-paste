@@ -68,6 +68,15 @@
 ["ordinary", "\"id_token\": \"HEADER.PAYLOAD.SIGNATURE\","]
 ["ordinary", "{ Authorization: 'Bearer <access_token_value>' }"]
 ["ordinary", "\"postscriptName\": \"NotoSansKayahLi-Regular\","]
+["ordinary", "    private_key: Ed25519PrivateKey,"]
+["ordinary", "  token: string|null;"]
+["ordinary", "token: Box<dyn Fn() -> String>,"]
+["ordinary", "    Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT},"]
+["ordinary", "let token = tokenIn;"]
+["ordinary", "contextToken = parent2;"]
+["ordinary", "const exclamationToken = !questionToken && !scanner.hasPrecedingLineBreak() ? a : b;"]
+["ordinary", "type BinaryOperatorToken = Token<BinaryOperator>;"]
+["ordinary", "const dotDotDotToken = isRest ? factory.createToken(26) : void 0;"]
 
 # Former false positives: prose and labels.
 ["ordinary", "The Bearer authentication scheme is described in RFC 6750."]
@@ -202,6 +211,10 @@
 ["secret", "\"password\": \"MyPassword123!\""]
 ["secret", "wifi password = Hunter22!"]
 ["secret", "postgres://app:Xk9mPq2vL7@db.internal:5432/app"]
+["secret", "kodeord: Hund32&"]
+["secret", "password: Xk9<mPq2vL7"]
+["secret", "password: Hunter22!,"]
+["secret", "Server=db.internal;Database=app;User Id=app;Password=hunter;"]
 
 # Signatures that were already detected; keep.
 ["secret", "TOKEN=abc"]
