@@ -22,6 +22,20 @@ internal static class SessionTests
         var auth = session.Token;
         session.Invalidate();
         Require(auth.IsCancellationRequested && !session.Token.IsCancellationRequested, "Late Hello, QR and grant results are obsolete");
+        bool disabled = false;
+        using var request = new CancellationTokenSource();
+        Task<VaultKey> Lost()
+        {
+            request.Cancel();
+            throw new VaultKeyLostException("Synthetic lost key");
+        }
+        try { using var unused = await VaultAccess.UnlockAsync(Lost, _ => { disabled = true; return Task.CompletedTask; }, request.Token); }
+        catch (VaultKeyLostException) { Require(request.IsCancellationRequested, "Loss raced the lock"); }
+        using var late = new VaultKey();
+        late.Bytes[0] = 1;
+        try { await VaultAccess.UnlockAsync(() => Task.FromResult(late), _ => throw new Exception("False loss"), auth); }
+        catch (OperationCanceledException) { Require(late.Bytes[0] == 0, "Expired credentials are wiped"); }
+        Require(disabled, "A session lock must not suppress a confirmed key loss");
         session.Unlock();
         session.Generated = "first";
         clock.Seconds = 59;

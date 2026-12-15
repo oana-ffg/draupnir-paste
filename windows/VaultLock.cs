@@ -39,20 +39,21 @@ internal static class VaultLock
         }
     }
 
-    internal static async Task<VaultKey> UnlockAsync(WrappedKey wrapped, Window? owner)
+    internal static Task<VaultKey> UnlockAsync(WrappedKey wrapped, Window? owner, System.Threading.CancellationToken token)
     {
         nint handle = Dialogs.Handle(owner);
-        return VaultKey.Take(await Modal.PromptAsync(() => Unlock(wrapped, handle)));
+        return VaultAccess.UnlockAsync(async () => VaultKey.Take(await Modal.PromptAsync(() => Unlock(wrapped, handle))),
+            reason => ReferenceEquals(App.Keys?.Vault, wrapped) ? App.VaultLostAsync(reason) : Task.CompletedTask, token);
     }
 
     // Confirm the person at the keyboard is the signed-in user before a sync credential, a storage
     // folder or agents' archive access changes: with the vault's own authentication when it is set
     // up, else with the Windows password.
-    internal static async Task VerifyUserAsync(WrappedKey? vault, Window? owner)
+    internal static async Task VerifyUserAsync(WrappedKey? vault, Window? owner, System.Threading.CancellationToken token)
     {
         if (vault != null)
         {
-            using var key = await UnlockAsync(vault, owner);
+            using var key = await UnlockAsync(vault, owner, token);
             return;
         }
         nint handle = Dialogs.Handle(owner);

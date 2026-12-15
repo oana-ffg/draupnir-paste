@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Draupnir;
@@ -18,6 +19,25 @@ internal enum VaultState
 // The private key of the vault is gone for good (for example its Windows Hello key was removed),
 // as opposed to a cancelled prompt or a provider that is temporarily unavailable.
 internal sealed class VaultKeyLostException(string message, Exception? inner = null) : Exception(message, inner);
+
+internal static class VaultAccess
+{
+    internal static async Task<VaultKey> UnlockAsync(Func<Task<VaultKey>> prompt,
+        Func<string, Task> lost, CancellationToken token)
+    {
+        VaultKey key;
+        try { key = await prompt(); }
+        catch (VaultKeyLostException ex)
+        {
+            // The session owns the prompt result, never the device-wide key state.
+            await lost(ex.Message);
+            throw;
+        }
+        if (!token.IsCancellationRequested) return key;
+        key.Dispose();
+        throw new OperationCanceledException(token);
+    }
+}
 
 // The vault changed between the user's consent and the commit: entries were added or expired.
 internal sealed class VaultChangedException(long entries)

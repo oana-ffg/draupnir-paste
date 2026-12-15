@@ -556,17 +556,8 @@ internal partial class SettingsWindow : Window
     private async Task AuthenticateAsync()
     {
         command.ThrowIfCancellationRequested();
-        try
-        {
-            await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this);
-            command.ThrowIfCancellationRequested();
-        }
-        catch (VaultKeyLostException ex)
-        {
-            command.ThrowIfCancellationRequested();
-            await App.VaultLostAsync(ex.Message);
-            throw;
-        }
+        await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this, command);
+        command.ThrowIfCancellationRequested();
     }
 
     private void Bootstrap(object sender, RoutedEventArgs e) => Run(async () =>

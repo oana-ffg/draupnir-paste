@@ -540,14 +540,7 @@ internal partial class Drawer : Window
         IsEnabled = false;
         try
         {
-            VaultKey key;
-            try { key = await VaultLock.UnlockAsync(wrapped, this); }
-            catch (VaultKeyLostException ex)
-            {
-                token.ThrowIfCancellationRequested();
-                await App.VaultLostAsync(ex.Message);
-                throw;
-            }
+            VaultKey key = await VaultLock.UnlockAsync(wrapped, this, token);
             try
             {
                 IsEnabled = true;
