@@ -4,7 +4,7 @@ Host one Worker, one private R2 bucket and one D1 database per sync account. A f
 
 ## Deploy
 
-Use Node 24, Wrangler authentication on the intended account, and a new bucket and database. Check the names and rate-limit namespace in `wrangler.json` for collisions first. Keep the bucket private and give it no lifecycle rule.
+Use Node 22.13 or newer (CI uses Node 24), Wrangler authentication on the intended account, and a new bucket and database. Check the names and rate-limit namespace in `wrangler.json` for collisions first. Keep the bucket private and give it no lifecycle rule.
 
 ```sh
 npm ci

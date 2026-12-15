@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      release:
+        description: Build the exact release version instead of a commit-labelled CI version
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -14,6 +19,28 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.version.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version copies and label this build
+        id: version
+        env:
+          RELEASE_BUILD: ${{ inputs.release }}
+        run: |
+          version=$(python3 -B scripts/release.py versions)
+          if [[ "$RELEASE_BUILD" != true ]]; then
+            # Sorts below the release itself, so a release replaces any CI install.
+            version+="-ci.$GITHUB_RUN_NUMBER.g$(git rev-parse --short=12 HEAD)"
+          fi
+          echo "Build version $version" >> "$GITHUB_STEP_SUMMARY"
+          echo "build=$version" >> "$GITHUB_OUTPUT"
+
   rust:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -23,6 +50,7 @@ jobs:
           persist-credentials: false
       - run: python3 -B scripts/release_test.py
       - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
   worker:
@@ -46,6 +74,7 @@ jobs:
       - run: npm run check
 
   windows:
+    needs: version
     runs-on: windows-2025
     timeout-minutes: 45
     env:
@@ -56,7 +85,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
-          dotnet-version: 10.0.x
+          global-json-file: global.json
       - name: Select native Strawberry Perl and verify NASM for vendored OpenSSL
         run: |
           $perl = 'C:\Strawberry\perl\bin'
@@ -70,6 +99,8 @@ jobs:
           Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
           "$env:RUNNER_TEMP\nasm-2.16.03" >> $env:GITHUB_PATH
       - run: cargo build --workspace --release --locked
+      # Release profile, so the vendored OpenSSL and SQLCipher builds are reused.
+      - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-rust-x64
@@ -83,10 +114,9 @@ jobs:
       - run: dotnet run --project windows/Tests/Bridge.csproj -c Release
       - name: Build Velopack packages
         id: packages
-        run: |
-          $packages = (cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json).packages
-          $version = ($packages | Where-Object name -eq 'draupnir-paste-core').version
-          ./windows/pack.ps1 -Version $version
+        env:
+          BUILD_VERSION: ${{ needs.version.outputs.build }}
+        run: ./windows/pack.ps1 -Version $env:BUILD_VERSION
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-x64
@@ -118,6 +148,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Benchmark exited with $($process.ExitCode)" }
 
   mac:
+    needs: version
     runs-on: macos-26
     timeout-minutes: 35
     env:
@@ -126,10 +157,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install xcodegen
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          global-json-file: global.json
+      - run: scripts/install-xcodegen.sh "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: cargo test --workspace --locked --release
       - run: cargo build --workspace --locked --release
-      - run: mac/build.sh
+      - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
+      - run: mac/build.sh "$PWD/mac/build" "MARKETING_VERSION=$BUILD_VERSION"
+        env:
+          BUILD_VERSION: ${{ needs.version.outputs.build }}
+      - name: Check that THIRD_PARTY_NOTICES.txt matches the shipped dependencies
+        run: python3 -B scripts/notices.py --check
       - run: mac/test.sh
       - run: python3 scripts/release.py candidate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -149,7 +188,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: brew install xcodegen
+      - run: scripts/install-xcodegen.sh "$RUNNER_TEMP" >> "$GITHUB_PATH"
       - run: rustup target add aarch64-apple-ios
       - run: ios/prepare.sh
       - run: ios/test.sh

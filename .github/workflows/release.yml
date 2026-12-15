@@ -9,6 +9,8 @@ jobs:
   candidates:
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
 
   authorize:
     needs: candidates

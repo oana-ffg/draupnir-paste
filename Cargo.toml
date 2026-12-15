@@ -1,6 +1,15 @@
 [workspace]
 members = ["core","cli"]
 resolver = "2"
+
+# The single version source for every shipped build. Keep `MARKETING_VERSION` and the
+# derived `CURRENT_PROJECT_VERSION` in mac/project.yml and ios/project.yml in step;
+# `python3 scripts/release.py versions` checks them in CI.
+[workspace.package]
+version = "0.1.0"
+license = "MIT"
+rust-version = "1.99"
+
 [profile.release]
 lto = "thin"
 strip = "symbols"
