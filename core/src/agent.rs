@@ -127,6 +127,8 @@ struct Reply {
     fingerprint: [u8; 32],
     /// None for a paste: its text is never kept, and it must not be injected twice.
     value: Option<Value>,
+    /// The audited item, recorded again for the replay.
+    item: String,
 }
 
 /// Replies to recent mutating requests, by agent and request ID.
@@ -143,7 +145,7 @@ impl Replies {
         key: &(String, String),
         op: &str,
         fingerprint: &[u8; 32],
-    ) -> Result<Option<Value>> {
+    ) -> Result<Option<(Value, String)>> {
         let Some(reply) = self.0.get(key) else {
             return Ok(None);
         };
@@ -152,12 +154,13 @@ impl Replies {
             "invalid",
             "requestId was already used for a different request",
         )?;
-        reply.value.clone().map(Some).ok_or_else(|| {
+        let value = reply.value.clone().ok_or_else(|| {
             coded(
                 "refused",
                 "this request was already delivered for pasting; check the destination before pasting again",
             )
-        })
+        })?;
+        Ok(Some((value, reply.item.clone())))
     }
 
     fn record(&mut self, key: (String, String), reply: Reply) {
@@ -307,8 +310,8 @@ impl Store {
         }
         let key = (agent.to_owned(), request);
         let fingerprint = fingerprint(q)?;
-        if let Some(reply) = self.replies.find(&key, op, &fingerprint)? {
-            return Ok((reply, "replayed".into()));
+        if let Some(replayed) = self.replies.find(&key, op, &fingerprint)? {
+            return Ok(replayed);
         }
         let (reply, item) = self.agent_op(op, agent, purpose, q, time)?;
         let kept = (op != "paste-once").then(|| reply.clone());
@@ -319,6 +322,7 @@ impl Store {
                 op: op.into(),
                 fingerprint,
                 value: kept,
+                item: item.clone(),
             },
         );
         Ok((reply, item))
@@ -594,4 +598,401 @@ pub(crate) fn request(mut q: Value) -> Value {
     q["deadline"] = json!(now_ms() + 5_000);
     q["requestId"] = json!(uuid::Uuid::new_v4().to_string());
     q
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(store: &mut Store, q: Value) -> Result<Value> {
+        store.agent(&request(q))
+    }
+    fn failure(result: Result<Value>) -> &'static str {
+        code_of(&result.expect_err("expected a failure"))
+    }
+    fn audit(store: &Store) -> Value {
+        store.audit_log().unwrap()["items"][0].clone()
+    }
+    /// A name that passes the format check but carries a token signature.
+    fn token() -> String {
+        format!("ghp_{}", "a1B2c3D4e5".repeat(4).split_at(36).0)
+    }
+
+    #[test]
+    fn temporary_slots_never_persist_contents() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let mut put = json!({"op":"slot.put","agent":"writer","name":"draft","text":"prose"});
+        assert_eq!(failure(call(&mut store, put.clone())), "invalid");
+        put["purpose"] = json!("For review");
+        call(&mut store, put)?;
+        let metadata = store.slots.metadata();
+        assert_eq!(metadata["items"][0]["bytes"], 5);
+        assert_eq!(metadata["items"][0]["purpose"], "For review");
+        assert_eq!(metadata["items"][0]["concealed"], false);
+        assert!(metadata["items"][0].get("text").is_none());
+        let read = json!({"op":"slot.get","agent":"writer","name":"draft"});
+        assert_eq!(call(&mut store, read.clone())?["text"], "prose");
+        let other = json!({"op":"slot.get","agent":"other","name":"draft"});
+        assert_eq!(failure(call(&mut store, other)), "not_found");
+        assert!(!store.db.prepare(
+            "SELECT 1 FROM clips UNION ALL SELECT 1 FROM pending UNION ALL SELECT 1 FROM vault"
+        )?.exists([])?);
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM audit WHERE purpose='prose' OR item='prose'")?
+                .exists([])?
+        );
+        store.slots.0.values_mut().next().unwrap().created -= WINDOW;
+        assert_eq!(failure(call(&mut store, read)), "not_found");
+        assert!(store.slots.0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn slots_are_bounded_and_can_be_replaced_or_deleted() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let mut put = json!({"op":"slot.put","agent":"writer","purpose":"Notes","text":"a"});
+        for index in 0..PER_AGENT {
+            put["name"] = json!(index.to_string());
+            call(&mut store, put.clone())?;
+        }
+        call(&mut store, put.clone())?;
+        put["name"] = json!("extra");
+        assert_eq!(failure(call(&mut store, put.clone())), "rate_limited");
+        let drop = json!({"op":"slot.delete","agent":"writer","purpose":"Finished","name":"0"});
+        assert_eq!(call(&mut store, drop)?["deleted"], true);
+        call(&mut store, put.clone())?;
+        put["text"] = json!("a".repeat(MAX_INPUT + 1));
+        assert_eq!(failure(call(&mut store, put)), "too_large");
+        Ok(())
+    }
+
+    #[test]
+    fn no_privileged_fields_or_secret_history() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        for op in [
+            "edit",
+            "delete",
+            "retention",
+            "grant",
+            "capture",
+            "paths",
+            "open",
+            "vault",
+            "vaultChallenge",
+            "checkVaultEnrollment",
+            "reveal",
+            "sync",
+            "audit",
+            "slots",
+            "revokeGrants",
+        ] {
+            let q = json!({"op":op,"agent":"dev","purpose":"Notes"});
+            assert_eq!(failure(call(&mut store, q)), "invalid", "{op}");
+        }
+        let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":TEST_SECRET});
+        assert_eq!(failure(call(&mut store, stage)), "refused");
+        let q = json!({"op":"stage","agent":"dev","purpose":"Notes","text":"test","kind":"file",
+            "source":"untrusted","pinned":true,"label":"fake","ocr":"injected","importId":"fake",
+            "created":1000,"thumb":"fake"});
+        let id = call(&mut store, q)?;
+        let item = store.full(req(&id, "id")?)?;
+        assert_eq!(item["kind"], "text");
+        assert_eq!(item["label"], "");
+        assert_eq!(item["pinned"], false);
+        assert_eq!(item["ocr"], "");
+        assert_eq!(item["source"], "Draupnir");
+        assert_eq!(item["agent"], "dev");
+        assert_eq!(item["purpose"], "Notes");
+        assert_eq!(item["thumb"], false);
+        assert!(item["created"].as_i64() > Some(1000));
+        let config = call(&mut store, json!({"op":"config","agent":"dev","days":0}))?;
+        assert_eq!(config["retentionDays"], 30);
+        assert_eq!(config["stagesPerAgent"], STAGES_PER_AGENT);
+        Ok(())
+    }
+
+    #[test]
+    fn slots_and_paste_carry_secrets_concealed() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let put = json!({"op":"slot.put","agent":"dev","purpose":"Deploy","name":"key","text":TEST_SECRET});
+        call(&mut store, put)?;
+        assert_eq!(store.slots.metadata()["items"][0]["concealed"], true);
+        let paste = json!({"op":"paste-once","agent":"dev","purpose":"Deploy","slot":"key","target":"Terminal#7"});
+        assert_eq!(
+            call(&mut store, paste)?,
+            json!({"inject":true,"text":TEST_SECRET,"target":"Terminal#7","concealed":true})
+        );
+        let stage = json!({"op":"stage","agent":"dev","purpose":"Deploy","slot":"key"});
+        assert_eq!(failure(call(&mut store, stage)), "refused");
+        assert!(!store.db.prepare("SELECT 1 FROM clips")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn paste_is_native_only_and_bound_to_a_window() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let put =
+            json!({"op":"slot.put","agent":"dev","purpose":"Review","name":"a","text":"hello"});
+        call(&mut store, put)?;
+        let mut q = json!({"op":"paste-once","agent":"dev","purpose":"Review","slot":"a"});
+        assert_eq!(failure(call(&mut store, q.clone())), "invalid");
+        q["target"] = json!("Editor#0");
+        assert_eq!(failure(call(&mut store, q.clone())), "invalid");
+        q["target"] = json!("Editor#42");
+        assert_eq!(
+            call(&mut store, q.clone())?,
+            json!({"inject":true,"text":"hello","target":"Editor#42","concealed":false})
+        );
+        q["text"] = json!("extra");
+        assert_eq!(failure(call(&mut store, q)), "invalid");
+        assert!(!store.db.prepare("SELECT 1 FROM clips")?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn agent_text_rejects_control_characters() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let mut put = json!({"op":"slot.put","agent":"dev","purpose":"Notes","name":"a"});
+        for bad in ["\u{1b}[2J", "nul\0", "bell\u{7}", "c1\u{85}", ""] {
+            put["text"] = json!(bad);
+            assert_eq!(failure(call(&mut store, put.clone())), "invalid", "{bad:?}");
+        }
+        put["text"] = json!("tab\tline\r\nend");
+        call(&mut store, put)?;
+        Ok(())
+    }
+
+    #[test]
+    fn names_and_purposes_are_checked_with_specific_codes() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let mut q =
+            json!({"op":"slot.put","agent":"review.bot_2","purpose":"Notes","name":"a","text":"t"});
+        call(&mut store, q.clone())?;
+        for (agent, code) in [
+            ("has space", "invalid"),
+            ("", "invalid"),
+            (&"a".repeat(65) as &str, "invalid"),
+        ] {
+            q["agent"] = json!(agent);
+            assert_eq!(failure(call(&mut store, q.clone())), code, "{agent}");
+        }
+        q["agent"] = json!(token());
+        assert_eq!(failure(call(&mut store, q.clone())), "refused");
+        q["agent"] = json!("dev");
+        // Invisible characters are removed; the visible purpose is kept.
+        q["purpose"] = json!("Fix \u{202e}typo\u{200b} 👩\u{200d}💻");
+        call(&mut store, q.clone())?;
+        assert_eq!(audit(&store)["purpose"], "Fix typo 👩💻");
+        q["purpose"] = json!("two\nlines");
+        assert_eq!(failure(call(&mut store, q.clone())), "invalid");
+        q["purpose"] = json!(token());
+        assert_eq!(failure(call(&mut store, q)), "refused");
+        Ok(())
+    }
+
+    #[test]
+    fn deadlines_and_request_ids_make_retries_safe() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":"draft"});
+        assert_eq!(failure(store.agent(&stage)), "invalid");
+        let mut late = request(stage.clone());
+        late["deadline"] = json!(now_ms() - 1);
+        assert_eq!(failure(store.agent(&late)), "expired");
+        assert!(!store.db.prepare("SELECT 1 FROM clips")?.exists([])?);
+        assert_eq!(audit(&store)["outcome"], "expired");
+        late["deadline"] = json!(now_ms() + MAX_DEADLINE_MS + 1_000);
+        assert_eq!(failure(store.agent(&late)), "invalid");
+        late["deadline"] = json!(now_ms() + 1_000);
+        late["requestId"] = json!("not-a-uuid");
+        assert_eq!(failure(store.agent(&late)), "invalid");
+        // A retry gets the first reply; the stage happens once.
+        let first = request(stage);
+        let created = store.agent(&first)?;
+        let mut retry = first.clone();
+        retry["deadline"] = json!(now_ms() + 2_000);
+        assert_eq!(store.agent(&retry)?, created);
+        assert_eq!(audit(&store)["item"], created["id"]);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM clips", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        retry["text"] = json!("other");
+        assert_eq!(failure(store.agent(&retry)), "invalid");
+        // A paste is never injected twice.
+        let paste = request(
+            json!({"op":"paste-once","agent":"dev","purpose":"Notes","text":"hi","target":"Editor#1"}),
+        );
+        assert_eq!(store.agent(&paste)?["inject"], true);
+        assert_eq!(failure(store.agent(&paste)), "refused");
+        // Reads run again.
+        let history = request(json!({"op":"history","agent":"dev"}));
+        store.agent(&history)?;
+        store.agent(&history)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stage_is_rate_limited_per_agent() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let mut stage = json!({"op":"stage","agent":"busy","purpose":"Notes"});
+        for index in 0..STAGES_PER_AGENT {
+            stage["text"] = json!(format!("draft {index}"));
+            call(&mut store, stage.clone())?;
+        }
+        stage["text"] = json!("one more");
+        assert_eq!(failure(call(&mut store, stage.clone())), "rate_limited");
+        assert_eq!(audit(&store)["outcome"], "rate_limited");
+        stage["agent"] = json!("other");
+        call(&mut store, stage)?;
+        for times in store.stages.0.values_mut() {
+            times.iter_mut().for_each(|time| *time -= WINDOW);
+        }
+        let again = json!({"op":"stage","agent":"busy","purpose":"Notes","text":"later"});
+        call(&mut store, again)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_bypasses_no_filter_and_returns_no_ocr() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let sample = json!({"kind":"text","source":"editor","text":"a\u{202e}b","ocr":"hidden"});
+        let id = store.capture(&sample, Origin::Native)?["id"].clone();
+        let get = json!({"op":"get","agent":"dev","id":id});
+        let history = json!({"op":"history","agent":"dev","limit":200});
+        let item = call(&mut store, get.clone())?["item"].clone();
+        assert_eq!(item["text"], "ab");
+        assert!(item.get("ocr").is_none());
+        assert_eq!(audit(&store)["item"], id);
+        store
+            .db
+            .execute("UPDATE clips SET created=?", [now() - WINDOW])?;
+        assert_eq!(failure(call(&mut store, get.clone())), "not_found");
+        store.db.execute("UPDATE clips SET created=?", [now()])?;
+        for index in 0..RECENT {
+            let other = json!({"kind":"text","source":"editor","text":format!("elsewhere {index}"),"remote":true});
+            store.capture(&other, Origin::Native)?;
+        }
+        assert_eq!(call(&mut store, history.clone())?["items"], json!([]));
+        assert_eq!(failure(call(&mut store, get.clone())), "not_found");
+        let id = id.as_str().unwrap();
+        store.native("grant", &json!({"id":id}))?;
+        assert_eq!(call(&mut store, get.clone())?["item"]["text"], "ab");
+        assert_eq!(call(&mut store, history)?["items"][0]["id"], id);
+        store.native("revokeGrants", &json!({}))?;
+        assert_eq!(failure(call(&mut store, get)), "not_found");
+        Ok(())
+    }
+
+    #[test]
+    fn rich_text_is_read_as_plain_text() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let data =
+            json!({"kind":"html","source":"editor","text":"shared","data":b64(b"<b>shared</b>")});
+        let id = store.capture(&data, Origin::Native)?["id"].clone();
+        let item = call(
+            &mut store,
+            json!({"op":"get","agent":"dev","id":id,"mode":"original"}),
+        )?;
+        assert_eq!(item["item"]["text"], "shared");
+        assert!(item["item"].get("data").is_none());
+        let image = json!({"kind":"png","source":"screen","text":"caption","data":b64(b"png")});
+        let image = store.capture(&image, Origin::Native)?["id"].clone();
+        assert_eq!(
+            failure(store.native("grant", &json!({"id":image}))),
+            "refused"
+        );
+        assert_eq!(audit(&store)["outcome"], "refused");
+        Ok(())
+    }
+
+    #[test]
+    fn private_and_secret_clips_never_reach_agents() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let rescued = store.capture(
+            &json!({"kind":"text","source":"editor","text":TEST_SECRET}),
+            Origin::Rescue,
+        )?;
+        assert_eq!(failure(store.native("grant", &rescued)), "refused");
+        let private = store.capture(
+            &json!({"kind":"text","source":"editor","text":format!("{TEST_SECRET}\nmore")}),
+            Origin::Native,
+        )?;
+        assert_eq!(private["class"], "secret");
+        store.public = None;
+        let private = store.capture(
+            &json!({"kind":"text","source":"editor","text":format!("{TEST_SECRET}\nkept")}),
+            Origin::Native,
+        )?;
+        assert_eq!(private["class"], "private");
+        let id = req(&private, "id")?;
+        assert_eq!(failure(store.native("grant", &private)), "refused");
+        // Even a forced grant and visibility flag cannot disclose it.
+        store.db.execute("UPDATE clips SET visible=1", [])?;
+        for id in [id, req(&rescued, "id")?] {
+            store.grants.insert(id.into(), now() + WINDOW);
+        }
+        assert_eq!(
+            call(&mut store, json!({"op":"history","agent":"dev"}))?["items"],
+            json!([])
+        );
+        assert_eq!(
+            failure(call(&mut store, json!({"op":"get","agent":"dev","id":id}))),
+            "not_found"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_requires_gui_authorization() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        for op in ["archive.search", "archive.restore"] {
+            store.grants.insert("archive".into(), now());
+            let q = json!({"op":op,"agent":"dev","purpose":"Review","query":"text","grant":true});
+            assert_eq!(failure(call(&mut store, q)), "refused");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_audit_log_records_app_actions_and_is_pruned() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        store.native("grantArchive", &json!({}))?;
+        assert_eq!(audit(&store)["op"], "grantArchive");
+        assert_eq!(audit(&store)["agent"], "");
+        assert_eq!(
+            failure(store.native("grant", &json!({"id":"missing"}))),
+            "not_found"
+        );
+        assert_eq!(audit(&store)["outcome"], "not_found");
+        store.native("revokeGrants", &json!({}))?;
+        assert_eq!(audit(&store)["op"], "revokeGrants");
+        assert!(store.grants.is_empty());
+        let time = now();
+        store.db.execute(
+            "INSERT INTO audit(created,op,agent,purpose) VALUES(?,'history','old','')",
+            [time - AUDIT_DAYS * DAY - 1],
+        )?;
+        store.prune_audit(time)?;
+        assert!(
+            !store
+                .db
+                .prepare("SELECT 1 FROM audit WHERE agent='old'")?
+                .exists([])?
+        );
+        store.db.execute_batch(&format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<{})
+             INSERT INTO audit(created,op,agent,purpose) SELECT {time},'history','flood','' FROM n",
+            AUDIT_ROWS + 10
+        ))?;
+        store.prune_audit(time)?;
+        let rows: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM audit", [], |r| r.get(0))?;
+        assert_eq!(rows, AUDIT_ROWS);
+        Ok(())
+    }
 }
