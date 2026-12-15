@@ -887,6 +887,28 @@ struct IOTests {
         try copy(text("phone three", [("com.apple.is-remote-clipboard", Data())]))
         try check(try requests(1)[0]["text"] as? String == "phone three")
 
+        // A paste never hides a copy the watcher had not seen yet: it is captured
+        // before the paste replaces it, and once only.
+        func paste() throws {
+            _ = try queue.sync {
+                try watcher.pasting { changed in
+                    try Paste.transaction(board, content: PasteContent(["kind": "text", "text": "pasted"]),
+                                          protection: .concealed, allowUnrestorable: false, deadline: .now() + 5,
+                                          timing: unread, connected: { true }, verify: { true }, send: {}, changed: changed)
+                }
+            }
+        }
+        copyElsewhere(board, "unpolled")
+        try paste()
+        queue.sync { watcher.poll() }
+        try check(board.string(forType: .string) == "unpolled")
+        try check(try requests(1)[0]["text"] as? String == "unpolled")
+        // A Universal Clipboard copy waiting to be read follows the clipboard to its restored generation.
+        try write(board, text("phone, pasted over", [("com.apple.is-remote-clipboard", Data())]))
+        queue.sync { watcher.poll() }
+        try paste()
+        try check(try requests(1)[0]["text"] as? String == "phone, pasted over")
+
         // Images: stored formats, a preview, OCR, and Private when OCR fails.
         for format in formats {
             try copy([[(format.type, format.data)]])

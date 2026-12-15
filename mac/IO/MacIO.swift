@@ -167,24 +167,23 @@ final class MacIO {
         else { throw Paste.Abort(.error, "Could not prepare the paste keystroke.") }
         down.flags = .maskCommand
         up.flags = .maskCommand
-        return try Paste.transaction(board, content: content, protection: protection, prepared: prepared, own: concealedCopy,
-                                     allowUnrestorable: allowUnrestorable, deadline: deadline,
-                                     connected: connected, verify: {
-            guard let current = PasteTarget.current() else { return false }
-            return current.name == target && current.pid == before.pid
-        }, send: {
-            down.postToPid(before.pid)
-            up.postToPid(before.pid)
-        }, changed: { change in
-            switch change {
-            case .own(let count):
-                self.watcher.own(count)
-            case .restored(let count, let previous):
-                self.watcher.own(count)
+        return try watcher.pasting { observe in
+            try Paste.transaction(board, content: content, protection: protection, prepared: prepared, own: concealedCopy,
+                                  allowUnrestorable: allowUnrestorable, deadline: deadline,
+                                  connected: connected, verify: {
+                guard let current = PasteTarget.current() else { return false }
+                return current.name == target && current.pid == before.pid
+            }, send: {
+                down.postToPid(before.pid)
+                up.postToPid(before.pid)
+            }, changed: { change in
+                observe(change)
                 // The restored concealed copy keeps its original expiry.
-                if self.concealedCopy?.generation == previous { self.concealedCopy?.generation = count }
-            }
-        })
+                if case .restored(let count, let previous) = change, self.concealedCopy?.generation == previous {
+                    self.concealedCopy?.generation = count
+                }
+            })
+        }
     }
 
     private func handle(_ data: Data, deadline: DispatchTime, connected: () -> Bool) throws -> Data {

@@ -100,6 +100,25 @@ final class ClipboardWatcher {
         lastChange = count
     }
 
+    /// Run a paste on `queue`. A copy not seen yet is captured before the
+    /// paste replaces it, the generations Draupnir produces are not captured,
+    /// and a Universal Clipboard copy waiting to be read follows the clipboard
+    /// to the generation that restores it. Polling cannot see copies that came
+    /// and went between two polls.
+    func pasting<T>(_ paste: (_ changed: (Paste.Change) -> Void) throws -> T) rethrows -> T {
+        dispatchPrecondition(condition: .onQueue(queue))
+        poll()
+        return try paste { change in
+            switch change {
+            case .own(let count):
+                lastChange = count
+            case .restored(let count, let previous):
+                lastChange = count
+                if remote?.count == previous { remote?.count = count }
+            }
+        }
+    }
+
     /// Look for a new copy. The first call only records where the clipboard stands.
     func poll() {
         dispatchPrecondition(condition: .onQueue(queue))
