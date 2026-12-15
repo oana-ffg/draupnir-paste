@@ -156,7 +156,7 @@ fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((blobs, archive))
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(super) fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode storage path")
 }
 

@@ -128,6 +128,7 @@ impl Store {
             "declassify" => self.declassify(req(q, "id")?),
             "audit" => self.audit_log(),
             "slots" => Ok(self.slots.metadata()),
+            "storage" => self.storage(),
             "grant" => self.grant(req(q, "id")?),
             "grantArchive" => self.grant_archive(),
             "archiveSearch" => self.archive_search(q, archive::Reader::Owner),

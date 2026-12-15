@@ -79,6 +79,7 @@ Require OS authentication before reading the private key. Prefer `draupnir_vault
 - `maintain {syncEnabled}` → `{problems, more}`. `syncEnabled` is whether sync is turned on now; while it is off, history expires by local retention alone. Run hourly, including offline, off the main thread. Work is bounded per call; when `more` is true, call again soon. File work runs without the history lock, so other calls proceed meanwhile; a second `maintain` while one runs fails with `busy`. See [storage](storage.md).
 - `retention {days?}` → `{days}`; omit `days` to read, 0 keeps ordinary history indefinitely.
 - `paths {blobs, archive?}` → `{problems}` validates and switches storage, copying without the history lock. Call it off the main thread. See [storage](storage.md).
+- `storage {}` → `{blobs, archive?}`: the absolute folders in use. They come from the last committed `paths` (or the first `open`) and take precedence over the folders later `open` calls pass, so read them here rather than from a stored preference. `archive` is absent while the archive is disabled.
 
 ## Sync
 

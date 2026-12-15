@@ -923,6 +923,16 @@ impl Store {
         )
     }
 
+    /// The storage folders in use: those of the last committed `paths`,
+    /// which take precedence over the folders `open` was given.
+    pub fn storage(&self) -> Result<Value> {
+        let mut folders = json!({"blobs": archive::path_str(&self.blobs)?});
+        if let Some(archive) = &self.archive {
+            folders["archive"] = json!(archive::path_str(archive)?);
+        }
+        Ok(folders)
+    }
+
     pub fn thumbnail(&self, id: &str) -> Result<Value> {
         let data: Vec<u8> = found(
             self.db
@@ -1544,6 +1554,33 @@ mod tests {
         assert_eq!(
             db.count("SELECT count(*) FROM clips WHERE text='hello'")?,
             3
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn storage_reports_the_committed_folders() -> Result<()> {
+        let (t, mut db) = test_store();
+        let blobs = fs::canonicalize(t.path().join("blobs"))?;
+        assert_eq!(
+            db.native("storage", &json!({}))?,
+            json!({"blobs":blobs.to_str().unwrap()})
+        );
+        let archive = t.path().join("archive");
+        db.paths(&json!({"blobs":blobs,"archive":archive}))?;
+        let archive = fs::canonicalize(archive)?;
+        assert_eq!(
+            db.native("storage", &json!({}))?,
+            json!({"blobs":blobs.to_str().unwrap(),"archive":archive.to_str().unwrap()})
+        );
+        // A later open with other folders keeps the committed ones.
+        let reopened = json!({"db":t.path().join("db"),"blobs":t.path().join("elsewhere"),
+            "device":"test","key":b64([42;32])});
+        drop(db);
+        let (mut db, _) = Store::open(&reopened)?;
+        assert_eq!(
+            db.native("storage", &json!({}))?["archive"],
+            archive.to_str().unwrap()
         );
         Ok(())
     }
