@@ -726,13 +726,14 @@ pub(super) fn remove_clip(
             for table in ["pending", "parked"] {
                 db.execute(
                     &format!(
-                        "UPDATE {table} SET (expired_created,expired_grace)=
-                     (SELECT created,grace FROM clips WHERE id=?1)
+                        "UPDATE {table} SET (expired_created,expired_grace,edits)=
+                     (SELECT created,grace,CASE WHEN declassified THEN coalesce(edits,?2)|?3 ELSE edits END
+                      FROM clips WHERE id=?1)
                      WHERE id=?1 AND op='put' AND coalesce(edits,1)!=0 AND (
                        EXISTS(SELECT 1 FROM versions WHERE id=?1) OR
                        EXISTS(SELECT 1 FROM detached WHERE id=?1))"
                     ),
-                    [id],
+                    params![id,store::EDIT_LEGACY,store::EDIT_CLEARED],
                 )?;
             }
         }

@@ -366,6 +366,25 @@ extension Tests {
 
 extension Tests {
     @MainActor
+    static func historyGoneBeforeDelete(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        await model.activate()
+        try rig.calls.reply("list", ["items": [ModelRig.row(hidden: false)]])
+        await model.load()
+        expect(model.clips.count == 1)
+        rig.calls.fail("delete", .notFound)
+        try rig.calls.reply("list", ["items": [ModelRig.row(id: "remaining", hidden: false)]])
+        await model.delete(model.clips[0])
+        expect(model.failure == nil && model.problems.all.isEmpty, "A peer deletion is already complete")
+        expect(model.clips.map(\.id) == ["remaining"], "Reload the current list after a deletion race")
+        expect(rig.calls.operations.filter { $0 == "delete" }.count == 1)
+        rig.calls.fail("delete", .storageUnavailable)
+        await model.delete(model.clips[0])
+        expect(model.failure != nil)
+    }
+
+    @MainActor
     static func deferredDeletion(_ root: URL) async throws {
         let rig = try ModelRig(root)
         let model = rig.model()

@@ -26,6 +26,14 @@ pub(crate) const VAULT_DAYS: i64 = 30;
 /// The detector generation. Clips are classified again at open until they
 /// were checked by this one: raise it when the detector changes.
 pub(crate) const DETECTOR: i64 = 1;
+/// Both decisions clear the clip for the owner. Only a local one
+/// overrides this device's text check for agent grants.
+pub(crate) const CLEARED_HERE: i64 = 1;
+pub(crate) const CLEARED_ON_PEER: i64 = 2;
+
+pub(super) fn block_peer_text(kind: &str, text: &str) -> bool {
+    READABLE.contains(&kind) && policy::classify(text) != Class::Ordinary
+}
 
 pub(crate) struct Store {
     pub db: Connection,
@@ -345,6 +353,9 @@ struct Clip<'a> {
     /// The shell could not check the content (an image whose text
     /// recognition failed), so it is at least private.
     unchecked: bool,
+    /// Only accepted from authenticated sync, never native capture.
+    peer_detector: i64,
+    peer_cleared: bool,
     /// The ID and device a remote clip already has.
     remote: Option<(String, &'a str)>,
 }
@@ -407,6 +418,8 @@ impl<'a> Clip<'a> {
             visible_before: origin == Origin::Restore && q["visible"] == true,
             thumb,
             unchecked,
+            peer_detector: q["detector"].as_i64().unwrap_or(0),
+            peer_cleared: origin == Origin::Remote && q["declassified"] == true,
             remote,
         };
         validate(
@@ -424,13 +437,15 @@ impl<'a> Clip<'a> {
         Ok(clip)
     }
 
-    /// The strictest verdict across every representation. Clips from peers
-    /// were classified where they were captured, and a rescue is the user's
-    /// explicit decision.
+    /// An older sender may have missed a signature known here. A rescue
+    /// and an authenticated owner clearance survive detector changes.
     fn class(&self, origin: Origin) -> Class {
         match origin {
-            Origin::Remote | Origin::Rescue => Class::Ordinary,
-            Origin::Native | Origin::Local | Origin::Restore => {
+            Origin::Rescue => Class::Ordinary,
+            Origin::Remote if self.peer_cleared || self.peer_detector >= DETECTOR => {
+                Class::Ordinary
+            }
+            Origin::Native | Origin::Local | Origin::Restore | Origin::Remote => {
                 let floor = if self.unchecked {
                     Class::Private
                 } else {
@@ -855,11 +870,14 @@ impl Store {
             days if days > 0 && !clip.import.is_empty() => now() + days * DAY,
             _ => 0,
         };
-        // Remote history keeps the sender's placement. Independently check
-        // the immutable text locally before making it available to agents.
-        let agent_blocked = origin == Origin::Remote
-            && READABLE.contains(&clip.kind)
-            && policy::classify(clip.text) != Class::Ordinary;
+        let agent_blocked = origin == Origin::Remote && block_peer_text(clip.kind, clip.text);
+        let clearance = if origin == Origin::Rescue {
+            CLEARED_HERE
+        } else if clip.peer_cleared {
+            CLEARED_ON_PEER
+        } else {
+            0
+        };
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
@@ -884,8 +902,7 @@ impl Store {
                 blob,
                 private,
                 digest,
-                // A rescue is the user's "Not a secret" for a vault entry.
-                origin == Origin::Rescue,
+                clearance,
                 grace,
                 if visible { now() } else { 0 },
                 DETECTOR,agent_blocked
@@ -902,6 +919,12 @@ impl Store {
         }
         if let Some(thumb) = &clip.thumb {
             tx.execute("INSERT INTO thumbs VALUES(?,?)", params![id, thumb])?;
+        }
+        if origin == Origin::Remote && private {
+            // A reimport can bring an old local edit back after expiry.
+            // Keep the merged fields here without publishing them or
+            // withdrawing the authenticated copy from other devices.
+            tx.execute("DELETE FROM pending WHERE id=? AND op='put'", [&id])?;
         }
         if origin != Origin::Remote && syncable {
             queue_put(&tx, &id, EDIT_ALL)?;
@@ -921,7 +944,7 @@ impl Store {
             // The vault keeps neither labels nor pins and drops entries after
             // 30 days, so it takes only a fresh, unannotated secret.
             Class::Secret
-                if origin != Origin::Restore
+                if !matches!(origin, Origin::Restore | Origin::Remote)
                     && self.public.is_some()
                     && clip.label.is_empty()
                     && !clip.pinned
@@ -1127,8 +1150,8 @@ impl Store {
         // Agent visibility is never widened after capture. The user can still
         // share the clip with an explicit grant.
         if tx.execute(
-            "UPDATE clips SET private=0,declassified=1,syncable=?2,hoardable=?2 AND NOT EXISTS(SELECT 1 FROM withdrawals WHERE id=?1) WHERE id=?1 AND private",
-            params![id, syncable],
+            "UPDATE clips SET private=0,declassified=?3,syncable=?2,hoardable=?2 AND NOT EXISTS(SELECT 1 FROM withdrawals WHERE id=?1) WHERE id=?1 AND private",
+            params![id, syncable, CLEARED_HERE],
         )? == 1
             && syncable
         {
@@ -1435,7 +1458,12 @@ pub fn queue_delete(db: &Connection, id: &str) -> Result<()> {
 pub(crate) const EDIT_DATE: i64 = 1;
 pub(crate) const EDIT_PIN: i64 = 2;
 pub(crate) const EDIT_LABEL: i64 = 4;
-pub(crate) const EDIT_ALL: i64 = 7;
+pub(crate) const EDIT_ALL: i64 = EDIT_DATE | EDIT_PIN | EDIT_LABEL;
+/// A v1 put has NULL intent. When combining it with later edits, keep
+/// the conservative fallback only for fields without an explicit bit.
+pub(crate) const EDIT_LEGACY: i64 = 8;
+/// Carry the owner's clearance with an edit after local history expires.
+pub(crate) const EDIT_CLEARED: i64 = 16;
 
 /// Queue an upload of `id`, adding `edits` to those already waiting.
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
@@ -1458,17 +1486,17 @@ pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     {
         db.execute(
             "INSERT INTO parked(account,id,op,nonce,edits) VALUES(?,?,'put',?,?)
-             ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,edits=edits|excluded.edits
+             ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,edits=coalesce(edits,?5)|excluded.edits
              WHERE parked.op='put'",
-            params![account, id, nonce, edits],
+            params![account, id, nonce, edits, EDIT_LEGACY],
         )?;
         return Ok(());
     }
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
          ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
-           edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
-        params![id, nonce, edits],
+           edits=CASE WHEN op='delete' THEN ?3 ELSE coalesce(edits,?4)|?3 END,op='put'",
+        params![id, nonce, edits, EDIT_LEGACY],
     )?;
     Ok(())
 }

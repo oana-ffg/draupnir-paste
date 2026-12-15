@@ -52,6 +52,12 @@ internal sealed class Deletions(Func<Removal, Task<List<(string Code, string Mes
                     problems.Cleanup(item.Operation, await apply(item).ConfigureAwait(false));
                     return true;
                 }
+                catch (CoreException ex) when (item.Operation == "delete" && ex.Code == CoreCode.NotFound)
+                {
+                    // Expiry or a peer can remove history during Undo.
+                    // Refresh normally. Only archiveDelete may purge an archive.
+                    return true;
+                }
                 catch (Exception ex)
                 {
                     problems.Tally("deletion-failed", ex is CoreException core ? core.Code : CoreCode.Error,

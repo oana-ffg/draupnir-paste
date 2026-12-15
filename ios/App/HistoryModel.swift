@@ -410,8 +410,13 @@ final class HistoryModel: ObservableObject {
             deletionRevision += 1
             problems.set(.deletion, remaining)
             await coordinator.changed()
+        } catch let error as CoreError where error.code == .notFound {
+            // A peer or expiry already removed this row. Reload without
+            // clearing any cleanup problems from a previous deletion.
             await load()
-        } catch { failure = readable(error) }
+            return
+        } catch { failure = readable(error); return }
+        await load()
     }
 
     // MARK: Possible secrets

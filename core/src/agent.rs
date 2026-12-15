@@ -209,7 +209,8 @@ enum Readable {
 /// reads select the full text, and then only under the size limit.
 pub(super) fn read_fields() -> String {
     format!(
-        "octet_length(text),declassified OR (checked={} AND NOT agent_blocked)",
+        "octet_length(text),declassified={} OR (checked={} AND NOT agent_blocked)",
+        store::CLEARED_HERE,
         store::DETECTOR
     )
 }
