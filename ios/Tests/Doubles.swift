@@ -25,10 +25,15 @@ final class Recognition: @unchecked Sendable {
     private var scripted: Result<String, Problem>?
     private var gate: DispatchSemaphore?
     private var waiting = false
+    private var ready: CheckedContinuation<Void, Never>?
 
     func recognize(_ image: CGImage) throws -> String {
         let gate = lock.withLock {
             waiting = self.gate != nil
+            if waiting {
+                ready?.resume()
+                ready = nil
+            }
             return self.gate
         }
         gate?.wait()
@@ -52,11 +57,12 @@ final class Recognition: @unchecked Sendable {
 
     /// Wait until a recognition is held.
     func held() async throws {
-        for _ in 0..<500 {
-            if lock.withLock({ waiting }) { return }
-            try await Task.sleep(for: .milliseconds(10))
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if waiting { continuation.resume() }
+                else { ready = continuation }
+            }
         }
-        throw Problem("Text recognition never started.")
     }
 }
 

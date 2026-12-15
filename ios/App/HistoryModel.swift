@@ -246,7 +246,7 @@ final class HistoryModel: ObservableObject {
         }
         if let cleanup = report.cleanup {
             entries.append(Problems.Entry(code: CoreError.Code.storageUnavailable.rawValue,
-                                          message: "Incomplete shares could not be removed. \(cleanup)"))
+                                          message: cleanup, actions: [.retryImports]))
         }
         problems.set(.imports, entries)
         var parts: [String] = []

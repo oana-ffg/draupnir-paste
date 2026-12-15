@@ -140,7 +140,7 @@ struct ImportReport: Sendable {
     /// Shares whose import was interrupted twice, for example because iOS
     /// ended Draupnir: they wait for an explicit retry.
     var interrupted: [WaitingShare] = []
-    /// Incomplete copies that could not be cleaned up.
+    /// Incomplete or already imported copies that could not be cleaned up.
     var cleanup: String?
 }
 
@@ -282,66 +282,59 @@ actor Core {
 
     // MARK: Import
 
-    private struct Pass {
-        let id = UUID()
-        /// The last drain request this pass answers.
-        let through: Int
-        let task: Task<ImportReport, Error>
-    }
-
-    private var requested = 0
-    private var running: Pass?
-    private var finished: (through: Int, result: Result<ImportReport, Error>)?
-    private var waiters: Set<UUID> = []
-    /// Held shares someone chose to keep as private clips.
+    private typealias Waiter = CheckedContinuation<ImportReport, Error>
+    private var running: Task<Void, Never>?
+    private var current: [UUID: Waiter] = [:]
+    private var next: [UUID: Waiter] = [:]
+    private var retries: Set<String> = []
     private var approved: Set<String> = []
+    var hasFollowUp: Bool { !next.isEmpty }
 
-    /// Import every completed share. A request that arrives while a pass
-    /// runs is answered by a later pass, which sees its files; that
-    /// follow-up skips shares the previous pass just failed. A waiter that
-    /// is cancelled stops waiting, and the pass stops once nobody waits.
+    /// Requests arriving after a snapshot belong to the next pass. Give each
+    /// waiter its own receipt and cancellation, even when OCR cannot stop yet.
     func drain() async throws -> ImportReport {
-        requested += 1
-        let ticket = requested
-        var followUp = false
-        while true {
+        let id = UUID()
+        return try await withTaskCancellationHandler {
             try Task.checkCancellation()
-            if let finished, finished.through >= ticket { return try finished.result.get() }
-            if let pass = running {
-                let waiter = UUID()
-                waiters.insert(waiter)
-                let result = await withTaskCancellationHandler {
-                    await pass.task.result
-                } onCancel: {
-                    Task { await self.abandon(waiter) }
-                }
-                waiters.remove(waiter)
-                if running?.id == pass.id {
-                    running = nil
-                    if case .failure(let error) = result, error is CancellationError {
-                        // Abandoned: a later request starts again.
-                    } else {
-                        finished = (pass.through, result)
-                    }
-                }
-                followUp = true
-                continue
+            return try await withCheckedThrowingContinuation { waiter in
+                next[id] = waiter
+                if running == nil { startPass(skipping: []) }
             }
-            var previous: [WaitingShare] = []
-            if followUp, case .success(let report)? = finished?.result { previous = report.failed }
-            let task = Task.detached(priority: .userInitiated) { [self] in try await importPass(skipping: previous) }
-            running = Pass(through: requested, task: task)
+        } onCancel: {
+            Task { await self.abandon(id) }
         }
     }
 
-    private func abandon(_ waiter: UUID) {
-        waiters.remove(waiter)
-        if waiters.isEmpty { running?.task.cancel() }
+    private func startPass(skipping previous: [WaitingShare]) {
+        current = next
+        next.removeAll()
+        let skipped = previous.filter { !retries.contains($0.id) }
+        retries.removeAll()
+        running = Task.detached(priority: .userInitiated) { [self] in
+            do { await finish(.success(try await importPass(skipping: skipped))) }
+            catch { await finish(.failure(error)) }
+        }
+    }
+
+    private func finish(_ result: Result<ImportReport, Error>) {
+        for waiter in current.values { waiter.resume(with: result) }
+        current.removeAll()
+        running = nil
+        guard hasFollowUp else { return }
+        if case .success(let report) = result { startPass(skipping: report.failed) }
+        else { startPass(skipping: []) }
+    }
+
+    private func abandon(_ id: UUID) {
+        let waiter = current.removeValue(forKey: id) ?? next.removeValue(forKey: id)
+        waiter?.resume(throwing: CancellationError())
+        if current.isEmpty && !hasFollowUp { running?.cancel() }
     }
 
     /// Keep held shares as private clips, then import.
     func keepAsPrivate(_ ids: Set<String>) async throws -> ImportReport {
         approved.formUnion(ids)
+        retries.formUnion(ids)
         return try await drain()
     }
 
@@ -350,6 +343,7 @@ actor Core {
         var attempts = try attemptCounts()
         for id in ids { attempts[id] = nil }
         try preferences.encode(attempts, forKey: Self.attemptsKey)
+        retries.formUnion(ids)
         return try await drain()
     }
 
@@ -418,14 +412,18 @@ actor Core {
                     return try await setAttempts(nil, for: id)
                 }
             }
-            let capture = try autoreleasepool { try prepare(url, outbox: outbox, id: id, floor: floor) }
+            let capture = try autoreleasepool { try prepare(url, outbox: outbox, floor: floor) }
             try Task.checkCancellation()
-            switch try await commit(capture, id: id, fence: floor ? nil : known.generation, outbox: outbox) {
+            switch try await commit(capture, url: url, fence: floor ? nil : known.generation, outbox: outbox) {
+            case .discarded:
+                break
             case .held:
                 report.held.append(waiting(known, "Saved before the sync pairing changed."))
-            case .captured(let captured):
-                try FileManager.default.removeItem(at: url)
-                if captured == "ordinary" { report.saved += 1 } else { report.kept += 1 }
+            case .captured(let classification, let cleanup):
+                if let classification {
+                    if classification == "ordinary" { report.saved += 1 } else { report.kept += 1 }
+                }
+                if let cleanup { report.cleanup = cleanup }
             }
             try await setAttempts(nil, for: id)
         } catch is CancellationError {
@@ -438,7 +436,7 @@ actor Core {
         }
     }
 
-    private nonisolated func prepare(_ url: URL, outbox: Outbox, id: String, floor: Bool) throws -> Capture {
+    private nonisolated func prepare(_ url: URL, outbox: Outbox, floor: Bool) throws -> Capture {
         let (header, bytes) = try outbox.read(url)
         var capture = Capture(importId: "ios/" + url.lastPathComponent, source: header.source.rawValue,
                               created: header.created, kind: header.kind.rawValue, isPrivate: floor)
@@ -455,18 +453,28 @@ actor Core {
     }
 
     private enum Committed {
-        case held
-        case captured(String)
+        case held, discarded
+        case captured(String?, cleanup: String?)
     }
 
     /// The generation check and the capture form one step on this actor, so
     /// a pairing change cannot fall between them.
-    private func commit(_ capture: Capture, id: String, fence: String?, outbox: Outbox) throws -> Committed {
+    private func commit(_ capture: Capture, url: URL, fence: String?, outbox: Outbox) throws -> Committed {
+        try Task.checkCancellation()
+        // Discard can run during OCR. Do not publish bytes from a removed file.
+        do { _ = try FileManager.default.attributesOfItem(atPath: url.path) }
+        catch CocoaError.fileReadNoSuchFile { return .discarded }
         if let fence, try fence != outbox.generation() { return .held }
-        struct Captured: Decodable { let `class`: String }
-        let captured = try bridge.call("capture", capture.fields, as: Captured.self).class
-        approved.remove(id)
-        return .captured(captured)
+        struct Captured: Decodable { let id: String?; let `class`: String; let duplicate: Bool? }
+        let captured = try bridge.call("capture", capture.fields, as: Captured.self)
+        approved.remove(Outbox.id(of: url))
+        // Replaying the same import ID only completes cleanup. A duplicate
+        // with an ID reconciled the existing clip and reports its new class.
+        let replay = captured.duplicate == true && captured.id == nil
+        var cleanup: String?
+        do { try FileManager.default.removeItem(at: url) }
+        catch { cleanup = "A share reached history but its encrypted copy still needs cleanup. Retry the import." }
+        return .captured(replay ? nil : captured.class, cleanup: cleanup)
     }
 
     private func attemptCounts() throws -> [String: Int] {

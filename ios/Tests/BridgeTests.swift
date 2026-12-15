@@ -42,6 +42,7 @@ extension Tests {
         let photos = try await shares(rig)
         try await legacy(rig)
         try await fenced(rig)
+        try await discardedDuringImport(rig)
         try await coalesced(rig)
         try await interrupted(rig)
         try await neverSynced(rig, kept: kept, ordinary: photos)
@@ -81,7 +82,7 @@ extension Tests {
         // A share captured before its file could be removed is not captured twice.
         try stored.write(to: ordinary)
         let replay = try await core.drain()
-        expect(try replay.saved == 1 && replay.failed.isEmpty && outbox.entries().isEmpty)
+        expect(try replay.saved == 0 && replay.kept == 0 && replay.failed.isEmpty && outbox.entries().isEmpty)
         let all = try await core.page(query: "", board: .all, after: nil)
         expect(all.filter { $0.text == text }.count == 1)
         let hidden = try await core.page(query: "", board: .private, after: nil)
@@ -183,7 +184,7 @@ extension Tests {
         for (file, bytes) in zip(files, stored) { try bytes.write(to: file) }
         let replay = try await core.drain()
         let replayed = try await everything(core)
-        expect(replay.kept == 4 && replay.failed.isEmpty && replayed.count == start.count + 4)
+        expect(replay.kept == 0 && replay.saved == 0 && replay.failed.isEmpty && replayed.count == start.count + 4)
 
         // A new import ID still reconciles against the private copy.
         for text in texts { try outbox.enqueue(InputStream(data: Data(text.utf8)), kind: .text, source: .share) }
@@ -265,6 +266,25 @@ extension Tests {
         try await removeAdded(core, keeping: start)
     }
 
+    /// A discard during OCR must prevent the later capture, even though
+    /// preparation has already read the complete share.
+    static func discardedDuringImport(_ rig: Rig) async throws {
+        let start = try await everything(rig.core)
+        rig.recognition.script(.success(""))
+        rig.recognition.hold()
+        try rig.outbox.enqueue(InputStream(data: photo()), kind: .image, source: .share)
+        let id = try shareIDs(rig.outbox)[0]
+        let drain = Task { try await rig.core.drain() }
+        try await rig.recognition.held()
+        try await rig.core.discard([id])
+        rig.recognition.release()
+        let report = try await drain.value
+        expect(try await everything(rig.core).count == start.count, "Discarded image reached history")
+        expect(report.failed.isEmpty && report.saved + report.kept == 0)
+        expect(try attempts(rig).isEmpty)
+        rig.recognition.script(nil)
+    }
+
     /// Overlapping imports share passes: each reports the shares its request
     /// saw, none twice. Cancelling the only waiter stops the pass after the
     /// share in progress, which a later import picks up.
@@ -278,7 +298,7 @@ extension Tests {
         try await rig.recognition.held()
         try outbox.enqueue(InputStream(data: Data("Shared during an import".utf8)), kind: .text, source: .share)
         let second = Task { try await core.drain() }
-        try await Task.sleep(for: .milliseconds(100))
+        while await !core.hasFollowUp { await Task.yield() }
         rig.recognition.release()
         let (one, two) = (try await first.value, try await second.value)
         expect(one.saved == 1 && one.kept == 0 && two.saved == 1 && two.kept == 0, "\(one) \(two)")
@@ -290,15 +310,16 @@ extension Tests {
         let cancelled = Task { try await core.drain() }
         try await rig.recognition.held()
         cancelled.cancel()
-        try await Task.sleep(for: .milliseconds(100))
-        rig.recognition.release()
+        // The waiter must finish even while synchronous OCR remains blocked.
         do {
             _ = try await cancelled.value
             fatalError("A cancelled import returned a report")
         } catch is CancellationError { /* Expected. */ }
-        expect(try outbox.entries().count == 1 && attempts(rig).isEmpty)
-        expect(try await everything(core).count == start.count + 2)
+        expect(try outbox.entries().count == 1)
+        rig.recognition.release()
         let recovered = try await core.drain()
+        expect(try attempts(rig).isEmpty)
+        expect(try await everything(core).count == start.count + 2)
         expect(try recovered.saved == 1 && outbox.entries().isEmpty)
         rig.recognition.script(nil)
         try await removeAdded(core, keeping: start)
