@@ -26,7 +26,7 @@ internal static class VaultTransitionTests
         public async Task<long> CountAsync()
         {
             Calls.Add("count");
-            if (Hold != null) await Hold.Task;
+            if (Hold != null) await Hold.Task.Bounded();
             return Entries;
         }
 
@@ -187,13 +187,13 @@ internal static class VaultTransitionTests
         var running = transition.RunAsync(keys, VaultState.NotSetUp, first);
         await Reject<InvalidOperationException>(() => transition.RunAsync(keys, VaultState.NotSetUp, new Setup(0)));
         first.Hold.SetResult();
-        Check(await running != null, "the first change finishes");
+        Check(await running.Bounded() != null, "the first change finishes");
     }
 
     private static async Task<Exception?> Catch(Task task)
     {
-        try { await task; }
-        catch (Exception ex) { return ex; }
+        try { await task.Bounded(); }
+        catch (Exception ex) when (ex is not TestTimeoutException) { return ex; }
         return null;
     }
 

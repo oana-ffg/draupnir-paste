@@ -51,7 +51,7 @@ internal static class Fixtures
     internal static async Task InFolderAsync(string prefix, Func<string, Task> test)
     {
         string root = Directory.CreateTempSubdirectory(prefix).FullName;
-        try { await test(root); }
+        try { await test(root).Bounded(prefix); }
         finally { Directory.Delete(root, recursive: true); }
     }
 

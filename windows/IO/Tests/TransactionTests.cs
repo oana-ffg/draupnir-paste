@@ -64,19 +64,19 @@ internal static class TransactionTests
 
     internal static async Task RunAsync()
     {
-        await ClosingGeneration();
-        await Generations();
-        await Faults();
-        await ExplicitCopy();
-        await CopyLifetime();
-        await HumanSessionAsync();
-        await Protection();
-        await Rendering();
-        await Cleanup();
-        await Fallback();
-        await DestructivePaste();
-        await InterruptedOffer();
-        await StoppedClipboardAsync();
+        await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
+        await TestRun.Portable(nameof(Generations), Generations);
+        await TestRun.Portable(nameof(Faults), Faults);
+        await TestRun.Portable(nameof(ExplicitCopy), ExplicitCopy);
+        await TestRun.Portable(nameof(CopyLifetime), CopyLifetime);
+        await TestRun.Portable(nameof(HumanSessionAsync), HumanSessionAsync);
+        await TestRun.Portable(nameof(Protection), Protection);
+        await TestRun.Portable(nameof(Rendering), Rendering);
+        await TestRun.Portable(nameof(Cleanup), Cleanup);
+        await TestRun.Portable(nameof(Fallback), Fallback);
+        await TestRun.Portable(nameof(DestructivePaste), DestructivePaste);
+        await TestRun.Portable(nameof(InterruptedOffer), InterruptedOffer);
+        await TestRun.Portable($"{nameof(TransactionTests)}.{nameof(StoppedClipboardAsync)}", StoppedClipboardAsync);
     }
 
     private static async Task StoppedClipboardAsync()
@@ -303,13 +303,13 @@ internal static class TransactionTests
         human = sessions.Human;
         agent = sessions.Agent;
         f.Target.Prepared = () => sessions.Change(leaving: false);
-        Check((await f.Run(token: human)).Delivered && agent.IsCancellationRequested,
+        Check((await f.Run(token: human).Bounded("human paste across unlock")).Delivered && agent.IsCancellationRequested,
             "a late unlock ends the old agent interval and preserves a human paste");
         await f.Flow.CopyAsync(ct =>
         {
             sessions.Change(leaving: false);
             return PrepareCopy(ct);
-        }, true, human);
+        }, true, human).Bounded("human copy across unlock");
         Check(sessions.Human == human && !human.IsCancellationRequested && f.Board.Text == 2,
             "a duplicate return leaves human copy and paste valid");
     }
@@ -379,7 +379,7 @@ internal static class TransactionTests
             timed.Clock.AdvanceTo(until.AddTicks(-1));
             Check(timed.Board.Text == 2, "the copy remains available before expiry");
             timed.Clock.AdvanceTo(until);
-            await cleared.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            await cleared.Task.Bounded();
             Check(timed.Board.Data.Count == 0, "the expiry timer clears the copy itself");
         }
     }
@@ -482,7 +482,7 @@ internal static class TransactionTests
             late.Clock.Now += TimeSpan.FromSeconds(1);
             Check(late.Board.Request(88) == null, "the release deadline holds even before the timer callback runs");
             late.Clock.AdvanceTo(late.Clock.Now);
-            Check(!await waiting && await late.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
+            Check(!await waiting.Bounded() && await late.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
                 "a refused late reader does not count as delivery");
         }
         finally { offer.Release(); }
@@ -520,10 +520,10 @@ internal static class TransactionTests
             if (!unavailable.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem)) recovered.TrySetResult();
         };
         unavailable.Clock.AdvanceTo(unavailable.Clock.Now.AddMilliseconds(250));
-        await rescheduled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await rescheduled.Task.Bounded();
         Check(unavailable.Failures == 2 && unavailable.Board.Text == 2, "retry survives a second rejected post");
         unavailable.Clock.AdvanceTo(unavailable.Clock.Now.AddMilliseconds(500));
-        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await recovered.Task.Bounded();
         Check(unavailable.Board.Text == 1 && unavailable.Problems.Current.All(p => p.Key != ClipboardHost.CleanupProblem),
             "recovered pump restores retained buffers without another paste");
         using var repeated = new Fixture();
@@ -540,7 +540,7 @@ internal static class TransactionTests
             if (expiration.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem)) pendingExpiry.TrySetResult();
         };
         expiration.Clock.AdvanceTo(expiration.Clock.Now.AddSeconds(5));
-        await pendingExpiry.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await pendingExpiry.Task.Bounded();
         Check((await expiration.Snapshot()).Data.Formats.Count == 0, "a rejected expiry post is retried at the next open");
         foreach (bool newer in new[] { false, true })
         {

@@ -19,15 +19,15 @@ internal static class PasteTests
     internal static async Task RunAsync()
     {
         Formats();
-        await StoppedClipboardAsync();
-        await TransactionTests.RunAsync();
+        await TestRun.Portable($"{nameof(PasteTests)}.{nameof(StoppedClipboardAsync)}", StoppedClipboardAsync);
+        await TestRun.Portable(nameof(TransactionTests), TransactionTests.RunAsync);
         Timings();
-        await AgentAsync();
-        await HeldConnectionsAsync();
-        await WaitingForCoreAsync();
-        await IdleListenerAsync();
-        await WipeFramesAsync();
-        await ReplyDeadlineAsync();
+        await TestRun.Portable(nameof(AgentAsync), AgentAsync);
+        await TestRun.Portable(nameof(HeldConnectionsAsync), HeldConnectionsAsync);
+        await TestRun.Portable(nameof(WaitingForCoreAsync), WaitingForCoreAsync);
+        await TestRun.Portable(nameof(IdleListenerAsync), IdleListenerAsync);
+        await TestRun.Portable(nameof(WipeFramesAsync), WipeFramesAsync);
+        await TestRun.Portable(nameof(ReplyDeadlineAsync), ReplyDeadlineAsync);
         var problems = new Problems(new ManualClock());
         var blocked = new TaskCompletionSource();
         AgentConnection.Drain(blocked.Task, problems, TimeSpan.Zero);
@@ -340,13 +340,13 @@ internal static class PasteTests
         var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(disconnected.Task), async token =>
         {
             began.SetResult();
-            try { return await blocked.Task.WaitAsync(token); }
+            try { return await blocked.Task.WaitAsync(token).Bounded("responder cancellation"); }
             finally { if (token.IsCancellationRequested) closed.SetResult(); }
         }, default);
-        await began.Task;
+        await began.Task.Bounded("responder start");
         disconnected.SetResult(0);
         await Reject<EndOfStreamException>(() => connection);
-        await closed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await closed.Task.Bounded("responder close");
         var broken = await AgentConnection.ObserveAsync(Task.FromException<int>(new IOException("already closed")));
         Check(broken == PeerEnd.Broken, "a completed peer fault is observed without rethrowing during cleanup");
         Throws<InvalidDataException>(() => AgentConnection.CheckClose(PeerEnd.ExtraInput), "a second request is rejected");
@@ -358,14 +358,28 @@ internal static class PasteTests
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
     }
 
+    private static NamedPipeServerStream TestPipe(string name) =>
+        new(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous,
+            AgentConnection.BufferSize, AgentConnection.BufferSize);
+
     private static async Task HeldConnectionsAsync()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // The five-argument constructor requests 0/0. Report the actual quotas
+            // on this Windows version without depending on them for any exchange.
+            using var defaults = new NamedPipeServerStream(Guid.NewGuid().ToString("N"), PipeDirection.InOut,
+                1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            Console.WriteLine($"[portable] Default pipe buffers in={defaults.InBufferSize} out={defaults.OutBufferSize}, " +
+                $"agent requests {AgentConnection.BufferSize} each way");
+        }
+
         foreach (var op in new[] { "paste-once", "target", "slot.put", "slot.get", "slot.delete", "stage" })
         {
             var sessions = new DesktopSessions();
             using var stop = new CancellationTokenSource();
             string name = Guid.NewGuid().ToString("N");
-            using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            using var pipe = TestPipe(name);
             int dispatches = 0, changes = 0;
             var desktop = new Desktop { Session = sessions.Agent, Querying = () => dispatches++ };
             void Transition(bool leaving)
@@ -382,30 +396,38 @@ internal static class PasteTests
 
             async Task Exchange(string boundary, Action? duringRead)
             {
+                string exchange = $"{op} / {boundary}";
+                Console.WriteLine($"[portable] Held pipe {exchange}");
                 int before = dispatches, audits = desktop.Reports.Count, attempts = desktop.Attempts;
                 int refreshes = changes + desktop.Activity;
                 using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
                 var accepted = AgentConnection.AcceptAsync(pipe, () => desktop.Session, stop.Token);
-                await client.ConnectAsync(5000);
-                var connection = await accepted.WaitAsync(TimeSpan.FromSeconds(3));
+                await client.ConnectAsync().Bounded($"{exchange} connect");
+                var connection = await accepted.Bounded($"{exchange} accept");
                 var frame = JsonNode.Parse(Request(op))!.AsObject();
                 if (op.StartsWith("slot.", StringComparison.Ordinal)) frame["name"] = "note";
                 if (op is "paste-once" or "stage" or "slot.put") frame["text"] = "a note";
                 if (op is "paste-once" or "stage" or "slot.put" or "slot.delete") frame["purpose"] = "session check";
                 if (op == "paste-once") frame["target"] = desktop.Foreground;
-                await client.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(frame));
-                // The server starts the read synchronously. Withhold the terminator until the boundary.
+                // Exercise backpressure even on platforms with large socket buffers.
+                if (op == "stage") frame["text"] = new string('x', Framing.Limit / 2);
+                // Even an overlapped write can need a reader before it completes.
+                // Withhold the terminator so the request cannot dispatch until the boundary.
                 var serving = connection.ServeAsync(Answer);
-                Check(!serving.IsCompleted, "the incomplete request is still in flight");
-                duringRead?.Invoke();
-                await client.WriteAsync("\n"u8.ToArray());
                 string raw;
-                try { raw = await Framing.ReadLineAsync(client, default).WaitAsync(TimeSpan.FromSeconds(3)); }
+                try
+                {
+                    await client.WriteAsync(JsonSerializer.SerializeToUtf8Bytes(frame)).AsTask().Bounded($"{exchange} write frame");
+                    Check(!serving.IsCompleted, "the incomplete request is still in flight");
+                    duringRead?.Invoke();
+                    await client.WriteAsync("\n"u8.ToArray()).AsTask().Bounded($"{exchange} write terminator");
+                    raw = await Framing.ReadLineAsync(client, default).Bounded($"{exchange} read reply");
+                }
                 finally
                 {
                     client.Dispose();
-                    await serving;
-                    pipe.Disconnect();
+                    await serving.Bounded($"{exchange} join server");
+                    await Task.Run(pipe.Disconnect).Bounded($"{exchange} disconnect");
                 }
 
                 var reply = JsonSerializer.Deserialize<JsonElement>(raw);
@@ -441,7 +463,7 @@ internal static class PasteTests
         var blocker = Core.AgentAsync(Request("stage"), () =>
         {
             entered.SetResult();
-            Check(release.Wait(TimeSpan.FromSeconds(10)), "the first request was released");
+            Check(release.Wait(TestRun.Limit), "the first request was released");
             return AgentBroker.SessionEnded();
         });
         var sessions = new DesktopSessions();
@@ -459,7 +481,7 @@ internal static class PasteTests
         Task<string> pending;
         try
         {
-            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            await entered.Task.Bounded("enter core gate");
             pending = Submit();
             Check(!pending.IsCompleted, "the second request is waiting at the gate");
             sessions.Change(leaving: false);
@@ -468,13 +490,13 @@ internal static class PasteTests
         finally
         {
             release.Set();
-            await blocker;
+            await blocker.Bounded("release core gate");
         }
-        var result = JsonSerializer.Deserialize<JsonElement>(await pending);
+        var result = JsonSerializer.Deserialize<JsonElement>(await pending.Bounded("stale dispatch after core gate"));
         Check(result.Text("code") == CoreCode.Refused && result.Text("status") == "aborted" &&
             calls == 0 && desktop.Attempts == 0 && desktop.Activity == 0 && desktop.Reports.Count == 0,
             "a session change at the managed gate prevents native dispatch, approval and audit");
-        var fresh = JsonSerializer.Deserialize<JsonElement>(await Submit());
+        var fresh = JsonSerializer.Deserialize<JsonElement>(await Submit().Bounded("fresh dispatch after core gate"));
         Check(fresh.Flag("ok") && calls == 1 && desktop.Attempts == 1 && desktop.Reports.Single() == (Audit, "delivered", null),
             "a fresh request through the same gate is dispatched and audited once");
     }
@@ -484,7 +506,7 @@ internal static class PasteTests
         using var idle = new CancellationTokenSource();
         using var fresh = new CancellationTokenSource();
         string name = Guid.NewGuid().ToString("N");
-        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+        using var pipe = TestPipe(name);
         var rearmed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var accepting = AgentConnection.AcceptAsync(pipe, () =>
         {
@@ -493,16 +515,22 @@ internal static class PasteTests
             return fresh.Token;
         }, default);
         idle.Cancel();
-        await rearmed.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        await rearmed.Task.Bounded("rearm cancelled accept");
         using var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous);
-        await client.ConnectAsync(5000);
-        var connection = await accepting.WaitAsync(TimeSpan.FromSeconds(3));
+        await client.ConnectAsync().Bounded("connect after rearm");
+        var connection = await accepting.Bounded("accept after rearm");
         var serving = connection.ServeAsync((request, _) => Task.FromResult(request.Session == fresh.Token ? "fresh" : "stale"));
-        await Framing.WriteLineAsync(client, "request", default);
-        string reply = await Framing.ReadLineAsync(client, default).WaitAsync(TimeSpan.FromSeconds(3));
-        Check(reply == "fresh", "an idle listener accepts the next session's first request");
-        client.Dispose();
-        await serving;
+        try
+        {
+            await Framing.WriteLineAsync(client, "request", default).Bounded("write after rearm");
+            string reply = await Framing.ReadLineAsync(client, default).Bounded("read reply after rearm");
+            Check(reply == "fresh", "an idle listener accepts the next session's first request");
+        }
+        finally
+        {
+            client.Dispose();
+            await serving.Bounded("join rearmed server");
+        }
     }
 
     private static async Task DisconnectDuringApprovalAsync(bool stopping)
@@ -522,9 +550,9 @@ internal static class PasteTests
         }, stop.Token);
         if (stopping) stop.Cancel();
         else peer.SetException(new IOException("broken pipe"));
-        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await cancelled.Task.Bounded("approval cancellation");
         approval.SetResult(Inject);
-        await auditing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        await auditing.Task.Bounded("audit after disconnect");
         bool held = !connection.IsCompleted;
         commit.SetResult();
         if (stopping) await Reject<OperationCanceledException>(() => connection);
@@ -579,7 +607,7 @@ internal static class PasteTests
             "even a request past its deadline can write a refusal and wait for EOF");
         Check(budget == TimeSpan.FromSeconds(1), "only a second is reserved for reply and EOF");
         clock.AdvanceTo(clock.Now.AddSeconds(1));
-        await Reject<OperationCanceledException>(() => writing.WaitAsync(TimeSpan.FromSeconds(2)));
+        await Reject<OperationCanceledException>(() => writing);
     }
 
     private static void Bitmaps()
