@@ -40,17 +40,24 @@ pub(crate) struct Store {
 }
 pub fn dir(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
-    ensure!(p.is_absolute(), "absolute directory required");
+    check(p.is_absolute(), "invalid", "absolute directory required")?;
     if path.starts_with("/Volumes/") {
-        ensure!(
+        check(
             p.ancestors()
                 .find(|p| p.parent() == Some(Path::new("/Volumes")))
                 .is_some_and(Path::is_dir),
-            "external drive offline"
-        );
+            "storage_unavailable",
+            "External drive offline. Reconnect it.",
+        )?;
     }
-    fs::create_dir_all(p)?;
-    Ok(fs::canonicalize(p)?)
+    let unavailable = |_: std::io::Error| {
+        coded(
+            "storage_unavailable",
+            "A storage folder cannot be created or opened. Check access to it.",
+        )
+    };
+    fs::create_dir_all(p).map_err(unavailable)?;
+    fs::canonicalize(p).map_err(unavailable)
 }
 fn is_image(kind: &str) -> bool {
     matches!(kind, "png" | "webp" | "jpeg")
@@ -350,11 +357,23 @@ impl Store {
     ) -> Result<(Connection, Zeroizing<[u8; 32]>)> {
         let k = Zeroizing::new(key(req(q, "key")?)?);
         let path = Path::new(req(q, "db")?);
-        ensure!(path.is_absolute(), "absolute database path required");
-        if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_CREATE) {
-            fs::create_dir_all(path.parent().context("missing parent")?)?;
+        check(
+            path.is_absolute() && path.parent().is_some(),
+            "invalid",
+            "absolute database path required",
+        )?;
+        let unavailable = || {
+            coded(
+                "storage_unavailable",
+                "The history database cannot be opened. Check access to the Draupnir data folder.",
+            )
+        };
+        if flags.contains(rusqlite::OpenFlags::SQLITE_OPEN_CREATE)
+            && let Some(parent) = path.parent()
+        {
+            fs::create_dir_all(parent).map_err(|_| unavailable())?;
         }
-        let db = Connection::open_with_flags(path, flags)?;
+        let db = Connection::open_with_flags(path, flags).map_err(|_| unavailable())?;
         // Sized once so no reallocation leaves a copy of the key behind.
         let mut pragma = Zeroizing::new(String::with_capacity(96));
         pragma.push_str("PRAGMA key = \"x'");
@@ -365,6 +384,17 @@ impl Store {
         db.execute_batch(&pragma)?;
         let version: String = db.query_row("PRAGMA cipher_version", [], |r| r.get(0))?;
         ensure!(!version.is_empty(), "SQLCipher missing");
+        // The first read decrypts the first page, so a wrong key stops here.
+        db.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => coded(
+                "unauthorized",
+                "The history key does not open this database, or the database is damaged.",
+            ),
+            _ => e.into(),
+        })?;
         db.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA secure_delete=ON;")?;
         Ok((db, k))
     }
@@ -1082,7 +1112,8 @@ mod tests {
         drop(db);
         let bytes = fs::read(t.path().join("db"))?;
         assert!(!bytes.starts_with(b"SQLite format"));
-        assert!(Store::open(&json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test","key":b64([43;32])})).is_err());
+        let wrong = json!({"db":t.path().join("db"),"blobs":t.path().join("blobs"),"device":"test","key":b64([43;32])});
+        assert_eq!(code_of(&Store::open(&wrong).err().unwrap()), "unauthorized");
         Ok(())
     }
 

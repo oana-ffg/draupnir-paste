@@ -18,7 +18,7 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
 | `refused` | content policy, a missing grant, or an action that may not be repeated |
 | `rate_limited` | too many requests or slots; retry later |
 | `expired` | an agent request arrived after its deadline; nothing ran |
-| `busy`, `offline`, `unauthorized`, `account_mismatch`, `invalid_pairing` | sync and key failures; `unauthorized` also means a rejected vault key |
+| `busy`, `offline`, `unauthorized`, `account_mismatch`, `invalid_pairing` | sync and key failures; `unauthorized` also means a rejected history or vault key |
 | `storage_unavailable` | a database backup, attachment or archive file cannot be read or written |
 | `vault_unavailable` | the Sensitive Vault is not ready on this device |
 | `newer_schema` | the history was written by a newer Draupnir; update the app |
