@@ -269,6 +269,22 @@ internal static class TransactionTests
             f.Board.Data[f.Board.Register(marker)] = [0];
             Check((await f.Snapshot()).Unrestorable != null && !f.Board.Reads.Contains(13u), "protection precedes materialization");
         }
+        foreach (string flag in new[] { ClipboardFormats.CloudName, ClipboardFormats.HistoryName })
+        {
+            foreach (var bytes in new byte[]?[] { null, [], [1], BitConverter.GetBytes(0), BitConverter.GetBytes(2), new byte[17] })
+            {
+                f.Board.Foreign(1);
+                f.Board.Reads.Clear();
+                uint id = f.Board.Register(flag);
+                f.Board.Data[id] = bytes;
+                Check((await f.Snapshot()).Unrestorable != null && f.Board.Reads.SequenceEqual([id]),
+                    "an unreadable or non-opt-in flag blocks every content read");
+                f.Board.Reads.Clear();
+                f.Board.Data[f.Board.Register(ClipboardFormats.ViewerIgnoreName)] = null;
+                Check((await f.Snapshot()).Unrestorable != null && f.Board.Reads.Count == 0,
+                    "a presence marker takes precedence over delayed policy flags");
+            }
+        }
         f.Board.Foreign(1);
         f.Board.Data[f.Board.Register(ClipboardFormats.CloudName)] = BitConverter.GetBytes(1);
         Check((await f.Snapshot()).Unrestorable == null, "an explicit DWORD opt-in is accepted");

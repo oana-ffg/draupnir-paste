@@ -15,10 +15,8 @@ internal static class NativeClipboard
     internal static readonly uint Html = Register("HTML Format"), Rtf = Register("Rich Text Format"),
         Png = Register("PNG"), MimePng = Register("image/png"), Webp = Register("image/webp"),
         Jfif = Register("JFIF"), MimeJpeg = Register("image/jpeg"), MimeTiff = Register("image/tiff"),
-        Heic = Register("HEIC"), MimeHeic = Register("image/heic"), MimeHeif = Register("image/heif"),
-        Exclude = Register(ClipboardFormats.ExcludeName), History = Register(ClipboardFormats.HistoryName),
-        Cloud = Register(ClipboardFormats.CloudName), Injected = Register(ClipboardFormats.InjectedName),
-        ViewerIgnore = Register(ClipboardFormats.ViewerIgnoreName);
+        Heic = Register("HEIC"), MimeHeic = Register("image/heic"), MimeHeif = Register("image/heif");
+    internal static readonly ClipboardProtection Protection = new(Register);
 
     internal static uint Register(string name)
     {
@@ -153,24 +151,10 @@ internal static class NativeClipboard
         return new(formats);
     }
 
-    // Formats with which apps ask clipboard tools to leave a copy alone: password managers, and
-    // Draupnir's own transient pastes and restores.
-    private static bool Excluded()
-    {
-        if (new[] { Exclude, Injected, ViewerIgnore }.Any(IsClipboardFormatAvailable)) return true;
-        foreach (var flag in new[] { History, Cloud })
-        {
-            if (!IsClipboardFormatAvailable(flag)) continue;
-            var bytes = Read(flag, 16);
-            if (bytes is not { Length: >= 4 } || BitConverter.ToUInt32(bytes) != 1) return true;
-        }
-        return false;
-    }
-
     // Read a new copy for the history. A rich format that cannot be read keeps the plain text.
     internal static ClipboardRead Capture(ByteBudget images)
     {
-        if (Excluded()) return new(null, null);
+        if (Protection.Protected(IsClipboardFormatAvailable, (format, limit) => Read(format, limit))) return new(null, null);
         int failures = 0;
         if (IsClipboardFormatAvailable(ClipboardFormats.Files))
         {

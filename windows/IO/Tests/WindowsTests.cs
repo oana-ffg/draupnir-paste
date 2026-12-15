@@ -108,8 +108,8 @@ internal static class WindowsTests
         var text = await reader.LockedAsync(() =>
         {
             var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
-            Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
-                NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
+            Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Protection.Exclude, NativeClipboard.Protection.Injected,
+                NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud]), "the delayed format and all markers were advertised");
             // SetLastError=true clears the incoming error, so inject after publication,
             // using the same verifier and actual Windows availability as NativeClipboard.Set.
             NativeClipboard.VerifyDelayed(ClipboardFormats.Unicode, lastError: 5);
@@ -192,7 +192,7 @@ internal static class WindowsTests
             Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
             await reader.LockedAsync(() =>
             {
-                foreach (uint flag in new[] { NativeClipboard.History, NativeClipboard.Cloud, NativeClipboard.Exclude })
+                foreach (uint flag in new[] { NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud, NativeClipboard.Protection.Exclude })
                     Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
                 return true;
             }, Budget, default);
@@ -224,6 +224,16 @@ internal static class WindowsTests
                 (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
             var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
+            foreach (uint value in new uint[] { 0, 1, 2 })
+            {
+                await host.CopyAsync(new ClipboardData([(NativeClipboard.Protection.History, BitConverter.GetBytes(value)),
+                    (ClipboardFormats.Unicode, Content.Utf16.GetBytes("flagged\0"))]), false, null, default);
+                var captured = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+                var snapshot = await reader.SnapshotAsync(Budget, default);
+                Check((captured.Clip != null) == (value == 1) && (snapshot.Unrestorable == null) == (value == 1),
+                    "capture and snapshot share the same opt-in rule for a foreign copy");
+                snapshot.Data.Wipe();
+            }
             await host.CopyAsync(Text(""), false, null, default);
             var empty = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(empty is { Clip: null, Skipped: null, Failures: 0 }, "empty Unicode text has no unsupported-format warning");
