@@ -117,10 +117,13 @@ jobs:
         id: core
       # The suites below are independent of each other. Run each one that can run, so a
       # single native run reports every failing suite. The job still fails if any does.
+      # A suite that hangs fails its own step here instead of using up the job's time.
       - run: dotnet run --project windows/IO/Tests/Tests.csproj -c Release
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
+        timeout-minutes: 8
       - run: dotnet run --project windows/Tests/Bridge.csproj -c Release
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
+        timeout-minutes: 8
       - name: Build Velopack packages
         id: packages
         if: ${{ !cancelled() && steps.core.outcome == 'success' }}
