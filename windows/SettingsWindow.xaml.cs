@@ -545,7 +545,12 @@ internal partial class SettingsWindow : Window
         SyncStatus.Text = App.SyncRevoked ? "This device was revoked. Forget the pairing on this device to pair it again." : App.SyncStatus;
         SyncDevice.Text = paired ? $"{Origin(Current.SyncConfig!)}\nThis device  {Current.DeviceId}" : "";
         Enable.Content = Current.SyncEnabled ? "Disable sync" : "Enable sync";
-        VaultButton.Content = App.Vault == VaultState.NotSetUp ? "Set up Sensitive Vault…" : "Reset Sensitive Vault…";
+        VaultButton.Content = App.Vault switch
+        {
+            VaultState.NotSetUp => "Set up Sensitive Vault…",
+            VaultState.Unverified => "Check Windows Hello again…",
+            _ => "Reset Sensitive Vault…"
+        };
         VaultButton.IsEnabled = App.Keys != null;
     }
 
@@ -556,7 +561,7 @@ internal partial class SettingsWindow : Window
     private async Task AuthenticateAsync()
     {
         command.ThrowIfCancellationRequested();
-        await VaultLock.VerifyUserAsync(App.VaultReady ? App.Keys?.Vault : null, this, command);
+        await VaultLock.VerifyUserAsync(App.Vault is VaultState.Ready or VaultState.Unverified ? App.Keys?.Vault : null, this, command);
         command.ThrowIfCancellationRequested();
     }
 

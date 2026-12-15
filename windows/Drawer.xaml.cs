@@ -529,7 +529,8 @@ internal partial class Drawer : Window
     {
         if (!App.VaultReady || App.Keys?.Vault is not { } wrapped)
         {
-            Status.Text = "The Sensitive Vault is not set up. Set it up from the tray menu or Settings.";
+            Status.Text = App.Vault == VaultState.Unverified ? "Check Windows Hello again from Settings." :
+                "The Sensitive Vault is unavailable. Check Problems in Settings.";
             return false;
         }
         EnsureExcluded();
@@ -1149,7 +1150,7 @@ internal partial class Drawer : Window
 
     private async Task MoveToVaultAsync(string id)
     {
-        if (!App.VaultReady) throw new InvalidOperationException("Set up the Sensitive Vault first, from the tray menu or Settings.");
+        if (!App.VaultReady) throw new InvalidOperationException("The Sensitive Vault is unavailable. Check Problems in Settings.");
         var moved = await Core.CallAsync(new { op = "vaultMove", id }, Session);
         App.Problems.Cleanup(moved.Problems());
         await ChangedAsync();

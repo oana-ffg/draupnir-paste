@@ -391,7 +391,7 @@ internal sealed class App : Application
                 "Draupnir could not check the key file of your clipboard history. " + ex.Message, Retry);
             return;
         }
-        var (vault, lost) = VaultOnOpen(keys, selection);
+        var (vault, lost) = await VaultOnOpenAsync(keys, selection);
         JsonElement reply;
         try
         {
@@ -474,27 +474,24 @@ internal sealed class App : Application
     // How the vault opens: Ready only when this device holds the key the history is bound to and,
     // for Windows Hello, that key still exists (checked without a prompt). Otherwise the history
     // opens without a vault key, so new possible secrets stay masked in history (AR-W11).
-    private static (VaultState State, string? Lost) VaultOnOpen(Keys keys, KeySelection? selection)
+    private static async Task<(VaultState State, string? Reason)> VaultOnOpenAsync(Keys keys, KeySelection? selection)
     {
         if (selection?.Fit == KeyFit.VaultMissing)
             return (VaultState.Lost, selection.VaultDamaged ? "Its key in the key file is damaged." : "The key file no longer holds its key.");
         if (selection?.Fit == KeyFit.VaultMismatch) return (VaultState.Lost, "The key file holds a different vault key than this history.");
         if (keys.Vault == null) return (VaultState.NotSetUp, null);
-        if (keys.Vault.HelloId is Guid id)
+        if (keys.Vault.HelloId is not Guid id) return (VaultState.Ready, null);
+        bool retry = !Account.Review && Preferences.RetryHello == id;
+        if (Preferences.RetryHello != null)
         {
-            try
+            try { Account.Save(Preferences with { RetryHello = null }); }
+            catch (Exception ex) when (ProfileError(ex))
             {
-                if (!HelloVault.Exists(id)) return (VaultState.Lost, "Its Windows Hello key was removed from this computer.");
-            }
-            catch (System.Security.Cryptography.CryptographicException ex)
-            {
-                // The provider cannot answer now; that is not a lost key.
-                Problems.Report(HelloCheckProblem, CoreCode.Error, "Draupnir could not check the Windows Hello key of the Sensitive Vault. " + ex.Message,
-                    Problems.Dismiss(HelloCheckProblem));
-                return (VaultState.Lost, "Windows Hello could not verify its key. Restart and try again before considering a reset.");
+                return (VaultState.Unverified, "Could not clear the Windows Hello retry request. " + ex.Message);
             }
         }
-        return (VaultState.Ready, null);
+        return await VaultAccess.CheckHelloAsync(() => HelloVault.Exists(id),
+            retry ? () => VaultLock.UnlockAsync(keys.Vault, null, drawer.Session) : null);
     }
 
     private static void Block(string code, string message, ProblemAction action)
@@ -505,11 +502,17 @@ internal sealed class App : Application
 
     private static void ShowVaultState(JsonElement reply, VaultState expected, string? lost)
     {
+        Problems.Clear(HelloCheckProblem);
         Vault = expected == VaultState.Ready && reply.Text("vault") != "ready" ? VaultState.Lost : expected;
         switch (Vault)
         {
             case VaultState.Ready:
                 Problems.Clear(VaultProblem);
+                break;
+            case VaultState.Unverified:
+                Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                    lost + " Vault entries are unchanged. New possible secrets stay masked on this computer.",
+                    new("Check Windows Hello again…", () => SetUpVaultAsync(null)));
                 break;
             case VaultState.NotSetUp:
                 Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
@@ -549,6 +552,22 @@ internal sealed class App : Application
     internal static async Task SetUpVaultAsync(Window? owner)
     {
         var keys = Keys ?? throw new InvalidOperationException("Open the clipboard history first.");
+        if (Vault == VaultState.Unverified)
+        {
+            var token = drawer.Session;
+            if (!Dialogs.Confirm(owner, "Check the saved key with Windows Hello? No entries will be deleted. " +
+                "Restart Draupnir after this check. If Windows cannot verify the key silently, it will ask once more at that launch.",
+                "Check again", "Cancel")) return;
+            token.ThrowIfCancellationRequested();
+            using (await VaultLock.UnlockAsync(keys.Vault!, owner, token)) { }
+            token.ThrowIfCancellationRequested();
+            if (Vault != VaultState.Unverified || Keys != keys) return;
+            Save(Preferences with { RetryHello = keys.Vault!.HelloId });
+            Problems.Report(VaultProblem, CoreCode.VaultUnavailable,
+                "Windows Hello verified the key. Restart Draupnir to enable the Sensitive Vault. Until then possible secrets stay masked locally.");
+            Dialogs.Attention("Windows Hello verified the key. Restart Draupnir to enable the Sensitive Vault.");
+            return;
+        }
         drawer.LockVault();
         Keys? next;
         try { next = await vaultTransition.RunAsync(keys, Vault, new VaultSetup(owner, drawer.Session)); }

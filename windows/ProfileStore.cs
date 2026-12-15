@@ -14,6 +14,9 @@ internal sealed record Preferences
     // carry no exclusion marker. New profiles start with these; migration adds them once.
     internal static readonly string[] PasswordManagers = ["1Password.exe", "Bitwarden.exe", "KeePass.exe", "KeePassXC.exe"];
 
+    // Explicit, one-use permission to ask for this key at the next launch if the
+    // Passport provider still cannot check it silently. Never evidence of availability.
+    public Guid? RetryHello { get; init; }
     public bool AccountRepairRequired { get; init; }
     public bool HasAccountLedger { get; init; }
     public bool ReviewRequired { get; init; }

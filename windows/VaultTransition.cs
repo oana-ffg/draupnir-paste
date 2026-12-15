@@ -10,6 +10,7 @@ internal enum VaultState
     // The history has no vault binding and this device has no vault key: setting one up deletes nothing.
     NotSetUp,
     Ready,
+    Unverified,
     // The history is bound to a vault whose private key this device does not have (a missing or
     // different key copy, or a removed Windows Hello key). Its entries cannot be read; new
     // possible secrets stay masked in history. Only an explicit, counted reset replaces it.
@@ -22,6 +23,25 @@ internal sealed class VaultKeyLostException(string message, Exception? inner = n
 
 internal static class VaultAccess
 {
+    // Silent Passport checks are advisory. Only an interactive open can establish
+    // that the provider key is actually gone.
+    internal static async Task<(VaultState State, string? Reason)> CheckHelloAsync(Func<bool> exists,
+        Func<Task<VaultKey>>? retry)
+    {
+        string reason = "Windows Hello could not confirm the saved key silently.";
+        try { if (exists()) return (VaultState.Ready, null); }
+        catch (Exception ex) { reason = "The Windows Hello check failed. " + ex.Message; }
+        if (retry == null) return (VaultState.Unverified, reason);
+        try
+        {
+            using var key = await retry();
+            return (VaultState.Ready, null);
+        }
+        catch (VaultKeyLostException ex) { return (VaultState.Lost, ex.Message); }
+        catch (OperationCanceledException) { return (VaultState.Unverified, "The Windows Hello check was cancelled."); }
+        catch (Exception ex) { return (VaultState.Unverified, "The Windows Hello check failed. " + ex.Message); }
+    }
+
     internal static async Task<VaultKey> UnlockAsync(Func<Task<VaultKey>> prompt,
         Func<string, Task> lost, CancellationToken token)
     {

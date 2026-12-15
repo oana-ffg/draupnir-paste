@@ -17,6 +17,17 @@ internal static class SessionTests
 
     internal static async Task RunAsync()
     {
+        foreach (var check in new Func<bool>[] { () => false, () => throw new System.Security.Cryptography.CryptographicException(unchecked((int)0x80090022)) })
+        {
+            Require((await VaultAccess.CheckHelloAsync(check, null)).State == VaultState.Unverified,
+                "A silent provider refusal cannot authorize a reset");
+            Require((await VaultAccess.CheckHelloAsync(check, () => Task.FromResult(new VaultKey()))).State == VaultState.Ready,
+                "An interactive retry works when silent probes always fail");
+            Require((await VaultAccess.CheckHelloAsync(check, () => throw new OperationCanceledException())).State == VaultState.Unverified,
+                "Declining a retry does not lose the Vault");
+            Require((await VaultAccess.CheckHelloAsync(check, () => throw new VaultKeyLostException("gone"))).State == VaultState.Lost,
+                "Interactive confirmation distinguishes a removed key");
+        }
         var clock = new Clock();
         var session = new SessionBoundary(clock);
         var auth = session.Token;
