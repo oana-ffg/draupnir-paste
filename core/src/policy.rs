@@ -16,8 +16,11 @@ use base64::{
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
 use pulldown_cmark::{Event, Parser, TagEnd};
+#[cfg(not(test))]
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
+#[cfg(test)]
+use tests::CountedRegex as Regex;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// How a clip may be stored and shared. Ordered from least to most restricted
@@ -75,6 +78,8 @@ pub fn signature(text: &str) -> bool {
 /// selectors 15/16 and zero-width joiners survive only inside emoji sequences,
 /// where they are visible as part of a single glyph.
 pub fn visible(text: &str) -> String {
+    #[cfg(test)]
+    tests::scanned(text.len());
     let mut out = String::with_capacity(text.len());
     let mut kept: Option<char> = None;
     let mut chars = text.chars().peekable();
@@ -160,6 +165,8 @@ fn pictographic(c: char) -> bool {
 /// The text the detector inspects: visible characters only, with fullwidth
 /// ASCII forms folded so `ｐａｓｓｗｏｒｄ：` reads as `password:`.
 fn normalized(text: &str) -> Cow<'_, str> {
+    #[cfg(test)]
+    tests::scanned(text.len());
     // Large RTF and HTML representations are often already plain ASCII.
     if text
         .bytes()
@@ -382,7 +389,10 @@ fn bearer(text: &str) -> bool {
 /// `f(password=password)`) is not a credential, and neither is a pagination
 /// cursor (`nextPageToken=2`).
 fn assignment(text: &str) -> Class {
-    scan_assignments(text, |_| {})
+    scan_assignments(text, |_bytes| {
+        #[cfg(test)]
+        tests::scanned(_bytes);
+    })
 }
 
 /// Report matched spans and the lookaround outside those spans. The
@@ -862,6 +872,8 @@ static CARD: LazyLock<Regex> =
 /// above `QFXgNnV9ghYO3P`). A token on its own line is at most `Private`:
 /// lines of code and data are often single tokens.
 fn lone_tokens(text: &str) -> Class {
+    #[cfg(test)]
+    tests::scanned(text.len());
     let clip = text.trim();
     if clip.is_empty() || clip.len() > WHOLE_CLIP_MAX {
         return Class::Ordinary;
@@ -1122,6 +1134,8 @@ fn class_count(text: &str) -> usize {
 
 /// Shannon entropy in bits per byte.
 fn entropy(text: &str) -> f64 {
+    #[cfg(test)]
+    tests::scanned(text.len());
     let mut counts = [0u32; 256];
     for c in text.bytes() {
         counts[usize::from(c)] += 1;
@@ -1186,6 +1200,8 @@ fn common_pair(first: u8, second: u8) -> bool {
 /// pair per three letters. `Authentication` and `two` pass; `QFXg` and `kfjdh`
 /// do not.
 fn wordlike(atom: &str) -> bool {
+    #[cfg(test)]
+    tests::scanned(atom.len());
     let letters = atom.as_bytes();
     letters.len() >= 3
         && letters.iter().all(u8::is_ascii_alphabetic)
@@ -1228,6 +1244,8 @@ fn letter_atoms(text: &str) -> Vec<&str> {
 /// off by separators (`is`, `of`, `le`) are ignored, unless password symbols
 /// separate them.
 fn identifier_ish(token: &str) -> bool {
+    #[cfg(test)]
+    tests::scanned(token.len());
     let separated = token
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"_-./:\\".contains(&c));
@@ -1302,7 +1320,49 @@ pub fn strip(text: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use rand::{Rng, SeedableRng, rngs::StdRng};
-    use std::time::{Duration, Instant};
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANNED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn scanned(bytes: usize) {
+        SCANNED.set(SCANNED.get().saturating_add(bytes));
+    }
+
+    // Charge each search its whole input, even on an early hit. Iterator
+    // matches consume disjoint spans. Single captures are anchored (e.g.
+    // TYPED_LITERAL only looks at the start of the remaining line), so the
+    // whole suffix would be a false charge there.
+    pub(super) struct CountedRegex(regex::Regex);
+
+    impl CountedRegex {
+        pub(super) fn new(pattern: &str) -> Result<Self, regex::Error> {
+            regex::Regex::new(pattern).map(Self)
+        }
+
+        pub(super) fn is_match(&self, text: &str) -> bool {
+            scanned(text.len());
+            self.0.is_match(text)
+        }
+
+        pub(super) fn find_iter<'h>(&self, text: &'h str) -> regex::Matches<'_, 'h> {
+            scanned(text.len());
+            self.0.find_iter(text)
+        }
+
+        pub(super) fn captures_iter<'h>(&self, text: &'h str) -> regex::CaptureMatches<'_, 'h> {
+            scanned(text.len());
+            self.0.captures_iter(text)
+        }
+    }
+
+    impl std::ops::Deref for CountedRegex {
+        type Target = regex::Regex;
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
 
     #[test]
     fn corpus() {
@@ -1703,50 +1763,49 @@ mod tests {
         );
     }
 
-    /// Every rule runs in linear time: a megabyte of adversarial text
-    /// classifies in well under the limit, where a quadratic scan would take
-    /// minutes.
+    /// Bound the aggregate byte ranges handed to the scanners by *each*
+    /// entry point. Sixteen KiB still gives hundreds of potential restarts
+    /// even for the longest repeated string, well beyond the pass budget.
     #[test]
-    fn large_clips_classify_in_linear_time() {
-        const MIB: usize = 1 << 20;
-        const LIMIT: Duration = Duration::from_secs(20);
+    fn large_clip_scans_are_bounded_by_input_size() {
+        const SIZE: usize = 16 * 1024;
+        let repeat = |part: &str| part.repeat(SIZE / part.len());
         let mut rng = StdRng::seed_from_u64(1);
         let base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let inputs = [
-            ("one random token", draw(&mut rng, base64, MIB)),
-            ("short password tokens", "Xk9#mPq2vL7n ".repeat(MIB / 13)),
-            ("letters", "a".repeat(MIB)),
-            (
-                "unterminated quote",
-                format!("password=\"{}", "x".repeat(MIB)),
-            ),
-            ("repeated assignments", "password=\"".repeat(MIB / 10)),
-            ("type annotations", "token: String = \"".repeat(MIB / 17)),
-            ("spaced assignments", "token = abc1 ".repeat(MIB / 13)),
-            (
-                "links",
-                "https://example.org/a1B2c3D4e5F6g7H8i9J0 ".repeat(MIB / 41),
-            ),
-            ("userinfo prefixes", "https://a:".repeat(MIB / 10)),
-            ("command prefixes", "mysql -u ".repeat(MIB / 9)),
-            (
-                "environment lines",
-                "SESSION_TIMEOUT=3600\n".repeat(MIB / 21),
-            ),
-            ("JWT prefixes", "eyJhbGciOi.".repeat(MIB / 11)),
-            (
-                "invisible and fullwidth",
-                "👨‍👩‍👧ｐａｓｓ\u{200b}".repeat(MIB / 40),
-            ),
+            ("one random token", draw(&mut rng, base64, SIZE)),
+            ("short password tokens", repeat("Xk9#mPq2vL7n ")),
+            ("letters", repeat("a")),
+            ("unterminated quote", format!("password=\"{}", repeat("x"))),
+            ("repeated assignments", repeat("password=\"")),
+            ("type annotations", repeat("token: String = \"")),
+            ("spaced assignments", repeat("token = abc1 ")),
+            ("links", repeat("https://example.org/a1B2c3D4e5F6g7H8i9J0 ")),
+            ("userinfo prefixes", repeat("https://a:")),
+            ("command prefixes", repeat("mysql -u ")),
+            ("environment lines", repeat("SESSION_TIMEOUT=3600\n")),
+            ("JWT prefixes", repeat("eyJhbGciOi.")),
+            ("invisible and fullwidth", repeat("👨‍👩‍👧ｐａｓｓ\u{200b}")),
         ];
-        for (name, input) in &inputs {
-            let start = Instant::now();
-            classify(input);
-            classify_markup(input);
-            let elapsed = start.elapsed();
-            eprintln!("{name}: {elapsed:?}");
-            assert!(elapsed < LIMIT, "{name} took {elapsed:?}");
+        let mut failures = Vec::new();
+        for (name, input) in inputs {
+            for (path, detect) in [
+                ("plain", classify as fn(&str) -> Class),
+                ("markup", classify_markup),
+            ] {
+                SCANNED.set(0);
+                detect(&input);
+                let bytes = SCANNED.get();
+                // Under twenty whole-input searches, plus normalization,
+                // assignment lookaround and per-match checks. The lower
+                // bound guards against accidentally disabling the counter.
+                let n = input.len();
+                if !(2 * n..=32 * n).contains(&bytes) {
+                    failures.push(format!("{path} / {name}: scanned {bytes} bytes for {n}"));
+                }
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     /// Count work at the scanner itself so scheduler load cannot turn
