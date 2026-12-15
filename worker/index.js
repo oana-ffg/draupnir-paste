@@ -472,10 +472,11 @@ export default {
     await DB.batch(writes);
     // A PUT may start until its lease ends and run for a size-scaled time.
     // Collect only after a second full lease, so no upload finishes later.
+    // DELETE binds one parameter per object. Leave room below D1's 100.
     const garbage = await DB.prepare(`SELECT object_key FROM uploads
       WHERE deadline<=?1-?2-size/?3
       AND NOT EXISTS(SELECT 1 FROM history WHERE history.object_key=uploads.object_key)
-      ORDER BY deadline LIMIT 100`).bind(time, LEASE, MIN_RATE).all();
+      ORDER BY deadline LIMIT 50`).bind(time, LEASE, MIN_RATE).all();
     if (garbage.results.length) {
       const keys = garbage.results.map(row => row.object_key);
       await BLOBS.delete(keys);

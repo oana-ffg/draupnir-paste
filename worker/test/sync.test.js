@@ -644,3 +644,14 @@ test("the sweep rechecks retention when Never is committed after selection", asy
   } });
   assert.equal((await db.prepare("SELECT expired FROM history WHERE id=?").bind(old.id).first()).expired, 0);
 });
+
+test("upload garbage collection limits each D1 delete to fifty keys", async t => {
+  const { db, owner, sweep } = await fixture(t);
+  await db.batch(Array.from({ length: 51 }, () =>
+    db.prepare("INSERT INTO uploads VALUES(?,?,?,?,?)").bind(id(), owner.device, id(), 256, 1)));
+  const remaining = () => db.prepare("SELECT count(*) AS n FROM uploads").first("n");
+  await sweep();
+  assert.equal(await remaining(), 1);
+  await sweep();
+  assert.equal(await remaining(), 0);
+});
