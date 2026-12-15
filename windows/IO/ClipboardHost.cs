@@ -44,7 +44,8 @@ internal sealed class ClipboardHost : IDisposable
     private readonly Func<bool> excluded;
     private readonly CancellationTokenSource stop = new();
     private readonly uint exclude, history, cloud, injected, viewerIgnore;
-    // Clipboard thread only.
+    // Queueing a cleanup cannot itself depend on PostMessage succeeding. Any thread can
+    // register one, but only the clipboard thread can execute it, with the clipboard open.
     private readonly List<Func<bool>> pending = [];
     private bool retrying;
     private volatile bool closing;
@@ -156,8 +157,7 @@ internal sealed class ClipboardHost : IDisposable
     internal Task<ClipboardSnapshot> SnapshotAsync(TimeSpan budget, CancellationToken token, uint? expected = null) => LockedAsync(() =>
     {
         if (expected is { } sequence && sequence != system.Sequence) throw ClipboardChanged();
-        ResolvePending();
-        if (pending.Count != 0) throw new ClipboardBusyException();
+        if (!ResolvePending()) throw new ClipboardBusyException();
         return Snapshot();
     }, budget, token);
 
@@ -284,14 +284,18 @@ internal sealed class ClipboardHost : IDisposable
     {
         offer.Invalidated = true;
         try { return await LockedAsync(() => SettleOrDefer(offer, settlement), budget, CancellationToken.None); }
-        catch (ClipboardBusyException)
+        catch (ClipboardBusyException) { return DeferSettle(offer, settlement); }
+        catch (Win32Exception ex)
         {
-            return await system.InvokeAsync(() =>
-            {
-                if (offer.Result is { } settled) return settled;
-                DeferSettle(offer, settlement);
-                return SettleResult.Pending;
-            }, CancellationToken.None);
+            failed(ex);
+            return DeferSettle(offer, settlement);
+        }
+        catch (ClipboardStoppedException ex)
+        {
+            failed(ex);
+            problems.Report(RestoreProblem, CoreCode.Error,
+                "The clipboard window closed before cleanup. Check the clipboard.", problems.Dismiss(RestoreProblem));
+            return SettleResult.Failed;
         }
     }
 
@@ -303,13 +307,11 @@ internal sealed class ClipboardHost : IDisposable
         return result;
     }
 
-    // Clipboard thread: keep the offer's buffers until a later attempt settles it.
-    private void DeferSettle(Offer offer, Settlement settlement)
+    // Keep the offer's buffers until a later attempt settles it.
+    private SettleResult DeferSettle(Offer offer, Settlement settlement)
     {
-        if (offer.Deferred) return;
-        offer.Deferred = true;
-        offer.Hold();
-        Defer(() => Settle(offer, settlement) != SettleResult.Pending);
+        if (offer.TryHold(out var result)) Defer(() => Settle(offer, settlement) != SettleResult.Pending);
+        return result;
     }
 
     // Clipboard thread, clipboard open. Once this runs, the offer serves no more requests.
@@ -431,28 +433,40 @@ internal sealed class ClipboardHost : IDisposable
 
     // Session lock/suspend: invalidate delayed requests immediately on the window thread.
     // Retry an occupied clipboard only for this placement, never a later copy.
-    internal Task RevokeAsync() => system.InvokeAsync(() =>
+    internal async Task RevokeAsync()
     {
-        if (system.Owner is not Placed current || !Ours(current)) return false;
+        uint atLock = system.Sequence;
+        try { await system.InvokeAsync(() => Revoke(open: false), stop.Token); }
+        catch (Win32Exception ex)
+        {
+            failed(ex);
+            Defer(() => system.Sequence != atLock || Revoke(open: true));
+        }
+    }
+
+    private bool Revoke(bool open)
+    {
+        if (system.Owner is not Placed current || !Ours(current)) return true;
         if (current is Offer offer)
         {
             offer.Invalidated = true;
             offer.Locked = true;
         }
-        else if (current is not Copied { Expires: not null }) return false;
+        else if (current is not Copied { Expires: not null }) return true;
 
         bool Clear() => current is Offer active
             ? Settle(active, active.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear) != SettleResult.Pending
             : ClearIfOurs((Copied)current);
+        if (open) return Clear();
         if (system.TryOpen())
         {
             try { if (Clear()) return true; }
             finally { if (!system.Close()) failed(new Win32Exception("Windows did not release the clipboard.")); }
         }
-        if (current is Offer waiting) DeferSettle(waiting, Settlement.Restore);
+        if (current is Offer waiting) DeferSettle(waiting, waiting.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear);
         else Defer(Clear);
         return false;
-    }, stop.Token);
+    }
 
     // Clear a concealed copy at its expiry if it is still ours, retrying while another app holds
     // the clipboard.
@@ -465,12 +479,8 @@ internal sealed class ClipboardHost : IDisposable
             bool cleared;
             try { cleared = await LockedAsync(() => ClearIfOurs(copy), CopyBudget, stop.Token); }
             catch (ClipboardBusyException) { cleared = false; }
-            if (!cleared)
-                await system.InvokeAsync(() =>
-                {
-                    Defer(() => ClearIfOurs(copy));
-                    return true;
-                }, stop.Token);
+            catch (Win32Exception ex) { failed(ex); cleared = false; }
+            if (!cleared) Defer(() => ClearIfOurs(copy));
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -504,23 +514,30 @@ internal sealed class ClipboardHost : IDisposable
         }
     }
 
-    // Clipboard thread: keep retrying a cleanup, with the clipboard open, until it returns true.
     private void Defer(Func<bool> cleanup)
     {
-        pending.Add(cleanup);
-        problems.Report(CleanupProblem, CoreCode.Busy,
-            "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
-        if (retrying) return;
-        retrying = true;
+        lock (pending)
+        {
+            pending.Add(cleanup);
+            problems.Report(CleanupProblem, CoreCode.Busy,
+                "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
+            if (retrying) return;
+            retrying = true;
+        }
         _ = RetryAsync();
     }
 
-    // Clipboard thread, clipboard open.
-    private void ResolvePending()
+    // Clipboard thread, clipboard open. Only the active retry loop can retire itself.
+    private bool ResolvePending(bool fromRetry = false)
     {
-        if (pending.Count == 0) return;
-        pending.RemoveAll(cleanup => cleanup());
-        if (pending.Count == 0) problems.Clear(CleanupProblem);
+        lock (pending)
+        {
+            pending.RemoveAll(cleanup => cleanup());
+            if (pending.Count != 0) return false;
+            if (fromRetry) retrying = false;
+            problems.Clear(CleanupProblem);
+            return true;
+        }
     }
 
     private async Task RetryAsync()
@@ -534,14 +551,10 @@ internal sealed class ClipboardHost : IDisposable
                 bool done;
                 try
                 {
-                    done = await LockedAsync(() =>
-                    {
-                        ResolvePending();
-                        retrying = pending.Count != 0;
-                        return !retrying;
-                    }, TimeSpan.Zero, stop.Token);
+                    done = await LockedAsync(() => ResolvePending(fromRetry: true), TimeSpan.Zero, stop.Token);
                 }
                 catch (ClipboardBusyException) { done = false; }
+                catch (Win32Exception ex) { failed(ex); done = false; }
                 if (done) return;
                 delay = TimeSpan.FromTicks(Math.Min(delay.Ticks * 2, LastCleanupRetry.Ticks));
             }
@@ -575,14 +588,14 @@ internal sealed class ClipboardHost : IDisposable
         stop.Cancel();
         var last = Task.Run(() => LockedAsync(() =>
         {
-            ResolvePending();
+            bool settled = ResolvePending();
             if (system.Owner is Copied { Expires: not null } copy && !ClearIfOurs(copy)) return false;
             if (system.Owner is Offer offer && Ours(offer))
             {
                 offer.Locked = true;
                 return RollBack(offer) != SettleResult.Pending;
             }
-            return pending.Count == 0;
+            return settled;
         }, TimeSpan.FromSeconds(2), CancellationToken.None));
         try
         {
@@ -630,8 +643,7 @@ internal sealed class ClipboardHost : IDisposable
         private volatile bool invalidated;
         private bool held, released;
 
-        // Clipboard thread only: a cleanup is pending.
-        internal bool Deferred { get; set; }
+        // Clipboard thread only.
         internal Placed? Partial { get; set; }
         internal bool Locked { get; set; }
 
@@ -709,18 +721,25 @@ internal sealed class ClipboardHost : IDisposable
             }
         }
 
-        // Clipboard thread: a cleanup still needs the buffers.
-        internal void Hold()
+        // A failed post on the caller thread may coincide with revocation on the window
+        // thread. Register the lifetime exactly once, or return the already settled result.
+        internal bool TryHold(out SettleResult result)
         {
-            lock (wipe) held = true;
+            lock (wipe)
+            {
+                result = Result ?? SettleResult.Pending;
+                if (held || Result != null) return false;
+                held = true;
+                return true;
+            }
         }
 
         // Clipboard thread: the settlement is final.
         internal void Finish(SettleResult result)
         {
-            Result = result;
             lock (wipe)
             {
+                Result = result;
                 held = false;
                 if (released) Wipe();
             }
