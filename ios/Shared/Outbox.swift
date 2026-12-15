@@ -73,25 +73,37 @@ struct Outbox: Sendable {
 
     static func id(of url: URL) -> String { url.deletingPathExtension().lastPathComponent }
 
+    /// Check the entire selection before changing the queue. FileManager
+    /// would recursively remove a directory with a share-like name.
+    static func validateFiles(_ urls: [URL]) throws {
+        for url in urls {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular else {
+                throw Problem("An unexpected item was found in the sharing queue.")
+            }
+        }
+    }
+
     /// Remove exactly the shares with these IDs.
     func discard(_ ids: Set<String>) throws {
-        for url in try entries() where ids.contains(Self.id(of: url)) {
-            try FileManager.default.removeItem(at: url)
-        }
+        let files = try entries().filter { ids.contains(Self.id(of: $0)) }
+        try Self.validateFiles(files)
+        for url in files { try FileManager.default.removeItem(at: url) }
     }
 
     /// Remove partial files the extension left behind when iOS stopped it
     /// mid-share.
     static func removeStalePartials(in directory: URL) throws {
         let key = URLResourceKey.contentModificationDateKey
-        for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])
-        where url.pathExtension == "partial" {
+        let entries = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: [key])
+        let stale = try entries.filter { url in
+            guard url.pathExtension == "partial" else { return false }
             guard let modified = try url.resourceValues(forKeys: [key]).contentModificationDate
             else { throw Problem("Cannot read the age of an incomplete share.") }
-            if Date.now.timeIntervalSince(modified) > Self.partialLifetime {
-                try FileManager.default.removeItem(at: url)
-            }
+            return Date.now.timeIntervalSince(modified) > Self.partialLifetime
         }
+        try validateFiles(stale)
+        for url in stale { try FileManager.default.removeItem(at: url) }
     }
 
     func enqueue(_ input: InputStream, kind: Kind, source: Source, generation: String?) throws {

@@ -75,14 +75,10 @@ struct OutboxStore: Sendable {
         guard !confirmed.files.isEmpty, try encrypted(in: folder) == confirmed.files, try read() == nil else {
             throw Problem("Sharing setup changed. Check the queue again.")
         }
+        let files = confirmed.files.map { folder.appending(path: $0) }
+        try Outbox.validateFiles(files)
         try Outbox.rotateGeneration(in: folder)
-        for name in confirmed.files {
-            let url = folder.appending(path: name)
-            guard try manager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeRegular else {
-                throw Problem("An unexpected item was found in the sharing queue.")
-            }
-            try manager.removeItem(at: url)
-        }
+        for url in files { try manager.removeItem(at: url) }
         _ = try open(initialize: true)
     }
 }
