@@ -62,6 +62,12 @@ internal static class ShortcutTests
             "Overlay uses secondary work area and physical pixels");
         Require(Shortcut.Display("Alt+Win+V") == "Left Alt+Win+V" && Shortcut.Parse("Alt+Win+V").Modifiers == 0x4009,
             "AltGr guidance leaves the registered modifier mask alone");
+        var incidents = new Problems(TimeProvider.System);
+        int notices = 0;
+        Require(!ShelfActivation.TryOpen(() => throw new Win32Exception(5), incidents, _ => notices++) &&
+            notices == 1 && incidents.Current.Count == 1, "Pre-show failure is visible without notifications");
+        Require(ShelfActivation.TryOpen(() => { }, incidents, _ => notices++) && incidents.Current.Count == 0,
+            "Successful placement resolves the opening problem");
         int raises = 0;
         bool Denied() { raises++; return false; }
         Require(ShelfActivation.Route(false, null, false, false, false) == ShelfAction.Open, "Normal Settings is modeless");

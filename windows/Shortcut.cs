@@ -122,6 +122,21 @@ internal enum ShelfAction { Open, Hide, RetryFocus, DialogRaised, DialogDenied, 
 // focused shelf. A second press there must retry activation, never hide it.
 internal static class ShelfActivation
 {
+    internal static bool TryOpen(Action show, Problems problems, Action<string> feedback)
+    {
+        const string key = "shelf-open";
+        try { show(); }
+        catch (Exception ex) when (ex is Win32Exception or InvalidOperationException or ArgumentException)
+        {
+            string message = "Could not open the shelf. Try the shortcut again or use Settings in the tray. " + ex.Message;
+            problems.Report(key, CoreCode.Error, message, problems.Dismiss(key));
+            feedback(message);
+            return false;
+        }
+        problems.Clear(key);
+        return true;
+    }
+
     internal static bool Raise(Action refreshTarget, Action position, Action? show, Func<bool> activate)
     {
         refreshTarget();

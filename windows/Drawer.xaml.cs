@@ -224,6 +224,13 @@ internal partial class Drawer : Window
     internal async Task OpenAsync()
     {
         bool retry = IsVisible;
+        if (!ShelfActivation.TryOpen(() => ShowShelf(retry), App.Problems, Attention) || retry) return;
+        App.RequestSync(SyncTrigger.Now);
+        await LoadAsync();
+    }
+
+    private void ShowShelf(bool retry)
+    {
         if (!retry)
         {
             if (vaultKey != null && !session.UseVault(renew: false)) LockVault();
@@ -253,9 +260,6 @@ internal partial class Drawer : Window
             Dialogs.ClearAttention();
             App.ShelfFeedback(null);
         }
-        if (retry) return;
-        App.RequestSync(SyncTrigger.Now);
-        await LoadAsync();
     }
 
     // With no verified target the user can still choose Copy.
