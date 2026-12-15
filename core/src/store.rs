@@ -38,6 +38,9 @@ pub(crate) struct Store {
     pub replies: agent::Replies,
     pub stages: agent::Stages,
     pub scan: archive::Scan,
+    /// Held by maintenance and storage moves, whose file work runs without
+    /// the history lock; identifies this opened history across their steps.
+    pub file_work: std::sync::Arc<std::sync::Mutex<()>>,
 }
 pub fn dir(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
@@ -492,6 +495,7 @@ impl Store {
             replies: Default::default(),
             stages: Default::default(),
             scan: Default::default(),
+            file_work: Default::default(),
         };
         problems.extend(store.fill_digests()?);
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});

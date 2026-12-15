@@ -1,19 +1,34 @@
+//! Storage files: the encrypted archive and its search index, the cleanup
+//! journal, storage moves and maintenance. File work that grows with the
+//! data runs between short holds of the history lock, so captures, sync and
+//! agents never wait for a slow drive.
 use super::*;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, ToSql, params};
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, PoisonError, TryLockError};
+use zeroize::Zeroizing;
 
 const MAX_HEADER: usize = 8 * 1024 * 1024;
 const MAX_BLOB: usize = 25 * 1024 * 1024 + 40;
+const MAX_FILE: usize = MAX_HEADER + MAX_BLOB + 4;
 /// Archive files written or verified per maintenance call.
 const ARCHIVE_FILES: usize = 16;
-/// Clip content archived or verified per maintenance call. The call holds the
-/// history lock, so a slow drive must not keep it long. The first file of a
-/// call always runs, so one larger attachment still makes progress.
+/// Clip content archived or verified per maintenance call, so each call ends
+/// soon. The first file of a call always runs, so one larger attachment
+/// still makes progress.
 const ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
 /// Archive headers one maintenance call reads to index them.
 const INDEX_FILES: usize = 64;
+/// Clips one maintenance call considers for expiry.
+const EXPIRE_BATCH: usize = 256;
+/// Journalled files one cleanup batch removes.
+const DRAIN_BATCH: i64 = 256;
+/// Copy rounds of a storage move before it gives up on a busy history.
+const MOVE_ROUNDS: usize = 16;
+const CLEANUP_BUSY: &str = "Storage cleanup is in progress. Try again shortly.";
 
 pub(super) fn storage_problem(waiting: i64) -> Value {
     problem(
@@ -66,6 +81,71 @@ pub(crate) enum Reader {
     Agent,
 }
 
+/// The history store, locked only for each step of an operation.
+pub(crate) trait Shared {
+    fn with<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T>;
+}
+
+/// The app's open history.
+struct Global;
+
+impl Shared for Global {
+    fn with<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        with_store(f)
+    }
+}
+
+/// A store its caller holds exclusively, such as inside another locked
+/// operation.
+impl Shared for Mutex<&mut Store> {
+    fn with<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        let mut store = self
+            .lock()
+            .map_err(|_| anyhow::anyhow!("restart required after core failure"))?;
+        f(&mut store)
+    }
+}
+
+/// One operation across its lock holds. History reopened in between ends it.
+struct Session<'a, S: Shared> {
+    shared: &'a S,
+    file_work: Arc<Mutex<()>>,
+}
+
+impl<'a, S: Shared> Session<'a, S> {
+    fn new(shared: &'a S) -> Result<Self> {
+        let file_work = shared.with(|store| Ok(store.file_work.clone()))?;
+        Ok(Self { shared, file_work })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+        self.shared.with(|store| {
+            check(
+                Arc::ptr_eq(&store.file_work, &self.file_work),
+                "busy",
+                "History was reopened. Try again.",
+            )?;
+            f(store)
+        })
+    }
+}
+
+/// Operations whose file work runs without the history lock.
+pub(crate) fn run(op: &str, q: &Value) -> Result<Value> {
+    match op {
+        "maintain" => maintain(&Global, q),
+        "paths" => move_storage(&Global, q),
+        "archiveRestore" => restore(&Global, req(q, "id")?),
+        _ => Err(coded("invalid", "unknown operation")),
+    }
+}
+
+/// What file work needs from the store.
+struct Files {
+    archive: Option<PathBuf>,
+    key: Zeroizing<[u8; 32]>,
+}
+
 fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
     let blobs = store::dir(req(q, "blobs")?)?;
     let archive = q["archive"]
@@ -80,8 +160,16 @@ fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode storage path")
 }
 
+// The cleanup journal. Each new file is journalled before its first byte is
+// written and kept when its transaction commits, so a crash leaves only
+// files to remove. A claimed entry is being written or removed without the
+// history lock: nothing else creates or removes that file meanwhile.
+
 pub(super) fn defer(db: &Connection, path: &Path) -> Result<()> {
-    db.execute("INSERT OR IGNORE INTO garbage VALUES(?)", [path_str(path)?])?;
+    db.execute(
+        "INSERT OR IGNORE INTO garbage(path) VALUES(?)",
+        [path_str(path)?],
+    )?;
     Ok(())
 }
 
@@ -90,11 +178,39 @@ pub(super) fn retain(db: &Connection, path: &Path) -> Result<()> {
     Ok(())
 }
 
-// The single writer journals each new file before writing its first byte. A
-// crash before the commit leaves only the destination scheduled for cleanup.
-pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
-    let mut file = File::options().create_new(true).write(true).open(path)?;
-    defer(db, path)?;
+fn claimed(db: &Connection, path: &Path) -> Result<bool> {
+    Ok(db
+        .prepare("SELECT 1 FROM garbage WHERE path=? AND claimed")?
+        .exists([path_str(path)?])?)
+}
+
+/// Journal and claim a file a later step creates without the lock.
+fn reserve(db: &Connection, path: &Path) -> Result<()> {
+    let known = db
+        .prepare("SELECT 1 FROM garbage WHERE path=?")?
+        .exists([path_str(path)?])?;
+    check(!known, "busy", CLEANUP_BUSY)?;
+    db.execute(
+        "INSERT INTO garbage(path,claimed) VALUES(?,1)",
+        [path_str(path)?],
+    )?;
+    Ok(())
+}
+
+/// Leave a claimed file to cleanup.
+fn release(db: &Connection, path: &Path) -> Result<()> {
+    db.execute(
+        "UPDATE garbage SET claimed=0 WHERE path=?",
+        [path_str(path)?],
+    )?;
+    Ok(())
+}
+
+fn create(path: &Path) -> std::io::Result<File> {
+    File::options().create_new(true).write(true).open(path)
+}
+
+fn fill(mut file: File, path: &Path, parts: &[&[u8]]) -> Result<()> {
     for bytes in parts {
         file.write_all(bytes)?;
     }
@@ -104,35 +220,92 @@ pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()>
     Ok(())
 }
 
-fn drain(db: &Connection) -> Result<usize> {
-    let mut stmt = db.prepare("SELECT path FROM garbage")?;
-    let paths = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+/// Write a new file while holding the lock: one attachment of a capture.
+pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+    check(!claimed(db, path)?, "busy", CLEANUP_BUSY)?;
+    let file = create(path)?;
+    defer(db, path)?;
+    fill(file, path, parts)
+}
+
+/// Remove a journalled file. One already gone counts only while its folder
+/// is present, so an unplugged drive keeps it journalled.
+fn remove(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound && path.parent().is_some_and(Path::is_dir),
+    }
+}
+
+/// Remove files an operation just journalled, while it holds the lock: at
+/// most an attachment and an archive file. Returns how many still wait.
+fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
     let mut pending = 0;
     for path in paths {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e)
-                if e.kind() == ErrorKind::NotFound
-                    && Path::new(&path).parent().is_some_and(Path::is_dir) => {}
-            Err(_) => {
-                pending += 1;
-                continue;
-            }
+        // A claimed file is cleanup's already.
+        if claimed(db, path)? {
+            continue;
         }
-        retain(db, Path::new(&path))?;
+        if remove(path) {
+            retain(db, path)?;
+        } else {
+            pending += 1;
+            db.execute(
+                "UPDATE garbage SET tried=? WHERE path=?",
+                params![now(), path_str(path)?],
+            )?;
+        }
     }
     Ok(pending)
 }
 
-fn cleanup(db: &Connection) -> Result<()> {
-    let pending = drain(db)?;
-    ensure!(
-        pending == 0,
-        "{pending} encrypted files await removal. Reconnect storage and check write access."
-    );
-    Ok(())
+/// Remove one batch of journalled files without the lock, failed ones last.
+/// Returns whether a full batch made progress, so more may wait.
+fn drain<S: Shared>(session: &Session<S>) -> Result<bool> {
+    let batch = session.with(|store| {
+        Ok(store
+            .db
+            .prepare(
+                "UPDATE garbage SET claimed=1 WHERE rowid IN
+                   (SELECT rowid FROM garbage WHERE NOT claimed ORDER BY tried,rowid LIMIT ?)
+                 RETURNING path",
+            )?
+            .query_map([DRAIN_BATCH], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let full = batch.len() as i64 == DRAIN_BATCH;
+    let outcomes: Vec<(String, bool)> = batch
+        .into_iter()
+        .map(|path| {
+            let removed = remove(Path::new(&path));
+            (path, removed)
+        })
+        .collect();
+    session.with(|store| {
+        let tx = store.db.transaction()?;
+        for (path, removed) in &outcomes {
+            if *removed {
+                tx.execute("DELETE FROM garbage WHERE path=?", [path])?;
+            } else {
+                tx.execute(
+                    "UPDATE garbage SET claimed=0,tried=? WHERE path=?",
+                    params![now(), path],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    })?;
+    Ok(full && outcomes.iter().any(|(_, removed)| *removed))
+}
+
+/// Journalled files whose removal failed.
+fn pending_removals(db: &Connection) -> Result<i64> {
+    Ok(
+        db.query_row("SELECT count(*) FROM garbage WHERE tried>0", [], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 fn read_limited(mut file: File, max: usize) -> Result<Vec<u8>> {
@@ -150,6 +323,13 @@ fn digest(bytes: &[u8]) -> String {
 
 fn archive_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.clip"))
+}
+
+#[derive(PartialEq)]
+enum ReadMode {
+    Header,
+    Verify,
+    Restore,
 }
 
 // Framing: encrypted JSON header length, encrypted JSON, optional encrypted
@@ -219,12 +399,42 @@ fn index(db: &Connection, id: &str, hash: &str, item: &Value) -> Result<()> {
     Ok(())
 }
 
-fn forget_archive(db: &Connection, root: Option<&Path>, id: &str) -> Result<bool> {
-    let found = db.execute("DELETE FROM archives WHERE id=?", [id])? > 0;
-    if found {
-        defer(db, &archive_path(root.context("archive unconfigured")?, id))?;
+/// Remove a clip, its attachment and, when purged, its archived copy.
+/// Returns the files journalled for removal.
+fn remove_clip(
+    db: &Connection,
+    blobs: &Path,
+    archive: Option<&Path>,
+    id: &str,
+    purge: bool,
+    publish: bool,
+) -> Result<Vec<PathBuf>> {
+    let mut removed = Vec::new();
+    let clip = db
+        .query_row("SELECT blob,syncable FROM clips WHERE id=?", [id], |r| {
+            Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
+        })
+        .optional()?;
+    if let Some((blob, syncable)) = clip {
+        if blob {
+            removed.push(blobs.join(id));
+        }
+        db.execute("DELETE FROM clips WHERE id=?", [id])?;
+        db.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
+        if publish && syncable {
+            store::queue(db, id, "delete")?;
+        }
     }
-    Ok(found)
+    if purge && db.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
+        removed.push(archive_path(archive.context("archive unconfigured")?, id));
+        if publish && clip.is_none() {
+            store::queue(db, id, "delete")?;
+        }
+    }
+    for path in &removed {
+        defer(db, path)?;
+    }
+    Ok(removed)
 }
 
 /// Bounded archive work of one maintenance call.
@@ -254,24 +464,24 @@ impl Default for Work {
 }
 
 impl Work {
-    /// Archive or verify one clip within the call's budget. Returns whether
-    /// it is preserved. Failures keep it in history and are reported once per
-    /// call with the first error.
-    fn archive(&mut self, store: &mut Store, id: &str) -> bool {
-        if self.files == 0 {
+    /// Take `size` bytes of the call's budget, or leave the file for the
+    /// next call.
+    fn afford(&mut self, size: u64) -> bool {
+        if self.files == 0 || (self.files < ARCHIVE_FILES && size > self.bytes) {
             self.more = true;
             return false;
         }
-        let outcome = store.archive_size(id).and_then(|size| {
-            if self.files < ARCHIVE_FILES && size > self.bytes {
-                self.more = true;
-                return Ok(None);
-            }
-            self.files -= 1;
-            self.bytes = self.bytes.saturating_sub(size);
-            store.archive_one(id).map(Some)
-        });
-        match outcome {
+        self.files -= 1;
+        self.bytes = self.bytes.saturating_sub(size);
+        true
+    }
+
+    /// Archive or verify one clip within the call's budget. Returns whether
+    /// it is preserved. Failures keep it in history for retry and are
+    /// reported once per call with the first error.
+    fn preserve<S: Shared>(&mut self, session: &Session<S>, files: &Files, id: &str) -> bool {
+        let result = preserve(session, files, id, &mut |size| self.afford(size));
+        match result {
             Ok(Some(outcome)) => {
                 if outcome == Archived::Repaired {
                     self.repaired += 1;
@@ -288,11 +498,576 @@ impl Work {
     }
 }
 
-#[derive(PartialEq)]
-enum ReadMode {
-    Header,
-    Verify,
-    Restore,
+/// How to preserve an active clip.
+enum Plan {
+    /// Verify the copy with this header digest.
+    Verify(String),
+    /// Write a copy of this item, with the attachment at this path.
+    Write(Value, Option<PathBuf>),
+}
+
+/// Preserve an active clip, or verify its preserved copy. A damaged or
+/// missing copy is written again from history. Files are read and written
+/// between lock holds. None when `afford` declines the work for now, or the
+/// clip left history meanwhile.
+fn preserve<S: Shared>(
+    session: &Session<S>,
+    files: &Files,
+    id: &str,
+    afford: &mut dyn FnMut(u64) -> bool,
+) -> Result<Option<Archived>> {
+    let root = files.archive.as_deref().context("archive unconfigured")?;
+    let path = archive_path(root, id);
+    let mut outcome = Archived::Written;
+    loop {
+        match session.with(|store| store.plan(id))? {
+            Plan::Verify(hash) => {
+                ensure!(
+                    outcome != Archived::Repaired,
+                    "archive copy replaced during repair"
+                );
+                if !afford(fs::metadata(&path).map_or(0, |m| m.len())) {
+                    return Ok(None);
+                }
+                match read_archive(root, &files.key, id, Some(&hash), ReadMode::Verify) {
+                    Ok(_) => return Ok(Some(Archived::Verified)),
+                    Err(_) if !root.is_dir() => {
+                        return Err(coded(sync::STORAGE, "Archive storage is unavailable."));
+                    }
+                    Err(_) => {
+                        session.with(|store| store.forget_damaged(&path, id, &hash))?;
+                        outcome = Archived::Repaired;
+                    }
+                }
+            }
+            Plan::Write(mut item, blob) => {
+                let size = s(&item, "text").len() as u64
+                    + s(&item, "ocr").len() as u64
+                    + blob
+                        .as_deref()
+                        .map_or(0, |blob| fs::metadata(blob).map_or(0, |m| m.len()));
+                // The verification above already took the budget.
+                if outcome != Archived::Repaired && !afford(size) {
+                    wipe(&mut item);
+                    return Ok(None);
+                }
+                session.with(|store| reserve(&store.db, &path))?;
+                let file = match create(&path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        // Never journal a file this step did not create.
+                        session.with(|store| retain(&store.db, &path))?;
+                        wipe(&mut item);
+                        return Err(error.into());
+                    }
+                };
+                let result = match write_copy(file, files, root, id, &mut item, blob.as_deref()) {
+                    Ok(hash) => session
+                        .with(|store| store.commit_copy(id, &hash, &item, &path))
+                        .map(|committed| committed.then_some(outcome)),
+                    Err(error) => session
+                        .with(|store| release(&store.db, &path))
+                        .and(Err(error)),
+                };
+                wipe(&mut item);
+                return result;
+            }
+        }
+    }
+}
+
+/// Write and read back an archive copy. Returns its header digest.
+fn write_copy(
+    file: File,
+    files: &Files,
+    root: &Path,
+    id: &str,
+    item: &mut Value,
+    blob: Option<&Path>,
+) -> Result<String> {
+    let payload = match blob {
+        Some(blob) => read_limited(File::open(blob)?, MAX_BLOB)?,
+        None => Vec::new(),
+    };
+    ensure!(
+        blob.is_none() || !payload.is_empty(),
+        "empty active payload"
+    );
+    item["blobDigest"] = json!(digest(&payload));
+    let plain = Zeroizing::new(serde_json::to_vec(item)?);
+    let header = encrypt(&files.key, &plain, &format!("archive-v1:{id}"))?;
+    ensure!(header.len() <= MAX_HEADER, "oversized archive header");
+    let hash = digest(&header);
+    fill(
+        file,
+        &archive_path(root, id),
+        &[&(header.len() as u32).to_le_bytes(), &header, &payload],
+    )?;
+    drop(payload);
+    read_archive(root, &files.key, id, Some(&hash), ReadMode::Verify)?;
+    Ok(hash)
+}
+
+/// Clips due for expiry: past retention and grace, unprotected and, while
+/// synced, confirmed by the relay's tombstone or long overdue without one
+/// unless their upload is still pending.
+const DUE: &str = "created<=:cutoff AND grace<=:now AND NOT pinned AND label=''
+    AND (NOT syncable OR NOT :sync
+      OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
+      OR (created<=:hold AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id)))";
+
+/// The expiry rule of one maintenance call.
+struct Due {
+    cutoff: i64,
+    now: i64,
+    sync: bool,
+    hold: i64,
+}
+
+impl Due {
+    fn new(cutoff: i64, now: i64, sync: bool) -> Self {
+        Self {
+            cutoff,
+            now,
+            sync,
+            hold: cutoff - sync::RELAY_HOLD,
+        }
+    }
+
+    fn params(&self) -> Vec<(&'static str, &dyn ToSql)> {
+        vec![
+            (":cutoff", &self.cutoff),
+            (":now", &self.now),
+            (":sync", &self.sync),
+            (":hold", &self.hold),
+        ]
+    }
+}
+
+/// Expire history by the local retention setting. While sync is enabled,
+/// synced clips wait for the relay's tombstone, but never longer than
+/// `RELAY_HOLD` past retention unless an upload is still pending. With an
+/// archive, expirable clips are mirrored early so receipts reach the relay
+/// before items fall due, and verified once more before removal. Each call
+/// is bounded; `more` asks for another soon.
+fn maintain<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
+    let sync_enabled = q["syncEnabled"]
+        .as_bool()
+        .ok_or_else(|| coded("invalid", "maintain needs syncEnabled"))?;
+    let session = Session::new(shared)?;
+    let _running = match session.file_work.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            return Err(coded("busy", "Storage work is already running."));
+        }
+    };
+    let time = now();
+    let (files, days) = session.with(|store| {
+        store.housekeep(time)?;
+        Ok((store.snapshot(), store.days()?))
+    })?;
+    let mut work = Work::default();
+    work.more |= drain(&session)?;
+    index_archive(&session, &files, &mut work)?;
+    if days > 0 {
+        if files.archive.is_some() {
+            mirror(&session, &files, &mut work)?;
+        }
+        let due = Due::new(time - days * DAY, time, sync_enabled);
+        expire(&session, &files, &due, &mut work)?;
+    }
+    work.more |= drain(&session)?;
+    session.with(|store| {
+        // An expiry tombstone has done its job once the clip is gone.
+        store.db.execute(
+            "DELETE FROM tombstones WHERE NOT manual
+             AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=tombstones.id)",
+            [],
+        )?;
+        let mut problems = Vec::new();
+        if let Some(error) = &work.error {
+            problems.push(problem(
+                "archive_failed",
+                format!(
+                    "Could not preserve {} items. They stay in history for retry. {error}",
+                    work.failed
+                ),
+            ));
+        }
+        if work.repaired > 0 {
+            problems.push(repaired_problem(work.repaired));
+        }
+        // Progress of indexing shows as `more`; only unreadable files are a problem.
+        problems.extend(
+            store
+                .index_problems()?
+                .into_iter()
+                .filter(|p| p["code"] == "archive_unreadable"),
+        );
+        let waiting = work.waiting + pending_removals(&store.db)?;
+        if waiting > 0 {
+            problems.push(storage_problem(waiting));
+        }
+        Ok(json!({"problems":problems,"more":work.more}))
+    })
+}
+
+/// Index archive files that search cannot find yet: items archived before
+/// the index existed and files without a row, such as those of a database
+/// restored from an older copy. Unreadable files are counted and skipped.
+fn index_archive<S: Shared>(session: &Session<S>, files: &Files, work: &mut Work) -> Result<()> {
+    let Some(root) = files.archive.as_deref().filter(|root| root.is_dir()) else {
+        return Ok(());
+    };
+    if session.with(|store| Ok(store.scan.unknown.is_none()))? {
+        let listed = match list_archive(root) {
+            Err(_) if !root.is_dir() => return Ok(()),
+            listed => listed.map_err(|_| {
+                coded(
+                    sync::STORAGE,
+                    "The archive folder cannot be listed. Check access to it.",
+                )
+            })?,
+        };
+        session.with(|store| {
+            store
+                .db
+                .execute("UPDATE archives SET indexed=0 WHERE indexed<0", [])?;
+            let mut known = store.db.prepare("SELECT 1 FROM archives WHERE id=?")?;
+            let mut unknown = Vec::new();
+            for id in listed {
+                if !known.exists([&id])? {
+                    unknown.push(id);
+                }
+            }
+            drop(known);
+            store.scan = Scan {
+                unknown: Some(unknown),
+                unreadable: 0,
+            };
+            Ok(())
+        })?;
+    }
+    let waiting = session.with(|store| {
+        Ok(store
+            .db
+            .prepare("SELECT id,digest FROM archives WHERE indexed=0 LIMIT ?")?
+            .query_map([INDEX_FILES as i64 + 1], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    work.more |= waiting.len() > INDEX_FILES;
+    let read: Vec<_> = waiting
+        .into_iter()
+        .take(INDEX_FILES)
+        .map(|(id, hash)| {
+            let item = read_archive(root, &files.key, &id, Some(&hash), ReadMode::Header);
+            (id, hash, item)
+        })
+        .collect();
+    let budget = INDEX_FILES - read.len();
+    // Failures while storage left say nothing about the files.
+    let present = root.is_dir();
+    let adopt = session.with(|store| {
+        for (id, hash, item) in &read {
+            match item {
+                Ok((item, _)) => index(&store.db, id, hash, item)?,
+                Err(_) if present => {
+                    store.db.execute(
+                        "UPDATE archives SET indexed=-1 WHERE id=? AND digest=?",
+                        [id, hash],
+                    )?;
+                }
+                Err(_) => {}
+            }
+        }
+        if !present {
+            return Ok(Vec::new());
+        }
+        let unknown = store.scan.unknown.as_mut().context("archive not listed")?;
+        let batch = unknown.split_off(unknown.len().saturating_sub(budget));
+        work.more |= !unknown.is_empty();
+        store.adoptable(root, batch)
+    })?;
+    if adopt.is_empty() {
+        return Ok(());
+    }
+    let read: Vec<_> = adopt
+        .into_iter()
+        .map(|id| {
+            let item = read_archive(root, &files.key, &id, None, ReadMode::Header);
+            (id, item)
+        })
+        .collect();
+    let present = root.is_dir();
+    session.with(|store| {
+        for (id, item) in &read {
+            match item {
+                Ok((item, hash)) => index(&store.db, id, hash, item)?,
+                Err(_) if present => store.scan.unreadable += 1,
+                Err(_) => {}
+            }
+        }
+        if !present {
+            // List the folder again once storage returns.
+            store.scan.unknown = None;
+        }
+        Ok(())
+    })
+}
+
+/// IDs of the archive files in `root`.
+fn list_archive(root: &Path) -> Result<Vec<String>> {
+    let mut ids = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let name = entry?.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".clip")) else {
+            continue;
+        };
+        if uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id) {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+fn mirror<S: Shared>(session: &Session<S>, files: &Files, work: &mut Work) -> Result<()> {
+    let unarchived = "SELECT id FROM clips WHERE hoardable AND NOT pinned AND label=''
+         AND NOT EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)";
+    let ids = session.with(|store| {
+        if !store.archive_ready() {
+            work.waiting +=
+                store
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM ({unarchived})"), [], |r| {
+                        r.get::<_, i64>(0)
+                    })?;
+            return Ok(Vec::new());
+        }
+        Ok(store
+            .db
+            .prepare(&format!("{unarchived} ORDER BY created LIMIT ?"))?
+            // One more than fits, so a full batch reports `more`.
+            .query_map([ARCHIVE_FILES as i64 + 1], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    for id in ids {
+        work.preserve(session, files, &id);
+    }
+    Ok(())
+}
+
+fn expire<S: Shared>(
+    session: &Session<S>,
+    files: &Files,
+    due: &Due,
+    work: &mut Work,
+) -> Result<()> {
+    // Clips that need no archive copy go in one hold; the others one by one
+    // once their copy is verified.
+    let preserve = session.with(|store| {
+        let archiving = store.archive.is_some();
+        let tx = store.db.transaction()?;
+        // One more than fits, so a full batch reports `more`.
+        let limit = EXPIRE_BATCH as i64 + 1;
+        let mut params = due.params();
+        params.push((":limit", &limit));
+        let candidates = tx
+            .prepare(&format!(
+                "SELECT id,hoardable,EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)
+                 FROM clips WHERE {DUE} ORDER BY created LIMIT :limit"
+            ))?
+            .query_map(&*params, |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, bool>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        work.more |= candidates.len() > EXPIRE_BATCH;
+        let mut preserve = Vec::new();
+        let mut expired = Vec::new();
+        for (id, hoardable, archived) in candidates.into_iter().take(EXPIRE_BATCH) {
+            if hoardable && archiving {
+                preserve.push((id, archived));
+            } else {
+                remove_clip(
+                    &tx,
+                    &store.blobs,
+                    store.archive.as_deref(),
+                    &id,
+                    false,
+                    false,
+                )?;
+                expired.push(id);
+            }
+        }
+        tx.commit()?;
+        for id in expired {
+            store.grants.remove(&id);
+        }
+        Ok(preserve)
+    })?;
+    let ready = files.archive.as_deref().is_some_and(Path::is_dir);
+    for (id, archived) in preserve {
+        if !ready {
+            // Unarchived ones were counted by `mirror`.
+            if archived {
+                work.waiting += 1;
+            }
+            continue;
+        }
+        if work.preserve(session, files, &id) {
+            session.with(|store| store.expire_one(&id, due))?;
+        }
+    }
+    Ok(())
+}
+
+/// Switch storage folders. Files are copied, flushed and verified by digest
+/// without the history lock, round by round until nothing new is left; the
+/// switch then commits in the same hold. Old files are cleaned up after.
+fn move_storage<S: Shared>(shared: &S, q: &Value) -> Result<Value> {
+    let session = Session::new(shared)?;
+    let _running = session
+        .file_work
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (blobs, archive) = directory_paths(q)?;
+    session.with(|store| {
+        // Claims of an interrupted run; this one holds the file work lock.
+        store
+            .db
+            .execute("UPDATE garbage SET claimed=0 WHERE claimed", [])?;
+        Ok(())
+    })?;
+    clean(&session)?;
+    for root in std::iter::once(&blobs).chain(archive.as_ref()) {
+        let probe = root.join(uuid::Uuid::new_v4().to_string());
+        session.with(|store| reserve(&store.db, &probe))?;
+        let written = create(&probe)
+            .map_err(anyhow::Error::from)
+            .and_then(|file| fill(file, &probe, &[]));
+        session.with(|store| release(&store.db, &probe))?;
+        written?;
+    }
+    clean(&session)?;
+    let mut copied = HashSet::new();
+    for _ in 0..MOVE_ROUNDS {
+        let remaining = session.with(|store| {
+            let moves = store.moves(&blobs, archive.as_deref())?;
+            let remaining: Vec<_> = moves
+                .iter()
+                .filter(|path| !copied.contains(*path))
+                .cloned()
+                .collect();
+            if remaining.is_empty() {
+                store.switch(&blobs, &archive, &moves, &copied)?;
+                return Ok(None);
+            }
+            for (_, dest) in &remaining {
+                reserve(&store.db, dest)?;
+            }
+            Ok(Some(remaining))
+        })?;
+        let Some(remaining) = remaining else {
+            while drain(&session)? {}
+            let pending = session.with(|store| pending_removals(&store.db))?;
+            let problems: Vec<_> = (pending > 0)
+                .then(|| storage_problem(pending))
+                .into_iter()
+                .collect();
+            return Ok(json!({"problems":problems}));
+        };
+        for (src, dest) in remaining {
+            let file = match create(&dest) {
+                Ok(file) => file,
+                Err(error) => {
+                    // Never journal a file this move did not create.
+                    session.with(|store| retain(&store.db, &dest))?;
+                    return Err(error.into());
+                }
+            };
+            copy_verified(&src, file, &dest)?;
+            copied.insert((src, dest));
+        }
+    }
+    Err(coded(
+        "busy",
+        "History kept changing during the storage move. Try again.",
+    ))
+}
+
+/// Remove every journalled file, or fail while any must wait.
+fn clean<S: Shared>(session: &Session<S>) -> Result<()> {
+    while drain(session)? {}
+    let pending = session.with(|store| {
+        Ok(store
+            .db
+            .query_row("SELECT count(*) FROM garbage", [], |r| r.get::<_, i64>(0))?)
+    })?;
+    ensure!(
+        pending == 0,
+        "{pending} encrypted files await removal. Reconnect storage and check write access."
+    );
+    Ok(())
+}
+
+/// Copy a file to its new name, flushed and verified on readback.
+fn copy_verified(src: &Path, file: File, dest: &Path) -> Result<()> {
+    let bytes = read_limited(File::open(src)?, MAX_FILE)?;
+    fill(file, dest, &[&bytes])?;
+    let expected = digest(&bytes);
+    drop(bytes);
+    ensure!(
+        digest(&read_limited(File::open(dest)?, MAX_FILE)?) == expected,
+        "copy verification failed"
+    );
+    Ok(())
+}
+
+/// Restore an archived item into history, reading its file without the
+/// lock. It keeps the agent visibility it was archived with. Replies like
+/// `capture`.
+fn restore<S: Shared>(shared: &S, id: &str) -> Result<Value> {
+    let (root, key, hash) = shared.with(|store| {
+        let hash = store.archive_digest(id)?;
+        let root = store.archive.clone().ok_or_else(|| {
+            coded(
+                sync::STORAGE,
+                "Archive storage is not connected. Reconnect it.",
+            )
+        })?;
+        Ok((root, store.key.clone(), hash))
+    })?;
+    let read = read_archive(&root, &key, id, Some(&hash), ReadMode::Restore);
+    let ready = root.is_dir();
+    shared.with(|store| {
+        let (mut item, _) = read.map_err(|_| {
+            if ready {
+                coded(
+                    "error",
+                    "The archived copy is damaged and cannot be restored.",
+                )
+            } else {
+                coded(
+                    sync::STORAGE,
+                    "Archive storage is not connected. Reconnect it.",
+                )
+            }
+        })?;
+        // Deleted meanwhile: the item is gone.
+        let restored = if store.archive_digest(id)? == hash {
+            store.capture(&item, Origin::Restore)
+        } else {
+            Err(coded("not_found", "archived item not found"))
+        };
+        wipe(&mut item);
+        restored
+    })
 }
 
 impl Store {
@@ -318,13 +1093,15 @@ impl Store {
         Ok(paths)
     }
 
-    pub fn paths(&mut self, q: &Value) -> Result<Value> {
-        cleanup(&self.db)?;
-        let (blobs, archive) = directory_paths(q)?;
-        for root in std::iter::once(&blobs).chain(archive.as_ref()) {
-            stage(&self.db, &root.join(uuid::Uuid::new_v4().to_string()), &[])?;
+    fn snapshot(&self) -> Files {
+        Files {
+            archive: self.archive.clone(),
+            key: self.key.clone(),
         }
-        cleanup(&self.db)?;
+    }
+
+    /// Moves of a storage switch from the current folders: (from, to).
+    fn moves(&self, blobs: &Path, archive: Option<&Path>) -> Result<Vec<(PathBuf, PathBuf)>> {
         let mut moves = Vec::new();
         if self.blobs != blobs {
             for id in self
@@ -336,7 +1113,7 @@ impl Store {
                 moves.push((self.blobs.join(&id), blobs.join(&id)));
             }
         }
-        if archive != self.archive
+        if archive != self.archive.as_deref()
             && let Some(old) = &self.archive
         {
             for id in self
@@ -345,52 +1122,51 @@ impl Store {
                 .query_map([], |r| r.get::<_, String>(0))?
             {
                 let id = id?;
-                let dest = archive
-                    .as_ref()
-                    .context("select a destination for existing archived items")?;
+                let dest = archive.context("select a destination for existing archived items")?;
                 moves.push((archive_path(old, &id), archive_path(dest, &id)));
             }
         }
-        for (src, dest) in &moves {
-            let bytes = read_limited(File::open(src)?, MAX_HEADER + MAX_BLOB + 4)?;
-            stage(&self.db, dest, &[&bytes])?;
-            let expected = digest(&bytes);
-            drop(bytes);
-            ensure!(
-                digest(&read_limited(File::open(dest)?, MAX_HEADER + MAX_BLOB + 4)?) == expected,
-                "copy verification failed"
-            );
-        }
+        Ok(moves)
+    }
+
+    /// Commit a storage switch. Copies of items that left history meanwhile
+    /// go to cleanup.
+    fn switch(
+        &mut self,
+        blobs: &Path,
+        archive: &Option<PathBuf>,
+        moves: &[(PathBuf, PathBuf)],
+        copied: &HashSet<(PathBuf, PathBuf)>,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO settings VALUES('paths',?)",
-            [serde_json::to_string(&(&blobs, &archive))?],
+            [serde_json::to_string(&(blobs, archive))?],
         )?;
-        for (src, dest) in moves {
-            retain(&tx, &dest)?;
-            defer(&tx, &src)?;
+        for (src, dest) in copied {
+            if moves.contains(&(src.clone(), dest.clone())) {
+                retain(&tx, dest)?;
+                defer(&tx, src)?;
+            } else {
+                release(&tx, dest)?;
+            }
         }
         tx.commit()?;
-        self.blobs = blobs;
-        if self.archive != archive {
+        self.blobs = blobs.to_owned();
+        if self.archive != *archive {
             self.scan = Scan::default();
         }
-        self.archive = archive;
-        let mut result = json!({});
-        if let Err(e) = cleanup(&self.db) {
-            result["warning"] = json!(e.to_string());
-        }
-        Ok(result)
+        self.archive = archive.clone();
+        Ok(())
     }
 
     /// Manual deletion, the primitive behind deleting from history and from
     /// the archive. It queues the signed deletion for every device. Files
     /// that cannot be removed yet stay journalled and are reported.
     pub fn delete(&mut self, id: &str, manual: bool) -> Result<Value> {
-        self.remove_clip(id, manual, manual)?;
-        let pending = drain(&self.db)?;
+        let pending = self.delete_now(id, manual, manual)?;
         let problems = if pending > 0 {
-            vec![storage_problem(pending as i64)]
+            vec![storage_problem(pending)]
         } else {
             Vec::new()
         };
@@ -406,48 +1182,29 @@ impl Store {
     }
 
     pub fn delete_remote(&mut self, id: &str, manual: bool) -> Result<()> {
-        self.remove_clip(id, manual, false)?;
         // An unplugged volume must not block processing further tombstones.
         // Pending removals remain journalled and reported by maintenance.
-        drain(&self.db)?;
+        self.delete_now(id, manual, false)?;
         Ok(())
     }
 
-    fn remove_clip(&mut self, id: &str, purge: bool, publish: bool) -> Result<()> {
+    /// Remove a clip and its files now. Returns how many files wait.
+    fn delete_now(&mut self, id: &str, purge: bool, publish: bool) -> Result<i64> {
         let tx = self.db.transaction()?;
-        let clip = tx
-            .query_row("SELECT blob,syncable FROM clips WHERE id=?", [id], |r| {
-                Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
-            })
-            .optional()?;
-        if let Some((blob, syncable)) = clip {
-            if blob {
-                defer(&tx, &self.blobs.join(id))?;
-            }
-            tx.execute("DELETE FROM clips WHERE id=?", [id])?;
-            tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
-            if publish && syncable {
-                store::queue(&tx, id, "delete")?;
-            }
-        }
-        if purge && forget_archive(&tx, self.archive.as_deref(), id)? && publish && clip.is_none() {
-            store::queue(&tx, id, "delete")?;
-        }
+        let paths = remove_clip(
+            &tx,
+            &self.blobs,
+            self.archive.as_deref(),
+            id,
+            purge,
+            publish,
+        )?;
         tx.commit()?;
         self.grants.remove(id);
-        Ok(())
+        remove_now(&self.db, &paths)
     }
 
-    /// Expire history by the local retention setting. While sync is
-    /// enabled, synced clips wait for the relay's tombstone, but never longer
-    /// than `RELAY_HOLD` past retention unless an upload is still pending.
-    /// With an archive, expirable clips are mirrored early so receipts reach
-    /// the relay before items fall due, and verified once more before removal.
-    pub fn maintain(&mut self, q: &Value) -> Result<Value> {
-        let sync_enabled = q["syncEnabled"]
-            .as_bool()
-            .ok_or_else(|| coded("invalid", "maintain needs syncEnabled"))?;
-        let time = now();
+    fn housekeep(&mut self, time: i64) -> Result<()> {
         self.slots.prune(time);
         self.grants.retain(|_, expires| *expires > time);
         self.prune_audit(time)?;
@@ -459,146 +1216,19 @@ impl Store {
             )",
             [],
         )?;
+        // Claims of an interrupted run; this one holds the file work lock.
+        tx.execute("UPDATE garbage SET claimed=0 WHERE claimed", [])?;
         tx.commit()?;
-        drain(&self.db)?;
-        let mut work = Work::default();
-        self.index_archive(&mut work)?;
-        let days = self.days()?;
-        if days > 0 {
-            if self.archive.is_some() {
-                self.mirror(&mut work)?;
-            }
-            self.expire(time - days * DAY, sync_enabled, &mut work)?;
-        }
-        // An expiry tombstone has done its job once the clip is gone.
-        self.db.execute(
-            "DELETE FROM tombstones WHERE NOT manual
-             AND NOT EXISTS(SELECT 1 FROM clips WHERE clips.id=tombstones.id)",
-            [],
-        )?;
-        let mut problems = Vec::new();
-        if let Some(error) = work.error {
-            problems.push(problem(
-                "archive_failed",
-                format!(
-                    "Could not preserve {} items. They stay in history for retry. {error}",
-                    work.failed
-                ),
-            ));
-        }
-        if work.repaired > 0 {
-            problems.push(repaired_problem(work.repaired));
-        }
-        // Progress of indexing shows as `more`; only unreadable files are a problem.
-        problems.extend(
-            self.index_problems()?
-                .into_iter()
-                .filter(|p| p["code"] == "archive_unreadable"),
-        );
-        let pending = drain(&self.db)? as i64;
-        if work.waiting + pending > 0 {
-            problems.push(storage_problem(work.waiting + pending));
-        }
-        Ok(json!({"problems":problems,"more":work.more}))
-    }
-
-    fn mirror(&mut self, work: &mut Work) -> Result<()> {
-        let unarchived = "SELECT id FROM clips WHERE hoardable AND NOT pinned AND label=''
-             AND NOT EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)";
-        if !self.archive_ready() {
-            work.waiting +=
-                self.db
-                    .query_row(&format!("SELECT count(*) FROM ({unarchived})"), [], |r| {
-                        r.get::<_, i64>(0)
-                    })?;
-            return Ok(());
-        }
-        let ids = self
-            .db
-            .prepare(&format!("{unarchived} ORDER BY created LIMIT ?"))?
-            // One more than fits, so a full batch reports `more`.
-            .query_map([ARCHIVE_FILES as i64 + 1], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for id in ids {
-            work.archive(self, &id);
-        }
         Ok(())
     }
 
-    fn expire(&mut self, cutoff: i64, sync_enabled: bool, work: &mut Work) -> Result<()> {
-        let candidates = self
-            .db
-            .prepare(
-                "SELECT id,hoardable,
-                   EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id),
-                   NOT syncable OR NOT ?3
-                   OR EXISTS(SELECT 1 FROM tombstones t WHERE t.id=clips.id)
-                   OR (created<=?4 AND NOT EXISTS(SELECT 1 FROM pending p WHERE p.id=clips.id))
-                 FROM clips WHERE created<=?1 AND grace<=?2 AND NOT pinned AND label=''",
-            )?
-            .query_map(
-                params![cutoff, now(), sync_enabled, cutoff - sync::RELAY_HOLD],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, bool>(1)?,
-                        r.get::<_, bool>(2)?,
-                        r.get::<_, bool>(3)?,
-                    ))
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, hoardable, archived, due) in candidates {
-            if !due {
-                continue;
-            }
-            if hoardable && self.archive.is_some() {
-                if !self.archive_ready() {
-                    // Unarchived ones were counted by `mirror`.
-                    if archived {
-                        work.waiting += 1;
-                    }
-                    continue;
-                }
-                if !work.archive(self, &id) {
-                    continue;
-                }
-            }
-            self.remove_clip(&id, false, false)?;
-        }
-        Ok(())
-    }
-
-    /// Clip content `archive_one` writes or verifies for `id`.
-    fn archive_size(&self, id: &str) -> Result<u64> {
-        let (text, blob): (i64, bool) = self.db.query_row(
-            "SELECT length(CAST(text AS BLOB))+length(CAST(ocr AS BLOB)),blob FROM clips WHERE id=?",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let attachment = if blob {
-            fs::metadata(self.blobs.join(id))?.len()
-        } else {
-            0
-        };
-        Ok(text.unsigned_abs() + attachment)
-    }
-
-    fn read_own(&self, id: &str, expected: &str, mode: ReadMode) -> Result<Value> {
-        let root = self.archive.as_deref().context("archive unconfigured")?;
-        Ok(read_archive(root, &self.key, id, Some(expected), mode)?.0)
-    }
-
-    /// Preserve an active clip, or verify its preserved copy. A damaged or
-    /// missing copy is written again while the archive drive is present.
-    pub fn archive_one(&mut self, id: &str) -> Result<Archived> {
+    fn plan(&self, id: &str) -> Result<Plan> {
         ensure!(
             self.db
                 .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
                 .exists([id])?,
             "ineligible for preservation"
         );
-        let mut outcome = Archived::Written;
         if let Some(hash) = self
             .db
             .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| {
@@ -606,48 +1236,84 @@ impl Store {
             })
             .optional()?
         {
-            match self.read_own(id, &hash, ReadMode::Verify) {
-                Ok(_) => return Ok(Archived::Verified),
-                Err(_) if !self.archive_ready() => {
-                    return Err(coded(sync::STORAGE, "Archive storage is unavailable."));
-                }
-                Err(_) => {
-                    let tx = self.db.transaction()?;
-                    forget_archive(&tx, self.archive.as_deref(), id)?;
-                    tx.commit()?;
-                    drain(&self.db)?;
-                    outcome = Archived::Repaired;
-                }
-            }
+            return Ok(Plan::Verify(hash));
         }
-        let path = archive_path(self.archive.as_deref().context("archive unconfigured")?, id);
-        let (mut value, has_blob) = self.metadata(id)?;
-        let blob = if has_blob {
-            read_limited(File::open(self.blobs.join(id))?, MAX_BLOB)?
-        } else {
-            Vec::new()
-        };
-        ensure!(!has_blob || !blob.is_empty(), "empty active payload");
-        value["blobDigest"] = json!(digest(&blob));
-        let header = encrypt(
-            &self.key,
-            &serde_json::to_vec(&value)?,
-            &format!("archive-v1:{id}"),
-        )?;
-        ensure!(header.len() <= MAX_HEADER, "oversized archive header");
-        let hash = digest(&header);
-        stage(
-            &self.db,
-            &path,
-            &[&(header.len() as u32).to_le_bytes(), &header, &blob],
-        )?;
-        drop(blob);
-        self.read_own(id, &hash, ReadMode::Verify)?;
+        let (item, blob) = self.metadata(id)?;
+        Ok(Plan::Write(item, blob.then(|| self.blobs.join(id))))
+    }
+
+    /// Forget a copy that failed verification, unless it was replaced
+    /// meanwhile, and remove it so it can be written again.
+    fn forget_damaged(&mut self, path: &Path, id: &str, hash: &str) -> Result<()> {
         let tx = self.db.transaction()?;
-        index(&tx, id, &hash, &value)?;
-        retain(&tx, &path)?;
+        let current = tx.execute("DELETE FROM archives WHERE id=? AND digest=?", [id, hash])? > 0;
+        if current {
+            defer(&tx, path)?;
+        }
         tx.commit()?;
-        Ok(outcome)
+        if current && remove_now(&self.db, &[path.to_owned()])? > 0 {
+            return Err(coded(
+                sync::STORAGE,
+                "A damaged archive file cannot be replaced. Check the archive drive.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Commit a written copy. A clip that left history meanwhile leaves the
+    /// copy to cleanup. Returns whether it was committed.
+    fn commit_copy(&mut self, id: &str, hash: &str, item: &Value, path: &Path) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let current = tx
+            .prepare("SELECT 1 FROM clips WHERE id=? AND hoardable")?
+            .exists([id])?
+            && !tx
+                .prepare("SELECT 1 FROM archives WHERE id=?")?
+                .exists([id])?;
+        if current {
+            index(&tx, id, hash, item)?;
+            retain(&tx, path)?;
+        } else {
+            release(&tx, path)?;
+        }
+        tx.commit()?;
+        Ok(current)
+    }
+
+    /// Remove a clip whose copy was verified, if it is still due.
+    fn expire_one(&mut self, id: &str, due: &Due) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let mut named = due.params();
+        named.push((":id", &id));
+        let still = tx
+            .prepare(&format!(
+                "SELECT 1 FROM clips WHERE id=:id AND {DUE}
+                 AND EXISTS(SELECT 1 FROM archives a WHERE a.id=clips.id)"
+            ))?
+            .exists(&*named)?;
+        if still {
+            remove_clip(&tx, &self.blobs, self.archive.as_deref(), id, false, false)?;
+        }
+        tx.commit()?;
+        if still {
+            self.grants.remove(id);
+        }
+        Ok(())
+    }
+
+    /// Preserve or verify one clip while the caller holds the store, as
+    /// sync's receipts do.
+    pub fn archive_one(&mut self, id: &str) -> Result<Archived> {
+        let files = self.snapshot();
+        let shared = Mutex::new(self);
+        let session = Session::new(&shared)?;
+        preserve(&session, &files, id, &mut |_| true)?
+            .ok_or_else(|| coded("busy", "The clip changed while it was archived."))
+    }
+
+    fn read_own(&self, id: &str, expected: &str, mode: ReadMode) -> Result<Value> {
+        let root = self.archive.as_deref().context("archive unconfigured")?;
+        Ok(read_archive(root, &self.key, id, Some(expected), mode)?.0)
     }
 
     /// Check the preserved copy behind a receipt.
@@ -667,15 +1333,21 @@ impl Store {
                 Err(error) => Err(error),
             };
         }
-        let hash: String =
-            self.db
-                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0))?;
+        let hash = self.archive_digest(id)?;
         Ok(match self.read_own(id, &hash, ReadMode::Verify) {
             Ok(_) => Preserved::Verified,
             Err(_) if !self.archive_ready() => Preserved::Unavailable,
             // Reported as a persistent problem by sync.
             Err(_) => Preserved::Lost,
         })
+    }
+
+    fn archive_digest(&self, id: &str) -> Result<String> {
+        store::found(
+            self.db
+                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0)),
+            "archived item",
+        )
     }
 
     /// Search the archive index, newest first, never opening archive files.
@@ -774,154 +1446,51 @@ impl Store {
         Ok(problems)
     }
 
-    /// Index archive files that search cannot find yet: items archived before
-    /// the index existed and files without a row, such as those of a database
-    /// restored from an older copy. Unreadable files are counted and skipped.
-    fn index_archive(&mut self, work: &mut Work) -> Result<()> {
-        let Some(root) = self.archive.clone().filter(|root| root.is_dir()) else {
-            return Ok(());
-        };
-        if self.scan.unknown.is_none() {
-            self.db
-                .execute("UPDATE archives SET indexed=0 WHERE indexed<0", [])?;
-            let unknown = match self.unknown_files(&root) {
-                Err(_) if !root.is_dir() => return Ok(()),
-                listed => listed.map_err(|_| {
-                    coded(
-                        sync::STORAGE,
-                        "The archive folder cannot be listed. Check access to it.",
-                    )
-                })?,
-            };
-            self.scan = Scan {
-                unknown: Some(unknown),
-                unreadable: 0,
-            };
-        }
-        let mut budget = INDEX_FILES;
-        let waiting = self
-            .db
-            .prepare("SELECT id,digest FROM archives WHERE indexed=0 LIMIT ?")?
-            .query_map([INDEX_FILES as i64 + 1], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for (id, hash) in waiting {
-            if budget == 0 {
-                work.more = true;
-                return Ok(());
-            }
-            budget -= 1;
-            match read_archive(&root, &self.key, &id, Some(&hash), ReadMode::Header) {
-                Ok((item, _)) => index(&self.db, &id, &hash, &item)?,
-                Err(_) if !root.is_dir() => return Ok(()),
-                Err(_) => {
-                    self.db.execute(
-                        "UPDATE archives SET indexed=-1 WHERE id=? AND digest=?",
-                        [&id, &hash],
-                    )?;
-                }
-            }
-        }
-        let unknown = self.scan.unknown.as_mut().context("archive not listed")?;
-        let batch = unknown.split_off(unknown.len().saturating_sub(budget));
-        work.more |= !unknown.is_empty();
-        for id in batch {
-            if !self.adopt(&root, &id)? {
-                // Storage left mid-batch: list the folder again next time.
-                self.scan.unknown = None;
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-
-    /// Archive files in `root` without a row.
-    fn unknown_files(&self, root: &Path) -> Result<Vec<String>> {
+    /// Of archive files listed without a row, those to read: not archived
+    /// meanwhile and not awaiting removal. Files of items deleted by hand on
+    /// another device are removed instead.
+    fn adoptable(&self, root: &Path, ids: Vec<String>) -> Result<Vec<String>> {
         let mut known = self.db.prepare("SELECT 1 FROM archives WHERE id=?")?;
-        let mut ids = Vec::new();
-        for entry in fs::read_dir(root)? {
-            let name = entry?.file_name();
-            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".clip")) else {
+        let mut journalled = self.db.prepare("SELECT 1 FROM garbage WHERE path=?")?;
+        let mut deleted = self
+            .db
+            .prepare("SELECT 1 FROM tombstones WHERE id=? AND manual")?;
+        let mut adopt = Vec::new();
+        for id in ids {
+            let path = archive_path(root, &id);
+            if known.exists([&id])? || journalled.exists([path_str(&path)?])? {
                 continue;
-            };
-            if uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
-                && !known.exists([id])?
-            {
-                ids.push(id.to_owned());
             }
-        }
-        Ok(ids)
-    }
-
-    /// Index an archive file without a row, or remove it when its item was
-    /// deleted by hand. False when storage left meanwhile.
-    fn adopt(&mut self, root: &Path, id: &str) -> Result<bool> {
-        let path = archive_path(root, id);
-        // Rows appear while archiving, and files awaiting removal are gone.
-        if self
-            .db
-            .prepare("SELECT 1 FROM archives WHERE id=?")?
-            .exists([id])?
-            || self
-                .db
-                .prepare("SELECT 1 FROM garbage WHERE path=?")?
-                .exists([path_str(&path)?])?
-        {
-            return Ok(true);
-        }
-        if self
-            .db
-            .prepare("SELECT 1 FROM tombstones WHERE id=? AND manual")?
-            .exists([id])?
-        {
-            defer(&self.db, &path)?;
-            return Ok(true);
-        }
-        match read_archive(root, &self.key, id, None, ReadMode::Header) {
-            Ok((item, hash)) => index(&self.db, id, &hash, &item)?,
-            Err(_) if !root.is_dir() => return Ok(false),
-            Err(_) => self.scan.unreadable += 1,
-        }
-        Ok(true)
-    }
-
-    /// Restore an archived item into history. It keeps the agent visibility
-    /// it was archived with. Replies like `capture`.
-    pub fn archive_restore(&mut self, id: &str) -> Result<Value> {
-        let hash: String = store::found(
-            self.db
-                .query_row("SELECT digest FROM archives WHERE id=?", [id], |r| r.get(0)),
-            "archived item",
-        )?;
-        let mut item = self.read_own(id, &hash, ReadMode::Restore).map_err(|_| {
-            if self.archive_ready() {
-                coded(
-                    "error",
-                    "The archived copy is damaged and cannot be restored.",
-                )
+            if deleted.exists([&id])? {
+                defer(&self.db, &path)?;
             } else {
-                coded(
-                    sync::STORAGE,
-                    "Archive storage is not connected. Reconnect it.",
-                )
+                adopt.push(id);
             }
-        })?;
-        let restored = self.capture(&item, Origin::Restore);
-        wipe(&mut item);
-        restored
+        }
+        Ok(adopt)
+    }
+
+    /// Restore an archived item while the caller holds the store, as an
+    /// agent request does.
+    pub fn archive_restore(&mut self, id: &str) -> Result<Value> {
+        restore(&Mutex::new(self), id)
     }
 
     /// Delete an archived item here and, by signed deletion, on every device.
     pub fn archive_delete(&mut self, id: &str) -> Result<Value> {
-        check(
-            self.db
-                .prepare("SELECT 1 FROM archives WHERE id=?")?
-                .exists([id])?,
-            "not_found",
-            "archived item not found",
-        )?;
+        self.archive_digest(id)?;
         self.delete(id, true)
+    }
+}
+
+#[cfg(test)]
+impl Store {
+    pub fn maintain(&mut self, q: &Value) -> Result<Value> {
+        maintain(&Mutex::new(self), q)
+    }
+
+    pub fn paths(&mut self, q: &Value) -> Result<Value> {
+        move_storage(&Mutex::new(self), q)
     }
 }
 
@@ -1007,10 +1576,14 @@ mod tests {
                 .prepare("SELECT 1 FROM pending WHERE op='delete' AND id=?")?
                 .exists([&id])?
         );
-        for op in ["archiveDelete", "archiveRestore"] {
-            let missing = store.native(op, &json!({"id":id})).unwrap_err();
-            assert_eq!(code_of(&missing), "not_found");
-        }
+        let missing = store
+            .native("archiveDelete", &json!({"id":id}))
+            .unwrap_err();
+        assert_eq!(code_of(&missing), "not_found");
+        assert_eq!(
+            code_of(&store.archive_restore(&id).unwrap_err()),
+            "not_found"
+        );
         Ok(())
     }
     #[test]
@@ -1393,6 +1966,133 @@ mod tests {
             store.full(req(&restored, "id")?)?["data"],
             b64(b"image contents")
         );
+        Ok(())
+    }
+
+    /// Replace a file with a FIFO, so reading it waits until the test writes
+    /// the returned bytes.
+    #[cfg(unix)]
+    fn block(path: &Path) -> Result<Vec<u8>> {
+        let bytes = fs::read(path)?;
+        fs::remove_file(path)?;
+        let made = std::process::Command::new("mkfifo").arg(path).status()?;
+        ensure!(made.success(), "mkfifo failed");
+        Ok(bytes)
+    }
+
+    /// Run `work` on another thread and, once it reads the blocked file,
+    /// capture through the same store lock. Then release the file.
+    #[cfg(unix)]
+    fn capture_during(
+        store: &mut Store,
+        fifo: &Path,
+        bytes: &[u8],
+        capture: &Value,
+        work: impl FnOnce(&Mutex<&mut Store>) -> Result<Value> + Send,
+    ) -> Result<(Result<Value>, Value)> {
+        use std::time::{Duration, Instant};
+        let shared = Mutex::new(store);
+        let (opened, writer) = std::sync::mpsc::channel();
+        let path = fifo.to_owned();
+        // Opening for writing waits until the worker opens the file to read.
+        std::thread::spawn(move || opened.send(File::options().write(true).open(path)));
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| work(&shared));
+            let mut file = writer
+                .recv_timeout(Duration::from_secs(10))
+                .context("the worker never read the file")??;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let captured = loop {
+                if let Ok(mut store) = shared.try_lock() {
+                    break store.capture(capture, Origin::Native);
+                }
+                if Instant::now() > deadline {
+                    break Err(anyhow::anyhow!("history stayed locked during file work"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            file.write_all(bytes)?;
+            drop(file);
+            let worked = worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker panicked"))??;
+            Ok((captured, worked))
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_stays_usable_while_maintenance_reads_a_slow_file() -> Result<()> {
+        let (_root, mut store, id) = archived_store()?;
+        let fifo = store.blobs.join(&id);
+        let bytes = block(&fifo)?;
+        let capture = json!({"kind":"text","text":"during maintenance","source":"test"});
+        let (captured, result) = capture_during(&mut store, &fifo, &bytes, &capture, |shared| {
+            maintain(shared, &unsynced())
+        })?;
+        let captured = captured?;
+        assert_eq!(result, json!({"problems":[],"more":false}));
+        // Archived from the slow file and expired; the capture stays.
+        assert!(store.full(&id).is_err());
+        assert_eq!(
+            store.full(req(&captured, "id")?)?["text"],
+            "during maintenance"
+        );
+        let restored = store.archive_restore(&id)?;
+        assert_eq!(
+            store.full(req(&restored, "id")?)?["data"],
+            b64(b"image contents")
+        );
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_stays_usable_while_storage_moves() -> Result<()> {
+        let (root, mut store, id) = archived_store()?;
+        let fifo = store.blobs.join(&id);
+        let bytes = block(&fifo)?;
+        let moved = root.path().join("moved");
+        let paths = json!({"blobs":moved,"archive":store.archive});
+        let capture =
+            json!({"kind":"png","text":"during move","source":"test","data":b64(b"new image")});
+        let (captured, result) = capture_during(&mut store, &fifo, &bytes, &capture, |shared| {
+            move_storage(shared, &paths)
+        })?;
+        let captured = captured?;
+        assert_eq!(result, json!({"problems":[]}));
+        assert_eq!(store.blobs, fs::canonicalize(&moved)?);
+        // The attachment captured mid-move moved too.
+        assert_eq!(store.full(&id)?["data"], b64(b"image contents"));
+        assert_eq!(
+            store.full(req(&captured, "id")?)?["data"],
+            b64(b"new image")
+        );
+        assert_eq!(fs::read_dir(&moved)?.count(), 2);
+        assert_eq!(count(&store, "garbage")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn expiry_and_cleanup_are_bounded_per_call() -> Result<()> {
+        let (root, mut store) = test_store();
+        for n in 0..=EXPIRE_BATCH {
+            note(&mut store, &format!("expiring {n}"), "", 0)?;
+        }
+        for n in 0..=2 * DRAIN_BATCH {
+            let gone = root.path().join(format!("gone {n}"));
+            store
+                .db
+                .execute("INSERT INTO garbage(path) VALUES(?)", [path_str(&gone)?])?;
+        }
+        assert_eq!(store.maintain(&unsynced())?["more"], true);
+        assert_eq!(count(&store, "clips")?, 1);
+        assert_eq!(count(&store, "garbage")?, 1);
+        assert_eq!(
+            store.maintain(&unsynced())?,
+            json!({"problems":[],"more":false})
+        );
+        assert_eq!(count(&store, "clips")? + count(&store, "garbage")?, 0);
         Ok(())
     }
 

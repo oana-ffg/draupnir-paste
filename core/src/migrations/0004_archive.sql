@@ -26,3 +26,8 @@ END;
 CREATE TRIGGER archive_removed AFTER DELETE ON archives BEGIN
  DELETE FROM archive_search WHERE rowid=old.rowid;
 END;
+
+-- Cleanup journal. A claimed file is being written or removed without the
+-- history lock; `tried` is when its last removal failed.
+ALTER TABLE garbage ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE garbage ADD COLUMN tried INTEGER NOT NULL DEFAULT 0;

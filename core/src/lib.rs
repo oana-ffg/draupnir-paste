@@ -131,11 +131,8 @@ impl Store {
             "grant" => self.grant(req(q, "id")?),
             "grantArchive" => self.grant_archive(),
             "archiveSearch" => self.archive_search(q, archive::Reader::Owner),
-            "archiveRestore" => self.archive_restore(req(q, "id")?),
             "archiveDelete" => self.archive_delete(req(q, "id")?),
             "revokeGrants" => self.revoke_grants(),
-            "maintain" => self.maintain(q),
-            "paths" => self.paths(q),
             "retention" => {
                 if let Some(days) = q["days"].as_i64() {
                     check((0..=36500).contains(&days), "invalid", "invalid days")?;
@@ -174,6 +171,7 @@ fn dispatch(q: &Value, agent: bool) -> Result<Value> {
         "bootstrap" | "join" | "sync" | "pair" | "revoke" | "devices" | "forgetAccount" => {
             sync::run(op, q)
         }
+        "maintain" | "paths" | "archiveRestore" => archive::run(op, q),
         _ => with_store(|db| db.native(op, q)),
     }
 }
