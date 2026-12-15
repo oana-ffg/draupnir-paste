@@ -250,15 +250,6 @@ fn validate_clip(data: &Value, id: &str, retention: Retention) -> Result<()> {
     }
 }
 
-/// Merge one field of a concurrent edit: keep the local value only if it
-/// changed since the last version this device saw.
-fn merge<T: PartialEq>(local: T, base: Option<T>, remote: T) -> T {
-    match base {
-        Some(base) if local == base => remote,
-        _ => local,
-    }
-}
-
 struct Upload {
     id: String,
     nonce: String,
@@ -266,8 +257,6 @@ struct Upload {
     expected: Option<String>,
     /// `(keep, anchor, grace)`, all zero for a deletion.
     retention: (bool, i64, i64),
-    /// Pin and label sent, the merge base once accepted.
-    fields: Option<(bool, String)>,
 }
 
 #[derive(PartialEq, Debug)]
@@ -429,9 +418,14 @@ impl Store {
     }
 
     /// Publish a local edit of an ID the relay expired under the account-keyed
-    /// replacement ID, so devices doing the same offline converge.
+    /// replacement ID, so devices doing the same offline converge. The edit
+    /// keeps its intent: only the fields it changed override a replacement a
+    /// peer published first.
     fn reissue(&mut self, root: &[u8; 32], id: &str, blob: bool) -> Result<()> {
         let new_id = replacement_id(root, id);
+        let edits: Option<i64> =
+            self.db
+                .query_row("SELECT edits FROM pending WHERE id=?", [id], |r| r.get(0))?;
         let exists = self.has_clip(&new_id)?;
         if blob {
             if exists {
@@ -451,11 +445,15 @@ impl Store {
             ensure!(
                 tx.execute(
                     "UPDATE clips AS dest SET (pinned,label,grace,created)=
-             (SELECT src.pinned,src.label,src.grace,max(src.created,dest.created)
+             (SELECT CASE WHEN ?3 IS NULL THEN src.pinned OR dest.pinned
+                       WHEN ?3&?4 THEN src.pinned ELSE dest.pinned END,
+                     CASE WHEN ?3 IS NULL THEN CASE WHEN dest.label!='' THEN dest.label ELSE src.label END
+                       WHEN ?3&?5 THEN src.label ELSE dest.label END,
+                     max(src.grace,dest.grace),max(src.created,dest.created)
               FROM clips src WHERE src.id=?1)
              WHERE dest.id=?2 AND EXISTS(SELECT 1 FROM clips src WHERE src.id=?1
                AND (src.kind,src.text,src.ocr,src.blob)=(dest.kind,dest.text,dest.ocr,dest.blob))",
-                    params![id, new_id]
+                    params![id, new_id, edits, store::EDIT_PIN, store::EDIT_LABEL]
                 )? == 1,
                 "replacement content mismatch"
             );
@@ -468,14 +466,14 @@ impl Store {
         }
         tx.execute("DELETE FROM versions WHERE id=?", [id])?;
         tx.execute("DELETE FROM pending WHERE id=?", [id])?;
-        queue(&tx, &new_id, "put")?;
+        store::queue_put(&tx, &new_id, edits.unwrap_or(store::EDIT_ALL))?;
         tx.commit()?;
         self.grants.remove(id);
         Ok(())
     }
 
-    /// The relay expired the ID or no longer has it. A pending edit that this
-    /// device still keeps (a pin, a label, or a repeated copy that moved it to
+    /// The relay expired the ID or no longer has it. A pending edit (not a
+    /// plain republication) that this device still keeps (a pin, a label, or a repeated copy that moved it to
     /// the top) republishes it under a replacement ID. Otherwise the clip
     /// expires locally once local retention allows, after the archive check
     /// in `maintain` where an archive keeps it.
@@ -485,7 +483,7 @@ impl Store {
             .db
             .query_row(
                 "SELECT blob FROM clips JOIN pending USING(id)
-                 WHERE id=?1 AND syncable AND op='put'
+                 WHERE id=?1 AND syncable AND op='put' AND coalesce(edits,1)!=0
                  AND (pinned OR label!='' OR ?2=0 OR created>?3)",
                 params![id, days, now() - days * DAY],
                 |r| r.get::<_, bool>(0),
@@ -552,7 +550,7 @@ impl Store {
                 .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
                 .exists([id])?
             {
-                queue(tx, id, "delete")?;
+                store::queue_delete(tx, id)?;
             }
             tx.execute(
                 "INSERT OR REPLACE INTO withdrawals SELECT id,nonce FROM pending WHERE id=?",
@@ -596,7 +594,7 @@ impl Store {
         Self::move_clip(&tx, &self.blobs, id, &new_id, blob)?;
         tx.execute("DELETE FROM pending WHERE id=?", [id])?;
         tx.execute("DELETE FROM withdrawals WHERE id=?", [id])?;
-        queue(&tx, &new_id, "put")?;
+        store::queue_put(&tx, &new_id, store::EDIT_ALL)?;
         tx.commit()?;
         self.grants.remove(id);
         Ok(())
@@ -647,17 +645,14 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in gone {
             if restore {
-                // Upload what the restored relay lost. A retime is never
-                // reissued under a new ID, so it cannot revive a deletion.
+                // Upload what the restored relay lost. Without an edit it is
+                // never reissued under a new ID, so it cannot revive a deletion.
                 let local = self
                     .db
                     .prepare("SELECT 1 FROM clips WHERE id=? AND syncable")?
                     .exists([&id])?;
                 if local {
-                    self.db.execute(
-                        "INSERT OR IGNORE INTO pending VALUES(?,'retime',?)",
-                        params![id, Uuid::new_v4().to_string()],
-                    )?;
+                    store::queue_put(&self.db, &id, 0)?;
                 }
             } else {
                 match self.retired(root, &id) {
@@ -693,11 +688,10 @@ impl Store {
             // Whatever was set aside for this ID is older than this version.
             tx.execute("DELETE FROM unapplied WHERE id=?", [&upload.id])?;
             if upload.cipher.is_some() {
-                let (pinned, label) = upload.fields.clone().unzip();
                 tx.execute(
-                    "INSERT INTO versions(id,nonce,pinned,label) VALUES(?1,?2,?3,?4)
-                     ON CONFLICT(id) DO UPDATE SET nonce=?2,pinned=?3,label=?4,stale=0,received=0",
-                    params![upload.id, upload.nonce, pinned, label],
+                    "INSERT INTO versions(id,nonce) VALUES(?1,?2)
+                     ON CONFLICT(id) DO UPDATE SET nonce=?2,stale=0,received=0",
+                    params![upload.id, upload.nonce],
                 )?;
             } else {
                 tx.execute("DELETE FROM versions WHERE id=?", [&upload.id])?;
@@ -859,7 +853,6 @@ impl Store {
             return Ok(None);
         };
         let mut retention = (false, 0, 0);
-        let mut fields = None;
         let cipher = if op == "delete" {
             None
         } else {
@@ -872,9 +865,6 @@ impl Store {
                 self.db
                     .query_row("SELECT grace FROM clips WHERE id=?", [&id], |r| r.get(0))?;
             value["grace"] = json!(grace);
-            let pinned = value["pinned"].as_bool().context("missing pin state")?;
-            let label = s(&value, "label").to_owned();
-            fields = Some((pinned, label));
             let bound = retention_of(&value);
             if let Retention::V2 {
                 keep,
@@ -900,7 +890,6 @@ impl Store {
             nonce,
             cipher,
             retention,
-            fields,
         }))
     }
 
@@ -979,7 +968,7 @@ impl Store {
             .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
             .exists([id])?
         {
-            queue(&tx, id, "delete")?;
+            store::queue_delete(&tx, id)?;
         }
         // A withdrawn clip still here must recognise this deletion as its own.
         tx.execute(
@@ -1036,14 +1025,16 @@ impl Store {
         );
         let data: Value = serde_json::from_slice(&raw).map_err(|_| set_aside("malformed"))?;
         drop(raw);
-        let pending: Option<String> = self
+        let pending: Option<(String, Option<i64>)> = self
             .db
-            .query_row("SELECT op FROM pending WHERE id=?", [id], |r| r.get(0))
+            .query_row("SELECT op,edits FROM pending WHERE id=?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
         validate_clip(&data, id, retention)?;
         // A local deletion is on its way and wins.
-        if pending.as_deref() == Some("delete") {
-            return self.record_version(id, nonce, None);
+        if pending.as_ref().is_some_and(|(op, _)| op == "delete") {
+            return self.record_version(id, nonce);
         }
         let exists = self.has_clip(id)?;
         if !exists && self.has_clip(&replacement_id(root, id))? {
@@ -1057,26 +1048,44 @@ impl Store {
         // sooner, and like captures they are never in the future.
         let remote_created = data["created"].as_i64().unwrap_or(0).min(now());
         let (pinned, label, grace) = if exists {
-            let (pinned, label, grace, base_pinned, base_label) = self.db.query_row(
-                "SELECT c.pinned,c.label,c.grace,v.pinned,v.label
-                 FROM clips c LEFT JOIN versions v USING(id) WHERE c.id=?",
+            let (pinned, label, grace) = self.db.query_row(
+                "SELECT pinned,label,grace FROM clips WHERE id=?",
                 [id],
                 |r| {
                     Ok((
                         r.get::<_, bool>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
-                        r.get::<_, Option<bool>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
                     ))
                 },
             )?;
-            if pending.as_deref() == Some("put") {
-                (
-                    merge(pinned, base_pinned, remote_pinned),
-                    merge(label, base_label, remote_label.clone()),
-                    grace.max(remote_grace),
-                )
+            if let Some((_, edits)) = pending {
+                // Each field keeps the local value only if the queued upload
+                // changes it. An upload queued before intents were recorded
+                // never drops a pin or an incoming label.
+                let (pinned, label) = match edits {
+                    Some(edits) => (
+                        if edits & store::EDIT_PIN != 0 {
+                            pinned
+                        } else {
+                            remote_pinned
+                        },
+                        if edits & store::EDIT_LABEL != 0 {
+                            label
+                        } else {
+                            remote_label.clone()
+                        },
+                    ),
+                    None => (
+                        pinned || remote_pinned,
+                        if remote_label.is_empty() {
+                            label
+                        } else {
+                            remote_label.clone()
+                        },
+                    ),
+                };
+                (pinned, label, grace.max(remote_grace))
             } else if self.setting("restore")?.is_some() {
                 // A restored relay may hand back a version older than this
                 // device's. It never removes a pin or label; the merged state
@@ -1089,8 +1098,17 @@ impl Store {
                         label
                     },
                 );
-                if merged != (remote_pinned, remote_label.clone()) {
-                    queue(&self.db, id, "put")?;
+                let edits = if merged.0 == remote_pinned {
+                    0
+                } else {
+                    store::EDIT_PIN
+                } | if merged.1 == remote_label {
+                    0
+                } else {
+                    store::EDIT_LABEL
+                };
+                if edits != 0 {
+                    store::queue_put(&self.db, id, edits)?;
                 }
                 (merged.0, merged.1, grace.max(remote_grace))
             } else {
@@ -1114,19 +1132,16 @@ impl Store {
         // The relay holds a live version again, so an earlier expiry is void.
         tx.execute("DELETE FROM tombstones WHERE id=? AND NOT manual", [id])?;
         tx.commit()?;
-        self.record_version(id, nonce, Some((remote_pinned, remote_label)))
+        self.record_version(id, nonce)
     }
 
-    /// Remember the relay's version and, when known, its pin and label as
-    /// the base for merging the next local edit.
-    fn record_version(&self, id: &str, nonce: &str, fields: Option<(bool, String)>) -> Result<()> {
-        let (pinned, label) = fields.unzip();
+    /// Remember the relay's current version, the one the next upload replaces.
+    fn record_version(&self, id: &str, nonce: &str) -> Result<()> {
         self.db.execute(
-            "INSERT INTO versions(id,nonce,pinned,label) VALUES(?1,?2,?3,?4)
+            "INSERT INTO versions(id,nonce) VALUES(?1,?2)
              ON CONFLICT(id) DO UPDATE SET stale=0,
-               received=CASE WHEN nonce=?2 THEN received ELSE 0 END,
-               nonce=?2,pinned=?3,label=?4",
-            params![id, nonce, pinned, label],
+               received=CASE WHEN nonce=?2 THEN received ELSE 0 END,nonce=?2",
+            params![id, nonce],
         )?;
         Ok(())
     }

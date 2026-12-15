@@ -1,5 +1,10 @@
 -- Sync review fixes. Version 5.
 
+-- Fields a queued upload changes (1 date, 2 pin, 4 label). In a merge with a
+-- concurrent remote version the others take the remote value. NULL for
+-- uploads queued before: they merge without dropping a pin or label.
+ALTER TABLE pending ADD COLUMN edits INTEGER;
+
 -- Clips withdrawn from the relay while this device keeps them (made private).
 -- nonce is that of the signed deletion this device sent: its own echo leaves
 -- the local copy alone, any other deletion of the ID still removes it.

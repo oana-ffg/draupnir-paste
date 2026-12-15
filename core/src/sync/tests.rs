@@ -1767,6 +1767,75 @@ fn a_failed_first_contact_keeps_the_earlier_binding() -> Result<()> {
 }
 
 #[test]
+fn an_upload_queued_before_intents_never_drops_an_incoming_pin() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Board"}))?;
+    a.sync()?;
+    // A repeated copy queued by the earlier version, without its intent.
+    b.native("capture", text("old"))?;
+    b.execute_sql("UPDATE pending SET edits=NULL", []);
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(node.query::<bool>("SELECT pinned FROM clips"));
+        assert_eq!(node.query::<String>("SELECT label FROM clips"), "Board");
+    }
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn a_repeated_copy_merges_only_its_date_into_a_peers_pin() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.native("capture", text("old"))?;
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(node.query::<bool>("SELECT pinned FROM clips"));
+        assert!(node.query::<i64>("SELECT created FROM clips") > now() - 60);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reissued_repeat_never_unpins_a_peers_reissued_pin() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    a.native("retention", json!({"days":30}))?;
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-40*DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(relay.row(&id).unwrap().expired);
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    b.native("capture", text("old"))?;
+    b.sync()?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    for node in [&a, &b] {
+        assert!(node.query::<bool>("SELECT pinned FROM clips"));
+        assert_eq!(node.query::<String>("SELECT id FROM clips"), replacement);
+    }
+    assert!(relay.row(&replacement).unwrap().keep);
+    Ok(())
+}
+
+#[test]
 fn concurrent_pin_and_label_merge_after_a_conflict() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
@@ -2095,25 +2164,27 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
     )?;
     migrate::apply(&mut db, &path)?;
     let versions = db
-        .prepare("SELECT id,nonce,received,pinned,label FROM versions ORDER BY id")?
+        .prepare("SELECT id,nonce,received FROM versions ORDER BY id")?
         .query_map([], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
-                r.get::<_, Option<bool>>(3)?,
-                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     assert_eq!(
         versions,
-        [
-            ("a".into(), "n1".into(), 1, None, None),
-            ("b".into(), "n2".into(), 0, None, None)
-        ]
+        [("a".into(), "n1".into(), 1), ("b".into(), "n2".into(), 0)]
     );
-    queue(&db, "d", "delete")?;
+    // An upload queued by protocol v1 has no recorded intent.
+    assert_eq!(
+        db.query_row("SELECT edits FROM pending WHERE id='c'", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?,
+        None
+    );
+    store::queue_delete(&db, "d")?;
     assert_eq!(
         db.query_row("SELECT count(*) FROM pending", [], |r| r.get::<_, i64>(0))?,
         2

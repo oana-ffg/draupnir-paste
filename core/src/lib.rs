@@ -18,7 +18,7 @@ use std::{
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
-use store::{Store, queue};
+use store::Store;
 use zeroize::Zeroize;
 
 const DAY: i64 = 86400;

@@ -437,13 +437,13 @@ fn remove_clip(
         db.execute("DELETE FROM clips WHERE id=?", [id])?;
         db.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         if publish && syncable {
-            store::queue(db, id, "delete")?;
+            store::queue_delete(db, id)?;
         }
     }
     if purge && db.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
         removed.push(archive_path(archive.context("archive unconfigured")?, id));
         if publish && clip.is_none() {
-            store::queue(db, id, "delete")?;
+            store::queue_delete(db, id)?;
         }
     }
     for path in &removed {
