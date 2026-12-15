@@ -69,7 +69,10 @@ internal sealed class Problems(TimeProvider clock)
                     }
                     foreach (var item in existing)
                     {
-                        if (items.Any(p => p.Key == item.Key)) continue;
+                        // The drawer and tray were constructed before the journal
+                        // opened. Their live checks already ran for this process.
+                        if (item.Key is "tray" or "tray-badge" or "capture-exclusion" or "hotkey-old" or "update-recovery" ||
+                            items.Any(p => p.Key == item.Key)) continue;
                         items.Add(new(item.Key, item.Code, item.Message, Dismiss(item.Key), item.Since, item.Failure));
                         if (item.Count > 0) tallies[item.Key] = item.Count;
                         if (item.Announced) announced.Add(item.Key);
@@ -176,8 +179,8 @@ internal sealed class Problems(TimeProvider clock)
 
     // Delete, vaultMove and paths can all leave file removals for maintenance.
     // These are partial reports. Only maintain can declare the backlog clear.
-    internal void Cleanup(IEnumerable<(string Code, string Message)> issues) =>
-        ReportGroup("maintain", issues, partial: true);
+    internal void Cleanup(string source, IEnumerable<(string Code, string Message)> issues) =>
+        ReportGroup("maintain:cleanup:" + source, issues, partial: true);
 
     // Make the problems of one core reply (open, maintain, sync) the current set for that operation:
     // each stays listed until a later reply of the same operation no longer contains it. A problem

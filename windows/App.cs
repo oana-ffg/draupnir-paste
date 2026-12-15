@@ -481,6 +481,7 @@ internal sealed class App : Application
             {
                 await MaintainAsync();
                 await Identity.RegisterAsync();
+                Problems.Clear("services");
             }
         }
         catch (Exception ex)

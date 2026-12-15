@@ -31,6 +31,17 @@ internal static class IncidentTests
                 return problems;
             }
             var log = Restart();
+            log.ReportGroup("maintain", [(CoreCode.StorageUnavailable, "drive absent")]);
+            log.Cleanup("delete", [(CoreCode.StorageUnavailable, "pending removal")]);
+            log.Cleanup("paths", [(CoreCode.StorageUnavailable, "pending move")]);
+            log.ReportGroup("sync", [(CoreCode.StorageUnavailable, "remote item")]);
+            Require(log.Current.Count == 4, "Cleanup cannot replace a full maintenance observation or a sync issue");
+            log.ReportGroup("maintain", []);
+            Require(log.Current.Single().Message == "remote item", "Full maintenance resolves only maintenance and cleanup");
+            log.ReportGroup("sync", []);
+            log.Report("tray", CoreCode.Error, "unavailable");
+            log = Restart();
+            Require(log.Current.Count == 0, "Prior startup faults cannot override this launch’s successful tray check");
             log.Targeting("Synthetic tracker failure");
             Require(log.Current.Single().Action == null, "Unknown agent targeting stays visible while the tracker is unavailable");
             log = Restart();

@@ -1180,7 +1180,7 @@ internal partial class Drawer : Window
     {
         if (!App.VaultReady) throw new InvalidOperationException("The Sensitive Vault is unavailable. Check Problems in Settings.");
         var moved = await Core.CallAsync(new { op = "vaultMove", id }, Session);
-        App.Problems.Cleanup(moved.Problems());
+        App.Problems.Cleanup("vaultMove", moved.Problems());
         await ChangedAsync();
         Status.Text = "Moved to the Sensitive Vault.";
     }

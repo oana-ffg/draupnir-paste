@@ -108,6 +108,7 @@ internal static class Dialogs
             if (Disclosure.Check(sensitive, () => Protect(new WindowInteropHelper(dialog).EnsureHandle())) is { } warning)
                 App.Problems.Report("dialog-exclusion", CoreCode.Error, "Confirmations may appear in screenshots. " + warning,
                     App.Problems.Dismiss("dialog-exclusion"));
+            else App.Problems.Clear("dialog-exclusion");
         }
         catch { dialog.Close(); throw; }
         return (dialog, stack);

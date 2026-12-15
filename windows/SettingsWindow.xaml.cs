@@ -38,7 +38,11 @@ internal partial class SettingsWindow : Window
         this.drawer = drawer;
         InitializeComponent();
         // Kept out of screenshots, as on macOS.
-        try { Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle()); }
+        try
+        {
+            Dialogs.Protect(new WindowInteropHelper(this).EnsureHandle());
+            App.Problems.Clear("settings-exclusion");
+        }
         catch (InvalidOperationException ex)
         {
             App.Problems.Report("settings-exclusion", CoreCode.Error, "Settings can appear in screenshots. " + ex.Message,
@@ -519,7 +523,7 @@ internal partial class SettingsWindow : Window
         try
         {
             var problems = await StoragePaths.ApplyAsync(after.Blobs, after.Archive, command);
-            App.Problems.Cleanup(problems);
+            App.Problems.Cleanup("paths", problems);
             cleanup = string.Join(" ", problems.Select(problem => problem.Message));
         }
         catch (Exception ex)
