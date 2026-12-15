@@ -1369,7 +1369,23 @@ impl Store {
                 metadata.as_deref(),
             ),
             Payload::Blob(_) => self.apply(root, &id, &nonce, retention, None, metadata.as_deref()),
-            Payload::Lost => Err(set_aside("missing_blob")),
+            Payload::Lost => {
+                // A rescan may discover that a previously applied object
+                // disappeared. Keep the CAS nonce for a full repair. Merely
+                // seeing a nonce in quarantine never proves we applied it.
+                let known = self.db.execute(
+                    "UPDATE versions SET stale=0,content=NULL
+                     WHERE id=?1 AND nonce=?2
+                     AND EXISTS(SELECT 1 FROM clips WHERE id=?1 AND syncable AND NOT private)
+                     AND NOT EXISTS(SELECT 1 FROM unapplied WHERE id=?1)",
+                    params![id, nonce],
+                )?;
+                if known == 1 {
+                    Ok(())
+                } else {
+                    Err(set_aside("missing_blob"))
+                }
+            }
             Payload::TransferFailed => Err(set_aside(TRANSFER)),
             Payload::Malformed => Err(set_aside("malformed")),
             Payload::Expired => self.retired(root, &id),

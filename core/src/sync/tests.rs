@@ -3649,3 +3649,46 @@ fn stuck_conflicts_back_off_and_allow_overdue_clear() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn lost_object_repairs_only_from_an_already_applied_version() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let image = photo(&"frame ".repeat(7500));
+    let id = a.capture(image.clone());
+    a.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    // R2 loses the object; suppose A upgraded from v1 (content=NULL) or had a rescan after 410.
+    relay.state.borrow_mut().objects.remove(&key);
+    a.execute_sql("UPDATE versions SET content=NULL WHERE id=?", [&id]);
+    a.store(|s| s.rescan())?;
+    a.sync()?;
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM unapplied WHERE reason='missing_blob'"),
+        0
+    );
+    // A still has the intact local clip and attachment, and edits it to trigger repair.
+    a.native("edit", json!({"id":id,"pinned":true,"label":"Keep"}))?;
+    a.sync()?;
+
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
+    assert!(relay.row(&id).unwrap().keep);
+    let b = Node::joined(&relay, &a, "Peer");
+    b.sync()?;
+    assert_eq!(b.store.borrow().full(&id)?["data"], image["data"]);
+    // No repair from a different local version, even after another rescan.
+    let mut state = relay.state.borrow_mut();
+    let row = state.history.get_mut(&id).unwrap();
+    row.nonce = Uuid::new_v4().to_string();
+    let lost = row.object.clone().unwrap();
+    state.objects.remove(&lost);
+    drop(state);
+    for _ in 0..2 {
+        a.store(|s| s.rescan())?;
+        assert_eq!(a.sync()?["quarantined"], 1);
+    }
+    a.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().keep);
+    Ok(())
+}
