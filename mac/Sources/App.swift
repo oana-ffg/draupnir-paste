@@ -89,6 +89,9 @@ final class App: NSObject, NSApplicationDelegate {
         return window
     }
     lazy var thumbnails = Thumbnails()
+    lazy var vault = VaultSession { reason, cancelled, unlocked in
+        authenticate(reason, cancelled: cancelled, completion: unlocked)
+    }
     lazy var cloud: Cloud = {
         let cloud = Cloud(self)
         cloud.changed = { [weak self] in self?.settingsWindow?.syncChanged() }
@@ -138,15 +141,19 @@ final class App: NSObject, NSApplicationDelegate {
 
     private func captured(_ result: Result<JSON, Error>) {
         do {
-            // Say where a copy went when it is not ordinary history, so it never just disappears.
-            switch try result.get().string("class") {
-            case "private": status("Kept on this Mac only, as a possible secret.")
-            case "secret": status("Moved to the Sensitive Vault.")
-            default: break
-            }
+            announce(try result.get())
             historyChanged()
         } catch {
             skip(error.localizedDescription)
+        }
+    }
+
+    /// Say where a new clip went when it is not ordinary history, so it never just disappears.
+    func announce(_ capture: JSON) {
+        switch capture.string("class") {
+        case "private": status("Kept on this Mac only, as a possible secret.")
+        case "secret": status("Moved to the Sensitive Vault.")
+        default: break
         }
     }
 
@@ -296,6 +303,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        drawer?.quitting()
         if ready { io.stop() }
     }
 
@@ -304,7 +312,10 @@ final class App: NSObject, NSApplicationDelegate {
         return true
     }
 
-    @objc private func lock() { drawer?.hide() }
+    @objc private func lock() {
+        drawer?.hide()
+        vault.end()
+    }
     @objc private func resume() { maintain(); cloud.syncNow() }
 
     /// Hourly, and again at once while the core has more to do. Each call is
