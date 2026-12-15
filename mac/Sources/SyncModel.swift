@@ -90,6 +90,17 @@ struct SyncDevice: Equatable {
 
     var name: String { (label ?? "Unnamed device") + (current ? " (this Mac)" : "") }
 
+    /// The start of the device id: enough to tell two devices with the same name apart.
+    var shortID: String { String(id.prefix(8)) }
+
+    var revokeTitle: String { current ? "Revoke this Mac (\(shortID))?" : "Revoke \(label ?? "Unnamed device") (\(shortID))?" }
+
+    var revokeMessage: String {
+        current ? "This Mac stops syncing and forgets the pairing. Its local history stays. "
+            + "To sync again, pair it with a new code from another device."
+            : "It can no longer sync with your history. What it already downloaded stays on it."
+    }
+
     /// The relay records the last contact to the hour.
     func seen(now: Date) -> String {
         guard let lastSeen else { return "Last seen: not recorded" }
@@ -117,6 +128,13 @@ enum Pairing {
             throw Failure("The pairing code names a relay that is not an HTTPS address.")
         }
         return url
+    }
+
+    /// The device id in a stored configuration, for enrolling it on the relay.
+    static func device(of config: String) throws -> String {
+        guard let info = try? JSONSerialization.jsonObject(with: Data(config.utf8)) as? JSON,
+              let device = info["deviceId"] as? String, !device.isEmpty else { throw Failure("The stored sync configuration has no device id.") }
+        return device
     }
 
     /// Minutes and seconds left, for the pairing code's countdown.

@@ -22,6 +22,10 @@ final class FakeKeychain {
         set { memory.items = newValue }
     }
     var unreadable: Set<Keychain.Account> = []
+    /// Adding, setting or deleting these fails.
+    var unwritable: Set<Keychain.Account> = []
+    /// Called before every read, on the reading thread.
+    var onRead: (Keychain.Account) -> Void = { _ in }
 
     var tags: [Keychain.Account: String] {
         get { memory.tags }
@@ -32,8 +36,22 @@ final class FakeKeychain {
         var store = memory.store
         let read = store.readData
         store.readData = { [self] account, context in
+            onRead(account)
             if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
             return try read(account, context)
+        }
+        let (add, set, delete) = (store.add, store.set, store.delete)
+        store.add = { [self] account, value, tag in
+            if unwritable.contains(account) { throw Failure("Keychain • simulated write failure") }
+            try add(account, value, tag)
+        }
+        store.set = { [self] account, value in
+            if unwritable.contains(account) { throw Failure("Keychain • simulated write failure") }
+            try set(account, value)
+        }
+        store.delete = { [self] account in
+            if unwritable.contains(account) { throw Failure("Keychain • simulated write failure") }
+            try delete(account)
         }
         return store
     }
@@ -56,10 +74,12 @@ final class FakeKeychain {
 }
 
 /// A profile in `directory` with keys from `keychain`, as the probe's but with a given Secure Enclave.
+/// Notifications go to `notify` instead of the system.
 func testProfile(_ directory: URL, keychain: FakeKeychain = FakeKeychain(),
-                 enclave: Startup.Prepare? = nil) -> Profile {
+                 enclave: Startup.Prepare? = nil, notify: @escaping (String) -> Void = { _ in }) -> Profile {
     Profile(directory: directory, preferences: .memory(), keys: keychain.store, enclave: enclave,
-            pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)), probe: false)
+            pasteboard: NSPasteboard(name: .init("org.draupnir.test." + UUID().uuidString)),
+            notify: { message, _ in notify(message) }, probe: false)
 }
 
 /// A blank PNG.

@@ -4,9 +4,19 @@ import AppKit
 /// Every sync operation runs on one serial queue, so a request from Settings
 /// waits for a running sync instead of failing, and a timed sync never
 /// overlaps another. Sync runs when the drawer opens, about 2 s after a local
-/// change and every 60 s while it is on.
+/// change and every 60 s while it is on, but never before the relay allows or
+/// a failure's backoff ends.
+///
+/// Pairing, joining, forgetting, revoking this Mac and turning sync off each
+/// advance `epoch` before they start, so a request queued earlier never runs
+/// afterwards. Transitions that change several Keychain items record their
+/// intent first (`CloudRecord`), so one that stops half way is offered again,
+/// also after a relaunch, instead of being forgotten.
 final class Cloud {
     enum State: Equatable {
+        /// The Keychain could not say whether this Mac is paired or sync is
+        /// on. Nothing reaches the relay and maintenance waits.
+        case unknown
         /// No credentials on this Mac.
         case unpaired
         /// Paired; sync is off.
@@ -14,35 +24,74 @@ final class Cloud {
         case on
         /// The relay rejected this device's credentials. Sync stops until the pairing is forgotten.
         case revoked
+        /// A transition stopped half way.
+        case cleanup(Cleanup)
     }
+
+    enum Cleanup: Equatable {
+        /// Forgetting the pairing did not finish; the credentials may still be here.
+        case forget
+        /// This Mac paired, but its credential could not be stored. It is kept in memory meanwhile.
+        case store
+    }
+
+    /// A request queued before a transition, which therefore never ran.
+    struct Superseded: Error {}
 
     /// Shown in Settings, word for word on every platform.
     static let explanation = "Sync history between your devices (end-to-end encrypted). Copies from your other "
         + "devices appear in this drawer. Sensitive Vault items, possible secrets, local files and agent slots "
         + "never leave this device."
 
+    /// The wait after `busy`: another sync call held the core for a moment.
+    static let contention: TimeInterval = 5
+
     private unowned let app: App
     private let network = DispatchQueue(label: "Draupnir.cloud", qos: .utility)
+    private let epoch = Epoch()
+    private let now: () -> Date
     private var timer: Timer?
     private var syncing = false
     /// The drawer opened or history changed while a sync ran.
     private var again = false
     /// The wait after a failed sync: 30 s, doubling to 15 minutes.
     private var backoff: TimeInterval = 0
+    /// The earliest time this account may sync: the relay's `retryAfter` or the backoff.
+    private var notBefore: Date?
     private var lastSynced: Date?
-    private(set) var state = State.unpaired
+    /// A credential `bootstrap` or `join` returned that could not be stored (`Cleanup.store`).
+    private var unstored: CloudRecord.Pending?
+    private(set) var state = State.unknown
+    /// The stored credential was set up on this Mac, and the relay has not accepted it yet.
+    private(set) var enrolling = false
+    /// A transition is running; Settings disables its actions meanwhile.
+    private(set) var transitioning = false
     /// Called after `state` or `status` changes, to redraw Settings.
     var changed: () -> Void = {}
+    /// Called after this Mac joined or revoked a device, so a device list on screen loads again.
+    var devicesChanged: () -> Void = {}
     var enabled: Bool { state == .on }
+    /// Whether maintenance may treat sync as on; nil while that is unknown,
+    /// so maintenance waits instead of expiring what sync may still need.
+    var maintenance: Bool? { state == .unknown ? nil : enabled }
+    /// When the next timed sync runs.
+    var nextSync: Date? { timer?.fireDate }
     private var keys: KeyStore { app.profile.keys }
 
-    init(_ app: App) { self.app = app }
+    init(_ app: App, now: @escaping () -> Date = Date.init) {
+        self.app = app
+        self.now = now
+    }
 
     var status: String {
         switch state {
+        case .unknown: return "Sync is paused because its settings could not be read."
         case .unpaired: return "Not paired. Set up the first device, or join with a pairing code from a paired device."
+        case .off where enrolling: return "Paired. Sync is off. Enroll this Mac on your relay, then turn sync on."
         case .off: return "Paired. Sync is off."
         case .revoked: return "This device was revoked, so sync has stopped. Forget the pairing to pair it again."
+        case .cleanup(.forget): return "Forgetting the pairing on this Mac did not finish."
+        case .cleanup(.store): return "This Mac paired, but its credential could not be saved in the Keychain."
         case .on:
             if syncing { return "Syncing…" }
             if let failure = app.problems.entries[.sync]?.first { return failure.message }
@@ -51,15 +100,34 @@ final class Cloud {
         }
     }
 
-    /// Read whether this Mac is paired and sync is on. When the Keychain
-    /// cannot say, sync stays off and the Problems list says why.
+    /// Read whether this Mac is paired, how far its last transition got and
+    /// whether sync is on. When the Keychain cannot say, the state is
+    /// unknown and nothing is written.
     func restore() {
         do {
-            let paired = try keys.read(.cloud) != nil
-            set(!paired ? .unpaired : try keys.read(.cloudEnabled) == "enabled" ? .on : .off)
+            guard let config = try keys.read(.cloud) else {
+                enrolling = false
+                app.problems.clear(.sync)
+                return set(.unpaired)
+            }
+            let tag = KeyItem.tag(of: config)
+            // A record about an earlier credential does not apply.
+            let record = try keys.read(.cloudState).map { try CloudRecord(stored: $0) }.flatMap { $0.tag == tag ? $0 : nil }
+            enrolling = record?.mark == .enrolling
+            switch record?.mark {
+            case .revoked?: revoked(record: false)
+            case .forgetting?: stopped(.forget)
+            case .enrolling?, nil:
+                let enabled = try keys.read(.cloudEnabled)
+                app.problems.clear(.sync)
+                // "enabled" is what versions before per-credential records stored.
+                set(enabled == tag || enabled == "enabled" ? .on : .off)
+            }
         } catch {
-            set(.off)
-            app.problems.report(.sync, code: "error", "Sync is off because its setting could not be read. \(error.localizedDescription)")
+            stop()
+            set(.unknown)
+            app.problems.report(.sync, code: "error", "Sync is paused because its settings could not be read. "
+                                + error.localizedDescription, action: .init(title: "Try Again") { [weak self] in self?.app.resume() })
         }
     }
 
@@ -68,18 +136,21 @@ final class Cloud {
     /// The drawer opened or the Mac woke.
     func syncNow() { schedule(0) }
 
-    /// History changed on this Mac. While sync is failing, the backoff decides.
-    func modified() { if backoff == 0 { schedule(SyncReport.soon) } }
+    /// History changed on this Mac.
+    func modified() { schedule(SyncReport.soon) }
 
+    /// Sync after `delay`, but not before `notBefore`.
     private func schedule(_ delay: TimeInterval) {
         guard state == .on else { return }
         if syncing {
             again = true
             return
         }
-        if let timer, timer.fireDate.timeIntervalSinceNow <= delay { return }
+        var fire = now().addingTimeInterval(delay)
+        if let notBefore, notBefore > fire { fire = notBefore }
+        if let timer, timer.fireDate <= fire { return }
         timer?.invalidate()
-        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+        let timer = Timer(fire: fire, interval: 0, repeats: false) { [weak self] _ in
             self?.timer = nil
             self?.sync()
         }
@@ -93,47 +164,97 @@ final class Cloud {
         syncing = true
         again = false
         changed()
-        request("sync") { [weak self] result in
+        let started = epoch.current
+        request("sync", epoch: started) { [weak self] result in
             guard let self else { return }
             self.syncing = false
             // Turned off, forgotten or revoked meanwhile.
-            guard self.state == .on else { return self.changed() }
-            do {
-                let report = try SyncReport(result.get(), now: .now)
-                self.backoff = 0
-                self.lastSynced = .now
-                self.app.problems.clear(.sync)
-                self.app.problems.set(.syncReport, report.problems)
-                self.app.drawer?.changed()
-                self.changed()
-                self.schedule(report.delay(changedMeanwhile: self.again))
-            } catch {
-                self.syncFailed(error)
-            }
+            guard started == self.epoch.current, self.state == .on else { return self.changed() }
+            self.synced(result)
+        }
+    }
+
+    /// What a sync that ran while sync was on returned.
+    func synced(_ result: Result<JSON, Error>) {
+        // The sync that just ended replaces any sync planned before it.
+        timer?.invalidate()
+        timer = nil
+        do {
+            let report = try SyncReport(result.get(), now: now())
+            backoff = 0
+            notBefore = report.retryAfter.map { now().addingTimeInterval($0) }
+            lastSynced = now()
+            if enrolling { enrolled() }
+            app.problems.clear(.sync)
+            app.problems.set(.syncReport, report.problems)
+            app.drawer?.changed()
+            changed()
+            schedule(report.delay(changedMeanwhile: again))
+        } catch {
+            syncFailed(error)
         }
     }
 
     private func syncFailed(_ error: Error) {
-        if error.coreCode == .unauthorized { return revoked() }
+        switch error.coreCode {
+        case .unauthorized? where !enrolling:
+            return revoked(record: true)
+        case .busy?:
+            // Not a failure of this account: try again shortly, without backing off.
+            changed()
+            return schedule(Cloud.contention)
+        default:
+            break
+        }
         backoff = min(max(30, backoff * 2), 900)
-        app.problems.report(.sync, code: error.coreCode?.rawValue ?? "error", "Sync failed: \(error.localizedDescription)")
+        notBefore = now().addingTimeInterval(backoff)
+        if error.coreCode == .unauthorized {
+            // Expected until the relay's owner enrolls this Mac, so not the urgent `unauthorized`.
+            app.problems.report(.sync, code: "error", "The relay has not accepted this Mac yet. Enroll it on your relay "
+                                + "(Settings › Sync › Show Enrollment Details).")
+        } else {
+            app.problems.report(.sync, code: error.coreCode?.rawValue ?? "error", "Sync failed: \(error.localizedDescription)")
+        }
         changed()
         schedule(backoff)
     }
 
-    private func revoked() {
+    /// The relay rejected this Mac. With `record`, the Keychain remembers it
+    /// for this credential, so a relaunch does not try again.
+    private func revoked(record: Bool) {
+        epoch.advance()
         stop()
+        if record {
+            do {
+                if let config = try keys.read(.cloud) {
+                    try keys.set(.cloudState, CloudRecord(.revoked, tag: KeyItem.tag(of: config)).stored)
+                }
+            } catch {
+                app.problems.report(.history, code: "error", "Draupnir could not record that this Mac was revoked, so it "
+                                    + "tries to sync again after a restart. \(error.localizedDescription)")
+            }
+        }
         set(.revoked)
         app.problems.clear(.syncReport)
-        app.problems.report(.sync, code: CoreError.Code.unauthorized.rawValue,
-                            "This device was revoked, so sync has stopped.",
+        app.problems.report(.sync, code: CoreError.Code.unauthorized.rawValue, "This device was revoked, so sync has stopped.",
                             action: .init(title: "Forget Pairing…") { [weak self] in self?.forget() })
     }
 
+    /// The relay answered this Mac's credential, so it is enrolled.
+    private func enrolled() {
+        enrolling = false
+        do { try keys.delete(.cloudState) } catch {
+            app.problems.report(.history, code: "error", "Draupnir could not record that this Mac is enrolled on the relay. "
+                                + error.localizedDescription)
+        }
+    }
+
+    /// Stop timed syncs. `notBefore` stays: it belongs to the account.
     private func stop() {
         timer?.invalidate()
         timer = nil
         backoff = 0
+        again = false
     }
 
     private func set(_ state: State) {
@@ -143,33 +264,50 @@ final class Cloud {
 
     // MARK: Requests
 
-    /// Run a sync operation after any running one. The stored configuration
-    /// is added for operations that need it; `then` runs on the sync queue
-    /// with the reply, before `completion` runs on the main thread.
-    private func request(_ op: String, _ fields: JSON = [:], then: @escaping (JSON) throws -> Void = { _ in },
+    /// Run a sync operation with the stored configuration, after the one
+    /// running, unless a transition started since `epoch` was read.
+    /// `completion` runs on the main thread.
+    private func request(_ op: String, _ fields: JSON = [:], epoch started: Int,
                          completion: @escaping (Result<JSON, Error>) -> Void) {
-        let keys = keys
+        let keys = keys, epoch = epoch
         network.async {
             let result = Result { () throws -> JSON in
+                guard started == epoch.current else { throw Superseded() }
+                guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
                 var request = fields
                 request["op"] = op
-                if !["bootstrap", "join", "forgetAccount"].contains(op) {
-                    guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
-                    request["config"] = config
-                }
-                let reply = try Core.call(request)
-                try then(reply)
-                return reply
+                request["config"] = config
+                return try Core.call(request)
             }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
+    /// Run `steps` on the sync queue after the request in flight and instead
+    /// of every request queued before. Timed syncs stop; `done` decides the
+    /// state that follows.
+    private func transition<T>(_ steps: @escaping (KeyStore) throws -> T, done: @escaping (Result<T, Error>) -> Void) {
+        epoch.advance()
+        stop()
+        transitioning = true
+        changed()
+        let keys = keys
+        network.async { [weak self] in
+            let result = Result { try steps(keys) }
+            DispatchQueue.main.async {
+                self?.transitioning = false
+                done(result)
+                self?.changed()
+            }
+        }
+    }
+
     /// The outcome of something the user asked for: a revoked device stops
-    /// syncing; other failures are shown in a dialog.
+    /// syncing; other failures are shown in a dialog. A superseded request
+    /// gave way to the user's own later choice and needs no answer.
     private func finished(_ result: Result<JSON, Error>, then: (JSON) throws -> Void) {
-        do { try then(result.get()) } catch {
-            if error.coreCode == .unauthorized && state != .unpaired { revoked() }
+        do { try then(result.get()) } catch is Superseded {} catch {
+            if error.coreCode == .unauthorized && !enrolling && (state == .on || state == .off) { revoked(record: true) }
             app.alert(error.localizedDescription)
         }
     }
@@ -181,99 +319,205 @@ final class Cloud {
 
     // MARK: What the user does in Settings
 
+    /// Settings › Try Again after the sync settings could not be read.
+    func tryAgain() { app.resume() }
+
     /// Create the first device of a new history on the user's own relay.
     func setUp() {
         authenticate("Set up encrypted history sync") { [weak self] _ in
-            guard let self, self.state == .unpaired else { return }
+            guard let self, self.state == .unpaired, !self.transitioning else { return }
             let input = NSTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
             input.placeholderString = "https://relay.example.org"
             guard confirm("Set up the first device", "Enter the HTTPS address of your own relay (see the Worker’s README).",
                           action: "Continue", accessory: input) else { return }
             let url = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             guard confirm("Create the first device?", "\(url)\n\nSync stays off until you turn it on.", action: "Create") else { return }
-            let keys = self.keys
-            self.request("bootstrap", ["url": url], then: { try keys.add(.cloud, $0.required("config"), nil) }) { [weak self] result in
-                self?.finished(result) { reply in
-                    self?.set(.off)
-                    let fingerprint = label(try reply.required("digest"), 13)
-                    fingerprint.isSelectable = true
-                    fingerprint.sizeToFit()
-                    confirm("Enroll this device", "In your Worker project, run npm run enroll -- \(try reply.required("deviceId")) "
-                            + "and supply this enrollment fingerprint on standard input. Then turn sync on.", accessory: fingerprint)
-                }
-            }
+            self.connect(["op": "bootstrap", "url": url]) { [weak self] in self?.presentEnrollment() }
         }
+    }
+
+    /// The device id and enrollment fingerprint the relay's owner enrolls,
+    /// after authenticating. Neither is secret: enrolling also needs the
+    /// credential, which stays here.
+    func showEnrollment() {
+        authenticate("Show this Mac’s enrollment details") { [weak self] _ in self?.presentEnrollment() }
+    }
+
+    private func presentEnrollment() {
+        do {
+            guard let config = try keys.read(.cloud),
+                  let record = try keys.read(.cloudState).map({ try CloudRecord(stored: $0) }),
+                  record.mark == .enrolling, record.tag == KeyItem.tag(of: config), let fingerprint = record.fingerprint
+            else { throw Failure("This Mac has no enrollment to finish.") }
+            let field = label(fingerprint, 13)
+            field.isSelectable = true
+            field.sizeToFit()
+            confirm("Enroll this device", "In your Worker project, run npm run enroll -- \(try Pairing.device(of: config)) "
+                    + "and supply this enrollment fingerprint on standard input. Then turn sync on.", accessory: field)
+        } catch { app.alert(error.localizedDescription) }
     }
 
     /// Join a history with a pairing code from a paired device.
     func join() {
         authenticate("Join encrypted history sync") { [weak self] _ in
-            guard let self, self.state == .unpaired else { return }
+            guard let self, self.state == .unpaired, !self.transitioning else { return }
             let input = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 420, height: 24))
             guard confirm("Enter a pairing code", "On a paired device, choose Pair Another Device in Draupnir’s sync "
-                          + "settings and copy its pairing code. Paste it here.", action: "Continue", accessory: input) else { return }
+                          + "settings and copy its pairing code. Bring it to this computer over a private channel you trust and "
+                          + "paste it here.", action: "Continue", accessory: input) else { return }
             let code = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             input.stringValue = ""
             let endpoint: String
             do { endpoint = try Pairing.endpoint(of: code) } catch { return self.app.alert(error.localizedDescription) }
             guard confirm("Join the history at this relay?", "\(endpoint)\n\nJoin only a relay you set up yourself. "
                           + "Sync stays off until you turn it on.", action: "Join") else { return }
-            let keys = self.keys
-            // Store the configuration the core returns, never the code.
-            self.request("join", ["config": code], then: { try keys.add(.cloud, $0.required("config"), nil) }) { [weak self] result in
-                self?.finished(result) { _ in
-                    self?.set(.off)
-                    if confirm("This Mac joined your history", "Turn sync on now?", action: "Turn On Sync", cancel: "Not Now") {
-                        self?.turnOn(confirmed: true)
-                    }
+            self.connect(["op": "join", "config": code]) { [weak self] in
+                self?.devicesChanged()
+                if confirm("This Mac joined your history", "Turn sync on now?", action: "Turn On Sync", cancel: "Not Now") {
+                    self?.enable()
                 }
             }
         }
     }
 
-    func turnOn(confirmed: Bool = false) {
-        guard state == .off else { return }
+    /// `bootstrap` or `join`, then store the credential the core returns,
+    /// never the code. A new pairing starts with sync off. When storing
+    /// fails, the credential is kept in memory and Settings offers to save it
+    /// again or forget the pairing. When the history still belongs to an
+    /// earlier pairing (one whose credential was lost), the user may forget
+    /// it first.
+    func connect(_ request: JSON, forgetFirst: Bool = false, then: @escaping () -> Void) {
+        enum Outcome { case stored, unstored(CloudRecord.Pending, Error) }
+        transition({ keys -> Outcome in
+            // Records about an earlier pairing must not apply to this one.
+            try keys.delete(.cloudEnabled)
+            try keys.delete(.cloudState)
+            if forgetFirst { try Core.call(["op": "forgetAccount"]) }
+            let reply = try Core.call(request)
+            let pending = CloudRecord.Pending(config: try reply.required("config"),
+                                              fingerprint: request.string("op") == "bootstrap" ? try reply.required("digest") : nil)
+            do {
+                try pending.store(keys)
+                return .stored
+            } catch { return .unstored(pending, error) }
+        }) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(.stored):
+                self.paired(enrolling: request.string("op") == "bootstrap")
+                then()
+            case .success(.unstored(let pending, let error)):
+                self.unstored = pending
+                self.enrolling = pending.fingerprint != nil
+                self.stopped(.store, error)
+            case .failure(let error) where error.coreCode == .accountMismatch && !forgetFirst:
+                self.restore()
+                guard self.state == .unpaired,
+                      confirm("This Mac’s history belongs to an earlier pairing", "Forget that pairing on this Mac and "
+                              + "continue? Local history stays.", action: "Forget and Continue") else { return }
+                self.connect(request, forgetFirst: true, then: then)
+            case .failure(let error):
+                self.restore()
+                self.app.alert(error.localizedDescription)
+            }
+        }
+    }
+
+    private func paired(enrolling: Bool) {
+        unstored = nil
+        notBefore = nil
+        lastSynced = nil
+        self.enrolling = enrolling
+        app.problems.clear(.sync)
+        app.problems.clear(.syncReport)
+        set(.off)
+    }
+
+    /// Settings › Try Saving Again, after a credential could not be stored.
+    func storeAgain() {
+        guard state == .cleanup(.store), let pending = unstored else { return }
+        do {
+            try pending.store(keys)
+            paired(enrolling: pending.fingerprint != nil)
+        } catch { stopped(.store, error) }
+    }
+
+    /// A transition stopped half way: say so, with the way to finish it.
+    private func stopped(_ cleanup: Cleanup, _ error: Error? = nil) {
+        stop()
+        set(.cleanup(cleanup))
+        let detail = error.map { " " + $0.localizedDescription } ?? ""
+        switch cleanup {
+        case .forget:
+            app.problems.report(.sync, code: "error", "Forgetting the pairing on this Mac did not finish.\(detail)",
+                                action: .init(title: "Finish Forgetting") { [weak self] in self?.forgetPairing() })
+        case .store:
+            app.problems.report(.sync, code: "error", "This Mac paired, but its credential could not be saved in the "
+                                + "Keychain.\(detail)", action: .init(title: "Try Saving Again") { [weak self] in self?.storeAgain() })
+        }
+    }
+
+    func turnOn() {
+        guard state == .off, !transitioning else { return }
         let endpoint: String
         do { endpoint = try self.endpoint() } catch { return app.alert(error.localizedDescription) }
-        let enable = { [weak self] in
-            guard let self else { return }
-            do {
-                try self.keys.set(.cloudEnabled, "enabled")
-                self.set(.on)
-                self.syncNow()
-            } catch { self.app.alert(error.localizedDescription) }
-        }
-        if confirmed { return enable() }
-        authenticate("Turn on encrypted history sync") { _ in
+        authenticate("Turn on encrypted history sync") { [weak self] _ in
             guard confirm("Turn on sync?", "\(Cloud.explanation)\n\nRelay: \(endpoint)", action: "Turn On") else { return }
-            enable()
+            self?.enable()
         }
+    }
+
+    /// Turn sync on for the stored credential, after the user agreed.
+    func enable() {
+        guard state == .off, !transitioning else { return }
+        do {
+            guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
+            try keys.set(.cloudEnabled, KeyItem.tag(of: config))
+            set(.on)
+            syncNow()
+        } catch { app.alert(error.localizedDescription) }
     }
 
     func turnOff() {
         guard state == .on, confirm("Turn off sync?", "Local history and the pairing stay on this Mac.", action: "Turn Off") else { return }
+        disable()
+    }
+
+    /// Turn sync off at once: nothing queued before runs afterwards.
+    func disable() {
+        guard state == .on else { return }
+        epoch.advance()
+        stop()
+        set(.off)
+        app.problems.clear(.sync)
+        app.problems.clear(.syncReport)
+        do { try keys.delete(.cloudEnabled) } catch {
+            app.problems.report(.sync, code: "error", "Sync is off, but that could not be saved, so it turns on again "
+                                + "after a restart. \(error.localizedDescription)",
+                                action: .init(title: "Try Again") { [weak self] in self?.saveDisabled() })
+        }
+    }
+
+    private func saveDisabled() {
         do {
             try keys.delete(.cloudEnabled)
-            stop()
-            set(.off)
             app.problems.clear(.sync)
-            app.problems.clear(.syncReport)
         } catch { app.alert(error.localizedDescription) }
     }
 
     /// Make a one-time pairing code and show it as a QR code. Nothing is
-    /// shown when the screen locked or the Mac slept meanwhile, and the code
-    /// is withdrawn from the screen when that happens while it shows.
+    /// shown when the screen locked, the Mac slept or the pairing changed
+    /// meanwhile, and the code is withdrawn when that happens while it shows.
     func pair() {
-        guard state == .on || state == .off else { return }
+        guard state == .on || state == .off, !transitioning else { return }
         let endpoint: String
         do { endpoint = try self.endpoint() } catch { return app.alert(error.localizedDescription) }
-        let locks = app.locks
-        let current = { [weak app] in app?.locks == locks }
+        let locks = app.locks, started = epoch.current
+        let current = { [weak self] in self?.app.locks == locks && self?.epoch.current == started }
         authenticate("Make a pairing code") { [weak self] _ in
             guard current(), confirm("Pair another device?", "Draupnir makes a one-time pairing code for \(endpoint). It works once, "
                                      + "within 10 minutes. Anyone who has it can join your history.", action: "Make Code") else { return }
-            self?.request("pair") { result in
+            self?.request("pair", epoch: started) { result in
                 guard current() else { return }
                 self?.finished(result) { reply in
                     guard let expires = reply["expires"] as? NSNumber else { throw Failure("Invalid pairing reply") }
@@ -286,57 +530,151 @@ final class Cloud {
         }
     }
 
-    /// The devices paired with this history.
+    /// The devices paired with this history. A request a transition overtook
+    /// fails with `Superseded`.
     func devices(completion: @escaping (Result<[SyncDevice], Error>) -> Void) {
-        request("devices") { [weak self] result in
-            if case .failure(let error) = result, error.coreCode == .unauthorized, self?.state != .unpaired { self?.revoked() }
+        let started = epoch.current
+        request("devices", epoch: started) { [weak self] result in
+            guard let self else { return }
+            guard started == self.epoch.current else { return completion(.failure(Superseded())) }
+            switch result {
+            case .success where self.enrolling: self.enrolled()
+            case .failure(let error) where error.coreCode == .unauthorized && !self.enrolling:
+                self.revoked(record: true)
+            default: break
+            }
             completion(result.flatMap { reply in Result { try SyncDevice.list(reply) } })
         }
     }
 
     /// Revoke a device, this Mac included. Revoking this Mac also forgets its pairing.
-    func revoke(_ device: SyncDevice, completion: @escaping () -> Void) {
+    func revoke(_ device: SyncDevice) {
+        let started = epoch.current
         authenticate("Revoke a device") { [weak self] _ in
-            let (title, body) = device.current
-                ? ("Revoke this Mac?", "This Mac stops syncing and forgets the pairing. Its local history stays. "
-                   + "To sync again, pair it with a new code from another device.")
-                : ("Revoke \(device.name)?", "It can no longer sync with your history. What it already downloaded stays on it.")
-            guard let self, confirm(title, body, action: "Revoke") else { return }
-            let keys = self.keys
-            self.request("revoke", ["deviceId": device.id], then: { _ in
-                // The core has already forgotten the account.
-                if device.current { try Cloud.deleteCredentials(keys) }
-            }) { [weak self] result in
-                self?.finished(result) { _ in
-                    if device.current { self?.forgotten() }
-                    completion()
-                }
+            guard let self, started == self.epoch.current, confirm(device.revokeTitle, device.revokeMessage, action: "Revoke")
+            else { return }
+            if device.current { return self.revokeThisMac(device) }
+            self.request("revoke", ["deviceId": device.id], epoch: started) { [weak self] result in
+                self?.finished(result) { _ in self?.devicesChanged() }
+            }
+        }
+    }
+
+    /// The core forgets the account once it revoked this Mac; then the
+    /// credentials go. If removing them fails, forgetting is left to finish.
+    private func revokeThisMac(_ device: SyncDevice) {
+        enum Outcome { case done, credentialsKept(Error) }
+        transition({ keys -> Outcome in
+            guard let config = try keys.read(.cloud) else { throw Failure("Pair this Mac first.") }
+            try Core.call(["op": "revoke", "config": config, "deviceId": device.id])
+            do {
+                try keys.set(.cloudState, CloudRecord(.forgetting, tag: KeyItem.tag(of: config)).stored)
+                try Cloud.deleteCredentials(keys)
+                return .done
+            } catch { return .credentialsKept(error) }
+        }) { [weak self] result in
+            switch result {
+            case .success(.done): self?.forgotten()
+            case .success(.credentialsKept(let error)): self?.stopped(.forget, error)
+            case .failure(let error):
+                self?.restore()
+                self?.app.alert(error.localizedDescription)
             }
         }
     }
 
     /// Unbind this Mac from its history so it can be paired again.
     func forget() {
-        guard state != .unpaired,
+        guard state != .unpaired, state != .unknown, !transitioning,
               confirm("Forget the pairing on this Mac?", "Sync stops, local history stays, and this Mac can be paired again. "
                       + "Its credential stays valid on the relay until another device revokes it.", action: "Forget")
         else { return }
-        let keys = keys
-        request("forgetAccount", then: { _ in try Cloud.deleteCredentials(keys) }) { [weak self] result in
-            self?.finished(result) { _ in self?.forgotten() }
+        forgetPairing()
+    }
+
+    /// Record the intent, unbind the core, then remove the credentials.
+    /// Running it again finishes a forget that stopped half way.
+    func forgetPairing() {
+        transition({ keys in
+            if let config = try keys.read(.cloud) {
+                try keys.set(.cloudState, CloudRecord(.forgetting, tag: KeyItem.tag(of: config)).stored)
+            }
+            try keys.delete(.cloudEnabled)
+            try Core.call(["op": "forgetAccount"])
+            try Cloud.deleteCredentials(keys)
+        }) { [weak self] result in
+            switch result {
+            case .success: self?.forgotten()
+            case .failure(let error): self?.stopped(.forget, error)
+            }
         }
     }
 
     private static func deleteCredentials(_ keys: KeyStore) throws {
         try keys.delete(.cloudEnabled)
         try keys.delete(.cloud)
+        try keys.delete(.cloudState)
     }
 
     private func forgotten() {
         stop()
+        unstored = nil
+        enrolling = false
+        notBefore = nil
         lastSynced = nil
         set(.unpaired)
         app.problems.clear(.sync)
         app.problems.clear(.syncReport)
     }
+}
+
+/// What `Keychain.Account.cloudState` says about the stored credential,
+/// named by its tag: set up here and not yet accepted by the relay (with the
+/// enrollment fingerprint), revoked, or being forgotten.
+struct CloudRecord: Equatable {
+    enum Mark: String { case enrolling, revoked, forgetting }
+
+    /// A credential the core returned, with the enrollment fingerprint after `bootstrap`.
+    struct Pending {
+        let config: String
+        let fingerprint: String?
+
+        /// The enrollment record goes first, so a stored credential is never
+        /// without it; until the credential is there, `restore` ignores it.
+        /// Storing again after a partial failure finishes the job.
+        func store(_ keys: KeyStore) throws {
+            if let fingerprint {
+                try keys.set(.cloudState, CloudRecord(.enrolling, tag: KeyItem.tag(of: config), fingerprint: fingerprint).stored)
+            }
+            if try keys.read(.cloud) != config { try keys.add(.cloud, config, nil) }
+        }
+    }
+
+    let mark: Mark
+    let tag: String
+    let fingerprint: String?
+
+    init(_ mark: Mark, tag: String, fingerprint: String? = nil) {
+        self.mark = mark
+        self.tag = tag
+        self.fingerprint = fingerprint
+    }
+
+    init(stored: String) throws {
+        let parts = stored.split(separator: " ").map(String.init)
+        guard (2...3).contains(parts.count), let mark = Mark(rawValue: parts[0]) else {
+            throw Failure("Draupnir's sync record in the Keychain is damaged.")
+        }
+        self.init(mark, tag: parts[1], fingerprint: parts.count == 3 ? parts[2] : nil)
+    }
+
+    var stored: String { ([mark.rawValue, tag] + (fingerprint.map { [$0] } ?? [])).joined(separator: " ") }
+}
+
+/// A counter the main thread advances and the sync queue reads.
+final class Epoch {
+    private let lock = NSLock()
+    private var value = 0
+    var current: Int { lock.withLock { value } }
+    func advance() { lock.withLock { value += 1 } }
 }

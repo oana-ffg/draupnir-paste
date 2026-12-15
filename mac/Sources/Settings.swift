@@ -140,6 +140,7 @@ final class SettingsWindow: NSWindow {
 
     /// Sync's state changed.
     func syncChanged() { sync.refresh(devices: false) }
+    func syncDevicesChanged() { sync.devicesChanged() }
 
     /// The Problems list changed: it shows on top, with each problem's action.
     func problemsChanged() {

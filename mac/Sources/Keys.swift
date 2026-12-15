@@ -36,6 +36,12 @@ struct Identity: Equatable {
 /// before tags existed have none.
 struct KeyItem: Equatable {
     let tag: String?
+
+    /// A stable name for a stored value that does not reveal it, so a record
+    /// about one key or credential never applies to another.
+    static func tag(of value: String) -> String {
+        "sha256:" + Data(SHA256.hash(data: Data(value.utf8))).base64EncodedString()
+    }
 }
 
 /// The Keychain items startup, the vault and sync read and write. The probe
@@ -64,6 +70,8 @@ struct KeyStore {
 struct Keychain {
     enum Account: String, CaseIterable {
         case history, cloud, cloudEnabled
+        /// How far this Mac's sync pairing got (`CloudRecord`).
+        case cloudState
         /// The vault keys of slot A (the names used before slots existed) and slot B (`VaultSlot`).
         case vaultPrivate, vaultPublic, vaultEnclave, vaultPrivateB, vaultPublicB, vaultEnclaveB
         /// Which vault slot is in use, and which one a reset is filling (`VaultSlots`).

@@ -75,9 +75,9 @@ final class PairingPanel {
         let timer = Timer(timeInterval: 1, repeats: true) { timer in if !tick() { timer.invalidate() } }
         // The dialog's modal run loop only fires timers in the common modes.
         RunLoop.main.add(timer, forMode: .common)
-        confirm("Pair another device", "Scan this code with Draupnir on iPhone (Settings › Scan pairing code), or copy it and "
-                + "paste it into Join on another computer. It works once, until the time runs out. Anyone who has it can "
-                + "join your history.", accessory: panel)
+        confirm("Pair another device", "Scan this code with Draupnir on iPhone (Settings › Scan pairing code). For another "
+                + "computer, copy it and send it there over a private channel you trust: the copy stays on this Mac. It works "
+                + "once, until the time runs out. Anyone who has it can join your history.", accessory: panel)
         timer.invalidate()
         image.image = nil
     }
@@ -91,6 +91,8 @@ final class SyncSection {
     private let actions = row([])
     private let devicesTitle = label("Devices", 13, .labelColor, .semibold)
     private let devices = column([], spacing: 6)
+    /// The device list was asked for while paired, so redraws keep it current.
+    private var listed = false
     let view: NSStackView
 
     init(_ cloud: Cloud) {
@@ -107,39 +109,65 @@ final class SyncSection {
         refresh(devices: false)
     }
 
-    /// Show the current state. `devices` also asks the relay for the device list.
+    /// Show the current state. With `devices`, also list the devices: at
+    /// once while sync is on; while it is off only when the user asks, so
+    /// Settings never contacts the relay on its own then.
     func refresh(devices load: Bool) {
         status.stringValue = cloud.status
         actions.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let state = cloud.state
         func action(_ title: String, _ perform: @escaping (Cloud) -> Void) -> ActionButton {
-            ActionButton(title) { [weak cloud] in if let cloud { perform(cloud) } }
+            let button = ActionButton(title) { [weak cloud] in if let cloud { perform(cloud) } }
+            button.isEnabled = !cloud.transitioning
+            return button
         }
-        let buttons: [ActionButton]
+        var buttons: [ActionButton]
         switch state {
+        case .unknown:
+            buttons = [action("Try Again") { $0.tryAgain() }]
         case .unpaired:
             buttons = [action("Set Up First Device…") { $0.setUp() }, action("Join with Pairing Code…") { $0.join() }]
         case .off, .on:
             buttons = [state == .on ? action("Turn Off Sync…") { $0.turnOff() } : action("Turn On Sync…") { $0.turnOn() },
                        action("Pair Another Device…") { $0.pair() },
                        action("Forget Pairing on This Mac…") { $0.forget() }]
+            if cloud.enrolling { buttons.insert(action("Show Enrollment Details…") { $0.showEnrollment() }, at: 1) }
         case .revoked:
             buttons = [action("Forget Pairing on This Mac…") { $0.forget() }]
+        case .cleanup(.forget):
+            buttons = [action("Finish Forgetting") { $0.forgetPairing() }]
+        case .cleanup(.store):
+            buttons = [action("Try Saving Again") { $0.storeAgain() }, action("Forget Pairing on This Mac…") { $0.forget() }]
         }
         buttons.forEach(actions.addArrangedSubview)
         let paired = state == .on || state == .off
         devicesTitle.isHidden = !paired
         devices.isHidden = !paired
-        if !paired { devices.arrangedSubviews.forEach { $0.removeFromSuperview() } }
-        if paired && load { loadDevices() }
+        if !paired {
+            listed = false
+            show([])
+        } else if load && (state == .on || listed) {
+            loadDevices()
+        } else if !listed {
+            show([ActionButton("Show Devices") { [weak self] in self?.loadDevices() }])
+        }
     }
 
+    /// The device list changed (this Mac joined, or a device was revoked).
+    func devicesChanged() { refresh(devices: true) }
+
     private func loadDevices() {
+        listed = true
         show([label("Loading devices…", 12, .secondaryLabelColor)])
         cloud.devices { [weak self] result in
             guard let self else { return }
+            let refresh = ActionButton("Refresh") { [weak self] in self?.loadDevices() }
             switch result {
-            case .success(let list): self.show(list.map(self.deviceRow))
+            case .success(let list): self.show(list.map(self.deviceRow) + [refresh])
+            case .failure(is Cloud.Superseded):
+                // The pairing changed meanwhile; the redraw that followed decides what shows.
+                self.listed = false
+                self.refresh(devices: false)
             case .failure(let error):
                 self.show([label("Could not list devices. \(error.localizedDescription)", 12, .secondaryLabelColor),
                            ActionButton("Try Again") { [weak self] in self?.loadDevices() }])
@@ -155,12 +183,13 @@ final class SyncSection {
 
     private func deviceRow(_ device: SyncDevice) -> NSView {
         let name = label(device.name, 13, .labelColor, device.current ? .semibold : .regular)
-        name.widthAnchor.constraint(equalToConstant: 240).isActive = true
+        name.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        let id = label(device.shortID, 12, .secondaryLabelColor)
+        id.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        id.widthAnchor.constraint(equalToConstant: 80).isActive = true
         let seen = label(device.seen(now: .now), 12, .secondaryLabelColor)
-        seen.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        let revoke = ActionButton("Revoke…") { [weak self] in
-            self?.cloud.revoke(device) { [weak self] in self?.refresh(devices: true) }
-        }
-        return row([name, seen, revoke])
+        seen.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        let revoke = ActionButton("Revoke…") { [weak self] in self?.cloud.revoke(device) }
+        return row([name, id, seen, revoke])
     }
 }

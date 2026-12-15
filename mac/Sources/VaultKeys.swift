@@ -61,9 +61,7 @@ struct VaultKeys: Equatable {
 
     /// Stored with the private key's Keychain item, so launch can tell that it
     /// belongs to this public key without reading it or asking the user.
-    static func tag(_ publicKey: String) -> String {
-        "sha256:" + Data(SHA256.hash(data: Data(publicKey.utf8))).base64EncodedString()
-    }
+    static func tag(_ publicKey: String) -> String { KeyItem.tag(of: publicKey) }
 
     var tag: String { Self.tag(publicKey) }
 

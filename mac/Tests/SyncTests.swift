@@ -53,6 +53,13 @@ func verifyDevices() throws {
     try expect(devices[0].seen(now: now) == "Last seen within the hour")
     try expect(devices[3].seen(now: now) == "Last seen: not recorded" && devices[3].created == nil)
     try expect(devices[2].seen(now: now).hasPrefix("Last seen ") && devices[2].seen(now: now).contains("3"))
+    // Two devices with the same name differ by their short id, in the list and the revoke prompt.
+    let twins = try SyncDevice.list(["items": [
+        ["id": "0123456789abcdef", "label": "MacBook", "current": false], ["id": "fedcba9876543210", "label": "MacBook", "current": false]
+    ]])
+    try expect(twins.map(\.shortID) == ["01234567", "fedcba98"])
+    try expect(twins.map(\.revokeTitle) == ["Revoke MacBook (01234567)?", "Revoke MacBook (fedcba98)?"])
+    try expect(devices[0].revokeTitle == "Revoke this Mac (c)?")
     for broken: JSON in [[:], ["items": [["label": "x", "current": false]]], ["items": [["id": "x"]]]] {
         try expect(failure { try SyncDevice.list(broken) }?.localizedDescription == "Invalid device list")
     }
@@ -106,7 +113,8 @@ func verifySyncCore(_ workspace: URL) throws {
     // The app's sync state follows the stored credentials, and a failed sync
     // is a problem with the core's code, not an alert.
     let keychain = FakeKeychain()
-    let app = App(profile: testProfile(workspace, keychain: keychain))
+    var notified: [String] = []
+    let app = App(profile: testProfile(workspace, keychain: keychain, notify: { notified.append($0) }))
     var changes = 0
     app.cloud.changed = { changes += 1 }
     app.cloud.restore()
@@ -126,7 +134,165 @@ func verifySyncCore(_ workspace: URL) throws {
     app.cloud.devices { listed = $0 }
     while listed == nil && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
     guard case .failure(let error) = listed, error.coreCode == .offline else { throw Failure("Listed devices without a relay") }
-    keychain.unreadable = [.cloud]
-    app.cloud.restore()
-    try expect(app.cloud.state == .off && app.problems.entries[.sync]?.first?.message.hasPrefix("Sync is off because") == true)
+    try verifySyncTransitions(app, keychain, config: config)
+    // Only the revocation was urgent enough to notify, once.
+    try expect(notified == ["This device was revoked, so sync has stopped."])
+}
+
+/// Run the main run loop until `done`, for at most 20 s.
+func waitFor(_ done: () -> Bool, line: Int = #line) throws {
+    let deadline = Date.now + 20
+    while !done() && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
+    try expect(done(), line: line)
+}
+
+/// Sync's state across failures and transitions (AR-M8, M9, M17, M18).
+func verifySyncTransitions(_ app: App, _ keychain: FakeKeychain, config: String) throws {
+    let cloud = app.cloud, tag = KeyItem.tag(of: config)
+    func unpaired() -> Bool { [Keychain.Account.cloud, .cloudEnabled, .cloudState].allSatisfy { keychain.items[$0] == nil } }
+
+    // A settings read failure is not "off": maintenance waits, nothing is written, and Try Again reads again.
+    keychain.unreadable = [.cloudEnabled]
+    cloud.restore()
+    try expect(cloud.state == .unknown && cloud.maintenance == nil && cloud.nextSync == nil)
+    try expect(app.problems.entries[.sync]?.first?.message.hasPrefix("Sync is paused because") == true)
+    try expect(keychain.items[.cloudEnabled] == "enabled" && keychain.items[.cloudState] == nil)
+    keychain.unreadable = []
+    cloud.restore()
+    try expect(cloud.state == .on && cloud.maintenance == true && app.problems.entries[.sync] == nil)
+
+    // Enablement belongs to one credential: a flag left by another pairing does not turn this one on.
+    keychain.items[.cloudEnabled] = KeyItem.tag(of: "another configuration")
+    cloud.restore()
+    try expect(cloud.state == .off && cloud.maintenance == false)
+    keychain.items[.cloudEnabled] = tag
+    cloud.restore()
+    try expect(cloud.state == .on)
+
+    // A request queued behind another never reads the credential once sync is off.
+    let gate = DispatchSemaphore(value: 0), lock = NSLock()
+    var reads = 0
+    keychain.onRead = { account in
+        guard account == .cloud, !Thread.isMainThread else { return }
+        if lock.withLock({ reads += 1; return reads }) == 1 { gate.wait() }
+    }
+    var first: Result<[SyncDevice], Error>?, second: Result<[SyncDevice], Error>?
+    cloud.devices { first = $0 }
+    cloud.devices { second = $0 }
+    try waitFor { lock.withLock { reads } == 1 }
+    cloud.disable()
+    gate.signal()
+    try waitFor { first != nil && second != nil }
+    keychain.onRead = { _ in }
+    try expect(lock.withLock { reads } == 1 && cloud.state == .off && keychain.items[.cloudEnabled] == nil)
+    for result in [first, second] {
+        guard case .failure(let error)? = result, error is Cloud.Superseded else { throw Failure("A superseded request answered") }
+    }
+
+    // While off, Settings lists devices only when asked; while on, at once.
+    var relayed = 0
+    keychain.onRead = { account in if account == .cloud && !Thread.isMainThread { lock.withLock { relayed += 1 } } }
+    let section = SyncSection(cloud)
+    func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+    func shows(_ text: String) -> Bool {
+        descendants(section.view).contains {
+            (($0 as? NSButton)?.title == text || ($0 as? NSTextField)?.stringValue == text) && !$0.isHiddenOrHasHiddenAncestor
+        }
+    }
+    section.refresh(devices: true)
+    try expect(shows("Show Devices") && !shows("Loading devices…") && !shows("Show Enrollment Details…"))
+    RunLoop.main.run(until: .now + 0.2)
+    try expect(lock.withLock { relayed } == 0)
+    keychain.items[.cloudEnabled] = tag
+    cloud.restore()
+    section.refresh(devices: true)
+    try expect(shows("Loading devices…") && !shows("Show Devices"))
+    try waitFor { shows("Try Again") }
+    keychain.onRead = { _ in }
+    try expect(lock.withLock { relayed } == 1)
+
+    // An unenrolled first device is not revoked by the relay's 401, and can show its enrollment details.
+    keychain.items[.cloudState] = CloudRecord(.enrolling, tag: tag, fingerprint: "ZmluZ2VycHJpbnQ=").stored
+    cloud.restore()
+    try expect(cloud.state == .on && cloud.enrolling)
+    section.refresh(devices: false)
+    try expect(shows("Show Enrollment Details…"))
+    cloud.synced(.failure(CoreError(.unauthorized, "Unauthorized")))
+    try expect(cloud.state == .on && app.problems.entries[.sync]?.first?.message.hasPrefix("The relay has not accepted") == true)
+    cloud.synced(.success(["more": false, "problems": [], "quarantined": 0]))
+    try expect(cloud.state == .on && !cloud.enrolling && keychain.items[.cloudState] == nil && app.problems.entries[.sync] == nil)
+
+    // A revocation is recorded for this credential and survives a relaunch.
+    cloud.synced(.failure(CoreError(.unauthorized, "Unauthorized")))
+    try expect(cloud.state == .revoked && keychain.items[.cloudState] == "revoked \(tag)" && cloud.nextSync == nil)
+    cloud.restore()
+    try expect(cloud.state == .revoked && app.problems.entries[.sync]?.first?.action?.title == "Forget Pairing…")
+    keychain.items[.cloudState] = nil
+
+    // Every trigger waits for the backoff and the relay's retryAfter; busy retries soon without backing off.
+    var clock = Date.now.addingTimeInterval(86400)
+    let timed = Cloud(app, now: { clock })
+    timed.restore()
+    try expect(timed.state == .on)
+    func next(_ seconds: TimeInterval) -> Bool { abs((timed.nextSync ?? .distantPast).timeIntervalSince(clock) - seconds) < 0.001 }
+    timed.synced(.failure(CoreError(.offline, "Offline")))
+    try expect(next(30))
+    timed.syncNow()
+    timed.modified()
+    try expect(next(30))
+    timed.synced(.failure(CoreError(.offline, "Offline")))
+    try expect(next(60))
+    timed.synced(.success(["more": true, "problems": [], "quarantined": 0, "retryAfter": 270]))
+    try expect(next(270))
+    timed.syncNow()
+    timed.modified()
+    try expect(next(270))
+    clock += 300
+    timed.synced(.failure(CoreError(.busy, "Busy")))
+    try expect(next(Cloud.contention))
+    timed.synced(.success(["more": false, "problems": [], "quarantined": 0]))
+    try expect(next(SyncReport.interval))
+    timed.modified()
+    try expect(next(SyncReport.soon))
+    timed.disable()
+    try expect(timed.nextSync == nil && keychain.items[.cloudEnabled] == nil)
+
+    // Forgetting records its intent first; a forget that stopped half way is
+    // still unfinished after a relaunch, and running it again finishes it.
+    keychain.items[.cloudEnabled] = tag
+    cloud.restore()
+    keychain.unwritable = [.cloud]
+    cloud.forgetPairing()
+    try expect(cloud.transitioning)
+    try waitFor { !cloud.transitioning }
+    try expect(cloud.state == .cleanup(.forget) && keychain.items[.cloud] == config)
+    try expect(keychain.items[.cloudState] == "forgetting \(tag)" && keychain.items[.cloudEnabled] == nil)
+    try expect(app.problems.entries[.sync]?.first?.action?.title == "Finish Forgetting")
+    cloud.restore()
+    try expect(cloud.state == .cleanup(.forget))
+    keychain.unwritable = []
+    cloud.forgetPairing()
+    try waitFor { !cloud.transitioning }
+    try expect(cloud.state == .unpaired && unpaired() && app.problems.entries[.sync] == nil)
+
+    // A new pairing starts off, even after an earlier flag; a credential that
+    // could not be stored stays in memory until saving it works.
+    keychain.items[.cloudEnabled] = "enabled"
+    keychain.unwritable = [.cloud]
+    var connected = false
+    cloud.connect(["op": "bootstrap", "url": "https://127.0.0.1:9"]) { connected = true }
+    try waitFor { !cloud.transitioning }
+    try expect(cloud.state == .cleanup(.store) && !connected && cloud.enrolling && keychain.items[.cloud] == nil)
+    try expect(keychain.items[.cloudEnabled] == nil && keychain.items[.cloudState]?.hasPrefix("enrolling ") == true)
+    try expect(app.problems.entries[.sync]?.first?.action?.title == "Try Saving Again")
+    keychain.unwritable = []
+    cloud.storeAgain()
+    guard let stored = keychain.items[.cloud] else { throw Failure("The credential was not saved") }
+    try expect(cloud.state == .off && cloud.enrolling && app.problems.entries[.sync] == nil)
+    try expect(keychain.items[.cloudState]?.hasPrefix("enrolling \(KeyItem.tag(of: stored)) ") == true)
+    cloud.restore()
+    try expect(cloud.state == .off && cloud.enrolling)
+    cloud.forgetPairing()
+    try waitFor { !cloud.transitioning }
+    try expect(cloud.state == .unpaired && unpaired())
 }

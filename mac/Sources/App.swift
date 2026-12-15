@@ -2,7 +2,6 @@ import AppKit
 import Carbon.HIToolbox
 import CryptoKit
 import Sparkle
-import UserNotifications
 
 final class HotKey {
     private var reference: EventHotKeyRef?
@@ -96,6 +95,7 @@ final class App: NSObject, NSApplicationDelegate {
     lazy var cloud: Cloud = {
         let cloud = Cloud(self)
         cloud.changed = { [weak self] in self?.settingsWindow?.syncChanged() }
+        cloud.devicesChanged = { [weak self] in self?.settingsWindow?.syncDevicesChanged() }
         return cloud
     }()
     var updater: SPUStandardUpdaterController?
@@ -284,6 +284,8 @@ final class App: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(lock),
             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(resume),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
         maintenance = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in self?.maintain() }
         resume()
         if profile.probe { finishProbe() }
@@ -323,14 +325,21 @@ final class App: NSObject, NSApplicationDelegate {
         drawer?.hide()
         vault.end()
     }
-    @objc private func resume() { maintain(); cloud.syncNow() }
+    /// Launch, wake and unlock. Sync settings that could not be read are read again first.
+    @objc func resume() {
+        if cloud.state == .unknown { cloud.restore() }
+        maintain()
+        cloud.syncNow()
+    }
 
     /// Hourly, and again at once while the core has more to do. Each call is
     /// a bounded batch, and other core requests queued meanwhile go first.
     /// Items that failed to archive are picked again first, so after a
     /// failure the next attempt waits for the hourly run instead of spinning.
+    /// While it is unknown whether sync is on, maintenance waits: expiring
+    /// with the wrong mode can delete what sync still has to send.
     private func maintain() {
-        let syncEnabled = cloud.enabled
+        guard let syncEnabled = cloud.maintenance else { return }
         Core.background({ try Core.call(["op": "maintain", "syncEnabled": syncEnabled]) }) { [weak self] result in
             guard let self else { return }
             do {
@@ -506,23 +515,11 @@ final class App: NSObject, NSApplicationDelegate {
     /// A failure of something the user just did. Background failures go to `problems`.
     func alert(_ message: String) { confirm("Draupnir", message) }
 
-    /// A system notification for a problem that needs attention.
+    /// A notification for a problem that needs attention; a failure to show it is a problem too.
     private func notify(_ message: String) {
-        let center = UNUserNotificationCenter.current()
-        let failed = { [weak self] (error: Error) in
+        profile.notify(message) { [weak self] error in
             DispatchQueue.main.async {
                 self?.problems.report(.notifications, code: "error", "Draupnir could not show a notification. \(error.localizedDescription)")
-            }
-        }
-        center.requestAuthorization(options: [.alert]) { granted, error in
-            if let error { return failed(error) }
-            // Declined: the problem still shows in the menu.
-            guard granted else { return }
-            let content = UNMutableNotificationContent()
-            content.title = "Draupnir"
-            content.body = message
-            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
-                if let error { failed(error) }
             }
         }
     }

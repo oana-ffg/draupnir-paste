@@ -1,22 +1,27 @@
 import AppKit
+import UserNotifications
 
 /// Where one running Draupnir keeps its state. The installed app uses the
 /// user's data directory, preferences, Keychain, Secure Enclave and the
 /// general pasteboard; the release footprint probe (`--idle-probe`) runs the
 /// same startup with throwaway ones, so it never touches the user's.
 struct Profile {
+    typealias Notify = (_ message: String, _ failed: @escaping (Error) -> Void) -> Void
     let directory: URL
     let preferences: Preferences
     let keys: KeyStore
     let enclave: Startup.Prepare?
     let pasteboard: NSPasteboard
+    /// Shows a system notification; calls `failed` (on any thread) when it cannot.
+    let notify: Notify
     /// The footprint probe: opens and closes the drawer once, prints `ready`
     /// and never starts the updater.
     let probe: Bool
 
     static func standard(_ identity: Identity = .current) -> Profile {
         Profile(directory: identity.directory, preferences: Preferences(.standard),
-                keys: Keychain(service: identity.keychainService).store, enclave: Startup.enclave, pasteboard: .general, probe: false)
+                keys: Keychain(service: identity.keychainService).store, enclave: Startup.enclave, pasteboard: .general,
+                notify: systemNotification, probe: false)
     }
 
     /// A private directory under `TMPDIR`, preferences and keys in memory,
@@ -31,7 +36,23 @@ struct Profile {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         return Profile(directory: directory, preferences: .memory(), keys: MemoryKeychain().store, enclave: nil,
-                       pasteboard: NSPasteboard(name: .init("org.draupnir.probe." + UUID().uuidString)), probe: true)
+                       pasteboard: NSPasteboard(name: .init("org.draupnir.probe." + UUID().uuidString)),
+                       notify: systemNotification, probe: true)
+    }
+
+    static func systemNotification(_ message: String, failed: @escaping (Error) -> Void) {
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert]) { granted, error in
+            if let error { return failed(error) }
+            // Declined: the problem still shows in the menu.
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = "Draupnir"
+            content.body = message
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)) { error in
+                if let error { failed(error) }
+            }
+        }
     }
 }
 
