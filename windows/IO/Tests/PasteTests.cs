@@ -45,6 +45,11 @@ internal static class PasteTests
 
     private static void Formats()
     {
+        ClipboardFormats.CheckDelayed(ClipboardFormats.Unicode, advertised: true, error: 5);
+        Throws<System.ComponentModel.Win32Exception>(() => ClipboardFormats.CheckDelayed(13, false, 0),
+            "an unadvertised format fails even without a last error");
+        Throws<System.ComponentModel.Win32Exception>(() => ClipboardFormats.CheckDelayed(13, false, 5),
+            "an unadvertised format fails with a last error");
         Restores(Listed("HTML Format", "Chromium internal source URL", "Chromium internal source RFH token", 13u, 16u, 1u, 7u),
             "Chrome text copy");
         Restores(Listed("PNG", 8u, 2u, 17u, "HTML Format", "Chromium Web Custom MIME Data Format"), "Chrome image copy", 2u);

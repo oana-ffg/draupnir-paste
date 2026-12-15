@@ -259,11 +259,53 @@ internal static class TransactionTests
             Check(f.Board.Text == (replaced ? 3 : 1) && prior.Unrestorable == null &&
                 !f.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem), "deferred cleanup holds the snapshot and honors supersession");
         }
+        using var unavailable = new Fixture();
+        unavailable.Target.AfterSend = () => unavailable.Board.FailedPosts = 2;
+        Check((await unavailable.Run()).Status == "restore_failed" && unavailable.Board.Text == 2,
+            "a rejected post after input defers settlement without changing delivery");
+        var rescheduled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        unavailable.Clock.Scheduled = delay =>
+        {
+            if (delay == TimeSpan.FromMilliseconds(500)) rescheduled.TrySetResult();
+        };
+        unavailable.Problems.Changed += () =>
+        {
+            if (!unavailable.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem)) recovered.TrySetResult();
+        };
+        unavailable.Clock.AdvanceTo(unavailable.Clock.Now.AddMilliseconds(250));
+        await rescheduled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(unavailable.Failures == 2 && unavailable.Board.Text == 2, "retry survives a second rejected post");
+        unavailable.Clock.AdvanceTo(unavailable.Clock.Now.AddMilliseconds(500));
+        await recovered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(unavailable.Board.Text == 1 && unavailable.Problems.Current.All(p => p.Key != ClipboardHost.CleanupProblem),
+            "recovered pump restores retained buffers without another paste");
         using var repeated = new Fixture();
         repeated.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
         Check((await repeated.Run()).Status == "restore_failed", "a failed final clear is deferred");
         repeated.Board.Fail = null;
         Check((await repeated.Snapshot()).Unrestorable == null && repeated.Board.Text == 1, "retry owns the partial placement");
+        using var expiration = new Fixture();
+        await expiration.Flow.CopyAsync(PrepareCopy, true, default, expiration.Clock.Now.AddSeconds(5));
+        expiration.Board.FailedPosts = 1;
+        var pendingExpiry = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        expiration.Problems.Changed += () =>
+        {
+            if (expiration.Problems.Current.Any(p => p.Key == ClipboardHost.CleanupProblem)) pendingExpiry.TrySetResult();
+        };
+        expiration.Clock.AdvanceTo(expiration.Clock.Now.AddSeconds(5));
+        await pendingExpiry.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check((await expiration.Snapshot()).Data.Formats.Count == 0, "a rejected expiry post is retried at the next open");
+        foreach (bool newer in new[] { false, true })
+        {
+            using var interrupted = new Fixture();
+            await interrupted.Flow.CopyAsync(PrepareCopy, true, default);
+            interrupted.Board.FailedPosts = 1;
+            await interrupted.Host.RevokeAsync();
+            if (newer) await interrupted.Flow.CopyAsync(PrepareCopy, true, default);
+            var contents = await interrupted.Snapshot();
+            Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
+        }
         using var locked = new Fixture();
         await locked.Flow.CopyAsync(PrepareCopy, true, default);
         locked.Board.Busy = true;

@@ -19,6 +19,7 @@ struct Row {
     anchor: Option<i64>,
     grace: i64,
     cipher: Option<Vec<u8>>,
+    metadata: Option<String>,
     object: Option<String>,
     deleted: bool,
     expired: bool,
@@ -33,7 +34,7 @@ impl Row {
             "cursor":self.cursor,"id":id,"nonce":self.nonce,"expires":self.expires,
             "keep":self.keep,"anchor":self.anchor,"grace":self.grace,
             "deleted":self.deleted,"expired":self.expired,"proof":self.proof,
-            "blob":self.object.is_some(),"cipher":self.cipher.as_ref().map(b64),"size":size,
+            "metadata":self.metadata,"blob":self.object.is_some(),"cipher":self.cipher.as_ref().map(b64),"size":size,
         })
     }
     fn tombstone(cursor: i64, time: i64) -> Self {
@@ -45,6 +46,7 @@ impl Row {
             anchor: None,
             grace: 0,
             cipher: None,
+            metadata: None,
             object: None,
             deleted: true,
             expired: true,
@@ -352,6 +354,22 @@ impl State {
         let expected = body["expected"].as_str();
         let key = body["key"].as_str();
         let row = self.history.get(&id);
+        let metadata = body["metadata"].as_str().map(str::to_owned);
+        if metadata.is_some()
+            && (deleted || expected.is_none() || key.is_some() || !body["cipher"].is_null())
+        {
+            return status(400);
+        }
+        if metadata.is_some()
+            && row.is_some_and(|r| {
+                Some(r.nonce.as_str()) == expected
+                    && r.object
+                        .as_ref()
+                        .is_some_and(|key| !self.objects.contains_key(key))
+            })
+        {
+            return status(410);
+        }
         let admitted = !self.operations.contains_key(&nonce)
             && (deleted
                 || (!self.deletions.contains_key(&id)
@@ -363,8 +381,16 @@ impl State {
                     && self.uploads.get(key).is_some_and(|(n, _)| *n == nonce)
             });
         if admitted {
+            let (cipher, object) = if metadata.is_some() {
+                let base = row.unwrap();
+                (base.cipher.clone(), base.object.clone())
+            } else {
+                (
+                    body["cipher"].as_str().map(|c| decode(c).unwrap()),
+                    key.map(Into::into),
+                )
+            };
             let cursor = self.cursor();
-            let cipher = body["cipher"].as_str().map(|c| decode(c).unwrap());
             self.history.insert(
                 id.clone(),
                 Row {
@@ -375,7 +401,8 @@ impl State {
                     anchor: (!deleted).then(|| body["anchor"].as_i64().unwrap()),
                     grace: body["grace"].as_i64().unwrap(),
                     cipher,
-                    object: key.map(Into::into),
+                    object,
+                    metadata,
                     deleted,
                     expired: false,
                     proof: body["proof"].as_str().map(Into::into),
@@ -517,6 +544,7 @@ impl Relay {
                 anchor: None,
                 grace: 0,
                 cipher: Some(cipher),
+                metadata: None,
                 object: None,
                 deleted: false,
                 expired: false,
@@ -728,6 +756,7 @@ fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
     let (keep, anchor, grace) = u.retention;
     Ok(Change {
         cursor: 1,
+        metadata: None,
         id: u.id,
         nonce: u.nonce,
         retention: Retention::V2 {
@@ -742,6 +771,7 @@ fn next(store: &Store, root: &[u8; 32]) -> Result<Change> {
 fn tombstone(id: &str, payload: Payload) -> Change {
     Change {
         cursor: 2,
+        metadata: None,
         id: id.to_owned(),
         nonce: Uuid::new_v4().to_string(),
         retention: Retention::V1 { expires: 0 },
@@ -988,7 +1018,7 @@ fn a_clip_made_private_after_it_synced_is_withdrawn_from_peers() -> Result<()> {
 }
 
 #[test]
-fn another_devices_deletion_still_removes_a_withdrawn_clip() -> Result<()> {
+fn another_devices_deletion_preserves_a_withdrawn_clip() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let b = Node::joined(&relay, &a, "Laptop");
@@ -999,7 +1029,8 @@ fn another_devices_deletion_still_removes_a_withdrawn_clip() -> Result<()> {
     a.make_private(&id);
     b.sync()?;
     a.sync()?;
-    assert!(!a.has(&id));
+    assert!(a.has(&id));
+    assert_eq!(a.native("privacy", json!({"id":id}))?["private"], true);
     Ok(())
 }
 
@@ -1121,6 +1152,7 @@ fn edited(change: &Change, root: &[u8; 32], edit: Edit) -> Result<Change> {
     edit(&mut data);
     Ok(Change {
         cursor: change.cursor,
+        metadata: None,
         id: change.id.clone(),
         nonce: change.nonce.clone(),
         retention: change.retention,
@@ -1670,8 +1702,15 @@ fn a_new_policy_never_overwrites_a_version_this_device_could_not_read() -> Resul
     b.sync()?;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
     a.sync()?;
-    let key = relay.row(&id).unwrap().object.unwrap();
-    relay.state.borrow_mut().objects.remove(&key);
+    // A cached authenticated base needs no second R2 fetch. Damage the
+    // encrypted metadata itself to make this version unreadable.
+    relay
+        .state
+        .borrow_mut()
+        .history
+        .get_mut(&id)
+        .unwrap()
+        .metadata = Some(b64([1; 64]));
     assert_eq!(b.sync()?["quarantined"], 1);
     b.native("retention", json!({"days":2}))?;
     b.sync()?;
@@ -1720,9 +1759,8 @@ fn a_lost_push_response_reapplies_the_version_that_replaced_it() -> Result<()> {
     let pushed = session.client.push(
         &id,
         &item.nonce,
-        item.cipher.as_deref(),
+        item.body(None),
         item.retention,
-        None,
         item.expected.as_deref(),
     )?;
     assert!(matches!(pushed, Push::Accepted));
@@ -1758,9 +1796,8 @@ fn a_forged_deletion_proof_changes_nothing_and_a_genuine_one_still_wins() -> Res
     let forged = session.client.push(
         &id,
         &Uuid::new_v4().to_string(),
-        None,
+        transport::Body::Delete(&b64([2; 32])),
         (false, 0, 0),
-        Some(&b64([2; 32])),
         None,
     )?;
     assert!(matches!(forged, Push::Accepted));
@@ -2176,6 +2213,11 @@ fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
     let synced = a.capture(text("first account"));
     a.sync()?;
     b.sync()?;
+    let withdrawn = b.capture(text("withdrawn from the first account"));
+    b.sync()?;
+    b.make_private(&withdrawn);
+    b.sync()?;
+    assert!(first.row(&withdrawn).unwrap().deleted);
     let unsent = b.capture(text("queued for the first account"));
     b.call("forgetAccount", json!({}))?;
     let fresh = b.capture(text("captured while unpaired"));
@@ -2188,12 +2230,15 @@ fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
     // Edits and deletions of the old history stay local too.
     b.native("edit", json!({"id":synced,"pinned":true,"label":""}))?;
     b.native("delete", json!({"id":unsent}))?;
+    b.native("declassify", json!({"id":withdrawn}))?;
     b.native("retention", json!({"days":10}))?;
     b.sync()?;
     c.sync()?;
     assert!(c.has(&fresh));
     assert!(!c.has(&synced) && second.row(&synced).is_none());
     assert!(second.row(&unsent).is_none());
+    assert_eq!(c.query::<i64>("SELECT count(*) FROM clips"), 1);
+    assert!(b.has(&withdrawn));
     assert!(b.has(&synced));
     // Back on the first account, everything waiting goes there.
     b.call("forgetAccount", json!({}))?;
@@ -2204,6 +2249,11 @@ fn another_account_never_receives_a_forgotten_accounts_history() -> Result<()> {
     assert!(a.query::<bool>(&format!("SELECT pinned FROM clips WHERE id='{synced}'")));
     assert!(!a.has(&unsent));
     assert!(!a.has(&fresh));
+    assert!(!b.has(&withdrawn));
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM clips WHERE text='withdrawn from the first account'"),
+        1
+    );
     Ok(())
 }
 
@@ -2723,5 +2773,268 @@ fn spool_limit_and_drain_failure_preserve_the_only_copy() -> Result<()> {
     a.native("delete", json!({"id":id}))?;
     assert_eq!(a.query::<i64>("SELECT count(*) FROM garbage"), 0);
     assert_eq!(std::fs::read(blobs.join(&id))?, b"other");
+    Ok(())
+}
+
+#[test]
+fn metadata_edits_reuse_the_blob_and_only_new_readers_download_it() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let image = photo(&"frame ".repeat(7500));
+    let id = a.capture(image.clone());
+    a.sync()?;
+    b.sync()?;
+    let key = relay.row(&id).unwrap().object.unwrap();
+    let puts = relay.routes("/v2/stream");
+    let reads = relay.routes("/v2/blob");
+    b.native("edit", json!({"id":id,"pinned":true,"label":"Art"}))?;
+    b.sync()?;
+    a.sync()?;
+    assert_eq!(relay.routes("/v2/stream"), puts);
+    assert_eq!(relay.routes("/v2/blob"), reads);
+    assert_eq!(relay.row(&id).unwrap().object, Some(key.clone()));
+    assert_eq!(a.query::<String>("SELECT label FROM clips"), "Art");
+    std::fs::rename(&a.store.borrow().blobs, a.dir.path().join("unplugged"))?;
+    a.native("edit", json!({"id":id,"pinned":false,"label":"Other"}))?;
+    a.sync()?;
+    b.sync()?;
+    assert_eq!(relay.routes("/v2/stream"), puts);
+    assert_eq!(relay.routes("/v2/blob"), reads);
+    assert_eq!(b.query::<String>("SELECT label FROM clips"), "Other");
+    let c = Node::joined(&relay, &b, "New");
+    c.sync()?;
+    assert_eq!(relay.routes("/v2/blob"), reads + 1);
+    let item = c.store.borrow().full(&id)?;
+    assert_eq!(item["data"], image["data"]);
+    assert_eq!(item["label"], "Other");
+    assert_eq!(item["pinned"], false);
+    Ok(())
+}
+
+#[test]
+fn metadata_is_bound_to_the_base_ciphertext_and_the_new_retention() -> Result<()> {
+    for mutate_base in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let id = a.capture(text("original"));
+        a.sync()?;
+        let original = relay.row(&id).unwrap().cipher.unwrap();
+        a.native("edit", json!({"id":id,"pinned":true,"label":"Art"}))?;
+        a.sync()?;
+        {
+            let mut state = relay.state.borrow_mut();
+            let row = state.history.get_mut(&id).unwrap();
+            assert_eq!(row.cipher.as_ref(), Some(&original));
+            assert!(row.metadata.is_some());
+            if mutate_base {
+                row.cipher.as_mut().unwrap()[0] ^= 1;
+            } else {
+                row.keep = false;
+            }
+        }
+        assert_eq!(b.sync()?["quarantined"], 1);
+        assert!(!b.has(&id));
+    }
+    Ok(())
+}
+
+#[test]
+fn probe_repin_resumes_after_the_relay_prunes_the_expiry() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let mut image = photo("old picture");
+    image["created"] = json!(now() - 40 * DAY);
+    let id = a.capture(image);
+    a.sync()?;
+    b.sync()?;
+    let blobs = b.store.borrow().blobs.clone();
+    let away = b.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.state.borrow_mut().time = now();
+    b.sync()?;
+    assert!(
+        codes(&b.store(|db| db.maintain(&json!({"syncEnabled":true})))?).contains(&STORAGE.into())
+    );
+    relay.prune();
+    std::fs::rename(&away, &blobs)?;
+    b.sync()?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    assert!(a.has(&replacement) && b.has(&replacement) && relay.row(&replacement).unwrap().keep);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM unapplied"), 0);
+    Ok(())
+}
+
+#[test]
+fn probe_unread_version_stops_receipts_until_replaced_then_repeated_copy_refreshes_date()
+-> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    b.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":b.dir.path().join("archive")})))?;
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-7*DAY,"source":"app"}));
+    a.sync()?;
+    b.sync()?;
+    b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    let nonce = Uuid::new_v4().to_string();
+    relay.insert_v1(&id, &nonce, 0, vec![4; 68]);
+    assert_eq!(b.sync()?["quarantined"], 1);
+    b.native("capture", text("old"))?;
+    assert_eq!(b.sync()?["quarantined"], 1);
+    assert_eq!(relay.row(&id).unwrap().nonce, nonce);
+    assert!(!relay.row(&id).unwrap().preserved);
+    assert!(b.store.borrow().receipts_due()?.is_empty());
+    let current = Uuid::new_v4().to_string();
+    let mut value = a.store.borrow().full(&id)?;
+    value["grace"] = json!(0);
+    let cipher = encrypt(
+        &a.root(),
+        &serde_json::to_vec(&value)?,
+        &aad(&id, &current, Retention::V1 { expires: 0 }),
+    )?;
+    relay.insert_v1(&id, &current, 0, cipher);
+    assert_eq!(b.sync()?["quarantined"], 0);
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().preserved);
+    assert_eq!(
+        b.query::<i64>("SELECT clips.created-archives.created FROM clips JOIN archives USING(id)"),
+        0
+    );
+    assert!(b.query::<i64>("SELECT created FROM archives") > now() - DAY);
+    Ok(())
+}
+
+#[test]
+fn probe_populated_v1_rescan_then_repeat_keeps_a_concurrent_pin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let opts = json!({"db":dir.path().join("db"),"blobs":dir.path().join("blobs"),"device":"Laptop","key":b64([42;32])});
+    let (db, _) = Store::connect(&opts, rusqlite::OpenFlags::default())?;
+    db.execute_batch(include_str!("../schema.sql"))?;
+    let id = Uuid::new_v4().to_string();
+    let n = Uuid::new_v4().to_string();
+    db.execute("INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,visible,syncable,hoardable,blob) VALUES(?,'text','normal','',?,'app','Desk',1,0,1,1,0)",params![id,now()-DAY])?;
+    db.execute("INSERT INTO versions VALUES(?,?,1,0)", params![id, n])?;
+    drop(db);
+    let (mut store, _) = Store::open(&opts)?;
+    store.rescan()?;
+    let root = [3; 32];
+    for (cursor, nonce, pinned) in [(1, n, false), (2, Uuid::new_v4().to_string(), true)] {
+        let clip = json!({"id":id,"kind":"text","text":"normal","device":"Desk","pinned":pinned,"label":"","source":"app","agent":"","purpose":"","ocr":"","created":now()-DAY,"grace":0});
+        let retention = Retention::V1 { expires: 0 };
+        let data = encrypt(
+            &root,
+            &serde_json::to_vec(&clip)?,
+            &aad(&id, &nonce, retention),
+        )?;
+        assert!(store.receive(
+            &root,
+            Change {
+                cursor,
+                id: id.clone(),
+                nonce,
+                retention,
+                metadata: None,
+                payload: Payload::Data(data)
+            }
+        )?);
+        if cursor == 1 {
+            store.finish_snapshot(&root)?;
+            store.native("capture", &text("normal"))?;
+        }
+    }
+    let upload = store.next_upload(&root, &[])?.unwrap();
+    assert!(upload.edit && upload.retention.0);
+    assert_eq!(store.full(&id)?["pinned"], true);
+    Ok(())
+}
+
+#[test]
+fn private_copies_survive_parallel_withdrawals_and_a_peer_vault_move() -> Result<()> {
+    for vault in [false, true] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let c = Node::joined(&relay, &a, "Other");
+        let image = photo("same picture");
+        let id = a.capture(image.clone());
+        a.sync()?;
+        b.sync()?;
+        c.sync()?;
+        for device in [&a, &b] {
+            let mut repeat = image.clone();
+            repeat["private"] = json!(true);
+            let captured = device.native("capture", repeat)?;
+            assert_eq!(captured["class"], "private");
+            assert_eq!(captured["id"], id);
+        }
+        if vault {
+            a.native("vaultMove", json!({"id":id}))?;
+        }
+        a.sync()?;
+        b.sync()?;
+        a.sync()?;
+        c.sync()?;
+        relay.prune();
+        b.store(|s| s.rescan())?;
+        b.sync()?;
+        assert!(!c.has(&id));
+        assert_eq!(a.has(&id), !vault);
+        assert_eq!(a.query::<bool>("SELECT count(*) FROM vault"), vault);
+        assert!(b.has(&id));
+        assert_eq!(b.store.borrow().full(&id)?["data"], image["data"]);
+        assert_eq!(b.native("privacy", json!({"id":id}))?["private"], true);
+        b.native("delete", json!({"id":id}))?;
+        assert!(!b.has(&id));
+    }
+    Ok(())
+}
+
+#[test]
+fn private_reclassification_withdraws_even_a_peer_copy_and_spares_both_devices() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("legacy note"));
+    a.sync()?;
+    b.sync()?;
+    for device in [&a, &b] {
+        device.execute_sql("UPDATE clips SET checked=0,ocr='password: Huginn2026!'", []);
+        device.store(Store::reclassify)?;
+    }
+    b.sync()?;
+    assert!(relay.row(&id).unwrap().deleted);
+    a.sync()?;
+    b.sync()?;
+    for device in [&a, &b] {
+        assert_eq!(device.native("privacy", json!({"id":id}))?["private"], true);
+        assert_eq!(device.query::<i64>("SELECT count(*) FROM pending"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn private_declassification_before_the_withdrawal_syncs_still_uses_a_new_id() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("declared ordinary"));
+    a.sync()?;
+    b.sync()?;
+    b.make_private(&id);
+    b.native("declassify", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().deleted);
+    assert!(!a.has(&id) && !b.has(&id));
+    let new_id = b.query::<String>("SELECT id FROM clips");
+    assert!(a.has(&new_id));
     Ok(())
 }

@@ -18,6 +18,9 @@ ALTER TABLE devices ADD COLUMN label TEXT;
 -- a slow client clock cannot make it due before anyone could archive it.
 -- Rows written before this migration have 0.
 ALTER TABLE history ADD COLUMN received INTEGER NOT NULL DEFAULT 0;
+-- Authenticated edits overlay the original inline cipher or R2 object.
+-- NULL on all v1 rows, full uploads, expiries and deletions.
+ALTER TABLE history ADD COLUMN metadata TEXT;
 -- Retention inputs of a v2 version, each rounded up to a day: keep (pinned or
 -- labelled), anchor (capture date) and grace (end of an unpin grace period).
 -- The sweep applies the account policy to them, so a policy change needs no
