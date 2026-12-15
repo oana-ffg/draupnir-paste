@@ -45,6 +45,11 @@ internal static class ShelfCommandTests
             Require(other.Consent(choice) == null, "A different paste needs a fresh warning");
         Require(choice.Consent(choice) == 77 && choice.Consent(null) == null, "Only exact repeat gives consent");
         var view = new ShelfView();
+        int loads = 0;
+        Task Load() { loads++; return Task.CompletedTask; }
+        await ShelfView.LoadIfVisibleAsync(false, Load);
+        await ShelfView.LoadIfVisibleAsync(true, Load);
+        Require(loads == 1, "A late completion cannot start loading a dismissed view");
         int old = view.Begin();
         Require(!view.Ready, "Loading has no actions");
         view.Complete(old);

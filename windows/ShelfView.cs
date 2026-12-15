@@ -22,6 +22,8 @@ internal sealed class ShelfView
     internal int Revision { get; private set; }
     internal bool Ready { get; private set; }
 
+    internal static Task LoadIfVisibleAsync(bool visible, Func<Task> load) => visible ? load() : Task.CompletedTask;
+
     internal int Begin()
     {
         Ready = false;

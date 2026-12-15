@@ -29,6 +29,7 @@ internal partial class SettingsWindow : Window
     private bool busy, recording, showingShortcut;
     private int? retention;
     private long deviceRequest;
+    private readonly System.Threading.CancellationTokenSource lifetime = new();
     private static Preferences Current => App.Preferences;
     private static readonly Brush Muted = new SolidColorBrush(Color.FromRgb(0xA9, 0xB6, 0xCE));
 
@@ -77,6 +78,8 @@ internal partial class SettingsWindow : Window
             timer.Stop();
             App.Problems.Changed -= ProblemsChanged;
             open = null;
+            lifetime.Cancel();
+            lifetime.Dispose();
         };
         Loaded += async (_, _) =>
         {
@@ -641,7 +644,9 @@ internal partial class SettingsWindow : Window
     private async void RefreshDevices(object sender, RoutedEventArgs e) => await LoadDevicesAsync();
 
     // The account's devices from the relay, each with Revoke. Loading never blocks other actions.
-    private async Task LoadDevicesAsync()
+    private Task LoadDevicesAsync() => ShelfView.LoadIfVisibleAsync(open == this && IsVisible, LoadVisibleDevicesAsync);
+
+    private async Task LoadVisibleDevicesAsync()
     {
         Devices.Children.Clear();
         long request = ++deviceRequest;
@@ -651,7 +656,7 @@ internal partial class SettingsWindow : Window
         Devices.Children.Add(new TextBlock { Text = "Loading…", Foreground = Muted });
         try
         {
-            var items = (await App.Account.RequestAsync("devices", generation)).GetProperty("items").EnumerateArray().ToList();
+            var items = (await App.Account.RequestAsync("devices", generation, session: lifetime.Token)).GetProperty("items").EnumerateArray().ToList();
             if (Stale()) return;
             Devices.Children.Clear();
             foreach (var device in items.OrderByDescending(item => item.Flag("current") || IsThisDevice(item.Text("id"))))

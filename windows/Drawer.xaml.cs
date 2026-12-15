@@ -580,9 +580,11 @@ internal partial class Drawer : Window
         finally { IsEnabled = true; }
     }
 
-    private async Task LoadAsync() => await LoadAsync(keepSelection: false);
+    private Task LoadAsync() => LoadAsync(keepSelection: false);
 
-    private async Task LoadAsync(bool keepSelection)
+    private Task LoadAsync(bool keepSelection) => ShelfView.LoadIfVisibleAsync(IsVisible, () => LoadVisibleAsync(keepSelection));
+
+    private async Task LoadVisibleAsync(bool keepSelection)
     {
         int version = InvalidateCards(keepSelection);
         query = Search.Text;
