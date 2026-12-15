@@ -143,6 +143,81 @@ impl Store {
     }
 }
 
+/// Clips classified again per transaction, so an interrupted pass keeps
+/// its progress.
+const RECLASSIFY_BATCH: usize = 256;
+
+impl Store {
+    /// Classify every clip the current detector has not checked, before
+    /// anything uploads or archives it. A newly private or secret clip
+    /// becomes private: it never enters the vault here, and the user can move
+    /// it there. One this device captured is withdrawn from sync and the
+    /// archive. A copy from another device is only made private here: the
+    /// device that captured it owns its relay copy, and a withdrawal from
+    /// both would delete the clip everywhere. A markup clip whose source
+    /// cannot be read stays private for the user to review. Clips the user
+    /// declared not a secret keep that verdict.
+    pub(crate) fn reclassify(&mut self) -> Result<()> {
+        loop {
+            let rows = self
+                .db
+                .prepare(
+                    "SELECT id,kind,text,ocr,blob,remote FROM clips
+                     WHERE checked<?1 AND NOT private AND NOT declassified LIMIT ?2",
+                )?
+                .query_map(params![store::DETECTOR, RECLASSIFY_BATCH as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let tx = self.db.transaction()?;
+            for (id, kind, text, ocr, blob, remote) in &rows {
+                let markup = *blob && (kind == "html" || kind == "rtf");
+                let class = if markup {
+                    match store::read_attachment(&self.blobs, &self.key, id) {
+                        Ok(data) => store::verdict(kind, text, ocr, &Zeroizing::new(data)),
+                        Err(_) => policy::Class::Private,
+                    }
+                } else {
+                    store::verdict(kind, text, ocr, &[])
+                };
+                if class != policy::Class::Ordinary {
+                    tx.execute(
+                        "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
+                        [id],
+                    )?;
+                    if *remote {
+                        Store::keep_local(&tx, self.archive.as_deref(), id)?;
+                    } else {
+                        Store::withdraw(&tx, self.archive.as_deref(), id)?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE clips SET checked=? WHERE id=?",
+                    params![store::DETECTOR, id],
+                )?;
+            }
+            // Clips this pass need not look at are current too.
+            if rows.len() < RECLASSIFY_BATCH {
+                tx.execute(
+                    "UPDATE clips SET checked=?1 WHERE checked<?1",
+                    [store::DETECTOR],
+                )?;
+            }
+            tx.commit()?;
+            if rows.len() < RECLASSIFY_BATCH {
+                return Ok(());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,6 +530,116 @@ mod tests {
         assert_eq!(snapshot(&store.db)?, before);
         assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 2);
         drop(legacy.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn version_one_history_is_classified_again_before_it_uploads() -> Result<()> {
+        let legacy = legacy()?;
+        let blobs = PathBuf::from(s(&legacy.options, "blobs"));
+        let (own, peer, markup, key_text, unread) = {
+            let (db, history) = Store::connect(&legacy.options, rusqlite::OpenFlags::default())?;
+            let attachments = store::attachment_key(&history);
+            let clip = |kind: &str, text: &str, data: &[u8], remote: bool| {
+                let id = uuid::Uuid::new_v4().to_string();
+                if !data.is_empty() {
+                    fs::write(blobs.join(&id), encrypt(&attachments, data, &id)?)?;
+                }
+                db.execute(
+                    "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,visible,syncable,hoardable,blob)
+                     VALUES(?,?,?,'',?,'Editor','mac',?,0,'','','',?,1,1,?)",
+                    params![id, kind, text, now() - 100, remote, !remote, !data.is_empty()],
+                )?;
+                Ok::<_, anyhow::Error>(id)
+            };
+            // Uploaded once, edited since: a put waits.
+            let own = clip("text", "password: Huginn2026!", b"", false)?;
+            db.execute("INSERT INTO pending VALUES(?,'put','nonce-3')", [&own])?;
+            db.execute("INSERT INTO versions VALUES(?,'nonce-4',1,0)", [&own])?;
+            let peer = clip("text", "Huginn2026!", b"", true)?;
+            db.execute("INSERT INTO versions VALUES(?,'nonce-5',1,0)", [&peer])?;
+            let markup = clip(
+                "html",
+                "sign in",
+                b"<a href=\"https://admin:Huginn2026!@example.com\">sign in</a>",
+                false,
+            )?;
+            let key_text = clip("text", TEST_SECRET, b"", false)?;
+            let unread = clip("rtf", "plain words", b"{\\rtf1 plain words}", false)?;
+            fs::remove_file(blobs.join(&unread))?;
+            // More than one batch of flagged clips.
+            for n in 0..RECLASSIFY_BATCH + 10 {
+                clip("text", &format!("password: Batch{n}Huginn!"), b"", false)?;
+            }
+            (own, peer, markup, key_text, unread)
+        };
+        let (mut store, _) = Store::open(&legacy.options)?;
+        let flags = |store: &Store, id: &str| -> Result<(bool, bool, bool, bool)> {
+            Ok(store.db.query_row(
+                "SELECT private,visible,syncable,hoardable FROM clips WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        };
+        let ops = |store: &Store, id: &str| -> Result<Vec<String>> {
+            Ok(store
+                .db
+                .prepare("SELECT op FROM pending WHERE id=? ORDER BY op")?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        // This device's clip: private, its waiting upload replaced by a
+        // signed deletion of the relay copy.
+        assert_eq!(flags(&store, &own)?, (true, false, false, false));
+        assert_eq!(ops(&store, &own)?, ["delete"]);
+        // Another device's copy: private here, its relay copy left to the
+        // device that captured it.
+        assert_eq!(flags(&store, &peer)?, (true, false, false, false));
+        assert!(ops(&store, &peer)?.is_empty());
+        // Markup is read, a secret never enters the vault here, and a source
+        // that cannot be read stays private for review.
+        for id in [&markup, &key_text, &unread] {
+            assert!(flags(&store, id)?.0, "{id}");
+        }
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM vault", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        let flagged: i64 = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE text LIKE 'password: Batch%' AND private AND NOT syncable",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(flagged, RECLASSIFY_BATCH as i64 + 10);
+        // Ordinary history and every other waiting operation are untouched.
+        assert!(!flags(&store, &legacy.text)?.0);
+        assert_eq!(ops(&store, &legacy.text)?, ["put"]);
+        assert_eq!(ops(&store, "gone")?, ["delete"]);
+        // Nothing is left unchecked, and no search finds the new private clips.
+        let unchecked: i64 = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE checked<?",
+            [store::DETECTOR],
+            |r| r.get(0),
+        )?;
+        assert_eq!(unchecked, 0);
+        assert_eq!(
+            store.native("list", &json!({"query":"Huginn"}))?["items"],
+            json!([])
+        );
+        // The user clears one. A later detector, or an interrupted pass that
+        // starts again, never flags it again or withdraws twice.
+        store.native("declassify", &json!({"id":peer}))?;
+        store
+            .db
+            .execute("DELETE FROM pending WHERE id=?", [&peer])?;
+        store.db.execute("UPDATE clips SET checked=0", [])?;
+        drop(store);
+        let (store, _) = Store::open(&legacy.options)?;
+        assert!(!flags(&store, &peer)?.0);
+        assert!(ops(&store, &peer)?.is_empty());
+        assert_eq!(ops(&store, &own)?, ["delete"]);
         Ok(())
     }
 

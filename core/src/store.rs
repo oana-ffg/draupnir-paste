@@ -23,6 +23,9 @@ const MAX_THUMB: usize = 96 * 1024;
 const THUMB_SIDE: u32 = 512;
 /// Vault entries expire after this many days, whatever the history retention.
 pub(crate) const VAULT_DAYS: i64 = 30;
+/// The detector generation. Clips are classified again at open until they
+/// were checked by this one: raise it when the detector changes.
+pub(crate) const DETECTOR: i64 = 1;
 
 pub(crate) struct Store {
     pub db: Connection,
@@ -83,6 +86,17 @@ pub(crate) fn read_attachment(blobs: &Path, key: &[u8; 32], id: &str) -> Result<
         )
     })?;
     decrypt(key, &sealed, id)
+}
+/// The detector's verdict on a clip's text, OCR and, for markup, its source.
+pub(crate) fn verdict(kind: &str, text: &str, ocr: &str, data: &[u8]) -> Class {
+    let markup = if kind == "html" || kind == "rtf" {
+        policy::classify_markup(&String::from_utf8_lossy(data))
+    } else {
+        Class::Ordinary
+    };
+    policy::classify(text)
+        .max(policy::classify(ocr))
+        .max(markup)
 }
 /// Identity of a clip's content for duplicate suppression.
 pub(crate) fn digest(kind: &str, text: &str, data: &[u8]) -> [u8; 32] {
@@ -330,20 +344,12 @@ impl<'a> Clip<'a> {
         match origin {
             Origin::Remote | Origin::Rescue => Class::Ordinary,
             Origin::Native | Origin::Local | Origin::Restore => {
-                let markup = if self.kind == "html" || self.kind == "rtf" {
-                    policy::classify_markup(&String::from_utf8_lossy(&self.data))
-                } else {
-                    Class::Ordinary
-                };
                 let floor = if self.unchecked {
                     Class::Private
                 } else {
                     Class::Ordinary
                 };
-                policy::classify(self.text)
-                    .max(policy::classify(self.ocr))
-                    .max(markup)
-                    .max(floor)
+                verdict(self.kind, self.text, self.ocr, &self.data).max(floor)
             }
         }
     }
@@ -499,6 +505,7 @@ impl Store {
             file_work: Default::default(),
         };
         problems.extend(store.fill_digests()?);
+        store.reclassify()?;
         let mut opened = json!({"vault": if public.is_some() { "ready" } else { "unavailable" }});
         if let Some(reason) = reason {
             opened["vaultReason"] = json!(reason);
@@ -720,8 +727,8 @@ impl Store {
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,
-             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,ord)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
+             visible,syncable,hoardable,blob,private,digest,declassified,grace,seen,checked,ord)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT coalesce(max(ord),0)+1 FROM clips))",
             params![
                 id,
                 clip.kind,
@@ -744,7 +751,8 @@ impl Store {
                 // A rescue is the user's "Not a secret" for a vault entry.
                 origin == Origin::Rescue,
                 grace,
-                if visible { now() } else { 0 }
+                if visible { now() } else { 0 },
+                DETECTOR
             ],
         )?;
         if blob {

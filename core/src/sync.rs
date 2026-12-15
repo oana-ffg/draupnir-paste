@@ -483,8 +483,7 @@ impl Store {
                  UNION ALL SELECT 1 FROM pending WHERE id=?1",
             )?
             .exists([id])?;
-        tx.execute("UPDATE clips SET syncable=0,hoardable=0 WHERE id=?", [id])?;
-        tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
+        Self::keep_local(tx, archive, id)?;
         if reached {
             if !tx
                 .prepare("SELECT 1 FROM pending WHERE id=? AND op='delete'")?
@@ -497,6 +496,20 @@ impl Store {
                 [id],
             )?;
         }
+        Ok(())
+    }
+
+    /// The local half of [`Store::withdraw`]: uploads still queued for the
+    /// clip are dropped, it never uploads or archives again, and its archived
+    /// copy here goes now. Its relay copy stays, for a clip another device
+    /// captured and so owns there.
+    pub(crate) fn keep_local(
+        tx: &rusqlite::Connection,
+        archive: Option<&Path>,
+        id: &str,
+    ) -> Result<()> {
+        tx.execute("UPDATE clips SET syncable=0,hoardable=0 WHERE id=?", [id])?;
+        tx.execute("DELETE FROM pending WHERE id=? AND op!='delete'", [id])?;
         if tx.execute("DELETE FROM archives WHERE id=?", [id])? > 0 {
             let root = archive.context("archive unconfigured")?;
             archive::defer(tx, &archive::archive_path(root, id))?;

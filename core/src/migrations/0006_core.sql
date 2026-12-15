@@ -19,3 +19,8 @@ UPDATE clips SET ord=rowid;
 DROP INDEX by_created;
 CREATE INDEX by_order ON clips(created, ord);
 CREATE INDEX by_ord ON clips(ord);
+
+-- The detector generation that last classified the clip. Every clip written
+-- before this version is classified again at open, in resumable batches.
+ALTER TABLE clips ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX by_checked ON clips(checked);
