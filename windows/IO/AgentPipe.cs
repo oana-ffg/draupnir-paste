@@ -17,8 +17,9 @@ namespace Draupnir;
 [SupportedOSPlatform("windows")]
 internal sealed class AgentPipe : IDisposable
 {
-    internal const string Problem = "agent-pipe", ConnectionProblem = "agent-connection";
-    private static readonly TimeSpan Transfer = TimeSpan.FromSeconds(5), FirstRetry = TimeSpan.FromSeconds(1),
+    private const string Problem = "agent-pipe";
+    internal const string ConnectionProblem = "agent-connection";
+    private static readonly TimeSpan ReadBudget = TimeSpan.FromSeconds(5), FirstRetry = TimeSpan.FromSeconds(1),
         LastRetry = TimeSpan.FromSeconds(30);
     private readonly string name;
     private readonly Func<string, CancellationToken, Task<string>> respond;
@@ -78,33 +79,23 @@ internal sealed class AgentPipe : IDisposable
             string request;
             using (var reading = CancellationTokenSource.CreateLinkedTokenSource(stop.Token))
             {
-                reading.CancelAfter(Transfer);
+                reading.CancelAfter(ReadBudget);
                 request = await Framing.ReadLineAsync(pipe, reading.Token);
             }
             using var watching = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
-            var peer = pipe.ReadAsync(new byte[1].AsMemory(), watching.Token).AsTask();
+            var peer = AgentConnection.ObserveAsync(pipe.ReadAsync(new byte[1].AsMemory(), watching.Token).AsTask());
             try
             {
                 string reply = await AgentConnection.RespondAsync(peer, token => AnswerAsync(request, token), stop.Token);
                 if (Content.Utf8.GetByteCount(reply) >= Framing.Limit)
                     reply = AgentBroker.Failure(CoreCode.TooLarge, "The reply exceeds the agent message limit.");
-                watching.CancelAfter(Transfer);
-                await pipe.WriteAsync(Content.Utf8.GetBytes(reply + "\n"), watching.Token);
-                // DisconnectNamedPipe discards unread data: wait until the client closes its end.
-                if (await peer != 0) throw new InvalidDataException("An agent sent more than one request on a connection.");
+                await AgentConnection.ReplyAsync(pipe, reply, peer, TimeProvider.System, stop.Token);
             }
             finally
             {
                 // A read from this connection must never consume the next client's request.
                 watching.Cancel();
-                if (!peer.IsCompleted)
-                {
-                    try { await peer; }
-                    catch (OperationCanceledException) when (watching.IsCancellationRequested)
-                    {
-                        // This connection's read has stopped.
-                    }
-                }
+                await peer;
             }
         }
         catch (OperationCanceledException) when (!stop.IsCancellationRequested) { Failed("An agent connection timed out."); }
@@ -149,9 +140,7 @@ internal sealed class AgentPipe : IDisposable
     {
         if (stop.IsCancellationRequested) return;
         stop.Cancel();
-        if (!listener.Wait(TimeSpan.FromSeconds(3)))
-            problems.Report(Problem, CoreCode.Error, "The agent endpoint did not stop in time. Restart Draupnir if agents cannot connect.",
-                problems.Dismiss(Problem));
+        AgentConnection.Drain(listener, problems, TimeSpan.FromSeconds(7));
     }
 
     [StructLayout(LayoutKind.Sequential)]

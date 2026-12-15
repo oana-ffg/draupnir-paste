@@ -12,15 +12,11 @@ namespace Draupnir;
 // clipboard open (ClipboardHost.LockedAsync). No OLE deserialization.
 internal static class NativeClipboard
 {
-    // Encoded images over 25 MiB and bitmaps up to 64 MP are read; the image worker stores them downscaled.
-    private const int EncodedLimit = 64 * 1024 * 1024, BitmapLimit = 256 * 1024 * 1024 + 128;
     internal static readonly uint Html = Register("HTML Format"), Rtf = Register("Rich Text Format"),
         Png = Register("PNG"), MimePng = Register("image/png"), Webp = Register("image/webp"),
         Jfif = Register("JFIF"), MimeJpeg = Register("image/jpeg"), MimeTiff = Register("image/tiff"),
-        Heic = Register("HEIC"), MimeHeic = Register("image/heic"), MimeHeif = Register("image/heif"),
-        Exclude = Register(ClipboardFormats.ExcludeName), History = Register(ClipboardFormats.HistoryName),
-        Cloud = Register(ClipboardFormats.CloudName), Injected = Register(ClipboardFormats.InjectedName),
-        ViewerIgnore = Register(ClipboardFormats.ViewerIgnoreName);
+        Heic = Register("HEIC"), MimeHeic = Register("image/heic"), MimeHeif = Register("image/heif");
+    internal static readonly ClipboardProtection Protection = new(Register);
 
     internal static uint Register(string name)
     {
@@ -155,24 +151,10 @@ internal static class NativeClipboard
         return new(formats);
     }
 
-    // Formats with which apps ask clipboard tools to leave a copy alone: password managers, and
-    // Draupnir's own transient pastes and restores.
-    private static bool Excluded()
-    {
-        if (new[] { Exclude, Injected, ViewerIgnore }.Any(IsClipboardFormatAvailable)) return true;
-        foreach (var flag in new[] { History, Cloud })
-        {
-            if (!IsClipboardFormatAvailable(flag)) continue;
-            var bytes = Read(flag, 16);
-            if (bytes is not { Length: >= 4 } || BitConverter.ToUInt32(bytes) != 1) return true;
-        }
-        return false;
-    }
-
     // Read a new copy for the history. A rich format that cannot be read keeps the plain text.
     internal static ClipboardRead Capture(ByteBudget images)
     {
-        if (Excluded()) return new(null, null);
+        if (Protection.Protected(IsClipboardFormatAvailable, (format, limit) => Read(format, limit))) return new(null, null);
         int failures = 0;
         if (IsClipboardFormatAvailable(ClipboardFormats.Files))
         {
@@ -194,44 +176,23 @@ internal static class NativeClipboard
         return TextOrImage(images, failures);
     }
 
+    private static readonly (uint Format, string Kind)[] ImageFormats =
+        [(Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
+            (ClipboardFormats.Tiff, "tiff"), (MimeTiff, "tiff"), (MimeHeic, "heic"),
+            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib"), (Heic, "heic"), (MimeHeif, "heic")];
+
     private static ClipboardRead TextOrImage(ByteBudget images, int failures)
     {
         if (IsClipboardFormatAvailable(ClipboardFormats.Unicode))
         {
-            string? text = null;
-            var raw = Read(ClipboardFormats.Unicode, Content.MaxText * 2 + 16);
-            if (raw != null)
-            {
-                try { text = Content.DecodeText(raw); }
-                catch (Exception ex) when (ex is InvalidDataException or DecoderFallbackException)
-                {
-                    return Image(images, failures + 1);
-                }
-            }
-            if (text is { Length: > 0 } && Content.Utf8.GetByteCount(text) <= Content.MaxText)
-            {
-                if (IsClipboardFormatAvailable(Html))
-                {
-                    var html = Read(Html, Content.MaxBlob);
-                    if (html == null) failures++;
-                    else
-                    {
-                        try { return new(new("html", text, Content.HtmlFragment(html)), null, Failures: failures); }
-                        catch (InvalidDataException) { failures++; }
-                    }
-                }
-                if (IsClipboardFormatAvailable(Rtf))
-                {
-                    if (Read(Rtf, Content.MaxBlob) is { } rtf)
-                    {
-                        int end = Array.IndexOf(rtf, (byte)0);
-                        if (end != 0) return new(new("rtf", text, end < 0 ? rtf : rtf[..end]), null, Failures: failures);
-                    }
-                    failures++;
-                }
-                return new(new(Content.Classify(text), text), null, Failures: failures);
-            }
-            failures++;
+            var raw = Read(ClipboardFormats.Unicode, Content.MaxText * 2L + 16);
+            var text = CapturePolicy.Text(raw, IsClipboardFormatAvailable(Html) ? () => Read(Html, Content.MaxBlob) : null,
+                IsClipboardFormatAvailable(Rtf) ? () => Read(Rtf, Content.MaxBlob) : null);
+            failures += text.Failures;
+            // An empty text placeholder can accompany a real image. A size refusal is final.
+            if (text.Clip != null || text.Skipped != null ||
+                (text.Failures == 0 && !ImageFormats.Any(image => IsClipboardFormatAvailable(image.Format))))
+                return text with { Failures = failures };
         }
         return Image(images, failures);
     }
@@ -239,10 +200,8 @@ internal static class NativeClipboard
     private static ClipboardRead Image(ByteBudget images, int failures)
     {
         if (Formats().Count == 0) return new(null, null);
-        var image = CapturePolicy.Images([(Png, "png"), (MimePng, "png"), (Jfif, "jpeg"), (MimeJpeg, "jpeg"), (Webp, "webp"),
-            (ClipboardFormats.Tiff, "tiff"), (MimeTiff, "tiff"), (MimeHeic, "heic"),
-            (ClipboardFormats.DibV5, "dib"), (ClipboardFormats.Dib, "dib"), (Heic, "heic"), (MimeHeif, "heic")], IsClipboardFormatAvailable,
-            format => Read(format, format is ClipboardFormats.DibV5 or ClipboardFormats.Dib ? BitmapLimit : EncodedLimit, images), images);
+        var image = CapturePolicy.Images(ImageFormats, IsClipboardFormatAvailable,
+            format => Read(format, format is ClipboardFormats.DibV5 or ClipboardFormats.Dib ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit, images), images);
         return image with { Failures = image.Failures + failures };
     }
 

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -18,8 +19,17 @@ internal static class CaptureTests
     {
         await BurstAsync();
         await DrainAsync();
+        await BlockedNormalizationAsync();
         await ImagesAsync();
         Policy();
+        TextFormats();
+        int failures = 0;
+        void Denied() => throw new Win32Exception(5);
+        WorkerJob.Stop(Denied, () => true, _ => failures++);
+        Check(failures == 0, "a child that exited during termination no longer needs stopping");
+        WorkerJob.Stop(Denied, () => false, _ => failures++);
+        WorkerJob.Stop(() => throw new Win32Exception(6), () => true, _ => failures++);
+        Check(failures == 2, "a live child or an unrelated handle failure must still be reported");
     }
 
     private static async Task BurstAsync()
@@ -90,9 +100,67 @@ internal static class CaptureTests
         }, _ => throw new Exception(), _ => throw new Exception(), budget, skipped.Enqueue, skipped.Enqueue);
         stuck.Signal(2);
         await blocked.Task.WaitAsync(Limit);
-        await stuck.CompleteAsync(TimeSpan.Zero).WaitAsync(Limit);
-        Check(skipped.Count == 2, "a stalled foreign renderer does not block the shutdown drain");
+        Check(!await stuck.CompleteAsync(TimeSpan.Zero).WaitAsync(Limit) && skipped.Count == 1,
+            "a stalled foreign renderer reports a drain timeout without miscounting skipped copies");
         release.SetResult();
+    }
+
+    private static async Task BlockedNormalizationAsync()
+    {
+        var budget = new ByteBudget(2);
+        var started = Signal();
+        var second = Signal();
+        var release = Signal();
+        int attempts = 0;
+        var skipped = new ConcurrentQueue<string>();
+        var queue = new CaptureQueue(n =>
+        {
+            Check(budget.TryTake(1), "reserve queued bytes");
+            if (n == 2) second.SetResult();
+            return Task.FromResult<CaptureCopy?>(new(new("png", "", [1]), "Synthetic", n));
+        }, _ => throw new Exception(), async _ =>
+        {
+            Interlocked.Increment(ref attempts);
+            started.TrySetResult();
+            await release.Task;
+        }, budget, skipped.Enqueue, skipped.Enqueue);
+        queue.Signal(1);
+        await started.Task.WaitAsync(Limit);
+        queue.Signal(2);
+        await second.Task.WaitAsync(Limit);
+        var stopping = queue.CompleteAsync(TimeSpan.Zero);
+        try
+        {
+            Check(stopping.IsCompleted && !await stopping && queue.Cutoff.IsCancellationRequested,
+                "an unresponsive image worker cannot keep shutdown waiting after the drain deadline");
+        }
+        finally { release.SetResult(); }
+        Check(await queue.CompleteAsync().WaitAsync(Limit) && attempts == 1 && budget.TryTake(2) && skipped.IsEmpty,
+            "the late worker releases its claim and queued work never starts after cutoff");
+        var recovery = Signal();
+        var recovering = new CaptureQueue(_ => throw new Exception(), _ => throw new Exception(), _ => throw new Exception(),
+            budget, skipped.Enqueue, skipped.Enqueue);
+        Check(!await recovering.CompleteAsync(TimeSpan.Zero, recovery.Task), "the recovery scan shares the same total deadline");
+        recovery.SetResult();
+    }
+
+    private static void TextFormats()
+    {
+        static ClipboardRead Read(string text, byte[]? rich = null) =>
+            CapturePolicy.Text(new(ReadStatus.Data, Content.Utf16.GetBytes(text + "\0")), null, rich == null ? null : () => rich);
+        Check(Read("") is { Clip: null, Failures: 0, Skipped: null } &&
+            CapturePolicy.Text(new(ReadStatus.Empty), null, null) is { Failures: 0, Skipped: null }, "empty text stays quiet");
+        Check(Read(new string('å', Content.MaxText / 2 + 1)) is { Clip: null, Failures: 0, Skipped: not null } &&
+            CapturePolicy.Text(new(ReadStatus.TooLarge), null, null) is { Failures: 0, Skipped: not null },
+            "either byte limit skips text without a format failure");
+        Check(Read(new string('a', Content.MaxText)).Clip?.Text.Length == Content.MaxText, "the exact text limit fits");
+        Check(CapturePolicy.Text(new(ReadStatus.Unreadable), null, null).Failures == 1, "failed reads are still counted");
+        foreach (var bad in new[] { "other", "{\\rtf1 broken", "{\\rtfoo}", "{\\rtf1 truncated\0}" })
+            Check(Read("plain", Content.Utf8.GetBytes(bad)) is { Clip.Kind: "text", Clip.Text: "plain", Failures: 1 },
+                "invalid rich framing falls back to readable text");
+        var good = Read("plain", "{\\rtf1 plain}\r\n\0\0"u8.ToArray());
+        Check(good is { Clip.Kind: "rtf", Failures: 0 } && good.Clip.Data.AsSpan().SequenceEqual("{\\rtf1 plain}\r\n"u8),
+            "keep valid RTF without clipboard allocation padding");
     }
 
     private static void Policy()
@@ -113,6 +181,14 @@ internal static class CaptureTests
             format => format == 1 ? new(ReadStatus.Unreadable) : budget.Read(3, () => new byte[3]), budget);
         Check(result is { Clip.Kind: "jpeg", Alternate.Kind: "dib", Failures: 1 } && !budget.TryTake(1),
             "skip a failed advertised format and retain a bounded alternate for decode failure");
+        var limited = new ByteBudget(5);
+        var primary = CapturePolicy.Images([(1u, "png"), (2u, "dib")], _ => true,
+            _ => limited.Read(4, () => new byte[4]), limited);
+        Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 } && limited.TryTake(1),
+            "an optional alternate outside the remaining budget is not a read failure");
+        var maximum = new ByteBudget(ImagePolicy.InputLimit);
+        Check(Content.MaxBitmapPixels == 64L * 1024 * 1024 && maximum.TryTake(Content.MaxBitmapPixels * 4 + 128) && !maximum.TryTake(1),
+            "one maximum BGRA bitmap including its header fits an empty queue exactly");
         var unsupported = CapturePolicy.Images([(1u, "png")], _ => false, _ => throw new Exception(), budget);
         Check(unsupported.Skipped != null, "unsupported data is distinct from a deliberate exclusion");
     }
@@ -161,6 +237,9 @@ internal static class CaptureTests
             var orphan = dir.GetFiles().Single().FullName;
             File.Move(orphan, orphan + ".new");
             var restart = new PendingImages(dir.FullName, new FakeProtector());
+            int transient = 0;
+            await restart.RecoverAsync(_ => throw new InvalidDataException("store refused"), _ => transient++);
+            Check(transient == 1 && dir.GetFiles().Length == 1, "a store failure never quarantines a good input");
             await restart.RecoverAsync(save =>
             {
                 Check(save.Details == null && save.Copy.Clip.Data!.AsSpan().SequenceEqual(bytes) && save.ImportId == interrupted,
@@ -168,9 +247,26 @@ internal static class CaptureTests
                 return Task.CompletedTask;
             }, _ => throw new Exception("recover failed"));
             Check(!dir.GetFiles().Any(), "recovery retires the durable record");
+            string damaged = Path.Combine(dir.FullName, $"history.sqlite.capture-{Guid.NewGuid():N}");
+            File.WriteAllBytes(damaged + ".new", [0]);
+            string invalid = Path.Combine(dir.FullName, $"history.sqlite.capture-{Guid.NewGuid():N}");
+            new DurableFile(invalid, new FakeProtector()).Write("{}"u8.ToArray());
+            int problems = 0;
+            for (int launch = 0; launch < 2; launch++)
+                await restart.RecoverAsync(_ => throw new Exception("corrupt records must never be imported"), _ => problems++);
+            Check(problems == 2 && dir.GetFiles().Count(file => file.Name.Contains(".kept-damaged-")) == 2,
+                "a corrupt write and an invalid record are set aside once, even across restarts");
             await pending.ProcessAsync(copy, Normalize, _ => throw new Exception("do not start optional work on quit"),
                 save => { stored.Enqueue(save); return Task.CompletedTask; }, _ => failures++, new CancellationToken(true));
             Check(stored.Count == 2 && stored.Last().Details == null, "normal quit persists accepted images privately");
+            using var cutoff = new CancellationTokenSource();
+            await Reject<OperationCanceledException>(() => pending.ProcessAsync(copy, Normalize, _ =>
+            {
+                cutoff.Cancel();
+                return Task.FromResult(new ImageDetails(null, "must not commit"));
+            }, _ => throw new Exception("too late"), _ => failures++, default, cutoff.Token));
+            await restart.RecoverAsync(save => { stored.Enqueue(save); return Task.CompletedTask; }, _ => throw new Exception());
+            Check(stored.Count == 3 && stored.Last().Details == null, "a staged image interrupted at cutoff resumes privately");
         }
         finally { dir.Delete(recursive: true); }
     }

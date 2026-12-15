@@ -14,6 +14,8 @@ internal enum ForegroundKind
     Eligible,
     // The taskbar or its notification area, which a click on the tray icon brings forward.
     Tray,
+    // This particular drawer, whose activation event can arrive after Enter.
+    Drawer,
     // Anything else: the desktop, Start, the task switcher, or one of Draupnir's own windows.
     Other
 }
@@ -29,18 +31,22 @@ internal sealed class ForegroundHistory<T>(TimeProvider clock) where T : class
     private ForegroundKind lastKind = ForegroundKind.Other;
     // The eligible window in front right before the tray, kept while only tray windows follow.
     private T? beforeTray;
-    private long generation;
+    private long generation, humanGeneration;
     private long trayEntered;
 
     // Changes with every foreground change, so a request can tell whether its window ever lost the
     // foreground, even when it came back.
     internal long Generation => Interlocked.Read(ref generation);
 
+    // A human intent is already bound to this drawer and rechecks focus at dismissal.
+    internal long HumanGeneration => Interlocked.Read(ref humanGeneration);
+
     internal void Observe(ForegroundKind kind, T? window)
     {
         lock (gate)
         {
             Interlocked.Increment(ref generation);
+            if (kind != ForegroundKind.Drawer) Interlocked.Increment(ref humanGeneration);
             if (kind == ForegroundKind.Tray && lastKind == ForegroundKind.Eligible) trayEntered = clock.GetTimestamp();
             beforeTray = kind switch
             {
@@ -91,8 +97,11 @@ internal sealed class ForegroundTracker
     private readonly WinEventProc callback;
     private readonly ForegroundHistory<WindowTarget> history = new(TimeProvider.System);
 
-    internal ForegroundTracker()
+    private readonly nint drawer;
+
+    internal ForegroundTracker(nint drawer = 0)
     {
+        this.drawer = drawer;
         callback = Changed; // The delegate must outlive the hook.
         // Draupnir's own windows are reported too: one in front in between forgets the remembered target.
         if (SetWinEventHook(EventSystemForeground, EventSystemForeground, 0, callback, 0, 0, OutOfContext) == 0)
@@ -103,6 +112,7 @@ internal sealed class ForegroundTracker
     }
 
     internal long Generation => history.Generation;
+    internal long HumanGeneration => history.HumanGeneration;
 
     private void Changed(nint eventHook, uint type, nint window, int objectId, int childId, uint thread, uint time)
     {
@@ -120,8 +130,10 @@ internal sealed class ForegroundTracker
         return chosen != null && WindowTarget.Find(chosen.Handle) is { } now && now.Same(chosen) ? now : null;
     }
 
-    private static (ForegroundKind, WindowTarget?) Classify(nint window)
+    private (ForegroundKind, WindowTarget?) Classify(nint window)
     {
+        if (window != 0 && window == drawer && WindowTarget.ProcessOf(window) == Environment.ProcessId)
+            return (ForegroundKind.Drawer, null);
         if (window == 0 || !IsWindowVisible(window) || GetWindowThreadProcessId(window, out uint pid) == 0 || pid == Environment.ProcessId)
             return (ForegroundKind.Other, null);
         var name = new StringBuilder(256);

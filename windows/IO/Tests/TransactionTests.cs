@@ -73,12 +73,41 @@ internal static class TransactionTests
         await Cleanup();
         await Fallback();
         await DestructivePaste();
+        await InterruptedOffer();
+    }
+
+    private static async Task InterruptedOffer()
+    {
+        foreach (bool expired in new[] { false, true })
+        {
+            using var f = new Fixture();
+            using var cancel = new CancellationTokenSource();
+            var deadline = f.Clock.Now.AddSeconds(1);
+            f.Target.VerifyAction = () =>
+            {
+                if (expired) f.Clock.Now = deadline;
+                cancel.Cancel();
+                f.Board.Busy = true;
+            };
+            try { await f.Run(token: cancel.Token, deadline: deadline); throw new Exception("paste should stop"); }
+            catch (PasteRefusedException ex)
+            {
+                Check(!f.Target.Sent && ex.CleanupFailed && ex.Code == (expired ? CoreCode.Expired : CoreCode.Refused),
+                    "cancellation after publication keeps the cause and deferred cleanup");
+            }
+        }
     }
 
     private static async Task Generations()
     {
         using var f = new Fixture();
-        f.Target.Focus = () => f.Board.Foreign(3);
+        bool prepared = false;
+        f.Target.Prepared = () => prepared = true;
+        f.Target.Focus = () =>
+        {
+            Check(prepared, "the target layout key is known before waiting for key release");
+            f.Board.Foreign(3);
+        };
         await Reject<PasteRefusedException>(() => f.Run());
         Check(!f.Target.Sent && f.Board.Text == 3 && f.Board.Empties == 0, "a copy during focus survives");
         f.Target.Focus = null;
@@ -240,6 +269,22 @@ internal static class TransactionTests
             f.Board.Data[f.Board.Register(marker)] = [0];
             Check((await f.Snapshot()).Unrestorable != null && !f.Board.Reads.Contains(13u), "protection precedes materialization");
         }
+        foreach (string flag in new[] { ClipboardFormats.CloudName, ClipboardFormats.HistoryName })
+        {
+            foreach (var bytes in new byte[]?[] { null, [], [1], BitConverter.GetBytes(0), BitConverter.GetBytes(2), new byte[17] })
+            {
+                f.Board.Foreign(1);
+                f.Board.Reads.Clear();
+                uint id = f.Board.Register(flag);
+                f.Board.Data[id] = bytes;
+                Check((await f.Snapshot()).Unrestorable != null && f.Board.Reads.SequenceEqual([id]),
+                    "an unreadable or non-opt-in flag blocks every content read");
+                f.Board.Reads.Clear();
+                f.Board.Data[f.Board.Register(ClipboardFormats.ViewerIgnoreName)] = null;
+                Check((await f.Snapshot()).Unrestorable != null && f.Board.Reads.Count == 0,
+                    "a presence marker takes precedence over delayed policy flags");
+            }
+        }
         f.Board.Foreign(1);
         f.Board.Data[f.Board.Register(ClipboardFormats.CloudName)] = BitConverter.GetBytes(1);
         Check((await f.Snapshot()).Unrestorable == null, "an explicit DWORD opt-in is accepted");
@@ -284,7 +329,36 @@ internal static class TransactionTests
         Check((await f.Run()) is { Status: "restored", Delivery: "delivered" } && f.Stuck == 1 && f.Board.Text == 1,
             "an armed windowless reader is a hint and a stuck key is reported");
         f.Target.Reader = null;
-        Check((await f.Run()).Delivery == "not_requested", "no request gives no timing signal");
+        bool checkedLate = false;
+        f.Board.CheckingOpen = () =>
+        {
+            checkedLate = true;
+            Check(f.Board.Request(88) == null, "a reader during the close wait cannot obtain an expired offer");
+        };
+        Check((await f.Run()).Delivery == "not_requested" && checkedLate, "no request gives no timing signal");
+        f.Board.CheckingOpen = null;
+        using var closing = new Fixture();
+        closing.Target.Reader = null;
+        closing.Target.AfterSend = () =>
+        {
+            closing.Host.BeginShutdown();
+            Check(closing.Board.Request(88) == null, "shutdown withdraws an armed offer before draining");
+        };
+        Check((await closing.Run()).Delivery == "not_requested" && closing.Board.Text == 1, "shutdown still settles");
+        using var late = new Fixture();
+        var offer = late.Host.Prepare(await late.Snapshot(), Payload(), true);
+        try
+        {
+            await late.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await late.Host.ArmAsync(offer, default), "the late reader test armed");
+            var waiting = offer.WaitForDeliveryAsync(TimeSpan.FromSeconds(1));
+            late.Clock.Now += TimeSpan.FromSeconds(1);
+            Check(late.Board.Request(88) == null, "the release deadline holds even before the timer callback runs");
+            late.Clock.AdvanceTo(late.Clock.Now);
+            Check(!await waiting && await late.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
+                "a refused late reader does not count as delivery");
+        }
+        finally { offer.Release(); }
         f.Board.AfterPublish = () => f.Board.Owner!.RenderAll();
         await Reject<PasteRefusedException>(() => f.Run());
         Check(f.Board.Text == null, "closing does not persist sensitive bytes");
@@ -350,6 +424,16 @@ internal static class TransactionTests
             if (newer) await interrupted.Flow.CopyAsync(PrepareCopy, true, default);
             var contents = await interrupted.Snapshot();
             Check((contents.Data.Formats.Count != 0) == newer, "late lock cleanup cannot erase a later session's copy");
+        }
+        using (var closing = new Fixture())
+        {
+            closing.Board.Stopped = true;
+            await Reject<ClipboardStoppedException>(() => closing.Host.RevokeAsync());
+            closing.Board.Stopped = false;
+            closing.Host.Dispose();
+            closing.Board.Stopped = true;
+            await closing.Host.RevokeAsync();
+            Check(closing.Failures == 0, "a late lock callback after shutdown does not report a stopped pump");
         }
         using var revoked = new Fixture();
         var offer = revoked.Host.Prepare(await revoked.Snapshot(), Payload(), true);

@@ -43,7 +43,7 @@ internal sealed class ClipboardHost : IDisposable
     private readonly Action<Exception> failed;
     private readonly Func<bool> excluded;
     private readonly CancellationTokenSource stop = new();
-    private readonly uint exclude, history, cloud, injected, viewerIgnore;
+    private readonly ClipboardProtection protection;
     // Queueing a cleanup cannot itself depend on PostMessage succeeding. Any thread can
     // register one, but only the clipboard thread can execute it, with the clipboard open.
     private readonly List<Func<bool>> pending = [];
@@ -60,11 +60,7 @@ internal sealed class ClipboardHost : IDisposable
         this.time = time;
         this.failed = failed;
         this.excluded = excluded;
-        exclude = system.Register(ClipboardFormats.ExcludeName);
-        history = system.Register(ClipboardFormats.HistoryName);
-        cloud = system.Register(ClipboardFormats.CloudName);
-        injected = system.Register(ClipboardFormats.InjectedName);
-        viewerIgnore = system.Register(ClipboardFormats.ViewerIgnoreName);
+        protection = new(system.Register);
     }
 
     internal uint Sequence => system.Sequence;
@@ -141,12 +137,13 @@ internal sealed class ClipboardHost : IDisposable
     // Clipboard and other clipboard tools. They go on before any content.
     private List<(uint, byte[]?)> Markers(bool offer)
     {
-        var markers = new List<(uint, byte[]?)> { (exclude, new byte[4]), (history, new byte[4]), (cloud, new byte[4]) };
-        if (offer) markers.Add((injected, BitConverter.GetBytes(1)));
+        var markers = new List<(uint, byte[]?)>
+        {
+            (protection.Exclude, new byte[4]), (protection.History, new byte[4]), (protection.Cloud, new byte[4])
+        };
+        if (offer) markers.Add((protection.Injected, BitConverter.GetBytes(1)));
         return markers;
     }
-
-    private bool Marker(uint format) => format == exclude || format == history || format == cloud || format == injected || format == viewerIgnore;
 
     // A restore is not a new copy: the markers keep it out of clipboard history and other tools.
     private IEnumerable<(uint, byte[]?)> Restoring(ClipboardSnapshot prior) => prior.Data.Formats.Count == 0
@@ -183,9 +180,10 @@ internal sealed class ClipboardHost : IDisposable
         if (own is Copied { Expires: not null } timed && timed.Session != Session)
             return Unrestorable("A concealed copy from before a session lock is awaiting cleanup.");
         if (own is Offer) return Unrestorable("Draupnir's previous paste is still on the clipboard.");
-        if (own == null && (excluded() || Protected(listed)))
+        bool Available(uint format) => listed.Any(entry => entry.Format == format);
+        if (own == null && (excluded() || protection.Protected(Available, system.Read)))
             return Unrestorable("The clipboard holds a copy another app (such as a password manager) keeps private, which Draupnir cannot put back with that protection.");
-        var copy = ClipboardFormats.Plan(listed).Where(format => !Marker(format)).ToList();
+        var copy = ClipboardFormats.Plan(listed).Where(format => !protection.Marker(format)).ToList();
         if (listed.Count > 0 && copy.Count == 0)
             return Unrestorable("The clipboard holds only formats that Draupnir cannot copy, so it could not be put back after pasting.");
         long total = 0;
@@ -211,22 +209,6 @@ internal sealed class ClipboardHost : IDisposable
         if (listed.Count != 0 && data.Formats.Count == 0)
             return Unrestorable("The clipboard has no readable content to put back.");
         return new(data, null, system.Sequence, system.OwnerWindow, (own as Copied)?.Expires);
-    }
-
-    // Clipboard thread, clipboard open. Whether another app asked clipboard tools to leave this
-    // copy alone. Only an explicit DWORD 1 in CanIncludeInClipboardHistory and
-    // CanUploadToCloudClipboard is an opt-in; anything else there, or a value that cannot be
-    // read, counts as protection.
-    private bool Protected(List<(uint Format, string? Name)> listed)
-    {
-        if (listed.Any(entry => entry.Format == exclude || entry.Format == injected || entry.Format == viewerIgnore)) return true;
-        foreach (var (format, _) in listed)
-        {
-            if (format != history && format != cloud) continue;
-            if (system.Read(format, 16) is not { Status: ReadStatus.Data, Data: { Length: >= 4 } value } || BitConverter.ToUInt32(value) != 1)
-                return true;
-        }
-        return false;
     }
 
     // The paste offer for a snapshot and payload. It takes ownership of both: they are wiped once
@@ -469,6 +451,10 @@ internal sealed class ClipboardHost : IDisposable
         // Revoke synchronously, even if posting fails or an older cleanup runs first.
         long atLock = Interlocked.Increment(ref session);
         try { await system.InvokeAsync(() => Revoke(atLock, open: false), stop.Token); }
+        catch (Exception ex) when (closing && ex is ClipboardStoppedException or OperationCanceledException)
+        {
+            // Dispose owns the final cleanup and reports any failure itself.
+        }
         catch (Win32Exception ex)
         {
             failed(ex);
@@ -605,13 +591,16 @@ internal sealed class ClipboardHost : IDisposable
         while (system.InUse && clock.Elapsed < timeout) await Task.Delay(OpenRetry);
     }
 
+    // Withdraw offers synchronously, before waiting for the pipe or capture to drain.
+    internal void BeginShutdown() => closing = true;
+
     // Settle pending cleanup and clear a concealed copy that is still ours, then close the
     // clipboard window, which clears or renders an offer still on the clipboard. Runs on the
     // thread pool, so blocking the UI thread here cannot deadlock it.
     public void Dispose()
     {
-        if (closing) return;
-        closing = true;
+        if (stop.IsCancellationRequested) return;
+        BeginShutdown();
         stop.Cancel();
         var last = Task.Run(() => LockedAsync(() =>
         {
@@ -700,7 +689,25 @@ internal sealed class ClipboardHost : IDisposable
 
         // The first successful render after arming is a timing hint. A hosted window can
         // use another process to read the clipboard, and any reader can open it without a HWND.
-        internal Task Delivered => delivered.Task;
+        private (long Start, TimeSpan Limit)? deliveryWait;
+
+        internal async Task<bool> WaitForDeliveryAsync(TimeSpan timeout)
+        {
+            lock (delivered)
+            {
+                if (delivered.Task.IsCompleted) return true;
+                deliveryWait = (host.time.GetTimestamp(), timeout);
+            }
+            await Task.WhenAny(delivered.Task, Task.Delay(timeout, host.time));
+            lock (delivered)
+            {
+                // A render already inside Set wins. Otherwise withdraw before waiting for
+                // the clipboard to close, even if the reader holds it throughout cleanup.
+                if (delivered.Task.IsCompleted) return true;
+                invalidated = true;
+                return false;
+            }
+        }
 
         // The state is read once, at entry: a request that began unarmed is answered as unarmed.
         public override void Render(uint format)
@@ -717,10 +724,17 @@ internal sealed class ClipboardHost : IDisposable
             foreach (var (offered, data) in Payload.Formats)
             {
                 if (offered != format) continue;
-                host.system.Set(format, data);
-                // Rendering changes the sequence number too.
-                Generation = host.system.Sequence;
-                if (armed) delivered.TrySetResult();
+                lock (delivered)
+                {
+                    if (Invalidated) return;
+                    // Timer continuations can be delayed. Check the same monotonic deadline
+                    // at the point of release, without blocking subsequent formats on success.
+                    if (!delivered.Task.IsCompleted && deliveryWait is { } wait &&
+                        host.time.GetElapsedTime(wait.Start) >= wait.Limit) return;
+                    host.system.Set(format, data);
+                    Generation = host.system.Sequence;
+                    if (armed) delivered.TrySetResult();
+                }
                 return;
             }
         }

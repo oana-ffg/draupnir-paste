@@ -52,6 +52,7 @@ internal static class WindowsTests
             }
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             Check(child.HasExited, "closing the only job handle stops a blocked worker");
+            WorkerJob.Stop(child.Kill, () => child.HasExited, ex => throw new Exception("stopping an exited child", ex));
         }
         finally { if (!child.HasExited) child.Kill(); }
     }
@@ -107,8 +108,8 @@ internal static class WindowsTests
         var text = await reader.LockedAsync(() =>
         {
             var formats = NativeClipboard.Formats().Select(f => f.Format).ToHashSet();
-            Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Exclude, NativeClipboard.Injected,
-                NativeClipboard.History, NativeClipboard.Cloud]), "the delayed format and all markers were advertised");
+            Check(formats.IsSupersetOf([ClipboardFormats.Unicode, NativeClipboard.Protection.Exclude, NativeClipboard.Protection.Injected,
+                NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud]), "the delayed format and all markers were advertised");
             // SetLastError=true clears the incoming error, so inject after publication,
             // using the same verifier and actual Windows availability as NativeClipboard.Set.
             NativeClipboard.VerifyDelayed(ClipboardFormats.Unicode, lastError: 5);
@@ -191,7 +192,7 @@ internal static class WindowsTests
             Check((await reader.SnapshotAsync(Budget, default)).Unrestorable != null, "another owner cannot replay the protected restore");
             await reader.LockedAsync(() =>
             {
-                foreach (uint flag in new[] { NativeClipboard.History, NativeClipboard.Cloud, NativeClipboard.Exclude })
+                foreach (uint flag in new[] { NativeClipboard.Protection.History, NativeClipboard.Protection.Cloud, NativeClipboard.Protection.Exclude })
                     Check(BitConverter.ToUInt32(NativeClipboard.Read(flag, 16L).Data!) == 0, "the restored bytes are protected");
                 return true;
             }, Budget, default);
@@ -214,10 +215,35 @@ internal static class WindowsTests
             var alternatives = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(alternatives is { Clip.Kind: "png", Clip.Data.Length: >= 64 and <= 1024, Failures: 1 },
                 "reserve GlobalSize before copying and try the other PNG encoding");
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Png, new byte[64]),
+                (NativeClipboard.MimePng, new byte[2048])]), false, null, default);
+            var primary = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(primary is { Clip.Kind: "png", Alternate: null, Failures: 0 },
+                "an oversized optional alternative leaves the primary successful");
             await host.CopyAsync(new ClipboardData([(NativeClipboard.Html, "broken header"u8.ToArray()),
                 (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
             var plain = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
             Check(plain is { Clip.Text: "plain", Failures: 1 }, "malformed HTML is counted without losing the text");
+            foreach (uint value in new uint[] { 0, 1, 2 })
+            {
+                await host.CopyAsync(new ClipboardData([(NativeClipboard.Protection.History, BitConverter.GetBytes(value)),
+                    (ClipboardFormats.Unicode, Content.Utf16.GetBytes("flagged\0"))]), false, null, default);
+                var captured = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+                var snapshot = await reader.SnapshotAsync(Budget, default);
+                Check((captured.Clip != null) == (value == 1) && (snapshot.Unrestorable == null) == (value == 1),
+                    "capture and snapshot share the same opt-in rule for a foreign copy");
+                snapshot.Data.Wipe();
+            }
+            await host.CopyAsync(Text(""), false, null, default);
+            var empty = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(empty is { Clip: null, Skipped: null, Failures: 0 }, "empty Unicode text has no unsupported-format warning");
+            await host.CopyAsync(Text(new string('a', Content.MaxText + 100)), false, null, default);
+            var oversized = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(oversized is { Clip: null, Skipped: not null, Failures: 0 }, "oversized text is skipped only once");
+            await host.CopyAsync(new ClipboardData([(NativeClipboard.Rtf, "broken"u8.ToArray()),
+                (ClipboardFormats.Unicode, Content.Utf16.GetBytes("plain\0"))]), false, null, default);
+            var malformed = await reader.LockedAsync(() => NativeClipboard.Capture(new(1024)), Budget, default);
+            Check(malformed is { Clip.Kind: "text", Clip.Text: "plain", Failures: 1 }, "invalid RTF preserves plain text");
         }
         finally
         {
@@ -241,7 +267,17 @@ internal static class WindowsTests
         finally { offer.Release(); }
 
         var prior = await host.SnapshotAsync(Budget, default);
-        var held = host.Prepare(prior, Text("held"), true);
+        var late = host.Prepare(prior, Text("late"), true);
+        try
+        {
+            await host.PublishAsync(late, DateTimeOffset.MaxValue, default);
+            Check(await host.ArmAsync(late, default) && !await late.WaitForDeliveryAsync(TimeSpan.Zero), "the offer timed out");
+            var read = await reader.LockedAsync(() => NativeClipboard.Read(ClipboardFormats.Unicode, 4096L), Budget, default);
+            Check(read.Status == ReadStatus.Unreadable, "a late WM_RENDERFORMAT before restore returns no bytes");
+            Check(await host.SettleAsync(late, Settlement.Restore, Budget) == SettleResult.Done, "timeout restores");
+        }
+        finally { late.Release(); }
+        var held = host.Prepare(await host.SnapshotAsync(Budget, default), Text("held"), true);
         using var release = new ManualResetEventSlim();
         var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
@@ -299,11 +335,16 @@ internal static class WindowsTests
 
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var audited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var listener = new AgentPipe(name, async (_, token) =>
         {
             started.SetResult();
             try { await Task.Delay(Timeout.Infinite, token); }
-            finally { if (token.IsCancellationRequested) cancelled.SetResult(); }
+            finally
+            {
+                if (token.IsCancellationRequested) cancelled.SetResult();
+                await audited.Task;
+            }
             return "unexpected";
         }, problems);
         using (var client = new NamedPipeClientStream(".", name, PipeDirection.InOut, PipeOptions.Asynchronous))
@@ -313,5 +354,8 @@ internal static class WindowsTests
             await started.Task.WaitAsync(Budget);
         }
         await cancelled.Task.WaitAsync(Budget);
+        audited.SetResult();
+        listener.Dispose();
+        Check(problems.Current.All(item => item.Key == AgentPipe.ConnectionProblem), "the listener stopped after joining the responder");
     }
 }

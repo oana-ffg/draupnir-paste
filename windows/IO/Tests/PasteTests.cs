@@ -20,6 +20,14 @@ internal static class PasteTests
         await TransactionTests.RunAsync();
         Timings();
         await AgentAsync();
+        await WipeFramesAsync();
+        await ReplyDeadlineAsync();
+        var problems = new Problems(new ManualClock());
+        var blocked = new TaskCompletionSource();
+        AgentConnection.Drain(blocked.Task, problems, TimeSpan.Zero);
+        blocked.SetResult();
+        problems.Clear("agent-pipe"); // successful listener restart
+        Check(problems.Current.SingleOrDefault()?.Action != null, "reconnecting agents cannot clear an uncertain audit warning");
         Bitmaps();
     }
 
@@ -84,19 +92,26 @@ internal static class PasteTests
         internal bool FailAudit, Reported;
         internal bool Requested = true;
         internal int Attempts, Activity;
-        public Task AuditAsync(Guid id, string outcome, string? code)
+        internal Func<Task>? BeforeAudit;
+        public async Task AuditAsync(Guid id, string outcome, string? code)
         {
+            if (BeforeAudit != null) await BeforeAudit();
             Reports.Add((id, outcome, code));
-            return FailAudit ? Task.FromException(new IOException("audit unavailable")) : Task.CompletedTask;
+            if (FailAudit) throw new IOException("audit unavailable");
         }
         public void AuditFailed(Exception error) => Reported = error is IOException;
         public uint ClipboardSequence => 1;
         public CancellationToken Session { get; set; }
-        public long ForegroundGeneration { get; set; }
+        public long? ForegroundGeneration { get; set; } = 0;
         internal string? Foreground { get; init; } = "notepad.exe#1234";
         internal Exception? Failure { get; init; }
         internal (string Target, string Text)? Pasted { get; private set; }
-        public string? ForegroundTarget() => Foreground;
+        internal Action? Querying;
+        public string? ForegroundTarget()
+        {
+            Querying?.Invoke();
+            return Foreground;
+        }
         public string Shortcut => "Alt+Win+V";
         public bool CapturePaused => true;
 
@@ -137,6 +152,13 @@ internal static class PasteTests
     {
         var (reply, _, _, calls) = await AskAsync(Request("target"), "unused", new Desktop());
         Check(reply.Flag("ok") && reply.Text("target") == "notepad.exe#1234" && calls == 0, "target is answered by the shell");
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        var slow = new Desktop { Querying = () => clock.Now += TimeSpan.FromSeconds(30) };
+        string late = await AgentBroker.RespondAsync(Request("target"), _ => throw new Exception(), slow,
+            () => { }, () => { }, clock, default);
+        var expiredTarget = JsonSerializer.Deserialize<JsonElement>(late);
+        Check(expiredTarget.Text("code") == CoreCode.Expired && !expiredTarget.TryGetProperty("target", out _),
+            "a query that outlives its deadline cannot return a window");
         foreach (string invalid in new[]
         {
             """{"op":"target","deadline":1}""",
@@ -156,7 +178,14 @@ internal static class PasteTests
             Check(reply.Text("code") == CoreCode.Expired && calls == 0, "an expired envelope cannot reach the desktop or core");
         }
         (reply, _, _, _) = await AskAsync(Request("target"), "unused", new Desktop { Foreground = null });
-        Check(reply.Text("code") == CoreCode.NotFound, "no foreground window");
+        Check(reply.Text("code") == PasteCode.TargetMismatch && !reply.Flag("ok"), "an unknown foreground cannot be targeted");
+        var untracked = new Desktop { ForegroundGeneration = null };
+        (reply, _, _, calls) = await AskAsync(Request("target"), "unused", untracked);
+        Check(!reply.Flag("ok") && reply.Text("code") == PasteCode.TargetMismatch && !reply.TryGetProperty("target", out _) && calls == 0,
+            "a live foreground HWND cannot be advertised without a working hook");
+        (reply, _, _, _) = await AskAsync(Request("paste-once"), Inject, untracked);
+        Check(untracked.Attempts == 0 && reply.Text("code") == PasteCode.TargetMismatch &&
+            untracked.Reports.Single() == (Audit, "refused", PasteCode.TargetMismatch), "untracked paste fails with the same code");
         (reply, _, _, calls) = await AskAsync("{", "unused", new Desktop());
         Check(reply.Text("code") == CoreCode.Invalid && calls == 0, "malformed JSON is invalid");
         (reply, _, _, _) = await AskAsync("[1]", "unused", new Desktop());
@@ -242,8 +271,13 @@ internal static class PasteTests
             new Desktop { Failure = new PasteRefusedException(PasteRefusal.ClipboardBusy, "busy") });
         Check(reply.Text("code") == CoreCode.Busy, "a busy clipboard is retryable");
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject, new Desktop { Failure = new OperationCanceledException() });
-        Check(reply.Text("status") == "aborted" && reply.Text("code") == CoreCode.Expired, "a deadline that passes is expired");
-        Private(raw, "expiry");
+        Check(reply.Text("status") == "aborted" && reply.Text("code") == CoreCode.Refused, "shutdown before expiry is a refusal");
+        Private(raw, "shutdown");
+        var interrupted = new Desktop { Failure = new PasteRefusedException(PasteRefusal.Cancelled, Secret, SettleResult.Failed) };
+        (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject, interrupted);
+        Check(reply.Text("code") == CoreCode.Refused && reply.Text("clipboard") == "restore_failed" &&
+            interrupted.Reports.Single() == (Audit, "refused", CoreCode.Refused), "failed cleanup preserves cancellation in reply and audit");
+        Private(raw, "cancel after publishing");
         desktop = new Desktop();
         (reply, raw, _, _) = await AskAsync(Request("paste-once"), """{"ok":true,"inject":false,"text":"x","target":"y"}""", desktop);
         Check(reply.Text("code") == CoreCode.Refused && desktop.Pasted == null, "only inject:true pastes");
@@ -257,7 +291,7 @@ internal static class PasteTests
         var disconnected = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
         var began = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var connection = AgentConnection.RespondAsync(disconnected.Task, async token =>
+        var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(disconnected.Task), async token =>
         {
             began.SetResult();
             try { return await blocked.Task.WaitAsync(token); }
@@ -267,14 +301,92 @@ internal static class PasteTests
         disconnected.SetResult(0);
         await Reject<EndOfStreamException>(() => connection);
         await closed.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        var stalled = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var broken = await AgentConnection.ObserveAsync(Task.FromException<int>(new IOException("already closed")));
+        Check(broken == PeerEnd.Broken, "a completed peer fault is observed without rethrowing during cleanup");
+        Throws<InvalidDataException>(() => AgentConnection.CheckClose(PeerEnd.ExtraInput), "a second request is rejected");
+        foreach (bool stopping in new[] { false, true })
+            await DisconnectDuringApprovalAsync(stopping);
         using var shutdown = new CancellationTokenSource();
-        var waiting = AgentConnection.RespondAsync(new TaskCompletionSource<int>().Task, _ => stalled.Task, shutdown.Token);
         shutdown.Cancel();
-        await Reject<OperationCanceledException>(() => waiting);
-        stalled.SetResult("late");
         await Reject<OperationCanceledException>(() => AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
+    }
+
+    private static async Task DisconnectDuringApprovalAsync(bool stopping)
+    {
+        var peer = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var approval = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var auditing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var commit = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var stop = new CancellationTokenSource();
+        var desktop = new Desktop { BeforeAudit = () => { auditing.SetResult(); return commit.Task; } };
+        var connection = AgentConnection.RespondAsync(AgentConnection.ObserveAsync(peer.Task), async token =>
+        {
+            using var registration = token.Register(() => cancelled.TrySetResult());
+            return await AgentBroker.RespondAsync(Request("paste-once"), _ => approval.Task, desktop,
+                () => { }, () => { }, TimeProvider.System, token);
+        }, stop.Token);
+        if (stopping) stop.Cancel();
+        else peer.SetException(new IOException("broken pipe"));
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        approval.SetResult(Inject);
+        await auditing.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        bool held = !connection.IsCompleted;
+        commit.SetResult();
+        if (stopping) await Reject<OperationCanceledException>(() => connection);
+        else await Reject<IOException>(() => connection);
+        Check(held && desktop.Attempts == 0 && desktop.Reports.Single() == (Audit, "refused", CoreCode.Refused),
+            "the connection must join an approved request and its final audit on disconnect or shutdown");
+    }
+
+    private sealed class ObservedStream(byte[] data) : MemoryStream(data)
+    {
+        internal Memory<byte> Frame { get; private set; }
+        internal ReadOnlyMemory<byte> Reply { get; private set; }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+        {
+            Reply = buffer;
+            return ValueTask.CompletedTask;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            if (Frame.IsEmpty) Frame = buffer;
+            return base.ReadAsync(buffer, token);
+        }
+    }
+
+    private static async Task WipeFramesAsync()
+    {
+        foreach (bool truncated in new[] { false, true })
+        {
+            using var stream = new ObservedStream(Content.Utf8.GetBytes(Secret + (truncated ? "" : "\n")));
+            if (truncated) await Reject<EndOfStreamException>(() => Framing.ReadLineAsync(stream, default));
+            else Check(await Framing.ReadLineAsync(stream, default) == Secret, "framed request survives decoding");
+            Check(!stream.Frame.IsEmpty && !stream.Frame.Span.ContainsAnyExcept((byte)0),
+                "a completed or rejected frame leaves no plaintext in the pipe buffer");
+            await Framing.WriteLineAsync(stream, Secret, default);
+            Check(!stream.Reply.IsEmpty && !stream.Reply.Span.ContainsAnyExcept((byte)0), "reply bytes are wiped after writing");
+        }
+    }
+
+    private static async Task ReplyDeadlineAsync()
+    {
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        string request = Request("target");
+        clock.Now += TimeSpan.FromSeconds(30);
+        string expired = await AgentBroker.RespondAsync(request, _ => throw new Exception(), new Desktop(),
+            () => { }, () => { }, clock, default);
+        using var pipe = new MemoryStream();
+        var peer = new TaskCompletionSource<PeerEnd>();
+        TimeSpan budget = default;
+        clock.Scheduled = due => budget = due;
+        var writing = AgentConnection.ReplyAsync(pipe, expired, peer.Task, clock, default);
+        Check(JsonSerializer.Deserialize<JsonElement>(pipe.ToArray()).Text("code") == CoreCode.Expired && !writing.IsCompleted,
+            "even a request past its deadline can write a refusal and wait for EOF");
+        Check(budget == TimeSpan.FromSeconds(1), "only a second is reserved for reply and EOF");
+        clock.AdvanceTo(clock.Now.AddSeconds(1));
+        await Reject<OperationCanceledException>(() => writing.WaitAsync(TimeSpan.FromSeconds(2)));
     }
 
     private static void Bitmaps()

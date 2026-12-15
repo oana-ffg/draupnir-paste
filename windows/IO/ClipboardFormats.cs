@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
@@ -41,5 +42,26 @@ internal static class ClipboardFormats
         int older = copy.IndexOf(Dib), richer = copy.IndexOf(DibV5);
         if (older >= 0 && richer > older) (copy[older], copy[richer]) = (copy[richer], copy[older]);
         return copy;
+    }
+}
+
+// Capture and foreign snapshots must reach the same decision before reading any content.
+// Presence markers take precedence. Only a readable DWORD 1 opts into history or cloud.
+internal sealed class ClipboardProtection(Func<string, uint> register)
+{
+    internal readonly uint Exclude = register(ClipboardFormats.ExcludeName);
+    internal readonly uint History = register(ClipboardFormats.HistoryName);
+    internal readonly uint Cloud = register(ClipboardFormats.CloudName);
+    internal readonly uint Injected = register(ClipboardFormats.InjectedName);
+    private readonly uint viewerIgnore = register(ClipboardFormats.ViewerIgnoreName);
+
+    internal bool Marker(uint format) =>
+        format == Exclude || format == History || format == Cloud || format == Injected || format == viewerIgnore;
+
+    internal bool Protected(Func<uint, bool> available, Func<uint, long, FormatRead> read)
+    {
+        bool OptedOut(uint format) => available(format) &&
+            (read(format, 16) is not { Status: ReadStatus.Data, Data: { Length: >= 4 } data } || BitConverter.ToUInt32(data) != 1);
+        return available(Exclude) || available(Injected) || available(viewerIgnore) || OptedOut(History) || OptedOut(Cloud);
     }
 }

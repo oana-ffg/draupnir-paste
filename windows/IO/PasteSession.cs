@@ -113,8 +113,8 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
             token.ThrowIfCancellationRequested();
             if (target.Elevated())
                 throw new PasteRefusedException(PasteRefusal.Elevated, "The target window runs as administrator.");
-            await target.FocusAsync(activate, token);
             target.PrepareInput();
+            await target.FocusAsync(activate, token);
             await clipboard.PublishAsync(offer, deadline, token);
             bool sent = false, delivered = false;
             SettleResult cleanup = SettleResult.Failed;
@@ -132,9 +132,16 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
                     sent = true;
                     if (!released) keysStuck();
                     // After V-down cancellation must not interrupt settlement.
-                    delivered = await Task.WhenAny(offer.Delivered, Task.Delay(timings.Delivery)) == offer.Delivered;
+                    delivered = await offer.WaitForDeliveryAsync(timings.Delivery);
                     if (delivered) await Task.Delay(timings.Settle);
                     await clipboard.WaitClosedAsync(timings.Closed);
+                }
+                catch (OperationCanceledException) when (!sent && deadline != DateTimeOffset.MaxValue)
+                {
+                    // Classify before cleanup, which can run past a still-valid deadline.
+                    throw time.GetUtcNow() >= deadline
+                        ? new PasteRefusedException(PasteRefusal.Expired, "The request deadline passed before the paste.")
+                        : new PasteRefusedException(PasteRefusal.Cancelled, "The paste was cancelled.");
                 }
                 finally
                 {
@@ -150,7 +157,7 @@ internal sealed class PasteSession(ClipboardHost clipboard, PasteTimings timings
             }
             catch (OperationCanceledException) when (!sent && cleanup is SettleResult.Failed or SettleResult.Pending)
             {
-                throw new PasteRefusedException(PasteRefusal.Expired, "The paste was cancelled and the clipboard could not be restored.", cleanup);
+                throw new PasteRefusedException(PasteRefusal.Cancelled, "The paste was cancelled and the clipboard could not be restored.", cleanup);
             }
             return new(cleanup switch
             {

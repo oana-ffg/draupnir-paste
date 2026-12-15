@@ -13,7 +13,7 @@ internal sealed record Content(string Kind, string Text, byte[]? Data = null)
     internal const int MaxBlob = 25 * 1024 * 1024;
     internal const int MaxText = 1024 * 1024;
     // The largest clipboard bitmap read; larger images are stored downscaled.
-    internal const long MaxBitmapPixels = 64L * 1024 * 1024;
+    internal const long MaxBitmapPixels = (ImagePolicy.InputLimit - 128) / 4;
     internal static readonly UTF8Encoding Utf8 = new(false, true);
     internal static readonly UnicodeEncoding Utf16 = new(false, false, true);
 
@@ -37,6 +37,16 @@ internal sealed record Content(string Kind, string Text, byte[]? Data = null)
             if (bytes[i] == 0 && bytes[i + 1] == 0)
                 return Utf16.GetString(bytes, 0, i);
         throw new InvalidDataException("Missing text terminator.");
+    }
+
+    // Recognize a bounded RTF envelope, without interpreting the document. Discard
+    // allocation padding after the terminator. Fall back to plain text on bad framing.
+    internal static byte[]? RtfDocument(byte[] bytes)
+    {
+        int end = Array.IndexOf(bytes, (byte)0);
+        ReadOnlySpan<byte> document = bytes.AsSpan(0, end < 0 ? bytes.Length : end);
+        if (!document.StartsWith("{\\rtf1"u8) || !document.TrimEnd(" \r\n\t"u8).EndsWith("}"u8)) return null;
+        return end < 0 ? bytes : bytes[..end];
     }
 
     // CF_HTML uses byte offsets, including its own ASCII header. Only retain the
