@@ -729,7 +729,10 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
     db.receive(&root, tombstone(&id, Payload::Expired))?;
     db.maintain(&json!({"syncEnabled":true}))?;
     assert!(!source.exists());
-    assert_eq!(db.archive_search(&json!({}))?["items"][0]["id"], id);
+    assert_eq!(
+        db.archive_search(&json!({}), archive::Reader::Owner)?["items"][0]["id"],
+        id
+    );
     assert_eq!(db.full(&new_id)?["data"], image);
     assert!(
         db.db
@@ -752,7 +755,10 @@ fn expired_offline_pin_is_rekeyed_once_and_only_a_signed_delete_purges_its_archi
             ..tombstone(&id, Payload::Expired)
         },
     )?;
-    assert_eq!(db.archive_search(&json!({}))?["items"], json!([]));
+    assert_eq!(
+        db.archive_search(&json!({}), archive::Reader::Owner)?["items"],
+        json!([])
+    );
     assert!(db.has_clip(&new_id)?);
     Ok(())
 }
@@ -1550,7 +1556,9 @@ fn archive_receipts_and_a_manual_delete_after_relay_expiry() -> Result<()> {
     b.sync()?;
     a.sync()?;
     // Mirrored early, so the receipt reaches the relay long before expiry.
-    a.native("maintain", json!({"syncEnabled":true}))?;
+    a.store
+        .borrow_mut()
+        .maintain(&json!({"syncEnabled":true}))?;
     let receipts = relay.routes("/v1/receipt");
     a.sync()?;
     assert_eq!(relay.routes("/v1/receipt"), receipts + 1);
@@ -1562,7 +1570,9 @@ fn archive_receipts_and_a_manual_delete_after_relay_expiry() -> Result<()> {
     relay.advance(32 * DAY);
     relay.sweep();
     a.sync()?;
-    a.native("maintain", json!({"syncEnabled":true}))?;
+    a.store
+        .borrow_mut()
+        .maintain(&json!({"syncEnabled":true}))?;
     assert!(!a.has(&id));
     assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
     // The laptop deletes it before it learns of the expiry.
@@ -1592,7 +1602,9 @@ fn receipts_verify_the_archive_and_repair_it_from_history() -> Result<()> {
     let damaged = a.capture(text("damaged"));
     let lost = a.capture(text("lost"));
     a.sync()?;
-    a.native("maintain", json!({"syncEnabled":true}))?;
+    a.store
+        .borrow_mut()
+        .maintain(&json!({"syncEnabled":true}))?;
     let corrupt = |id: &str| {
         let file = archive.join(format!("{id}.clip"));
         let mut bytes = std::fs::read(&file).unwrap();
@@ -1600,7 +1612,9 @@ fn receipts_verify_the_archive_and_repair_it_from_history() -> Result<()> {
         std::fs::write(&file, bytes).unwrap();
     };
     a.execute_sql("UPDATE clips SET created=0 WHERE id=?", [&lost]);
-    a.native("maintain", json!({"syncEnabled":false}))?;
+    a.store
+        .borrow_mut()
+        .maintain(&json!({"syncEnabled":false}))?;
     assert!(!a.has(&lost));
     corrupt(&damaged);
     corrupt(&lost);
@@ -1613,7 +1627,10 @@ fn receipts_verify_the_archive_and_repair_it_from_history() -> Result<()> {
         a.query::<i64>(&format!("SELECT received FROM versions WHERE id='{lost}'")),
         -1
     );
-    let restored = a.store.borrow_mut().archive_restore(&json!({"id":damaged}));
+    let restored = a
+        .store
+        .borrow_mut()
+        .archive_restore(&damaged, archive::Reader::Owner);
     assert!(restored.is_ok());
     Ok(())
 }

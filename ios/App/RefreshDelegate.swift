@@ -15,7 +15,7 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
                 self.start(task)
             }
         }
-        if !registered { model.failure = "Background refresh unavailable. Open Draupnir to import shares." }
+        if !registered { model.refreshUnavailable() }
         return true
     }
 
@@ -34,6 +34,10 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
 
     func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
         expire()
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        Task { await model.thumbnails.clear() }
     }
 
     private func expire() {

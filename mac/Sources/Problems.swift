@@ -6,9 +6,10 @@ import Foundation
 /// them. A system notification is raised once per new problem of the kinds
 /// that need attention even when the menu is closed (docs/desktop.md).
 final class Problems {
-    /// Where a problem comes from, in menu order.
+    /// Where a problem comes from, in menu order. `sync` is a sync request
+    /// that failed; `syncReport` holds the conditions the last sync reported.
     enum Source: String, CaseIterable {
-        case history, vault, shortcut, agents, clipboard, capture, sync, maintenance, notifications
+        case history, vault, shortcut, agents, clipboard, capture, sync, syncReport, maintenance, notifications
     }
 
     struct Action {
@@ -17,7 +18,7 @@ final class Problems {
     }
 
     struct Problem {
-        /// A core code from docs/bridge.md, or `warning` for an uncoded core warning.
+        /// A core code from docs/bridge.md, or `error` for the app's own failures.
         let code: String
         let message: String
         var action: Action?
@@ -95,7 +96,7 @@ final class Problems {
     private func urgent(_ source: Source, _ problem: Problem, since: Date) -> Bool {
         let age = now().timeIntervalSince(since)
         switch (source, problem.code) {
-        case (_, "unauthorized"), (_, "vault_unavailable"): return true
+        case (_, "unauthorized"), (_, "vault_unavailable"), (_, "archive_overdue"): return true
         case (_, "storage_unavailable"): return age > 24 * 3600
         case (.sync, _): return age > 6 * 3600
         default: return false
