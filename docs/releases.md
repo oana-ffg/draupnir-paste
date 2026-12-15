@@ -6,7 +6,7 @@
 
 - Rust runs `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and the tests on Linux, Windows and macOS, so platform-only code is linted too. [rust-toolchain.toml](../rust-toolchain.toml) pins the compiler; `rust-version` in [Cargo.toml](../Cargo.toml) matches it. [global.json](../global.json) pins the .NET SDK band, and C# warnings are errors. [install-xcodegen.sh](../scripts/install-xcodegen.sh) installs a checksum-verified XcodeGen. NASM, Sparkle and the OCR package and models are checksum-verified as well.
 - `python3 scripts/release.py versions` checks that every version copy agrees (see [Versions](#versions)). `python3 scripts/release_test.py` tests the release checks with throwaway keys.
-- `python3 scripts/notices.py --check` fails when [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt) no longer matches the shipped dependencies. After changing Cargo.lock, a NuGet package, Velopack or Sparkle, run `mac/sparkle.sh` once and then `python3 scripts/notices.py`, and commit the result. The script takes every licence text from the packages themselves. A package that ships none needs its upstream licence file, pinned by commit and SHA-256, in the script's `UPSTREAM` table. The macOS, iOS and Windows apps bundle the file.
+- `python3 scripts/notices.py --check` fails when [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt) no longer matches the shipped dependencies. After changing Cargo.lock, a NuGet package, Velopack or Sparkle, run `mac/sparkle.sh` once (from any directory, it installs Sparkle into `mac/build/Sparkle`) and then `python3 scripts/notices.py`, and commit the result. The script takes every licence text from the packages themselves. A package that ships none needs its upstream licence file, pinned by commit and SHA-256, in the script's `UPSTREAM` table. The macOS, iOS and Windows apps bundle the file.
 
 ## Testing builds
 
@@ -29,9 +29,9 @@ The macOS probe (`--idle-probe`) runs the app's normal startup with a throwaway 
 
 ## Update trust
 
-One Ed25519 key signs updates for both desktop platforms. Its private half lives only in the release Mac's Keychain under the account `draupnir-paste`. Its public half is committed in `assets/update-public-key.txt` as standard Base64 of the 32-byte key (the format `generate_keys -p` prints). GitHub only hosts files: an account that can publish releases cannot produce an update that a signing-enabled app accepts. It can still withhold updates or delete releases.
+Each desktop platform has its own Ed25519 update key, so a leaked or lost key affects only that platform and each can be rotated alone. The private halves live only in the release Mac's Keychain, under the accounts `draupnir-paste-mac` and `draupnir-paste-windows`. The public halves are committed as `assets/update-public-key-mac.txt` and `assets/update-public-key-windows.txt`, each the standard Base64 of the 32-byte key (the format `generate_keys -p` prints). GitHub only hosts files: an account that can publish releases cannot produce an update that a signing-enabled app accepts. It can still withhold updates or delete releases.
 
-- **Build injection.** [mac/build.sh](../mac/build.sh) passes the file as `SUPublicEDKey`. [Draupnir.Paste.csproj](../windows/Draupnir.Paste.csproj) embeds it as the assembly metadata `UpdatePublicKey`. Without the file, builds have no key and cannot install updates; `release.py draft` refuses to run.
+- **Build injection.** [mac/build.sh](../mac/build.sh) passes the macOS key as `SUPublicEDKey`. [Draupnir.Paste.csproj](../windows/Draupnir.Paste.csproj) embeds the Windows key as the assembly metadata `UpdatePublicKey`. Without its key file, a build has no key and cannot install updates; `release.py draft` refuses to run until both files exist.
 - **macOS.** Sparkle requires the appcast and archive EdDSA signatures (`SURequireSignedFeed`, `SUVerifyUpdateBeforeExtraction`) and a matching Developer ID signature.
 - **Windows.** `release.py draft` writes `<asset>.sig` for `releases.win.json` and for every `.nupkg` the feed lists. Each `.sig` holds one line: the standard padded Base64 of the 64-byte Ed25519 signature over the exact file bytes, followed by a newline. The script verifies every signature with OpenSSL against the committed key before it uploads. The Windows client must apply the same check:
   1. Refuse updates when `UpdatePublicKey` is missing or does not decode to 32 bytes. Never fall back to an unverified source.
@@ -40,12 +40,54 @@ One Ed25519 key signs updates for both desktop platforms. Its private half lives
   4. On any failure, delete the download, keep the installed version and report a persistent problem that names the failed check.
 - Windows builds that predate this check trust whatever the newest GitHub release contains. Turn on GitHub's immutable releases so published assets cannot be replaced.
 
-Losing the Keychain key ends updates for installed apps: they need a manual reinstall of a build with a new committed key. Back the key up with `generate_keys -x` to encrypted storage outside the repository.
+Losing a Keychain key ends updates for that platform's installed apps: they need a manual reinstall of a build with a new committed key. Back both keys up.
+
+### Key backup
+
+`generate_keys` keeps each private key as a generic password in the login Keychain: service `https://sparkle-project.org`, account `draupnir-paste-mac` or `draupnir-paste-windows`, label "Private key for signing Sparkle updates" ([Sparkle 2.10.1 source](https://github.com/sparkle-project/Sparkle/blob/2.10.1/generate_keys/main.swift)). The password is the standard Base64 of the 32-byte Ed25519 seed, so anyone who reads it can sign updates. Never use `generate_keys -x`: it writes that secret to a file without encryption, and without `--account` it exports a different key.
+
+Copy each item straight from the Keychain into an encrypted password store. With [gopass](https://www.gopass.pw/), which reads a piped secret:
+
+```sh
+for platform in mac windows; do
+  security find-generic-password -s https://sparkle-project.org -a "draupnir-paste-$platform" -w |
+    gopass insert "draupnir/update-key-$platform"
+done
+```
+
+macOS asks whether `security` may read each item; choose **Allow**, not **Always Allow**. The secret travels only through the pipe, never through a file, an argument or the terminal. Then check that each backup belongs to the committed public key. The check derives the public key with OpenSSL through a pipe and prints only public keys:
+
+```sh
+for platform in mac windows; do
+  gopass show -o "draupnir/update-key-$platform" | python3 scripts/release.py check-key-backup "$platform"
+done
+```
+
+To restore a key on a new signing Mac, import it from the store into the Keychain (`generate_keys -f` reads the piped secret through `/dev/stdin`), then compare its public half with the committed one:
+
+```sh
+mac/sparkle.sh
+gopass show -o draupnir/update-key-mac |
+  mac/build/Sparkle/bin/generate_keys --account draupnir-paste-mac -f /dev/stdin
+diff <(mac/build/Sparkle/bin/generate_keys --account draupnir-paste-mac -p) assets/update-public-key-mac.txt
+```
+
+Repeat with `windows` for the other key. `release.py draft` repeats the comparison for both keys before it signs anything.
 
 ## Desktop release
 
 1. Configure the GitHub environment `release-signing` with a required release reviewer and restrict it to main. With a single maintainer, GitHub lets you approve your own run, so the approval records intent rather than a second review. The local signing key and the typed confirmation are the real gate. Keep all private signing material in the local macOS Keychain. Use a Developer ID Application identity, its matching Developer ID provisioning profile, and a saved `notarytool` Keychain profile. Configure `MAC_SIGNING_IDENTITY` with the full identity name, `MAC_PROVISIONING_PROFILE` with the path to the profile outside the checkout, and `NOTARY_PROFILE` with the saved profile name. These variables contain references only.
-2. On the signing Mac, use Python 3.11 or newer, Xcode, OpenSSL 3 or newer first on `PATH` (macOS's LibreSSL cannot verify Ed25519) and the authenticated GitHub CLI. For initial setup only, run `(cd mac && ./sparkle.sh && build/Sparkle/bin/generate_keys --account draupnir-paste && build/Sparkle/bin/generate_keys --account draupnir-paste -p > ../assets/update-public-key.txt)` and commit the public key. Keep that Keychain identity across releases.
+2. On the signing Mac, use Python 3.11 or newer, Xcode, OpenSSL 3 or newer first on `PATH` (macOS's LibreSSL cannot verify Ed25519) and the authenticated GitHub CLI. For initial setup only, create both keys and commit their public halves:
+
+   ```sh
+   mac/sparkle.sh
+   for platform in mac windows; do
+     mac/build/Sparkle/bin/generate_keys --account "draupnir-paste-$platform"
+     mac/build/Sparkle/bin/generate_keys --account "draupnir-paste-$platform" -p > "assets/update-public-key-$platform.txt"
+   done
+   ```
+
+   Keep both Keychain items across releases and back them up as described in [Key backup](#key-backup).
 3. Set the new version as described in [Versions](#versions), run `cargo update --workspace` to refresh Cargo.lock, and commit. Bump the version in the commit you release, so CI builds of earlier commits never carry it.
 4. Dispatch [Request desktop signing](../.github/workflows/release.yml) on main. It builds the exact version without a CI suffix. Inspect the commit, CI results and artifacts, then approve the environment on GitHub. Start a fresh dispatch if a job failed. The local helper rejects rerun attempts and missing approval.
 5. On a clean checkout of that exact commit, run `python3 scripts/release.py draft "$RUN_ID"` with `RUN_ID` set to the numeric Actions run ID. Before asking you to type the tag, the script checks:

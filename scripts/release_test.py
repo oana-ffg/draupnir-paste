@@ -95,6 +95,9 @@ class Throwaway:
         openssl("genpkey", "-algorithm", "ed25519", "-out", str(self.private))
         der = openssl("pkey", "-in", str(self.private), "-pubout", "-outform", "DER")
         self.public = base64.b64encode(der[-32:]).decode()
+        # What Sparkle keeps in the Keychain: Base64 of the 32-byte seed.
+        seed = openssl("pkey", "-in", str(self.private), "-outform", "DER")[-32:]
+        self.keychain_secret = base64.b64encode(seed).decode()
 
     def sign(self, path):
         command = ["pkeyutl", "-sign", "-inkey", str(self.private), "-rawin", "-in", str(path)]
@@ -254,18 +257,43 @@ class ReleaseChecks(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
 
-    def test_update_key_must_be_committed_and_valid(self):
-        with self.assertRaisesRegex(SystemExit, "Commit the update public key"):
-            release.update_key(self.root)
-        path = self.root / release.UPDATE_KEY
+    def test_update_keys_must_be_committed_and_valid(self):
+        (self.root / "assets").mkdir()
+        for platform in release.ACCOUNTS:
+            with self.subTest(platform=platform):
+                with self.assertRaisesRegex(SystemExit, f"Commit the {platform} update public key"):
+                    release.update_key(platform, self.root)
+                path = self.root / release.update_key_path(platform)
+                for invalid in ("", "not-base64", base64.b64encode(b"x" * 31).decode()):
+                    path.write_text(invalid)
+                    with self.subTest(key=invalid), self.assertRaises(SystemExit):
+                        release.update_key(platform, self.root)
+                key = base64.b64encode(os.urandom(32)).decode()
+                path.write_text(key + "\n")
+                self.assertEqual(release.update_key(platform, self.root), key)
+
+    def test_key_backup_must_match_the_committed_key(self):
+        key = Throwaway(self.root)
+        path = self.root / release.update_key_path("mac")
         path.parent.mkdir()
-        for invalid in ("", "not-base64", base64.b64encode(b"x" * 31).decode()):
-            path.write_text(invalid)
-            with self.subTest(key=invalid), self.assertRaises(SystemExit):
-                release.update_key(self.root)
-        key = base64.b64encode(b"k" * 32).decode()
-        path.write_text(key + "\n")
-        self.assertEqual(release.update_key(self.root), key)
+        path.write_text(key.public + "\n")
+        with patch("builtins.print") as printed:
+            release.check_key_backup("mac", key.keychain_secret + "\n", self.root)
+        self.assertNotIn(key.keychain_secret, str(printed.call_args_list))
+        other = Throwaway(self.root)
+        with self.assertRaisesRegex(SystemExit, "does not match") as refused:
+            release.check_key_backup("mac", other.keychain_secret, self.root)
+        self.assertNotIn(other.keychain_secret, str(refused.exception))
+        for malformed in ("", "not base64", base64.b64encode(b"s" * 31).decode()):
+            with self.subTest(backup=malformed), self.assertRaisesRegex(SystemExit, "backup"):
+                release.check_key_backup("mac", malformed, self.root)
+        with self.assertRaisesRegex(SystemExit, "windows update public key"):
+            release.check_key_backup("windows", key.keychain_secret, self.root)
+
+    def test_platforms_use_separate_keys(self):
+        self.assertEqual(len(set(release.ACCOUNTS.values())), len(release.ACCOUNTS))
+        paths = {release.update_key_path(platform) for platform in release.ACCOUNTS}
+        self.assertEqual(len(paths), len(release.ACCOUNTS))
 
     def test_mac_candidate(self):
         key = base64.b64encode(b"k" * 32).decode()

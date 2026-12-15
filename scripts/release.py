@@ -11,6 +11,7 @@ import re
 import select
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -20,13 +21,16 @@ from pathlib import Path
 
 BUILD = Path("mac/build")
 APP = BUILD / "Build/Products/Release/Draupnir.app"
-ACCOUNT = "draupnir-paste"
-UPDATE_KEY = Path("assets/update-public-key.txt")
+# Each desktop platform has its own update signing key, so a leaked or lost key affects one
+# platform only. The private halves live in the signing Mac's Keychain under these accounts.
+ACCOUNTS = {"mac": "draupnir-paste-mac", "windows": "draupnir-paste-windows"}
 NOTICES = "THIRD_PARTY_NOTICES.txt"
 WINDOWS_FEED = "releases.win.json"
 SPARKLE = "{http://www.andymatuschak.org/xml-namespaces/sparkle}"
 # DER prefix of an Ed25519 SubjectPublicKeyInfo. The raw 32-byte key follows it.
 ED25519_SPKI = bytes.fromhex("302a300506032b6570032100")
+# DER prefix of an Ed25519 PKCS #8 private key. The raw 32-byte seed follows it.
+ED25519_PKCS8 = bytes.fromhex("302e020100300506032b657004220420")
 
 
 def run(*args):
@@ -89,10 +93,17 @@ def decode(value, size, what):
     return raw
 
 
-def update_key(root=Path(".")):
-    """The committed Ed25519 public key that both desktop apps trust for updates."""
-    path = root / UPDATE_KEY
-    require(path.is_file(), f"Commit the update public key to {UPDATE_KEY} (docs/releases.md)")
+def update_key_path(platform):
+    return Path(f"assets/update-public-key-{platform}.txt")
+
+
+def update_key(platform, root=Path(".")):
+    """The committed Ed25519 public key that the platform's app trusts for updates."""
+    path = root / update_key_path(platform)
+    require(
+        path.is_file(),
+        f"Commit the {platform} update public key to {update_key_path(platform)} (docs/releases.md)",
+    )
     key = path.read_text().strip()
     decode(key, 32, "the update public key")
     return key
@@ -104,6 +115,29 @@ def openssl():
     match = path and re.match(r"OpenSSL (\d+)\.", output(path, "version"))
     require(match and int(match[1]) >= 3, "Put OpenSSL 3 or newer first on PATH")
     return path
+
+
+def check_key_backup(platform, backup, root=Path(".")):
+    """Check that a backed-up private key belongs to the committed public key.
+
+    backup is what Sparkle stores in the Keychain: standard Base64 of the 32-byte seed. The seed
+    reaches OpenSSL through a pipe only, and nothing derived from it but the public key is shown.
+    """
+    committed = update_key(platform, root)
+    seed = decode(backup.strip(), 32, f"the {platform} key backup")
+    der = subprocess.run(
+        [openssl(), "pkey", "-inform", "DER", "-pubout", "-outform", "DER"],
+        input=ED25519_PKCS8 + seed,
+        capture_output=True,
+        check=True,
+    ).stdout
+    require(der[: len(ED25519_SPKI)] == ED25519_SPKI, "OpenSSL returned an unexpected public key")
+    derived = base64.b64encode(der[len(ED25519_SPKI) :]).decode()
+    require(
+        derived == committed,
+        f"The backup's public key {derived} does not match {update_key_path(platform)}",
+    )
+    print(f"The {platform} key backup matches {update_key_path(platform)}")
 
 
 def verify_signature(key, path, signature):
@@ -402,9 +436,10 @@ def sign_and_notarize(app, info, work):
 def appcast(app, tools, assets, prefix, version):
     update = assets / f"Draupnir-{version}-macos-arm64.zip"
     archive(app, update)
-    run(tools / "generate_appcast", "--account", ACCOUNT, "--download-url-prefix", prefix, assets)
+    account = ACCOUNTS["mac"]
+    run(tools / "generate_appcast", "--account", account, "--download-url-prefix", prefix, assets)
     feed = assets / "appcast.xml"
-    verify = [tools / "sign_update", "--account", ACCOUNT, "--verify"]
+    verify = [tools / "sign_update", "--account", account, "--verify"]
     run(*verify, feed)
     enclosure = ET.parse(feed).find("./channel/item/enclosure")
     require(
@@ -420,7 +455,7 @@ def draft(number):
     require(not output("git", "status", "--porcelain"), "Use a clean checkout")
     commit = output("git", "rev-parse", "HEAD")
     version = check_versions()
-    key = update_key()
+    keys = {platform: update_key(platform) for platform in ACCOUNTS}
     openssl()
     repo = output("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
     base = f"https://github.com/{repo}/releases/"
@@ -448,19 +483,21 @@ def draft(number):
     run("codesign", "--verify", "--strict", "--deep", app)
     info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
     require(info["SUFeedURL"] == feed, "Unexpected feed URL in the candidate")
-    check_mac_candidate(app, info, version, key)
+    check_mac_candidate(app, info, version, keys["mac"])
     updates = windows_updates(windows, version)
     for package in updates[1:]:
-        check_windows_package(package, key)
+        check_windows_package(package, keys["windows"])
     files = sorted(windows.glob("*"))
     require(any(p.match("*Setup.exe") for p in files), "Incomplete Windows package")
     sparkle = work / "sparkle"
     run("mac/sparkle.sh", sparkle)
     tools = sparkle / "bin"
-    require(
-        output(tools / "generate_keys", "--account", ACCOUNT, "-p") == key,
-        f"The Keychain signing key does not match {UPDATE_KEY}. Installed apps would reject it.",
-    )
+    for platform, account in ACCOUNTS.items():
+        require(
+            output(tools / "generate_keys", "--account", account, "-p") == keys[platform],
+            f"The Keychain key {account} does not match {update_key_path(platform)}. "
+            "Installed apps would reject its signatures.",
+        )
     require(
         input(f"Type {tag} to sign {commit}, notarize and upload a GitHub draft: ") == tag,
         "Cancelled",
@@ -469,12 +506,14 @@ def draft(number):
     assets = work / "assets"
     assets.mkdir()
     files.extend(appcast(app, tools, assets, base + f"download/{tag}/", version))
+    windows_account = ACCOUNTS["windows"]
     files.extend(
         sign_updates(
-            updates, lambda path: output(tools / "sign_update", "--account", ACCOUNT, "-p", path)
+            updates,
+            lambda path: output(tools / "sign_update", "--account", windows_account, "-p", path),
         )
     )
-    verify_updates(updates, key)
+    verify_updates(updates, keys["windows"])
     run(
         "gh",
         "release",
@@ -499,6 +538,9 @@ if __name__ == "__main__":
     commands.add_parser("benchmark")
     commands.add_parser("versions", help="check version copies and print the version")
     commands.add_parser("draft").add_argument("run_id", type=int)
+    commands.add_parser(
+        "check-key-backup", help="read a backed-up private key from a pipe and check it"
+    ).add_argument("platform", choices=sorted(ACCOUNTS))
     args = parser.parse_args()
     os.chdir(Path(__file__).resolve().parents[1])
     if args.command == "candidate":
@@ -507,5 +549,8 @@ if __name__ == "__main__":
         benchmark()
     elif args.command == "versions":
         print(check_versions())
+    elif args.command == "check-key-backup":
+        require(not sys.stdin.isatty(), "Pipe the backup in; typing it would show it on screen")
+        check_key_backup(args.platform, sys.stdin.read())
     else:
         draft(args.run_id)

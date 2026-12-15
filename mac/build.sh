@@ -7,9 +7,9 @@ if [[ -z "${RUST_DIR:-}" ]]; then
     MACOSX_DEPLOYMENT_TARGET=14.0 cargo build --locked --release -p draupnir-paste-core
     RUST_DIR="$(cd .. && pwd)/target/release"
 fi
-# The committed update key is the only source of SUPublicEDKey. Without it the app
+# The committed macOS update key is the only source of SUPublicEDKey. Without it the app
 # builds with updates unavailable.
-key_file=../assets/update-public-key.txt
+key_file=../assets/update-public-key-mac.txt
 update_key=""
 if [[ -f "$key_file" ]]; then
     update_key="$(<"$key_file")"

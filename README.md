@@ -87,7 +87,7 @@ Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels
 - **Local data is encrypted.** History lives in a SQLCipher database with encrypted attachments; [storage](docs/storage.md) covers the archive and external drives. A detected secret is sealed under a separate public key before entering the vault. On macOS 26+ with a Secure Enclave, new vault entries also use hardware-backed ML-KEM-768. Upgrading binds the database to the device and prevents older builds from reopening it. See [vault recovery limits](docs/storage.md#mac-sensitive-vault).
 - **Pasting secrets briefly touches the system clipboard.** Marked concealed copies are skipped by capture, but other software running under your login can read the clipboard. Screen capture exclusion is best effort.
 - **Paste delivery cannot be guaranteed.** A target change, an unrestorable prior clipboard or a missing permission can abort a paste. Check the destination before retrying.
-- **Updates** are signed with one Ed25519 key held off GitHub; see [update trust](docs/releases.md#update-trust).
+- **Updates** are signed with an Ed25519 key per desktop platform, held off GitHub; see [update trust](docs/releases.md#update-trust).
 
 ## Build and test
 

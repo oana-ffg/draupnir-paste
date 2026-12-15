@@ -15,9 +15,9 @@
     <DebugType>embedded</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=windows</PathMap>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-    <!-- The committed Ed25519 key that update feeds and packages must be signed with.
+    <!-- The committed Windows Ed25519 key that update feeds and packages must be signed with.
          Without the file the app has no key and must refuse updates (docs/releases.md). -->
-    <UpdatePublicKeyFile>$(MSBuildProjectDirectory)/../assets/update-public-key.txt</UpdatePublicKeyFile>
+    <UpdatePublicKeyFile>$(MSBuildProjectDirectory)/../assets/update-public-key-windows.txt</UpdatePublicKeyFile>
     <UpdatePublicKey Condition="Exists('$(UpdatePublicKeyFile)')">$([System.IO.File]::ReadAllText('$(UpdatePublicKeyFile)').Trim())</UpdatePublicKey>
   </PropertyGroup>
   <ItemGroup>
