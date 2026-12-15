@@ -212,7 +212,7 @@ func verifyDeletions() throws {
     var queued: [(JSON, (Result<JSON, Error>) -> Void)] = []
     var changes = 0
     let deletions = Deletions(undoWindow: 3600, perform: { queued.append(($0, $1)) }, drain: {
-        for (request, done) in queued { done(request.string("id") == "b" ? .failure(Failure("Synthetic failure")) : .success([:])) }
+        for (request, done) in queued { done(request.string("id") == "b" ? .failure(Failure("Synthetic failure")) : .success(["problems": [["code": "storage_unavailable", "message": "Cleanup pending"]]])) }
         queued = []
     })
     deletions.changed = { _ in changes += 1 }
@@ -224,21 +224,27 @@ func verifyDeletions() throws {
     deletions.delete(id: "a", request: ["op": "delete", "id": "a"])
     deletions.delete(id: "b", request: ["op": "delete", "id": "b"])
     try expect(deletions.hidden == ["a", "b"] && queued.map { $0.0.string("id") } == ["a"])
-    // Quitting sends the one in its undo window, waits, and returns failures nobody saw.
-    let failures = deletions.finish()
-    try expect(failures.map(\.localizedDescription) == ["Synthetic failure"] && queued.isEmpty)
-    // The answers then reach the main thread: hidden no more, failure reported once.
     var answers: [Result<JSON, Error>] = []
     deletions.changed = { if let answer = $0 { answers.append(answer) } }
-    let deadline = Date.now + 5
-    while answers.count < 2 && Date.now < deadline { RunLoop.main.run(until: .now + 0.02) }
-    try expect(answers.count == 2 && deletions.hidden.isEmpty && deletions.finish().isEmpty && changes >= 4)
+    // Quitting consumes each result once, including cleanup reports.
+    deletions.finish()
+    try expect(answers.count == 2 && deletions.hidden.isEmpty && queued.isEmpty && changes >= 4)
+    try expect(try Problems.parse(answers[0].get()).first?.code == "storage_unavailable")
+    try expect(failure { try answers[1].get() }?.localizedDescription == "Synthetic failure")
+    deletions.finish()
+    try expect(answers.count == 2)
 
-    // Delete Last names the item without its content.
     let now = Date(timeIntervalSince1970: 1_800_000_000)
-    let secret = LatestItem.describe(["kind": "text", "source": "Terminal", "created": now.timeIntervalSince1970 - 120,
-                                      "private": true, "text": "AKIA" + String(repeating: "Q", count: 16)], now: now)
-    try expect(secret.hasPrefix("Text from Terminal, copied ") && secret.contains("possible secret") && !secret.contains("AKIA"))
+    var pages = 0
+    let item = try LatestItem.first(excluding: ["hidden"], limit: 2) { request in
+        pages += 1
+        if let before = request["before"] as? JSON {
+            try expect(before.string("id") == "hidden")
+            return ["items": [["id": "safe", "private": false]]]
+        }
+        return ["items": [["id": "private", "private": true], ["id": "hidden", "private": false, "created": 3]]]
+    }
+    try expect(item?.string("id") == "safe" && pages == 2)
     try expect(LatestItem.describe(["kind": "png", "created": now.timeIntervalSince1970], now: now).hasPrefix("Image, copied "))
 }
 

@@ -71,19 +71,11 @@ enum Core {
     private static let queue = DispatchQueue(label: "Draupnir.core", qos: .userInitiated)
 
     static func background<T>(_ work: @escaping () throws -> T, then: @escaping (Result<T, Error>) -> Void) {
-        enqueue {
-            let result = Result { try work() }
+        queue.async {
+            let result = autoreleasepool { Result { try work() } }
             DispatchQueue.main.async { then(result) }
         }
     }
-
-    /// Run `work` on the core's queue, after everything queued before it.
-    static func enqueue(_ work: @escaping () -> Void) {
-        queue.async { autoreleasepool(invoking: work) }
-    }
-
-    /// Wait until everything queued so far has run.
-    static func drain() { queue.sync {} }
 
     private static func exchange(_ data: inout Data, agent: Bool) throws -> Data {
         defer { data.resetBytes(in: data.indices) }

@@ -141,14 +141,15 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     })
 
     /// Copies not saved since the user last dismissed them, by reason.
-    private var skipped: [String: Int] = [:]
+    private lazy var skipped = preferences.dictionary(.skipped) as? [String: Int] ?? [:]
 
     private func captured(_ result: Result<JSON, Error>) {
         do {
             announce(try result.get())
             historyChanged()
         } catch {
-            skip(error.localizedDescription)
+            skip("History could not save the copy.")
+            problems.report(.history, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
         }
     }
 
@@ -189,9 +190,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Count a copy that was not saved, until the user dismisses the list.
     private func skip(_ reason: String) {
         skipped[reason, default: 0] += 1
+        preferences.set(skipped, .skipped)
+        showSkipped()
+    }
+
+    private func showSkipped() {
+        guard !skipped.isEmpty else { return problems.clear(.capture) }
         let lines = skipped.sorted { $0.key < $1.key }.map { "\($0.value) × \($0.key)" }
         problems.report(.capture, code: "error", "Copies not saved: " + lines.joined(separator: " "),
                         action: .init(title: "Dismiss") { [weak self] in
+            self?.preferences.set(nil, .skipped)
             self?.skipped = [:]
             self?.problems.clear(.capture)
         })
@@ -265,6 +273,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func started(_ opened: Startup.Opened) {
         problems.set(.history, opened.problems)
+        showSkipped()
         vaultKeys = opened.vault
         vaultChanged(reason: opened.vaultReason)
         cloud.restore()
@@ -272,7 +281,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         configureIO()
         io.startCapture()
         if let instance {
-            do { try io.listen(instance) }
+            do { try io.listen(instance); problems.clear(.agents) }
             catch { problems.report(.agents, code: "error", "Agents cannot reach Draupnir. \(error.localizedDescription)") }
         }
         ready = true
@@ -312,8 +321,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        for error in deletions.finish() { alert(Deletions.failure(error)) }
         if ready { io.stop() }
+        deletions.finish()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -334,6 +343,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     /// Launch, wake and unlock. Sync settings that could not be read are read again first.
     @objc func resume() {
+        problems.checkDeadlines()
         io.checkExpiry()
         if cloud.state == .unknown { cloud.restore() }
         maintain()
@@ -357,6 +367,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 let found = Problems.parse(reply)
                 problems.set(.maintenance, found)
+                if !more && found.isEmpty {
+                    for source in [Problems.Source.deletion, .archive, .mutation, .paths] {
+                        if problems.entries[source]?.allSatisfy({ $0.code == "storage_unavailable" }) == true {
+                            problems.clear(source)
+                        }
+                    }
+                }
                 if more && !found.contains(where: { $0.code == "archive_failed" }) { maintain() }
             } catch {
                 problems.report(.maintenance, code: error.coreCode?.rawValue ?? "error", error.localizedDescription)
@@ -558,11 +575,18 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshMenu()
         guard let answer else { return drawer?.deletionsChanged() ?? () }
         do {
-            _ = try answer.get()
-            cloud.modified()
+            let reply = try answer.get()
+            if reply["problems"] != nil { deletionCommitted(Problems.parse(reply)) }
         } catch { alert(Deletions.failure(error)) }
         // Shows the item again when its deletion failed.
         drawer?.reload()
+    }
+
+    func deletionCommitted(_ found: [Problems.Problem]) {
+        // A separate deletion cannot establish that an earlier cleanup succeeded.
+        if !found.isEmpty { problems.set(.deletion, found) }
+        status(cloud.enabled ? "Deleted here. Sync pending." : "Deleted here.")
+        cloud.modified()
     }
 
     func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }
@@ -570,7 +594,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The result of something the user changed: the drawer shows it at once.
     func changed(_ result: Result<JSON, Error>) {
         do {
-            _ = try result.get()
+            let reply = try result.get()
+            if reply["problems"] != nil { problems.set(.mutation, Problems.parse(reply)) }
             drawer?.reload()
             cloud.modified()
         } catch { alert(error.localizedDescription) }
@@ -628,12 +653,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// with the drawer's undo.
     private func deleteLast() {
         let hidden = deletions.hidden
-        Core.background({ try Core.call(["op": "list", "limit": hidden.count + 1]) }) { [weak self] result in
+        Core.background({ try LatestItem.first(excluding: hidden) }) { [weak self] result in
             guard let self else { return }
             do {
-                let items = (try result.get()["items"] as? [JSON] ?? []).filter { !hidden.contains($0.string("id")) }
-                guard let item = items.first else {
-                    confirm("No items", "History is empty.")
+                guard let item = try result.get(), !self.deletions.hidden.contains(item.string("id")) else {
+                    confirm("No items", "No regular history item is available.")
                     return
                 }
                 guard confirm("Delete the latest item?", LatestItem.describe(item, now: .now) + " Deleted items are not "

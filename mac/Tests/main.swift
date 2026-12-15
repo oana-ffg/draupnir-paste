@@ -229,9 +229,22 @@ func verifyProblems() throws {
     try expect(notified.count == 3)
     // A cleared problem that comes back is new.
     problems.clear(.vault)
-    try expect(problems.entries[.vault] == nil && problems.all.isEmpty)
+    try expect(problems.entries[.vault] == nil && problems.entries[.maintenance]?.count == 1)
     problems.report(.vault, code: "vault_unavailable", "The Sensitive Vault is unavailable.")
     try expect(notified.count == 4)
+    problems = make()
+    problems.clear(.vault)
+    problems.report(.vault, code: "vault_unavailable", "Second failure")
+    try expect(notified.count == 5)
+    problems.clear(.sync)
+    problems.report(.sync, code: "offline", "Offline")
+    clock += 5 * 3600
+    problems.report(.sync, code: "error", "Never store this text")
+    try expect(!String(describing: saved).contains("Never store"))
+    clock += 3600
+    problems.checkDeadlines()
+    problems.checkDeadlines()
+    try expect(notified.count == 6 && notified.last == "Never store this text")
     try expect(Problems.parse(["problems": [["code": "storage_unavailable", "message": "m"]]]).map(\.code) == ["storage_unavailable"])
 }
 

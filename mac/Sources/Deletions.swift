@@ -6,7 +6,7 @@ import Foundation
 /// one that fails comes back with the reason. Undo outlives the drawer.
 /// Quitting sends the one in its undo window and waits for every one.
 final class Deletions {
-    /// Runs a request on the core's queue and calls back there.
+    /// Runs a request on the delete queue and calls back there.
     typealias Perform = (JSON, @escaping (Result<JSON, Error>) -> Void) -> Void
 
     struct Pending {
@@ -14,7 +14,8 @@ final class Deletions {
         let request: JSON
     }
 
-    static let core: Perform = { request, done in Core.enqueue { done(Result { try Core.call(request) }) } }
+    private static let queue = DispatchQueue(label: "Draupnir.delete", qos: .userInitiated)
+    private static let core: Perform = { request, done in queue.async { done(Result { try Core.call(request) }) } }
 
     let undoWindow: TimeInterval
     private let perform: Perform
@@ -26,7 +27,11 @@ final class Deletions {
     /// After every change; with the core's answer when a deletion finished.
     var changed: (_ answer: Result<JSON, Error>?) -> Void = { _ in }
 
-    init(undoWindow: TimeInterval = 5, perform: @escaping Perform = Deletions.core, drain: @escaping () -> Void = Core.drain) {
+    convenience init() {
+        self.init(undoWindow: 5, perform: Self.core, drain: { Deletions.queue.sync {} })
+    }
+
+    init(undoWindow: TimeInterval, perform: @escaping Perform, drain: @escaping () -> Void) {
         self.undoWindow = undoWindow
         self.perform = perform
         self.drain = drain
@@ -63,43 +68,59 @@ final class Deletions {
         sent.insert(pending.id)
         let unreported = unreported
         perform(pending.request) { [weak self] answer in
-            if case .failure(let error) = answer { unreported.add(pending.id, error) }
-            DispatchQueue.main.async {
-                unreported.remove(pending.id)
-                self?.sent.remove(pending.id)
-                self?.changed(answer)
-            }
+            unreported.add(pending.id, answer)
+            DispatchQueue.main.async { self?.report() }
         }
         changed(nil)
+    }
+
+    private func report() {
+        // Remove each answer before presenting it. An alert can run another
+        // main-loop turn, including a quit, before this method returns.
+        while let (id, answer) = unreported.take() {
+            sent.remove(id)
+            changed(answer)
+        }
     }
 
     static func failure(_ error: Error) -> String {
         "The item you deleted could not be deleted, so it is back. \(error.localizedDescription)"
     }
 
-    /// Quitting: send the deletion in its undo window, wait until the core
-    /// has answered every one, and return the failures not reported yet.
-    func finish() -> [Error] {
+    func finish() {
         commit()
         drain()
-        return unreported.all
+        report()
     }
 }
 
-/// Failures recorded on the core's queue, until the main thread reports
-/// them; termination reads them while the main thread waits.
+/// Results shared between the deletion queue and the main thread.
 private final class Unreported {
     private let lock = NSLock()
-    private var failures: [String: Error] = [:]
+    private var results: [(String, Result<JSON, Error>)] = []
 
-    func add(_ id: String, _ error: Error) { lock.withLock { failures[id] = error } }
-    func remove(_ id: String) { lock.withLock { failures[id] = nil } }
-    var all: [Error] { lock.withLock { Array(failures.values) } }
+    func add(_ id: String, _ result: Result<JSON, Error>) { lock.withLock { results.append((id, result)) } }
+    func take() -> (String, Result<JSON, Error>)? { lock.withLock { results.isEmpty ? nil : results.removeFirst() } }
 }
 
 /// How the menu's Delete Last names the item it is about to delete: its
 /// kind, source and age, never its content.
 enum LatestItem {
+    static func first(excluding hidden: Set<String>, limit: Int = 100, call: (JSON) throws -> JSON = Core.call) throws -> JSON? {
+        var before: JSON?
+        while true {
+            let reply = try call(DrawerTab.all.list(query: "", before: before, limit: limit))
+            guard let items = reply["items"] as? [JSON] else { throw Failure("Invalid history reply.") }
+            if let item = items.first(where: { $0["private"] as? Bool == false && !hidden.contains($0.string("id")) }) {
+                return item
+            }
+            guard items.count == limit, let last = items.last else { return nil }
+            let id = try last.required("id")
+            guard let created = last["created"], id != before?.string("id") else { throw Failure("History changed. Try again.") }
+            before = ["id": id, "created": created]
+        }
+    }
+
     static func describe(_ item: JSON, now: Date) -> String {
         let kinds = ["text": "Text", "url": "Link", "color": "Colour", "file": "Files", "png": "Image", "webp": "Image",
                      "jpeg": "Image", "html": "Rich text", "rtf": "Rich text"]
@@ -108,7 +129,6 @@ enum LatestItem {
         let created = Date(timeIntervalSince1970: (item["created"] as? NSNumber)?.doubleValue ?? 0)
         let age = RelativeDateTimeFormatter()
         age.unitsStyle = .full
-        let secret = item["private"] as? Bool == true ? " It is a possible secret, so its content is not shown." : ""
-        return "\(kind)\(source), copied \(age.localizedString(for: created, relativeTo: now)).\(secret)"
+        return "\(kind)\(source), copied \(age.localizedString(for: created, relativeTo: now))."
     }
 }

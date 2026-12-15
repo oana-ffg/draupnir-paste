@@ -796,15 +796,16 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     private func restore(_ item: JSON) {
         let id = item.string("id")
-        Core.background({ try ArchiveIndex.restore(id) }) { [weak self] result in
-            guard let self else { return }
+        Core.background({ try ArchiveIndex.restore(id) }) { [weak app] result in
+            guard let app else { return }
             do {
                 let reply = try result.get()
-                self.app.status("Restored to history.")
-                self.app.announce(reply)
-                self.app.cloud.modified()
-                if self.isVisible { self.render() }
-            } catch { self.footer.stringValue = error.localizedDescription }
+                app.problems.set(.archive, Problems.parse(reply))
+                app.status("Restored to history.")
+                app.announce(reply)
+                app.cloud.modified()
+                app.drawer?.reload()
+            } catch { app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription) }
         }
     }
 
@@ -815,12 +816,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         modal = false
         guard delete else { return }
         let id = item.string("id")
-        Core.background({ try ArchiveIndex.delete(id) }) { [weak self] result in
+        Core.background({ try ArchiveIndex.delete(id) }) { [weak app] result in
+            guard let app else { return }
             do {
                 let problems = try result.get()
-                self?.app.status(problems.isEmpty ? "Deleted everywhere." : problems.map(\.message).joined(separator: " "))
-                self?.reload()
-            } catch { self?.footer.stringValue = error.localizedDescription }
+                app.problems.clear(.archive)
+                app.deletionCommitted(problems)
+                app.drawer?.reload()
+            } catch { app.problems.report(.archive, code: error.coreCode?.rawValue ?? "error", error.localizedDescription) }
         }
     }
 
