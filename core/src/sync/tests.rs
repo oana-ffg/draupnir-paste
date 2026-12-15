@@ -1918,6 +1918,76 @@ fn a_failed_first_contact_keeps_the_earlier_binding() -> Result<()> {
 }
 
 #[test]
+fn explicit_edits_override_only_the_changed_field_of_a_legacy_put() -> Result<()> {
+    for unpin in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let id = a.capture(text("legacy edit"));
+        a.sync()?;
+        b.sync()?;
+        // The v1 device added both protections offline. Only one is
+        // explicitly removed after upgrading. The peer set just that one.
+        b.native("edit", json!({"id":id,"pinned":true,"label":"Board"}))?;
+        b.execute_sql("UPDATE pending SET edits=NULL", []);
+        b.native(
+            "edit",
+            json!({"id":id,"pinned":!unpin,"label":if unpin {"Board"} else {""}}),
+        )?;
+        a.native(
+            "edit",
+            json!({"id":id,"pinned":unpin,"label":if unpin {""} else {"Peer"}}),
+        )?;
+        a.sync()?;
+        b.sync()?;
+        a.sync()?;
+        for node in [&a, &b] {
+            assert_eq!(node.query::<bool>("SELECT pinned FROM clips"), !unpin);
+            assert_eq!(
+                node.query::<String>("SELECT label FROM clips"),
+                if unpin { "Board" } else { "" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_edits_survive_a_parked_legacy_put_and_local_expiry() -> Result<()> {
+    for unpin in [true, false] {
+        let relay = Relay::new();
+        let a = Node::first(&relay, "Desk");
+        let b = Node::joined(&relay, &a, "Laptop");
+        let id = a.capture(text("parked legacy edit"));
+        a.sync()?;
+        b.sync()?;
+        b.native(
+            "edit",
+            json!({"id":id,"pinned":unpin,"label":if unpin {""} else {"Board"}}),
+        )?;
+        b.execute_sql("UPDATE pending SET edits=NULL", []);
+        b.call("forgetAccount", json!({}))?;
+        b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+        b.execute_sql("UPDATE clips SET created=0,grace=0", []);
+        b.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+        assert!(!b.has(&id));
+        a.native("edit", json!({"id":id,"pinned":true,"label":"Peer"}))?;
+        a.sync()?;
+        b.join(s(&a.call("pair", json!({}))?, "code"))?;
+        b.sync()?;
+        a.sync()?;
+        for node in [&a, &b] {
+            assert_eq!(node.query::<bool>("SELECT pinned FROM clips"), !unpin);
+            assert_eq!(
+                node.query::<String>("SELECT label FROM clips"),
+                if unpin { "Peer" } else { "" }
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn an_upload_queued_before_intents_never_drops_an_incoming_pin() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");

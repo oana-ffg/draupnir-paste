@@ -1435,7 +1435,10 @@ pub fn queue_delete(db: &Connection, id: &str) -> Result<()> {
 pub(crate) const EDIT_DATE: i64 = 1;
 pub(crate) const EDIT_PIN: i64 = 2;
 pub(crate) const EDIT_LABEL: i64 = 4;
-pub(crate) const EDIT_ALL: i64 = 7;
+pub(crate) const EDIT_ALL: i64 = EDIT_DATE | EDIT_PIN | EDIT_LABEL;
+/// A v1 put has NULL intent. When combining it with later edits, keep
+/// the conservative fallback only for fields without an explicit bit.
+pub(crate) const EDIT_LEGACY: i64 = 8;
 
 /// Queue an upload of `id`, adding `edits` to those already waiting.
 pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
@@ -1458,17 +1461,17 @@ pub(crate) fn queue_put(db: &Connection, id: &str, edits: i64) -> Result<()> {
     {
         db.execute(
             "INSERT INTO parked(account,id,op,nonce,edits) VALUES(?,?,'put',?,?)
-             ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,edits=edits|excluded.edits
+             ON CONFLICT(account,id) DO UPDATE SET nonce=excluded.nonce,edits=coalesce(edits,?5)|excluded.edits
              WHERE parked.op='put'",
-            params![account, id, nonce, edits],
+            params![account, id, nonce, edits, EDIT_LEGACY],
         )?;
         return Ok(());
     }
     db.execute(
         "INSERT INTO pending(id,op,nonce,edits) VALUES(?1,'put',?2,?3)
          ON CONFLICT(id) DO UPDATE SET nonce=?2,conflicts=0,failures=0,retry_at=0,
-           edits=CASE WHEN op='delete' THEN ?3 ELSE edits|?3 END,op='put'",
-        params![id, nonce, edits],
+           edits=CASE WHEN op='delete' THEN ?3 ELSE coalesce(edits,?4)|?3 END,op='put'",
+        params![id, nonce, edits, EDIT_LEGACY],
     )?;
     Ok(())
 }
