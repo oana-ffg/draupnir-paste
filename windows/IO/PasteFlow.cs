@@ -29,7 +29,7 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
             try
             {
                 if (target == null) throw new PasteRefusedException(PasteRefusal.NoTarget, "There is no window to paste into.");
-                prior = await SnapshotAsync(expected, stop);
+                prior = await clipboard.SnapshotAsync(SnapshotBudget, stop, expected);
                 bool elevated = target.Elevated();
                 if (prior.Unrestorable is { } reason)
                 {
@@ -75,7 +75,7 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
             await gate.WaitAsync(token);
             try
             {
-                prior = await SnapshotAsync(expected, token);
+                prior = await clipboard.SnapshotAsync(SnapshotBudget, token, expected);
                 if (prior.Unrestorable is { } reason) throw new PasteRefusedException(PasteRefusal.Unrestorable, reason);
                 var timings = PasteTimings.Default.Within(deadline - time.GetUtcNow());
                 handedOver = true;
@@ -113,10 +113,4 @@ internal sealed class PasteFlow(ClipboardHost clipboard, TimeProvider time, Acti
 
     // Wait at most timeout for a running paste or copy to finish. False: it is still running.
     internal bool Drain(TimeSpan timeout) => gate.Wait(timeout);
-
-    private async Task<ClipboardSnapshot> SnapshotAsync(uint expected, CancellationToken token)
-    {
-        try { return await clipboard.SnapshotAsync(SnapshotBudget, token, expected); }
-        catch (ClipboardBusyException ex) { throw new PasteRefusedException(PasteRefusal.ClipboardBusy, ex.Message); }
-    }
 }

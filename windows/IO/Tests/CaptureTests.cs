@@ -21,6 +21,7 @@ internal static class CaptureTests
         await DrainAsync();
         await BlockedNormalizationAsync();
         await ImagesAsync();
+        await InterruptedInspectionAsync();
         Policy();
         TextFormats();
         int failures = 0;
@@ -191,6 +192,50 @@ internal static class CaptureTests
             "one maximum BGRA bitmap including its header fits an empty queue exactly");
         var unsupported = CapturePolicy.Images([(1u, "png")], _ => false, _ => throw new Exception(), budget);
         Check(unsupported.Skipped != null, "unsupported data is distinct from a deliberate exclusion");
+    }
+
+    private static async Task InterruptedInspectionAsync()
+    {
+        var dir = Directory.CreateTempSubdirectory("inspection-");
+        try
+        {
+            var pending = new PendingImages(dir.FullName, new FakeProtector());
+            var copy = new CaptureCopy(new("png", "", [1]), "Synthetic", 17);
+            var saved = new ConcurrentQueue<ImageSave>();
+            var errors = new ConcurrentQueue<Exception>();
+            Task Store(ImageSave save) { saved.Enqueue(save); return Task.CompletedTask; }
+
+            // Trigger each cancellation from inside inspect, after staging and the initial stop check.
+            async Task Interrupt(bool atCutoff = false, Exception? failure = null)
+            {
+                using var stop = new CancellationTokenSource();
+                using var cutoff = new CancellationTokenSource();
+                Task<ImageDetails> Inspect(Content _)
+                {
+                    Check(dir.GetFiles().Length == 1, "inspection starts after staging");
+                    var source = atCutoff ? cutoff : stop;
+                    source.Cancel();
+                    return failure == null ? Task.FromCanceled<ImageDetails>(source.Token) : Task.FromException<ImageDetails>(failure);
+                }
+                await pending.ProcessAsync(copy, Task.FromResult, Inspect, Store, errors.Enqueue, stop.Token, cutoff.Token);
+            }
+
+            await Interrupt();
+            Check(errors.IsEmpty && saved.Single().Details == null && dir.GetFiles().Length == 0,
+                "a stop during inspection saves privately without an image failure");
+            await Reject<OperationCanceledException>(() => Interrupt(atCutoff: true));
+            Check(errors.IsEmpty && saved.Count == 1 && dir.GetFiles().Length == 1, "cutoff leaves the staged image for recovery");
+            await pending.RecoverAsync(Store, errors.Enqueue);
+            Check(errors.IsEmpty && saved.Count == 2 && saved.Last().Details == null, "cutoff recovers privately once");
+
+            var unrelated = new OperationCanceledException(new CancellationToken(true));
+            var timeout = new IOException("OCR timeout");
+            await Interrupt(failure: unrelated);
+            await Interrupt(failure: timeout);
+            Check(errors.SequenceEqual([unrelated, timeout]) && saved.Count == 4 && saved.All(save => save.Details == null),
+                "other cancellations and OCR timeouts still count even when quitting");
+        }
+        finally { dir.Delete(recursive: true); }
     }
 
     private static async Task ImagesAsync()

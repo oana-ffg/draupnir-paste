@@ -17,6 +17,7 @@ internal static class PasteTests
     internal static async Task RunAsync()
     {
         Formats();
+        await StoppedClipboardAsync();
         await TransactionTests.RunAsync();
         Timings();
         await AgentAsync();
@@ -93,6 +94,7 @@ internal static class PasteTests
         internal bool Requested = true;
         internal int Attempts, Activity;
         internal Func<Task>? BeforeAudit;
+        internal Func<CancellationToken, Task<PasteOutcome>>? RunPaste;
         public async Task AuditAsync(Guid id, string outcome, string? code)
         {
             if (BeforeAudit != null) await BeforeAudit();
@@ -119,6 +121,7 @@ internal static class PasteTests
         {
             Attempts++;
             Pasted = (target, text);
+            if (RunPaste != null) return RunPaste(token);
             return Failure != null ? Task.FromException<PasteOutcome>(Failure) : Task.FromResult(new PasteOutcome("restored", Requested));
         }
     }
@@ -146,6 +149,34 @@ internal static class PasteTests
         var reply = JsonSerializer.Deserialize<JsonElement>(raw);
         Check(!reply.TryGetProperty("auditId", out _) && !raw.Contains(Audit.ToString()) && !reply.TryGetProperty("inject", out _) && !reply.TryGetProperty("text", out _) && !reply.TryGetProperty("target", out _) &&
             !raw.Contains(Secret, StringComparison.Ordinal), description + ": the reply never carries the injection envelope");
+    }
+
+    private static async Task StoppedClipboardAsync()
+    {
+        async Task Refusal(Action<TransactionTests.Fixture> arrange, int empties = 0, bool restoreFailed = false)
+        {
+            using var f = new TransactionTests.Fixture();
+            arrange(f);
+            var desktop = new Desktop { RunPaste = token => f.Flow.AgentPasteAsync(f.Target,
+                new ClipboardData([(13u, new byte[] { 2 })]), f.Board.Sequence, f.Clock.Now.AddSeconds(5), token) };
+            var (reply, raw, _, _) = await AskAsync(Request("paste-once"), Inject, desktop);
+            Check(!reply.Flag("ok") && reply.Text("status") == "aborted" && reply.Text("code") == CoreCode.Refused &&
+                !reply.TryGetProperty("delivery", out _) && !f.Target.Sent && f.Board.Empties == empties &&
+                desktop.Reports.Single() == (Audit, "refused", CoreCode.Refused), "a stopped paste has a definite refusal and audit");
+            Check(restoreFailed ? reply.Text("clipboard") == "restore_failed" && f.Board.Request(42) == null :
+                !reply.TryGetProperty("clipboard", out _) && f.Board.Text == 1, "refusal includes only real cleanup failures");
+            Private(raw, "shutdown");
+        }
+
+        await Refusal(f => f.Target.Focus = f.Host.BeginShutdown);
+        await Refusal(f => f.Board.Stopped = true);
+        await Refusal(f => f.Target.Focus = () => f.Board.Stopped = true);
+        await Refusal(f => f.Board.AfterPublish = f.Host.BeginShutdown, empties: 2);
+        await Refusal(f => f.Target.VerifyAction = () =>
+        {
+            if (f.Board.Owner is ClipboardHost.Offer { Armed: true }) f.Host.BeginShutdown();
+        }, empties: 2);
+        await Refusal(f => f.Board.AfterPublish = () => f.Board.Stopped = true, empties: 1, restoreFailed: true);
     }
 
     private static async Task AgentAsync()
@@ -205,6 +236,10 @@ internal static class PasteTests
         (_, raw, _, _) = await AskAsync(Request("config"), """{"ok":false,"code":"busy","error":"later"}""", new Desktop());
         Check(raw == """{"ok":false,"code":"busy","error":"later"}""", "a failed config passes through");
 
+        var slotRead = new Desktop { Failure = new ClipboardStoppedException("pump stopped") };
+        (reply, _, changed, _) = await AskAsync(Request("slot.get"), """{"ok":true,"text":"stored"}""", slotRead);
+        Check(reply.Text("text") == "stored" && changed == 0 && slotRead.Attempts == 0 && slotRead.Reports.Count == 0,
+            "a slot read is a core operation even when the clipboard is unavailable");
         foreach (var op in new[] { "slot.put", "slot.delete" })
         {
             var slot = new Desktop();

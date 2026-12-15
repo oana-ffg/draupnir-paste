@@ -39,12 +39,21 @@ internal static class ImageWorker
     internal static async Task<ImageDetails> InspectAsync(Content still, Action<Exception> failed, CancellationToken stop)
     {
         using var worker = new Worker(failed, stop);
-        await worker.StartAsync(Inspect, still, ImageTime);
-        var thumb = await worker.ReadAsync(ThumbLimit);
-        worker.Extend(OcrTime);
-        var text = await worker.ReadAsync(Content.MaxText);
-        await worker.FinishAsync();
-        return new(thumb.Length > 0 ? thumb : null, Content.Utf8.GetString(text));
+        try
+        {
+            await worker.StartAsync(Inspect, still, ImageTime);
+            var thumb = await worker.ReadAsync(ThumbLimit);
+            worker.Extend(OcrTime);
+            var text = await worker.ReadAsync(Content.MaxText);
+            await worker.FinishAsync();
+            return new(thumb.Length > 0 ? thumb : null, Content.Utf8.GetString(text));
+        }
+        catch (OperationCanceledException ex) when (worker.StoppedByCaller(ex))
+        {
+            // The pipe uses a linked deadline token. Preserve the caller's identity so the
+            // staging code can distinguish a clean stop from an unrelated cancellation.
+            throw new OperationCanceledException("Image inspection was stopped.", ex, stop);
+        }
     }
 
     // A stored image as optional PNG plus CF_DIBV5, for pasting and copying.
@@ -79,7 +88,10 @@ internal static class ImageWorker
 
         private Process Running => process ?? throw new InvalidOperationException("The image worker is not running.");
 
-        internal bool TimedOut => deadline!.IsCancellationRequested && !stop.IsCancellationRequested;
+        private bool TimedOut => deadline!.IsCancellationRequested && !stop.IsCancellationRequested;
+
+        internal bool StoppedByCaller(OperationCanceledException ex) =>
+            stop.IsCancellationRequested && ex.CancellationToken == deadline?.Token;
 
         internal async Task StartAsync(byte mode, Content clip, TimeSpan time)
         {

@@ -56,6 +56,11 @@ internal sealed class PendingImages(string root, IDataProtector protector)
         if (staged && !stopping.IsCancellationRequested)
         {
             try { details = await inspect(still); }
+            catch (OperationCanceledException ex) when (ex.CancellationToken.IsCancellationRequested &&
+                (ex.CancellationToken == stopping || ex.CancellationToken == cutoff))
+            {
+                // A clean stop saves the still privately. At cutoff the stage stays for recovery.
+            }
             catch (Exception ex) { problem(ex); }
         }
         cutoff.ThrowIfCancellationRequested();
