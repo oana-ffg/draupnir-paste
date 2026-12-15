@@ -17,8 +17,9 @@ const MAX_DEADLINE_MS: i64 = 60_000;
 /// Stages per agent, and in total, within [`WINDOW`]. Each stage is synced history.
 const STAGES_PER_AGENT: usize = 30;
 const STAGES_TOTAL: usize = 120;
-/// Replies kept for retries of the same request within [`WINDOW`].
-const MAX_REPLIES: usize = 4096;
+/// Receipts kept for retries of the same request within [`WINDOW`]. When
+/// they are all unexpired, new mutating requests wait rather than lose one.
+const MAX_RECEIPTS: i64 = 4096;
 const AUDIT_DAYS: i64 = 90;
 const AUDIT_ROWS: i64 = 20_000;
 /// Operations that change state. A retry with the same `requestId` gets the
@@ -35,8 +36,6 @@ struct Slot {
     text: Zeroizing<String>,
     purpose: String,
     created: i64,
-    /// The text may be a secret, so the app never displays it.
-    concealed: bool,
 }
 
 #[derive(Default)]
@@ -55,13 +54,20 @@ impl Slots {
             .iter()
             .map(|((agent, name), slot)| {
                 json!({"agent":agent,"name":name,"purpose":slot.purpose,"created":slot.created,
-                    "expires":slot.created+WINDOW,"bytes":slot.text.len(),"concealed":slot.concealed})
+                    "expires":slot.created+WINDOW,"bytes":slot.text.len()})
             })
             .collect();
         json!({"items":items})
     }
 
+    /// Slots hold ordinary text only. Their names are self-asserted, so any
+    /// process of the user can read a slot; a secret goes to `paste-once`.
     fn put(&mut self, key: (String, String), purpose: &str, text: &str) -> Result<Value> {
+        check(
+            policy::classify(text) == Class::Ordinary,
+            "refused",
+            "slots accept ordinary text only; pipe a secret straight to paste-once",
+        )?;
         if !self.0.contains_key(&key) {
             check(
                 self.0.len() < MAX_SLOTS
@@ -77,7 +83,6 @@ impl Slots {
                 text: Zeroizing::new(text.to_owned()),
                 purpose: purpose.into(),
                 created,
-                concealed: policy::classify(text) != Class::Ordinary,
             },
         );
         Ok(json!({"expires":created+WINDOW}))
@@ -121,69 +126,94 @@ impl Stages {
     }
 }
 
-struct Reply {
-    created: i64,
+/// The record of a mutating agent request, kept for [`WINDOW`] so a retry
+/// with the same `requestId` gets the first reply instead of running again.
+/// It holds no payload: a keyed fingerprint of the request, and the reply
+/// only when it carries no clip text. A paste's receipt has no reply: it is
+/// never injected twice, even after a restart.
+#[derive(Clone)]
+pub(crate) struct Receipt {
+    agent: String,
+    request: String,
     op: String,
     fingerprint: [u8; 32],
-    /// None for a paste: its text is never kept, and it must not be injected twice.
-    value: Option<Value>,
-    /// The audited item, recorded again for the replay.
-    item: String,
+    created: i64,
 }
 
-/// Replies to recent mutating requests, by agent and request ID.
-#[derive(Default)]
-pub struct Replies(HashMap<(String, String), Reply>);
-
-impl Replies {
-    fn prune(&mut self, time: i64) {
-        self.0.retain(|_, reply| reply.created + WINDOW > time);
-    }
-
-    fn find(
-        &self,
-        key: &(String, String),
-        op: &str,
-        fingerprint: &[u8; 32],
-    ) -> Result<Option<(Value, String)>> {
-        let Some(reply) = self.0.get(key) else {
+impl Receipt {
+    /// The first reply and audited item for this request, if it ran.
+    fn find(&self, db: &rusqlite::Connection) -> Result<Option<(Value, String)>> {
+        let Some((op, fingerprint, reply, item)) = db
+            .query_row(
+                "SELECT op,fingerprint,reply,item FROM receipts
+                 WHERE agent=? AND request=? AND created>?",
+                params![self.agent, self.request, self.created - WINDOW],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, [u8; 32]>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
             return Ok(None);
         };
         check(
-            reply.op == op && &reply.fingerprint == fingerprint,
+            op == self.op && fingerprint == self.fingerprint,
             "invalid",
             "requestId was already used for a different request",
         )?;
-        let value = reply.value.clone().ok_or_else(|| {
+        let reply = reply.ok_or_else(|| {
             coded(
                 "refused",
                 "this request was already delivered for pasting; check the destination before pasting again",
             )
         })?;
-        Ok(Some((value, reply.item.clone())))
+        Ok(Some((serde_json::from_str(&reply)?, item)))
     }
 
-    fn record(&mut self, key: (String, String), reply: Reply) {
-        if self.0.len() >= MAX_REPLIES
-            && let Some(oldest) = self
-                .0
-                .iter()
-                .min_by_key(|(_, reply)| reply.created)
-                .map(|(key, _)| key.clone())
-        {
-            self.0.remove(&oldest);
-        }
-        self.0.insert(key, reply);
+    /// Record the request inside the transaction that commits its effect.
+    pub(crate) fn record(
+        &self,
+        db: &rusqlite::Connection,
+        reply: Option<&Value>,
+        item: &str,
+    ) -> Result<()> {
+        db.execute(
+            "INSERT INTO receipts(agent,request,op,fingerprint,created,reply,item)
+             VALUES(?,?,?,?,?,?,?)",
+            params![
+                self.agent,
+                self.request,
+                self.op,
+                self.fingerprint,
+                self.created,
+                reply.map(Value::to_string),
+                item
+            ],
+        )?;
+        Ok(())
     }
 }
 
+/// Whether agents may read a clip, with the clip's date and text, or why not.
+enum Readable {
+    Yes(i64, Zeroizing<String>),
+    No(&'static str, &'static str),
+}
+
 /// Identity of a request apart from its delivery fields, so a retry is
-/// recognised and a reused ID with different content is not.
-fn fingerprint(q: &Value) -> Result<[u8; 32]> {
+/// recognised and a reused ID with different content is not. Keyed, so a
+/// stored fingerprint cannot be tested against guessed text.
+fn fingerprint(key: &[u8; 32], q: &Value) -> Result<[u8; 32]> {
     let mut fields = q.as_object().context("invalid request")?.clone();
     fields.remove("deadline");
     fields.remove("requestId");
-    let mut hasher = blake3::Hasher::new_derive_key("Draupnir agent request v1");
+    let key = Zeroizing::new(blake3::derive_key("Draupnir agent request receipt v1", key));
+    let mut hasher = blake3::Hasher::new_keyed(&key);
     serde_json::to_writer(&mut hasher, &fields)?;
     let mut request = Value::Object(fields);
     wipe(&mut request);
@@ -216,10 +246,11 @@ fn stated_purpose(q: &Value) -> Result<String> {
         "invalid",
         "purpose must be 1–256 bytes of printable text on one line",
     )?;
+    // Purposes are synced with staged clips and kept in the audit log.
     check(
-        !policy::signature(&value),
+        policy::classify(&value) == Class::Ordinary,
         "refused",
-        "purpose looks like a credential",
+        "the purpose looks like a secret; describe the task instead",
     )?;
     Ok(value)
 }
@@ -260,7 +291,8 @@ impl Store {
         let time = now();
         self.slots.prune(time);
         self.grants.retain(|_, until| *until > time);
-        self.replies.prune(time);
+        self.db
+            .execute("DELETE FROM receipts WHERE created<=?", [time - WINDOW])?;
         self.stages.prune(time);
         // Log attempts before disclosure or mutation. Never persist payloads or search terms.
         self.db.execute(
@@ -308,23 +340,41 @@ impl Store {
         if !MUTATING.contains(&op) {
             return self.agent_op(op, agent, purpose, q, time);
         }
-        let key = (agent.to_owned(), request);
-        let fingerprint = fingerprint(q)?;
-        if let Some(replayed) = self.replies.find(&key, op, &fingerprint)? {
+        let receipt = Receipt {
+            agent: agent.into(),
+            request,
+            op: op.into(),
+            fingerprint: fingerprint(&self.key, q)?,
+            created: time,
+        };
+        if let Some(replayed) = receipt.find(&self.db)? {
             return Ok(replayed);
         }
-        let (reply, item) = self.agent_op(op, agent, purpose, q, time)?;
-        let kept = (op != "paste-once").then(|| reply.clone());
-        self.replies.record(
-            key,
-            Reply {
-                created: time,
-                op: op.into(),
-                fingerprint,
-                value: kept,
-                item: item.clone(),
-            },
-        );
+        let kept: i64 = self
+            .db
+            .query_row("SELECT count(*) FROM receipts", [], |r| r.get(0))?;
+        check(
+            kept < MAX_RECEIPTS,
+            "rate_limited",
+            "too many agent requests in the last 15 minutes; try again later",
+        )?;
+        // A clip's receipt commits with the clip, so a crash leaves both or
+        // neither.
+        let with_clip = matches!(op, "stage" | "archive.restore");
+        if with_clip {
+            self.receipt = Some(receipt.clone());
+        }
+        let result = self.agent_op(op, agent, purpose, q, time);
+        let unrecorded = self.receipt.take();
+        let (reply, item) = result?;
+        if with_clip {
+            ensure!(unrecorded.is_none(), "the request was not recorded");
+        } else {
+            // Recorded before the reply leaves: a paste whose outcome is
+            // unknown stays refused.
+            let kept = (op != "paste-once").then_some(&reply);
+            receipt.record(&self.db, kept, &item)?;
+        }
         Ok((reply, item))
     }
 
@@ -431,10 +481,16 @@ impl Store {
                         "invalid",
                         "search terms are limited to 256 bytes",
                     )?;
-                    Ok((
-                        self.archive_search(&json!({"query":query}), archive::Reader::Agent)?,
-                        String::new(),
-                    ))
+                    let found =
+                        self.archive_search(&json!({"query":query}), archive::Reader::Agent)?;
+                    let ids = found["items"]
+                        .as_array()
+                        .context("invalid archive search reply")?
+                        .iter()
+                        .map(|item| s(item, "id"))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    Ok((found, ids))
                 } else {
                     let id = uuid::Uuid::parse_str(req(q, "id")?)
                         .map_err(|_| coded("invalid", "invalid archive ID"))?
@@ -449,10 +505,12 @@ impl Store {
     }
 
     fn agent_history(&self, requested: Option<&str>, time: i64) -> Result<(Value, String)> {
-        // Bound by recency *before* filtering. Guessing an ID cannot widen this set.
+        // Bound by recency *before* filtering. Guessing an ID cannot widen this
+        // set. Recency is when this device last saw a local copy, never the
+        // synced date a copy on another device moves forward.
         let mut recent = self.db.prepare(
-            "SELECT id FROM (SELECT id,visible FROM clips WHERE created>?1 AND created<=?2
-             ORDER BY created DESC,rowid DESC LIMIT ?3) WHERE visible",
+            "SELECT id FROM (SELECT id,visible FROM clips WHERE seen>?1 AND seen<=?2
+             ORDER BY seen DESC,ord DESC LIMIT ?3) WHERE visible",
         )?;
         let mut ids = recent
             .query_map(params![time - WINDOW, time, RECENT], |r| {
@@ -464,36 +522,15 @@ impl Store {
                 ids.push(id.clone());
             }
         }
-        // Rich text is read as its plain-text representation.
-        let mut read = self.db.prepare(
-            "SELECT created,kind,text,private FROM clips WHERE id=?1
-             AND length(CAST(text AS BLOB)) BETWEEN 1 AND ?2",
-        )?;
         let mut items = Vec::new();
         let mut shown = Vec::new();
         for id in ids {
             if requested.is_some_and(|wanted| wanted != id) {
                 continue;
             }
-            let Some((created, kind, text, private)) = read
-                .query_row(params![id, MAX_HISTORY_TEXT], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        Zeroizing::new(r.get::<_, String>(2)?),
-                        r.get::<_, bool>(3)?,
-                    ))
-                })
-                .optional()?
-            else {
+            let Readable::Yes(created, text) = self.readable(&id)? else {
                 continue;
             };
-            if private
-                || !store::READABLE.contains(&kind.as_str())
-                || policy::classify(&text) != Class::Ordinary
-            {
-                continue;
-            }
             let clean = policy::visible(&text);
             if requested.is_some() {
                 return Ok((json!({"item":{"id":id,"created":created,"text":clean}}), id));
@@ -529,25 +566,56 @@ impl Store {
     }
 
     fn shareable(&self, id: &str) -> Result<()> {
-        let (kind, text, private): (String, Zeroizing<String>, bool) = store::found(
-            self.db.query_row(
-                "SELECT kind,text,private FROM clips WHERE id=?",
-                [id],
-                |r| Ok((r.get(0)?, Zeroizing::new(r.get(1)?), r.get(2)?)),
-            ),
-            "clip",
-        )?;
-        check(!private, "refused", "private clips cannot be shared")?;
-        check(
-            store::READABLE.contains(&kind.as_str()),
-            "refused",
-            "only text can be shared",
-        )?;
-        check(
-            policy::classify(&text) == Class::Ordinary,
-            "refused",
-            "this clip may contain a secret and cannot be shared",
-        )
+        match self.readable(id)? {
+            Readable::Yes(..) => Ok(()),
+            Readable::No(code, message) => Err(coded(code, message)),
+        }
+    }
+
+    /// Whether agents may read a clip's text, granted or recent: one rule for
+    /// grants and reads. Rich text is read as its plain-text representation.
+    /// The user's "Not a secret" overrides the detector; it never widens
+    /// recency visibility, so such a clip reaches agents only by a grant.
+    fn readable(&self, id: &str) -> Result<Readable> {
+        let Some((created, kind, size, text, private, declassified)) = self
+            .db
+            .query_row(
+                "SELECT created,kind,length(CAST(text AS BLOB)),
+                   CASE WHEN length(CAST(text AS BLOB))<=?2 THEN text ELSE '' END,
+                   private,declassified
+                 FROM clips WHERE id=?1",
+                params![id, MAX_HISTORY_TEXT],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        Zeroizing::new(r.get::<_, String>(3)?),
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(Readable::No("not_found", "clip not found"));
+        };
+        Ok(if private {
+            Readable::No("refused", "private clips are never shared with agents")
+        } else if !store::READABLE.contains(&kind.as_str()) {
+            Readable::No("refused", "only text can be shared")
+        } else if size == 0 {
+            Readable::No("refused", "this clip has no text to share")
+        } else if size > MAX_HISTORY_TEXT {
+            Readable::No("too_large", "text over 128 KiB cannot be shared")
+        } else if !declassified && policy::classify(&text) != Class::Ordinary {
+            Readable::No(
+                "refused",
+                "this clip may contain a secret; mark it not a secret first",
+            )
+        } else {
+            Readable::Yes(created, text)
+        })
     }
 
     pub fn grant_archive(&mut self) -> Result<Value> {
@@ -626,7 +694,6 @@ mod tests {
         let metadata = store.slots.metadata();
         assert_eq!(metadata["items"][0]["bytes"], 5);
         assert_eq!(metadata["items"][0]["purpose"], "For review");
-        assert_eq!(metadata["items"][0]["concealed"], false);
         assert!(metadata["items"][0].get("text").is_none());
         let read = json!({"op":"slot.get","agent":"writer","name":"draft"});
         assert_eq!(call(&mut store, read.clone())?["text"], "prose");
@@ -712,17 +779,21 @@ mod tests {
     }
 
     #[test]
-    fn slots_and_paste_carry_secrets_concealed() -> Result<()> {
+    fn slots_refuse_secrets_and_paste_conceals_them() -> Result<()> {
         let (_dir, mut store) = test_store();
+        // A slot name is self-asserted, so a slot never holds a secret.
         let put = json!({"op":"slot.put","agent":"dev","purpose":"Deploy","name":"key","text":TEST_SECRET});
-        call(&mut store, put)?;
-        assert_eq!(store.slots.metadata()["items"][0]["concealed"], true);
-        let paste = json!({"op":"paste-once","agent":"dev","purpose":"Deploy","slot":"key","target":"Terminal#7"});
+        assert_eq!(failure(call(&mut store, put)), "refused");
+        assert_eq!(store.slots.metadata()["items"], json!([]));
+        let read = json!({"op":"slot.get","agent":"dev","name":"key"});
+        assert_eq!(failure(call(&mut store, read)), "not_found");
+        // Piped straight to paste-once, a secret is pasted concealed.
+        let paste = json!({"op":"paste-once","agent":"dev","purpose":"Deploy","text":TEST_SECRET,"target":"Terminal#7"});
         assert_eq!(
             call(&mut store, paste)?,
             json!({"inject":true,"text":TEST_SECRET,"target":"Terminal#7","concealed":true})
         );
-        let stage = json!({"op":"stage","agent":"dev","purpose":"Deploy","slot":"key"});
+        let stage = json!({"op":"stage","agent":"dev","purpose":"Deploy","text":TEST_SECRET});
         assert_eq!(failure(call(&mut store, stage)), "refused");
         assert!(!store.db.prepare("SELECT 1 FROM clips")?.exists([])?);
         Ok(())
@@ -792,6 +863,98 @@ mod tests {
     }
 
     #[test]
+    fn purposes_and_labels_must_be_ordinary_text() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        // A password the signature check alone let through.
+        let password = "Xk9#mPq2vL7nR4sTzW3e!Lp";
+        assert!(!policy::signature(password));
+        for q in [
+            json!({"op":"stage","agent":"dev","purpose":password,"text":"ok"}),
+            json!({"op":"slot.put","agent":"dev","purpose":password,"name":"a","text":"ok"}),
+            json!({"op":"paste-once","agent":"dev","purpose":password,"text":"ok","target":"Editor#1"}),
+        ] {
+            assert_eq!(failure(call(&mut store, q.clone())), "refused", "{q}");
+        }
+        let note = json!({"kind":"text","text":"note","source":"editor","label":password});
+        assert_eq!(failure(store.native("capture", &note)), "refused");
+        let id = store.native(
+            "capture",
+            &json!({"kind":"text","text":"note","source":"editor"}),
+        )?["id"]
+            .clone();
+        let edit = json!({"id":id,"label":password,"pinned":false});
+        assert_eq!(failure(store.native("edit", &edit)), "refused");
+        // Nothing recorded, stored or queued the refused value.
+        let leaks: i64 = store.db.query_row(
+            "SELECT (SELECT count(*) FROM audit WHERE purpose=?1 OR item=?1)
+                  + (SELECT count(*) FROM clips WHERE purpose=?1 OR label=?1)",
+            [password],
+            |r| r.get(0),
+        )?;
+        assert_eq!(leaks, 0);
+        // Purposes and labels that name credentials stay usable.
+        let stage = json!({"op":"stage","agent":"dev","text":"ok",
+            "purpose":"Rotate the staging API key and update the runbook"});
+        call(&mut store, stage)?;
+        store.native("edit", &json!({"id":id,"label":"API keys","pinned":false}))?;
+        Ok(())
+    }
+
+    /// Cases the review reproduced, through the operations an agent and a
+    /// shell use rather than the detector alone.
+    #[test]
+    fn detector_verdicts_hold_through_capture_stage_and_history() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let keys = pair();
+        store.public = Some(key(req(&keys, "publicKey")?)?);
+        let mut flagged: Vec<String> = [
+            "postgres://demo:%24Demo42!@db.example.org/test",
+            "https://example.org/login?token=DummY56!&redirect=https://example.org/",
+            "otpauth://totp/Demo?secret=JBSWY3DPEHPK3PXP&issuer=example.org",
+            "DATABASE=demo\nDB_PASSWORD=Demo.Clip42!\nPORT=8080",
+            "{\"password\":\"$Demo42!\"}",
+            "Huginn2026!",
+        ]
+        .map(String::from)
+        .into();
+        // Passwords from Draupnir's own generator across its whole range.
+        for length in [64, 65, 80, 96, 128] {
+            for _ in 0..8 {
+                let id = store.native("generate", &json!({"length":length}))?["id"].clone();
+                let access = json!({"privateKey":keys["privateKey"],"id":id});
+                flagged.push(s(&store.native("reveal", &access)?["item"], "text").to_owned());
+            }
+        }
+        for text in &flagged {
+            let captured = store.native(
+                "capture",
+                &json!({"kind":"text","text":text,"source":"editor"}),
+            )?;
+            assert_ne!(captured["class"], "ordinary", "{text}");
+            let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":text});
+            assert_eq!(failure(call(&mut store, stage)), "refused", "{text}");
+        }
+        let history = call(&mut store, json!({"op":"history","agent":"dev"}))?;
+        assert_eq!(history["items"], json!([]));
+        for text in [
+            "https://example.org/path?nextPageToken=2",
+            "x86_64-pc-windows-msvc",
+            "cv-2026.pdf",
+        ] {
+            let captured = store.native(
+                "capture",
+                &json!({"kind":"text","text":text,"source":"editor"}),
+            )?;
+            assert_eq!(captured["class"], "ordinary", "{text}");
+            let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":text});
+            let staged = call(&mut store, stage)?;
+            let get = json!({"op":"get","agent":"dev","id":staged["id"]});
+            assert_eq!(call(&mut store, get)?["item"]["text"], text);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deadlines_and_request_ids_make_retries_safe() -> Result<()> {
         let (_dir, mut store) = test_store();
         let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":"draft"});
@@ -835,6 +998,77 @@ mod tests {
     }
 
     #[test]
+    fn retries_stay_safe_across_a_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let options = json!({"db":dir.path().join("db"),"blobs":dir.path().join("blobs"),
+            "device":"test","key":b64([42;32])});
+        let (mut store, _) = Store::open(&options)?;
+        let stage =
+            request(json!({"op":"stage","agent":"dev","purpose":"Notes","text":"draft words"}));
+        let staged = store.agent(&stage)?;
+        let paste = request(json!({"op":"paste-once","agent":"dev","purpose":"Notes",
+            "text":"pasted words","target":"Editor#1"}));
+        assert_eq!(store.agent(&paste)?["inject"], true);
+        let slot = request(
+            json!({"op":"slot.put","agent":"dev","purpose":"Notes","name":"s",
+            "text":"slot words"}),
+        );
+        store.agent(&slot)?;
+        // Receipts keep no payload.
+        let stored: Vec<(Option<String>, String)> = store
+            .db
+            .prepare("SELECT reply,item FROM receipts")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert!(!format!("{stored:?}").contains("words"));
+        drop(store);
+        let (mut store, _) = Store::open(&options)?;
+        // The stage replays with its first reply: one clip, one upload.
+        assert_eq!(store.agent(&stage)?, staged);
+        assert_eq!(audit(&store)["item"], staged["id"]);
+        for table in ["clips", "pending"] {
+            let rows: i64 =
+                store
+                    .db
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+            assert_eq!(rows, 1, "{table}");
+        }
+        // A paste whose outcome is unknown is never injected again.
+        assert_eq!(failure(store.agent(&paste)), "refused");
+        // The slot is gone with the restart, so its request runs again.
+        let get = json!({"op":"slot.get","agent":"dev","name":"s"});
+        assert_eq!(failure(call(&mut store, get.clone())), "not_found");
+        store.agent(&slot)?;
+        assert_eq!(call(&mut store, get)?["text"], "slot words");
+        Ok(())
+    }
+
+    #[test]
+    fn receipts_are_bounded_without_losing_one() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let stage = request(json!({"op":"stage","agent":"dev","purpose":"Notes","text":"first"}));
+        let staged = store.agent(&stage)?;
+        // As if the table were full of unexpired receipts.
+        store.db.execute(
+            "INSERT INTO receipts SELECT 'other',request||n,op,fingerprint,created,reply,item
+             FROM receipts, (WITH RECURSIVE k(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM k WHERE n<?)
+             SELECT n FROM k)",
+            [MAX_RECEIPTS - 1],
+        )?;
+        let next = request(json!({"op":"stage","agent":"dev","purpose":"Notes","text":"second"}));
+        assert_eq!(failure(store.agent(&next)), "rate_limited");
+        // Every kept receipt still answers its retry.
+        assert_eq!(store.agent(&stage)?, staged);
+        // Expired receipts make room.
+        store.db.execute(
+            "UPDATE receipts SET created=created-? WHERE agent='other'",
+            [WINDOW],
+        )?;
+        store.agent(&next)?;
+        Ok(())
+    }
+
+    #[test]
     fn stage_is_rate_limited_per_agent() -> Result<()> {
         let (_dir, mut store) = test_store();
         let mut stage = json!({"op":"stage","agent":"busy","purpose":"Notes"});
@@ -868,21 +1102,76 @@ mod tests {
         assert_eq!(audit(&store)["item"], id);
         store
             .db
-            .execute("UPDATE clips SET created=?", [now() - WINDOW])?;
+            .execute("UPDATE clips SET seen=?", [now() - WINDOW])?;
         assert_eq!(failure(call(&mut store, get.clone())), "not_found");
-        store.db.execute("UPDATE clips SET created=?", [now()])?;
+        store.db.execute("UPDATE clips SET seen=?", [now()])?;
+        store.db.execute("UPDATE clips SET seen=seen-1", [])?;
+        // Ten newer local copies push it out of the window.
         for index in 0..RECENT {
-            let other = json!({"kind":"text","source":"editor","text":format!("elsewhere {index}"),"remote":true});
+            let other = json!({"kind":"text","source":"editor","text":format!("newer {index}")});
             store.capture(&other, Origin::Native)?;
         }
-        assert_eq!(call(&mut store, history.clone())?["items"], json!([]));
+        let shown = |reply: Value| -> Vec<Value> {
+            reply["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["id"].clone())
+                .collect()
+        };
+        let recent = shown(call(&mut store, history.clone())?);
+        assert_eq!(recent.len(), RECENT as usize);
+        assert!(!recent.contains(&id));
         assert_eq!(failure(call(&mut store, get.clone())), "not_found");
         let id = id.as_str().unwrap();
         store.native("grant", &json!({"id":id}))?;
         assert_eq!(call(&mut store, get.clone())?["item"]["text"], "ab");
-        assert_eq!(call(&mut store, history)?["items"][0]["id"], id);
+        assert!(shown(call(&mut store, history)?).contains(&json!(id)));
         store.native("revokeGrants", &json!({}))?;
         assert_eq!(failure(call(&mut store, get)), "not_found");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_local_copy_opens_the_agent_read_window() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let history = |store: &mut Store| -> Result<Vec<Value>> {
+            Ok(call(store, json!({"op":"history","agent":"dev"}))?["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["id"].clone())
+                .collect())
+        };
+        let note = json!({"kind":"text","source":"editor","text":"ordinary locally aged"});
+        let id = store.native("capture", &note)?["id"].clone();
+        store.db.execute(
+            "UPDATE clips SET created=created-7200,seen=seen-7200 WHERE id=?",
+            [id.as_str()],
+        )?;
+        assert_eq!(history(&mut store)?, Vec::<Value>::new());
+        // A repeated copy on another device moves the synced date forward
+        // here, exactly as sync applies it; that is no local copy.
+        store.db.execute(
+            "UPDATE clips SET created=max(created,?) WHERE id=?",
+            params![now(), id.as_str()],
+        )?;
+        assert_eq!(history(&mut store)?, Vec::<Value>::new());
+        // Nor is a copy that arrived through the system from another device.
+        let universal =
+            json!({"kind":"text","source":"editor","text":"ordinary locally aged","remote":true});
+        assert_eq!(store.native("capture", &universal)?["id"], id);
+        assert_eq!(history(&mut store)?, Vec::<Value>::new());
+        // A copy made here is, also of a clip that came from a peer.
+        assert_eq!(store.native("capture", &note)?["id"], id);
+        assert_eq!(history(&mut store)?, [id]);
+        let synced = json!({"kind":"text","source":"editor","text":"from a peer","created":now(),
+            "id":uuid::Uuid::new_v4().to_string(),"device":"pc"});
+        let synced = store.capture(&synced, Origin::Remote)?["id"].clone();
+        assert!(!history(&mut store)?.contains(&synced));
+        let copied = json!({"kind":"text","source":"editor","text":"from a peer"});
+        assert_eq!(store.native("capture", &copied)?["id"], synced);
+        assert_eq!(history(&mut store)?[0], synced);
         Ok(())
     }
 
@@ -911,11 +1200,6 @@ mod tests {
     #[test]
     fn private_and_secret_clips_never_reach_agents() -> Result<()> {
         let (_dir, mut store) = test_store();
-        let rescued = store.capture(
-            &json!({"kind":"text","source":"editor","text":TEST_SECRET}),
-            Origin::Rescue,
-        )?;
-        assert_eq!(failure(store.native("grant", &rescued)), "refused");
         let private = store.capture(
             &json!({"kind":"text","source":"editor","text":format!("{TEST_SECRET}\nmore")}),
             Origin::Native,
@@ -931,9 +1215,7 @@ mod tests {
         assert_eq!(failure(store.native("grant", &private)), "refused");
         // Even a forced grant and visibility flag cannot disclose it.
         store.db.execute("UPDATE clips SET visible=1", [])?;
-        for id in [id, req(&rescued, "id")?] {
-            store.grants.insert(id.into(), now() + WINDOW);
-        }
+        store.grants.insert(id.into(), now() + WINDOW);
         assert_eq!(
             call(&mut store, json!({"op":"history","agent":"dev"}))?["items"],
             json!([])
@@ -942,6 +1224,77 @@ mod tests {
             failure(call(&mut store, json!({"op":"get","agent":"dev","id":id}))),
             "not_found"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn grants_and_reads_share_one_rule_and_honour_not_a_secret() -> Result<()> {
+        let (_dir, mut store) = test_store();
+        let get =
+            |store: &mut Store, id: &Value| call(store, json!({"op":"get","agent":"dev","id":id}));
+        // Text agents cannot receive cannot be granted either.
+        let large = json!({"kind":"text","source":"editor","remote":true,
+            "text":"normal text ".repeat(12_000)});
+        let large = store.native("capture", &large)?["id"].clone();
+        assert_eq!(
+            failure(store.native("grant", &json!({"id":large}))),
+            "too_large"
+        );
+        assert_eq!(audit(&store)["outcome"], "too_large");
+        assert_eq!(failure(get(&mut store, &large)), "not_found");
+        // "Not a secret" lets the user share a password-shaped clip by a
+        // grant, never through recency.
+        let shaped = json!({"kind":"text","source":"editor","text":"Huginn2026!"});
+        let shaped = store.native("capture", &shaped)?;
+        assert_eq!(shaped["class"], "private");
+        let id = shaped["id"].clone();
+        assert_eq!(failure(store.native("grant", &json!({"id":id}))), "refused");
+        store.native("declassify", &json!({"id":id}))?;
+        assert_eq!(failure(get(&mut store, &id)), "not_found");
+        store.native("grant", &json!({"id":id}))?;
+        assert_eq!(get(&mut store, &id)?["item"]["text"], "Huginn2026!");
+        // A rescue from the vault is the same declaration.
+        let keys = pair();
+        store.public = Some(key(req(&keys, "publicKey")?)?);
+        let vaulted = json!({"kind":"text","source":"editor","text":TEST_SECRET});
+        let vaulted = store.native("capture", &vaulted)?;
+        let rescued = store.native(
+            "rescue",
+            &json!({"privateKey":keys["privateKey"],"id":vaulted["id"]}),
+        )?;
+        assert_eq!(failure(get(&mut store, &rescued["id"])), "not_found");
+        store.native("grant", &json!({"id":rescued["id"]}))?;
+        assert_eq!(
+            get(&mut store, &rescued["id"])?["item"]["text"],
+            TEST_SECRET
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn archive_search_audits_the_ids_it_returns() -> Result<()> {
+        let (root, mut store) = test_store();
+        store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+        let mut ids = Vec::new();
+        for text in ["archived alpha note", "archived beta note"] {
+            let clip = store.native(
+                "capture",
+                &json!({"kind":"text","source":"editor","text":text}),
+            )?;
+            store.archive_one(req(&clip, "id")?)?;
+            ids.push(s(&clip, "id").to_owned());
+        }
+        store.native("grantArchive", &json!({}))?;
+        let search = json!({"op":"archive.search","agent":"dev","query":"archived"});
+        let found = call(&mut store, search)?;
+        let returned: Vec<_> = found["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| s(item, "id"))
+            .collect();
+        assert_eq!(returned.len(), 2);
+        assert_eq!(audit(&store)["item"], returned.join(","));
         Ok(())
     }
 

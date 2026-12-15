@@ -156,7 +156,7 @@ fn directory_paths(q: &Value) -> Result<(PathBuf, Option<PathBuf>)> {
     Ok((blobs, archive))
 }
 
-fn path_str(path: &Path) -> Result<&str> {
+pub(super) fn path_str(path: &Path) -> Result<&str> {
     path.to_str().context("non-Unicode storage path")
 }
 
@@ -219,7 +219,7 @@ fn fill(mut file: File, path: &Path, parts: &[&[u8]]) -> Result<()> {
 }
 
 /// Make a new or renamed directory entry durable.
-fn sync_dir(path: &Path) -> Result<()> {
+pub(super) fn sync_dir(path: &Path) -> Result<()> {
     #[cfg(unix)]
     File::open(path.parent().context("storage path has no parent")?)?.sync_all()?;
     Ok(())
@@ -233,6 +233,22 @@ pub(super) fn stage(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()>
     fill(file, path, parts)
 }
 
+/// Replace a file's content while holding the lock: written beside it and
+/// renamed over it, so a crash leaves the old or the new file whole and at
+/// most a journalled leftover.
+pub(super) fn replace(db: &Connection, path: &Path, parts: &[&[u8]]) -> Result<()> {
+    let name = path.file_name().context("storage path has no name")?;
+    let written = path.with_file_name(format!(
+        "{}.{}",
+        name.to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    stage(db, &written, parts)?;
+    fs::rename(&written, path)?;
+    sync_dir(path)?;
+    retain(db, &written)
+}
+
 /// Remove a journalled file. One already gone counts only while its folder
 /// is present, so an unplugged drive keeps it journalled.
 fn remove(path: &Path) -> bool {
@@ -244,7 +260,7 @@ fn remove(path: &Path) -> bool {
 
 /// Remove files an operation just journalled, while it holds the lock: at
 /// most an attachment and an archive file. Returns how many still wait.
-fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
+pub(super) fn remove_now(db: &Connection, paths: &[PathBuf]) -> Result<i64> {
     let mut pending = 0;
     for path in paths {
         // A claimed file is cleanup's already.
@@ -326,7 +342,7 @@ fn digest(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-fn archive_path(root: &Path, id: &str) -> PathBuf {
+pub(super) fn archive_path(root: &Path, id: &str) -> PathBuf {
     root.join(format!("{id}.clip"))
 }
 
@@ -416,7 +432,7 @@ fn index(db: &Connection, id: &str, hash: &str, item: &Value) -> Result<()> {
 
 /// Remove a clip, its attachment and, when purged, its archived copy.
 /// Returns the files journalled for removal.
-fn remove_clip(
+pub(super) fn remove_clip(
     db: &Connection,
     blobs: &Path,
     archive: Option<&Path>,
@@ -1709,11 +1725,16 @@ mod tests {
             json!({"items":[{"id":id,"kind":"png","text":"pic\u{202e}ture","created":0,
                 "device":"test","source":"test","label":""}],"problems":[]})
         );
-        let capture = store.agent(&agent::request(
+        let restore = agent::request(
             json!({"op":"archive.restore","agent":"test","purpose":"Review","id":id}),
-        ))?;
+        );
+        let capture = store.agent(&restore)?;
         let restored = req(&capture, "id")?;
         assert_ne!(id, restored);
+        // A retry restores nothing twice.
+        let clips = count(&store, "clips")?;
+        assert_eq!(store.agent(&restore)?, capture);
+        assert_eq!(count(&store, "clips")?, clips);
         assert_eq!(store.full(restored)?["data"], b64(b"image contents"));
         // The item left history, yet deleting it from the archive still
         // deletes it on every device.

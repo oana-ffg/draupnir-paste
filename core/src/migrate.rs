@@ -2,25 +2,67 @@
 //! change is a numbered migration that runs once, in its own transaction.
 use super::*;
 use rusqlite::Connection;
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (2, include_str!("migrations/0002_local.sql")),
     (3, include_str!("migrations/0003_sync.sql")),
     (4, include_str!("migrations/0004_archive.sql")),
+    (5, include_str!("migrations/0005_sync.sql")),
+    (6, include_str!("migrations/0006_core.sql")),
 ];
-const BACKUP_DAYS: u64 = 7;
+const BACKUP_DAYS: i64 = 7;
+/// Pages copied per backup step. Only this process writes history while it
+/// holds the single-instance lock, so the steps run back to back.
+const BACKUP_PAGES: std::ffi::c_int = 4096;
 
-fn backup(path: &Path, version: i64) -> std::path::PathBuf {
+/// `<db>.before-v<N>-upgrade-<unix seconds>`: the version a backup holds and
+/// when it was made.
+fn backup(path: &Path, version: i64, created: i64) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".before-v{version}-upgrade"));
+    name.push(format!(".before-v{version}-upgrade-{created}"));
     name.into()
 }
 
+/// A backup name this module writes, by what it says about the file.
+#[derive(Debug, PartialEq)]
+enum Backup {
+    /// Published, with its creation time.
+    Made(i64),
+    /// Published by an older version, which named it without a time.
+    Undated,
+    /// Left unfinished by an interrupted upgrade.
+    Partial,
+}
+
+/// Read a file name in the database's folder as one of its backups.
+fn owned(database: &str, file: &str) -> Option<Backup> {
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let rest = file.strip_prefix(database)?.strip_prefix(".before-v")?;
+    let (version, rest) = rest.split_once("-upgrade")?;
+    if !number(version) {
+        return None;
+    }
+    if rest.is_empty() {
+        return Some(Backup::Undated);
+    }
+    let rest = rest.strip_prefix('-')?;
+    match rest.strip_suffix(".partial") {
+        Some(time) if number(time) => Some(Backup::Partial),
+        Some(_) => None,
+        None if number(rest) => rest.parse().ok().map(Backup::Made),
+        None => None,
+    }
+}
+
 /// Bring a new or existing database to the current schema. An existing
-/// database is copied aside first so a failed upgrade never costs history.
+/// database is backed up first so a failed upgrade never costs history.
 /// Returns problems that need attention but do not block history.
-pub fn apply(db: &mut Connection, path: &Path) -> Result<Vec<Value>> {
+pub fn apply(db: &mut Connection, path: &Path, key: &[u8; 32]) -> Result<Vec<Value>> {
     let existing = db
         .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clips'")?
         .exists([])?;
@@ -31,14 +73,16 @@ pub fn apply(db: &mut Connection, path: &Path) -> Result<Vec<Value>> {
         "newer_schema",
         "This history was written by a newer Draupnir. Update the app.",
     )?;
-    if existing && version < current {
-        fs::copy(path, backup(path, version.max(1))).map_err(|_| {
+    let made = if existing && version < current {
+        Some(back_up(db, path, key, version).map_err(|_| {
             coded(
                 "storage_unavailable",
                 "Could not back up history before upgrading it. Free some disk space and restart.",
             )
-        })?;
-    }
+        })?)
+    } else {
+        None
+    };
     // Only a database from before versioning needs the version 1 schema. Running
     // it later would recreate what a migration deliberately dropped.
     if version <= 1 {
@@ -50,15 +94,64 @@ pub fn apply(db: &mut Connection, path: &Path) -> Result<Vec<Value>> {
         tx.pragma_update(None, "user_version", target)?;
         tx.commit()?;
     }
-    Ok(prune(path))
+    Ok(prune(path, made.as_deref()))
+}
+
+/// Copy history aside through SQLite's backup on the keyed connection, so the
+/// copy holds every committed row, whatever the journal mode. It is published
+/// under its final name only once it opens with the key at the version it
+/// was taken from.
+fn back_up(db: &Connection, path: &Path, key: &[u8; 32], version: i64) -> Result<PathBuf> {
+    let made = backup(path, version.max(1), now());
+    let mut partial = made.clone().into_os_string();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let published = copy_aside(db, &partial, key, version).and_then(|()| {
+        fs::rename(&partial, &made)?;
+        archive::sync_dir(&made)
+    });
+    if published.is_err() {
+        // `open` fails either way. Removed now, so failed attempts on a full
+        // disk do not pile up; a copy that cannot be removed is left to the
+        // next prune, which reports it if it still cannot remove it.
+        let _left_for_prune = fs::remove_file(&partial);
+    }
+    published.map(|()| made)
+}
+
+/// Write the backup to `partial`, check it and make it durable.
+fn copy_aside(db: &Connection, partial: &Path, key: &[u8; 32], version: i64) -> Result<()> {
+    {
+        let mut copy = Connection::open(partial)?;
+        store::apply_key(&copy, key)?;
+        rusqlite::backup::Backup::new(db, &mut copy)?.run_to_completion(
+            BACKUP_PAGES,
+            Duration::ZERO,
+            None,
+        )?;
+    }
+    {
+        let copy =
+            Connection::open_with_flags(partial, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        store::apply_key(&copy, key)?;
+        let held: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(held == version, "the backup holds another version");
+        let check: String = copy.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        ensure!(check == "ok", "the backup is damaged");
+    }
+    fs::File::open(partial)?.sync_all()?;
+    Ok(())
 }
 
 /// Upgrade backups hold deleted clips too, so they must not outlive their use.
-fn prune(path: &Path) -> Vec<Value> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+/// Only names this module writes are touched, never the backup just made.
+/// Backups named by older versions carry no time; their modification time
+/// stands in. Unfinished copies are useless and go at once.
+fn prune(path: &Path, made: Option<&Path>) -> Vec<Value> {
+    let (Some(dir), Some(database)) = (path.parent(), path.file_name()) else {
         return Vec::new();
     };
-    let prefix = format!("{}.before-v", name.to_string_lossy());
+    let database = database.to_string_lossy();
     let failed = || {
         vec![problem(
             "storage_unavailable",
@@ -71,12 +164,22 @@ fn prune(path: &Path) -> Vec<Value> {
     let mut failures = 0;
     for entry in entries {
         let removed = entry.and_then(|entry| {
-            if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let Some(kind) = owned(&database, &entry.file_name().to_string_lossy()) else {
+                return Ok(());
+            };
+            if made == Some(entry.path().as_path()) {
                 return Ok(());
             }
-            // A modification time in the future reads as new, so the backup is kept.
-            let age = entry.metadata()?.modified()?.elapsed().unwrap_or_default();
-            if age > Duration::from_secs(BACKUP_DAYS * 86400) {
+            let expired = match kind {
+                Backup::Partial => true,
+                // A time in the future reads as new, so the backup is kept.
+                Backup::Made(created) => now() - created > BACKUP_DAYS * DAY,
+                Backup::Undated => {
+                    entry.metadata()?.modified()?.elapsed().unwrap_or_default()
+                        > Duration::from_secs((BACKUP_DAYS * DAY) as u64)
+                }
+            };
+            if expired {
                 fs::remove_file(entry.path())?;
             }
             Ok(())
@@ -141,37 +244,231 @@ impl Store {
     }
 }
 
+/// Clips classified again per transaction, so an interrupted pass keeps
+/// its progress.
+const RECLASSIFY_BATCH: usize = 256;
+
+impl Store {
+    /// Classify every clip the current detector has not checked, before
+    /// anything uploads or archives it. A newly private or secret clip
+    /// becomes private: it never enters the vault here, and the user can move
+    /// it there. One this device captured is withdrawn from sync and the
+    /// archive. A copy from another device is only made private here: the
+    /// device that captured it owns its relay copy, and a withdrawal from
+    /// both would delete the clip everywhere. A markup clip whose source
+    /// cannot be read stays private for the user to review. Clips the user
+    /// declared not a secret keep that verdict.
+    pub(crate) fn reclassify(&mut self) -> Result<()> {
+        loop {
+            let rows = self
+                .db
+                .prepare(
+                    "SELECT id,kind,text,ocr,blob,remote FROM clips
+                     WHERE checked<?1 AND NOT private AND NOT declassified LIMIT ?2",
+                )?
+                .query_map(params![store::DETECTOR, RECLASSIFY_BATCH as i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, bool>(4)?,
+                        r.get::<_, bool>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let tx = self.db.transaction()?;
+            for (id, kind, text, ocr, blob, remote) in &rows {
+                let markup = *blob && (kind == "html" || kind == "rtf");
+                let class = if markup {
+                    match store::read_attachment(&self.blobs, &self.key, id) {
+                        Ok(data) => store::verdict(kind, text, ocr, &Zeroizing::new(data)),
+                        Err(_) => policy::Class::Private,
+                    }
+                } else {
+                    store::verdict(kind, text, ocr, &[])
+                };
+                if class != policy::Class::Ordinary {
+                    tx.execute(
+                        "UPDATE clips SET private=1,visible=0,seen=0 WHERE id=?",
+                        [id],
+                    )?;
+                    if *remote {
+                        Store::keep_local(&tx, self.archive.as_deref(), id)?;
+                    } else {
+                        Store::withdraw(&tx, self.archive.as_deref(), id)?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE clips SET checked=? WHERE id=?",
+                    params![store::DETECTOR, id],
+                )?;
+            }
+            // Clips this pass need not look at are current too.
+            if rows.len() < RECLASSIFY_BATCH {
+                tx.execute(
+                    "UPDATE clips SET checked=?1 WHERE checked<?1",
+                    [store::DETECTOR],
+                )?;
+            }
+            tx.commit()?;
+            if rows.len() < RECLASSIFY_BATCH {
+                return Ok(());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    const KEY: [u8; 32] = [9; 32];
+
+    fn keyed(path: &Path) -> Result<Connection> {
+        let db = Connection::open(path)?;
+        store::apply_key(&db, &KEY)?;
+        Ok(db)
+    }
+
+    /// A version 1 database, as version 1 created it.
+    fn version_one(path: &Path) -> Result<Connection> {
+        let db = keyed(path)?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        db.execute("INSERT INTO settings VALUES('marker','kept')", [])?;
+        Ok(db)
+    }
+
+    /// The published backups beside `path`.
+    fn backups(path: &Path) -> Result<Vec<PathBuf>> {
+        let database = path.file_name().unwrap().to_string_lossy();
+        let mut found = Vec::new();
+        for entry in fs::read_dir(path.parent().unwrap())? {
+            let entry = entry?;
+            if let Some(Backup::Made(_)) = owned(&database, &entry.file_name().to_string_lossy()) {
+                found.push(entry.path());
+            }
+        }
+        Ok(found)
+    }
+
+    fn age(path: &Path, days: i64) -> Result<()> {
+        File::options().write(true).open(path)?.set_modified(
+            std::time::SystemTime::now() - Duration::from_secs((days * DAY) as u64),
+        )?;
+        Ok(())
+    }
 
     #[test]
     fn upgrades_once_and_keeps_a_backup_of_existing_history() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
-        let mut db = Connection::open(&path)?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        db.execute("INSERT INTO settings VALUES('marker','kept')", [])?;
-        assert_eq!(apply(&mut db, &path)?, Vec::<Value>::new());
+        let mut db = version_one(&path)?;
+        // Last written long ago: the backup made now must survive the prune.
+        age(&path, 8)?;
+        assert_eq!(apply(&mut db, &path, &KEY)?, Vec::<Value>::new());
         let current = MIGRATIONS.last().unwrap().0;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, current);
-        assert!(backup(&path, 1).exists());
+        let made = backups(&path)?;
+        assert_eq!(made.len(), 1);
+        assert!(made[0].to_string_lossy().contains(".before-v1-upgrade-"));
+        // The backup is encrypted, opens with the key and holds version 1
+        // history.
+        assert!(!fs::read(&made[0])?.starts_with(b"SQLite format 3"));
+        let copy = keyed(&made[0])?;
+        let kept: String =
+            copy.query_row("SELECT v FROM settings WHERE k='marker'", [], |r| r.get(0))?;
+        assert_eq!(kept, "kept");
+        let held: i64 = copy.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert!(held <= 1);
+        drop(copy);
         let kept: String =
             db.query_row("SELECT v FROM settings WHERE k='marker'", [], |r| r.get(0))?;
         assert_eq!(kept, "kept");
-        fs::remove_file(backup(&path, 1))?;
-        apply(&mut db, &path)?;
-        assert!(!backup(&path, 1).exists() && !backup(&path, current).exists());
+        // A current database needs no new backup.
+        apply(&mut db, &path, &KEY)?;
+        assert_eq!(backups(&path)?, made);
         // A dropped index must stay dropped on later opens.
         assert!(
             !db.prepare("SELECT 1 FROM sqlite_master WHERE name='by_time'")?
                 .exists([])?
         );
         db.pragma_update(None, "user_version", current + 1)?;
-        let newer = apply(&mut db, &path).unwrap_err();
+        let newer = apply(&mut db, &path, &KEY).unwrap_err();
         assert_eq!(code_of(&newer), "newer_schema");
+        Ok(())
+    }
+
+    #[test]
+    fn the_backup_holds_every_committed_row_in_wal_mode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = keyed(&path)?;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        // Committed, but only in the write-ahead log.
+        db.execute("INSERT INTO settings VALUES('marker','kept')", [])?;
+        apply(&mut db, &path, &KEY)?;
+        let copy = keyed(&backups(&path)?[0])?;
+        let kept: String =
+            copy.query_row("SELECT v FROM settings WHERE k='marker'", [], |r| r.get(0))?;
+        assert_eq!(kept, "kept");
+        Ok(())
+    }
+
+    #[test]
+    fn only_expired_backups_by_their_own_names_are_removed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = version_one(&path)?;
+        let named = |name: &str| dir.path().join(name);
+        let expired = backup(&path, 2, now() - 8 * DAY);
+        let recent = backup(&path, 2, now() - DAY);
+        let unfinished = named(&format!("db.before-v3-upgrade-{}.partial", now() - 60));
+        let undated = named("db.before-v1-upgrade");
+        let foreign = [
+            named("db.before-vacation"),
+            named("db.before-v2-upgrade-notes"),
+            named(&format!("db.before-v2-upgrade-{}.bak", now() - 8 * DAY)),
+            named(&format!("other.before-v2-upgrade-{}", now() - 8 * DAY)),
+        ];
+        for file in [&expired, &recent, &unfinished, &undated]
+            .into_iter()
+            .chain(&foreign)
+        {
+            fs::write(file, b"old")?;
+            age(file, 8)?;
+        }
+        assert_eq!(apply(&mut db, &path, &KEY)?, Vec::<Value>::new());
+        for gone in [&expired, &unfinished, &undated] {
+            assert!(!gone.exists(), "{}", gone.display());
+        }
+        for kept in [&recent].into_iter().chain(&foreign) {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert_eq!(backups(&path)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_backup_upgrades_nothing_and_leaves_nothing_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("db");
+        let mut db = version_one(&path)?;
+        // Folders where the finished backup would go, so publishing it fails.
+        let start = now();
+        for time in start..start + 5 {
+            fs::create_dir(backup(&path, 1, time))?;
+        }
+        let failed = apply(&mut db, &path, &KEY).unwrap_err();
+        assert_eq!(code_of(&failed), "storage_unavailable");
+        let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert!(version <= 1);
+        for entry in fs::read_dir(dir.path())? {
+            let name = entry?.file_name();
+            assert!(!name.to_string_lossy().ends_with(".partial"), "{name:?}");
+        }
         Ok(())
     }
 
@@ -179,7 +476,7 @@ mod tests {
     fn new_history_needs_no_backup() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("db");
-        apply(&mut Connection::open(&path)?, &path)?;
+        apply(&mut keyed(&path)?, &path, &KEY)?;
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
@@ -192,18 +489,14 @@ mod tests {
         let data = dir.path().join("data");
         fs::create_dir(&data)?;
         let path = data.join("db");
-        let old = backup(&path, 1);
+        let old = backup(&path, 1, now() - 8 * DAY);
         fs::write(&old, b"old")?;
-        File::options()
-            .write(true)
-            .open(&old)?
-            .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 86400))?;
         fs::set_permissions(&data, fs::Permissions::from_mode(0o500))?;
-        let problems = prune(&path);
+        let problems = prune(&path, None);
         fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
         assert_eq!(problems[0]["code"], "storage_unavailable");
         assert!(old.exists());
-        assert_eq!(prune(&path), Vec::<Value>::new());
+        assert_eq!(prune(&path, None), Vec::<Value>::new());
         assert!(!old.exists());
         Ok(())
     }
@@ -382,7 +675,8 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))?;
         assert_eq!(version, MIGRATIONS.last().unwrap().0);
         let path = PathBuf::from(s(&legacy.options, "db"));
-        assert!(backup(&path, 1).exists());
+        let made = backups(&path)?;
+        assert_eq!(made.len(), 1);
         // New columns start out ordinary, and every digest matches its content.
         let mut digests = store
             .db
@@ -416,7 +710,7 @@ mod tests {
             store.full(&legacy.image)?["data"],
             b64(b"\x89PNG synthetic")
         );
-        let pinned = store.list(&json!({"board":"Company"}))?;
+        let pinned = store.list(&json!({"label":"Company"}))?;
         assert_eq!(pinned["items"][0]["id"], legacy.pinned);
         assert_eq!(pinned["items"][0]["pinned"], true);
         let private = key(s(&legacy.keys, "privateKey"))?;
@@ -443,7 +737,7 @@ mod tests {
         assert_eq!(copy["duplicate"], true);
         drop(store);
         // A second open changes nothing and makes no new backup.
-        fs::remove_file(backup(&path, 1))?;
+        fs::remove_file(&made[0])?;
         let before = {
             let (db, _) = Store::connect(&legacy.options, rusqlite::OpenFlags::default())?;
             snapshot(&db)?
@@ -453,6 +747,116 @@ mod tests {
         assert_eq!(snapshot(&store.db)?, before);
         assert_eq!(fs::read_dir(path.parent().unwrap())?.count(), 2);
         drop(legacy.dir);
+        Ok(())
+    }
+
+    #[test]
+    fn version_one_history_is_classified_again_before_it_uploads() -> Result<()> {
+        let legacy = legacy()?;
+        let blobs = PathBuf::from(s(&legacy.options, "blobs"));
+        let (own, peer, markup, key_text, unread) = {
+            let (db, history) = Store::connect(&legacy.options, rusqlite::OpenFlags::default())?;
+            let attachments = store::attachment_key(&history);
+            let clip = |kind: &str, text: &str, data: &[u8], remote: bool| {
+                let id = uuid::Uuid::new_v4().to_string();
+                if !data.is_empty() {
+                    fs::write(blobs.join(&id), encrypt(&attachments, data, &id)?)?;
+                }
+                db.execute(
+                    "INSERT INTO clips(id,kind,text,ocr,created,source,device,remote,pinned,label,agent,purpose,visible,syncable,hoardable,blob)
+                     VALUES(?,?,?,'',?,'Editor','mac',?,0,'','','',?,1,1,?)",
+                    params![id, kind, text, now() - 100, remote, !remote, !data.is_empty()],
+                )?;
+                Ok::<_, anyhow::Error>(id)
+            };
+            // Uploaded once, edited since: a put waits.
+            let own = clip("text", "password: Huginn2026!", b"", false)?;
+            db.execute("INSERT INTO pending VALUES(?,'put','nonce-3')", [&own])?;
+            db.execute("INSERT INTO versions VALUES(?,'nonce-4',1,0)", [&own])?;
+            let peer = clip("text", "Huginn2026!", b"", true)?;
+            db.execute("INSERT INTO versions VALUES(?,'nonce-5',1,0)", [&peer])?;
+            let markup = clip(
+                "html",
+                "sign in",
+                b"<a href=\"https://admin:Huginn2026!@example.com\">sign in</a>",
+                false,
+            )?;
+            let key_text = clip("text", TEST_SECRET, b"", false)?;
+            let unread = clip("rtf", "plain words", b"{\\rtf1 plain words}", false)?;
+            fs::remove_file(blobs.join(&unread))?;
+            // More than one batch of flagged clips.
+            for n in 0..RECLASSIFY_BATCH + 10 {
+                clip("text", &format!("password: Batch{n}Huginn!"), b"", false)?;
+            }
+            (own, peer, markup, key_text, unread)
+        };
+        let (mut store, _) = Store::open(&legacy.options)?;
+        let flags = |store: &Store, id: &str| -> Result<(bool, bool, bool, bool)> {
+            Ok(store.db.query_row(
+                "SELECT private,visible,syncable,hoardable FROM clips WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        };
+        let ops = |store: &Store, id: &str| -> Result<Vec<String>> {
+            Ok(store
+                .db
+                .prepare("SELECT op FROM pending WHERE id=? ORDER BY op")?
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        };
+        // This device's clip: private, its waiting upload replaced by a
+        // signed deletion of the relay copy.
+        assert_eq!(flags(&store, &own)?, (true, false, false, false));
+        assert_eq!(ops(&store, &own)?, ["delete"]);
+        // Another device's copy: private here, its relay copy left to the
+        // device that captured it.
+        assert_eq!(flags(&store, &peer)?, (true, false, false, false));
+        assert!(ops(&store, &peer)?.is_empty());
+        // Markup is read, a secret never enters the vault here, and a source
+        // that cannot be read stays private for review.
+        for id in [&markup, &key_text, &unread] {
+            assert!(flags(&store, id)?.0, "{id}");
+        }
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT count(*) FROM vault", [], |r| r.get::<_, i64>(0))?,
+            1
+        );
+        let flagged: i64 = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE text LIKE 'password: Batch%' AND private AND NOT syncable",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(flagged, RECLASSIFY_BATCH as i64 + 10);
+        // Ordinary history and every other waiting operation are untouched.
+        assert!(!flags(&store, &legacy.text)?.0);
+        assert_eq!(ops(&store, &legacy.text)?, ["put"]);
+        assert_eq!(ops(&store, "gone")?, ["delete"]);
+        // Nothing is left unchecked, and no search finds the new private clips.
+        let unchecked: i64 = store.db.query_row(
+            "SELECT count(*) FROM clips WHERE checked<?",
+            [store::DETECTOR],
+            |r| r.get(0),
+        )?;
+        assert_eq!(unchecked, 0);
+        assert_eq!(
+            store.native("list", &json!({"query":"Huginn"}))?["items"],
+            json!([])
+        );
+        // The user clears one. A later detector, or an interrupted pass that
+        // starts again, never flags it again or withdraws twice.
+        store.native("declassify", &json!({"id":peer}))?;
+        store
+            .db
+            .execute("DELETE FROM pending WHERE id=?", [&peer])?;
+        store.db.execute("UPDATE clips SET checked=0", [])?;
+        drop(store);
+        let (store, _) = Store::open(&legacy.options)?;
+        assert!(!flags(&store, &peer)?.0);
+        assert!(ops(&store, &peer)?.is_empty());
+        assert_eq!(ops(&store, &own)?, ["delete"]);
         Ok(())
     }
 

@@ -793,7 +793,7 @@ fn stale_snapshot_and_rejected_push_converge_on_one_replacement() -> Result<()> 
     assert_eq!(merged.expires, 0);
     for db in [left, right] {
         assert_eq!(
-            db.list(&json!({"board":"Board"}))?["items"]
+            db.list(&json!({"label":"Board"}))?["items"]
                 .as_array()
                 .unwrap()
                 .len(),
@@ -825,8 +825,18 @@ fn local_vault_items_never_enter_device_sync() -> Result<()> {
     Ok(())
 }
 
-/// How history marks a clip private.
-const MAKE_PRIVATE: &str = "UPDATE clips SET private=1,syncable=0,hoardable=0,visible=0 WHERE id=?";
+impl Node {
+    /// Reclassify a clip as private, as history does after a detector upgrade.
+    fn make_private(&self, id: &str) {
+        let mut store = self.store.borrow_mut();
+        let store = &mut *store;
+        let tx = store.db.transaction().unwrap();
+        tx.execute("UPDATE clips SET private=1,visible=0 WHERE id=?", [id])
+            .unwrap();
+        Store::withdraw(&tx, store.archive.as_deref(), id).unwrap();
+        tx.commit().unwrap();
+    }
+}
 
 #[test]
 fn a_clip_made_private_before_its_upload_is_never_sent() -> Result<()> {
@@ -834,9 +844,11 @@ fn a_clip_made_private_before_its_upload_is_never_sent() -> Result<()> {
     let a = Node::first(&relay, "Desk");
     let hidden = a.capture(text("made private before the next sync"));
     let shared = a.capture(text("shared"));
-    a.execute_sql(MAKE_PRIVATE, [&hidden]);
+    a.make_private(&hidden);
     a.sync()?;
-    assert!(relay.row(&hidden).is_none());
+    // Only a signed deletion leaves, in case an earlier attempt arrived.
+    let row = relay.row(&hidden).unwrap();
+    assert!(row.deleted && row.cipher.is_none());
     assert!(relay.row(&shared).is_some());
     assert!(a.has(&hidden));
     assert_eq!(a.query::<i64>("SELECT count(*) FROM pending"), 0);
@@ -854,29 +866,89 @@ fn a_clip_made_private_after_it_synced_is_withdrawn_from_peers() -> Result<()> {
     b.sync()?;
     assert!(b.has(&note) && b.has(&image));
     for id in [&note, &image] {
-        a.execute_sql(MAKE_PRIVATE, [id]);
+        a.make_private(id);
     }
     a.sync()?;
     for id in [&note, &image] {
         let row = relay.row(id).unwrap();
         assert!(row.deleted && !row.expired && row.proof.is_some());
-        assert!(!a.has(id));
+        // The echo of its own deletion leaves this device's copy alone.
+        assert!(a.has(id));
     }
-    // This device keeps both, private, under new IDs.
     assert_eq!(
         a.query::<i64>("SELECT count(*) FROM clips WHERE private"),
         2
     );
-    let kept: String = a.query("SELECT id FROM clips WHERE kind='png'");
-    assert_eq!(a.store.borrow().full(&kept)?["data"], b64(b"pixels"));
+    assert_eq!(a.store.borrow().full(&image)?["data"], b64(b"pixels"));
     b.sync()?;
     assert_eq!(b.query::<i64>("SELECT count(*) FROM clips"), 0);
-    // Declared not a secret after all, it syncs again under its new ID.
-    a.native("declassify", json!({"id":kept}))?;
+    // A rescan replays the deletion and still leaves it alone.
+    a.store.borrow().rescan()?;
+    a.sync()?;
+    assert!(a.has(&image));
+    // Declared not a secret after all, it syncs again under a new ID.
+    a.native("declassify", json!({"id":image}))?;
     a.sync()?;
     b.sync()?;
+    assert!(!a.has(&image));
+    let kept: String = a.query("SELECT id FROM clips WHERE kind='png'");
     assert!(b.has(&kept));
+    assert_eq!(b.store.borrow().full(&kept)?["data"], b64(b"pixels"));
     assert_eq!(b.query::<i64>("SELECT count(*) FROM clips"), 1);
+    Ok(())
+}
+
+#[test]
+fn another_devices_deletion_still_removes_a_withdrawn_clip() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("private here, deleted there"));
+    a.sync()?;
+    b.sync()?;
+    b.native("delete", json!({"id":id}))?;
+    a.make_private(&id);
+    b.sync()?;
+    a.sync()?;
+    assert!(!a.has(&id));
+    Ok(())
+}
+
+#[test]
+fn withdrawing_purges_the_archived_copy_even_before_upload() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":a.dir.path().join("archive")})))?;
+    let id = a.capture(text("ordinary, then made private"));
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 1);
+    a.make_private(&id);
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM archives"), 0);
+    assert_eq!(
+        a.store
+            .borrow()
+            .archive_search(&json!({}), archive::Reader::Owner)?["items"],
+        json!([])
+    );
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().cipher.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_withdrawn_attachment_leaves_the_relay_even_when_its_file_is_missing() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(json!({"kind":"png","text":"","source":"editor","data":b64(b"image")}));
+    a.sync()?;
+    let path = a.store.borrow().blobs.join(&id);
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&path, &away)?;
+    a.make_private(&id);
+    let reply = a.sync()?;
+    assert_eq!(reply["more"], false);
+    assert!(relay.row(&id).unwrap().deleted);
+    std::fs::rename(&away, &path)?;
     Ok(())
 }
 
@@ -1080,7 +1152,7 @@ fn retiming_cannot_unpin_an_offline_edit() -> Result<()> {
     assert_eq!(update.expected, Some(nonce));
     assert_eq!(update.expires, 0);
     assert_eq!(
-        b.list(&json!({"board":"Board"}))?["items"][0]["pinned"],
+        b.list(&json!({"label":"Board"}))?["items"][0]["pinned"],
         true
     );
     Ok(())
@@ -1640,6 +1712,7 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("db");
     let mut db = rusqlite::Connection::open(&path)?;
+    store::apply_key(&db, &[9; 32])?;
     db.execute_batch(include_str!("../schema.sql"))?;
     db.execute_batch(
         "INSERT INTO settings VALUES('account','legacy');
@@ -1647,7 +1720,7 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
          INSERT INTO versions(id,nonce,received) VALUES('a','n1',1),('b','n2',0);
          INSERT INTO pending VALUES('c','put','n3');",
     )?;
-    migrate::apply(&mut db, &path)?;
+    migrate::apply(&mut db, &path, &[9; 32])?;
     let versions = db
         .prepare("SELECT id,nonce,received,pinned,label FROM versions ORDER BY id")?
         .query_map([], |r| {
