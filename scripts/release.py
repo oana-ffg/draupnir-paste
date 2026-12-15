@@ -26,6 +26,8 @@ APP = BUILD / "Build/Products/Release/Draupnir.app"
 # Each desktop platform has its own update signing key, so a leaked or lost key affects one
 # platform only. The private halves live in the signing Mac's Keychain under these accounts.
 ACCOUNTS = {"mac": "draupnir-paste-mac", "windows": "draupnir-paste-windows"}
+APP_NAME = "Draupnir Paste"
+MANIFEST = "release-manifest.json"
 NOTICES = "THIRD_PARTY_NOTICES.txt"
 # Texts every distributed app carries byte for byte as committed.
 SHIPPED_TEXTS = (NOTICES,)
@@ -420,41 +422,141 @@ def check_mac_candidate(app, info, version, key, root=Path(".")):
         )
 
 
-def appcast_build(feed):
-    """The highest sparkle:version an appcast offers."""
-    root = ET.fromstring(feed)
-    builds = [element.text for element in root.iter(SPARKLE + "version")]
-    builds += [
-        e.get(SPARKLE + "version") for e in root.iter("enclosure") if e.get(SPARKLE + "version")
-    ]
-    require(builds and all(b and b.isdigit() for b in builds), "Unexpected appcast build numbers")
-    return max(int(build) for build in builds)
-
-
 def github_releases(repo):
     """All releases including drafts, which carry no git tag until they are published."""
     pages = json.loads(output("gh", "api", "--paginate", "--slurp", f"repos/{repo}/releases"))
     return [release for page in pages for release in page]
 
 
-def published_build(repo, releases):
-    """The build installed Macs compare against, or 0 before the first stable release."""
-    if all(release["draft"] or release["prerelease"] for release in releases):
-        return 0
-    latest = json.loads(output("gh", "api", f"repos/{repo}/releases/latest"))
-    feeds = [asset for asset in latest["assets"] if asset["name"] == "appcast.xml"]
-    require(len(feeds) == 1, f"Latest release {latest['tag_name']} lacks appcast.xml")
-    endpoint = f"repos/{repo}/releases/assets/{feeds[0]['id']}"
-    return appcast_build(output("gh", "api", "-H", "Accept: application/octet-stream", endpoint))
+def release_floor(releases):
+    """The build number every new release must exceed: the highest of all published stable
+    releases, not only the one GitHub marks latest. 0 before the first release."""
+    builds = [0]
+    for release in releases:
+        if release["draft"] or release["prerelease"]:
+            continue
+        match = re.fullmatch(r"v(\d+\.\d+\.\d+)", release["tag_name"])
+        require(
+            match,
+            f"The published release {release['tag_name']!r} is not tagged vX.Y.Z, so its build "
+            "cannot be known. Inspect it before releasing.",
+        )
+        builds.append(build_number(match[1]))
+    return max(builds)
 
 
 def require_new_release(repo, tag, releases):
-    require(
-        all(release["tag_name"] != tag for release in releases),
-        f"A release or draft for {tag} exists. Delete a stale draft with: gh release delete {tag}",
-    )
+    """Refuse when the version already has a release, draft or tag, with advice for each."""
+    for release in releases:
+        if release["tag_name"] != tag:
+            continue
+        require(
+            release["draft"],
+            f"{tag} is already published. Never delete or edit a published release: installed "
+            "apps may already have it. Raise the version and release again.",
+        )
+        raise SystemExit(
+            f"A draft for {tag} exists (release ID {release['id']}, created "
+            f"{release['created_at']}). If it is a stale draft from an interrupted run and was "
+            f"never published, inspect it with: gh release view {tag} --repo {repo}\n"
+            f"then delete exactly that draft with: gh api -X DELETE repos/{repo}/releases/"
+            f"{release['id']}"
+        )
     refs = json.loads(output("gh", "api", f"repos/{repo}/git/matching-refs/tags/{tag}"))
-    require(all(ref["ref"] != "refs/tags/" + tag for ref in refs), "Tag already exists")
+    require(
+        all(ref["ref"] != "refs/tags/" + tag for ref in refs),
+        f"The tag {tag} exists without a release, and GitHub would publish the draft at that tag "
+        "instead of the reviewed commit. Check where it points with: git ls-remote --tags origin "
+        f"{tag}. Choose a new version rather than moving a tag others may have fetched.",
+    )
+
+
+def sha256_file(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def write_manifest(path, version, commit, files):
+    """List every release asset's size and SHA-256 with the version and release commit.
+
+    One asset per line, so a downloaded file's digest can be found with grep or Select-String.
+    """
+    names = [file.name for file in files]
+    require(len(set(names)) == len(names), "Two release assets share a name")
+    assets = [
+        json.dumps({"name": f.name, "size": f.stat().st_size, "sha256": sha256_file(f)})
+        for f in sorted(files, key=lambda f: f.name)
+    ]
+    header = json.dumps({"app": APP_NAME, "version": version, "commit": commit})[:-1]
+    path.write_text(header + ', "assets": [\n  ' + ",\n  ".join(assets) + "\n]}\n")
+    return path
+
+
+def read_manifest(path, key):
+    """The manifest's content after verifying its signature against the Windows update key."""
+    verify_updates([path], key)
+    manifest = strict_json(path.read_bytes(), MANIFEST)
+    require(
+        isinstance(manifest, dict)
+        and set(manifest) == {"app", "version", "commit", "assets"}
+        and manifest["app"] == APP_NAME
+        and re.fullmatch(r"[0-9a-f]{40}", str(manifest["commit"]))
+        and isinstance(manifest["assets"], list),
+        f"Unexpected {MANIFEST}",
+    )
+    build_number(manifest["version"])
+    for asset in manifest["assets"]:
+        require(
+            isinstance(asset, dict)
+            and set(asset) == {"name", "size", "sha256"}
+            and type(asset["size"]) is int
+            and re.fullmatch(r"[0-9a-f]{64}", str(asset["sha256"])),
+            f"Unexpected asset entry in {MANIFEST}: {asset}",
+        )
+    return manifest
+
+
+def release_asset(repo, asset_id):
+    """The bytes of an uploaded release asset, including a draft's."""
+    endpoint = f"repos/{repo}/releases/assets/{asset_id}"
+    return subprocess.run(
+        ["gh", "api", "-H", "Accept: application/octet-stream", endpoint],
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+def verify_release(repo, manifest_path, key):
+    """Read-only: the GitHub release for the manifest's version must hold exactly the signed
+    manifest, its signature and the files it lists, byte for byte, at the manifest's commit."""
+    manifest = read_manifest(manifest_path, key)
+    tag = f"v{manifest['version']}"
+    matches = [r for r in github_releases(repo) if r["tag_name"] == tag]
+    require(len(matches) == 1, f"Expected exactly one release or draft for {tag}")
+    (release,) = matches
+    require(
+        release["target_commitish"] == manifest["commit"],
+        f"{tag} targets {release['target_commitish']}, not the signed commit {manifest['commit']}",
+    )
+    expected = {
+        asset["name"]: (asset["size"], asset["sha256"]) for asset in manifest["assets"]
+    }
+    for local in (manifest_path, signature_path(manifest_path)):
+        expected[local.name] = (local.stat().st_size, sha256_file(local))
+    uploaded = {asset["name"]: asset for asset in release["assets"]}
+    require(
+        set(uploaded) == set(expected),
+        f"{tag} has assets {sorted(uploaded)}, expected {sorted(expected)}",
+    )
+    for name, (size, digest) in sorted(expected.items()):
+        asset = uploaded[name]
+        data = release_asset(repo, asset["id"])
+        require(
+            asset["size"] == size == len(data) and hashlib.sha256(data).hexdigest() == digest,
+            f"The uploaded {name} differs from the signed manifest",
+        )
+    state = "draft" if release["draft"] else "published release"
+    print(f"The {state} {tag} matches {manifest_path}: {len(expected)} files at {manifest['commit']}")
 
 
 def archive(app, path):
@@ -721,10 +823,10 @@ def draft(number):
     tag = f"v{version}"
     releases = github_releases(repo)
     require_new_release(repo, tag, releases)
-    previous = published_build(repo, releases)
+    floor = release_floor(releases)
     require(
-        build_number(version) > previous,
-        f"Build {build_number(version)} must exceed the published build {previous}",
+        build_number(version) > floor,
+        f"Build {build_number(version)} must exceed {floor}, the highest published release",
     )
     artifacts = approved_run(repo, number, commit)
     Path("target").mkdir(exist_ok=True)
@@ -762,14 +864,16 @@ def draft(number):
     assets = work / "assets"
     assets.mkdir()
     files.extend(appcast(app, tools, assets, base + f"download/{tag}/", version))
-    windows_account = ACCOUNTS["windows"]
-    files.extend(
-        sign_updates(
-            updates,
-            lambda path: output(tools / "sign_update", "--account", windows_account, "-p", path),
-        )
-    )
+    def sign_windows(path):
+        return output(tools / "sign_update", "--account", ACCOUNTS["windows"], "-p", path)
+
+    files.extend(sign_updates(updates, sign_windows))
     verify_updates(updates, keys["windows"])
+    manifest = write_manifest(assets / MANIFEST, version, commit, files)
+    files.extend([manifest, *sign_updates([manifest], sign_windows)])
+    read_manifest(manifest, keys["windows"])
+    # Signing and notarizing take a while; make sure nothing claimed the version meanwhile.
+    require_new_release(repo, tag, github_releases(repo))
     run(
         "gh",
         "release",
@@ -781,10 +885,12 @@ def draft(number):
         "--target",
         commit,
         "--title",
-        f"Draupnir Paste {version}",
+        f"{APP_NAME} {version}",
         "--generate-notes",
         *files,
     )
+    verify_release(repo, manifest, keys["windows"])
+    print(f"Before publishing, run: python3 scripts/release.py verify {manifest}")
 
 
 if __name__ == "__main__":
@@ -795,9 +901,14 @@ if __name__ == "__main__":
     commands.add_parser("versions", help="check version copies and print the version")
     commands.add_parser("draft").add_argument("run_id", type=int)
     commands.add_parser(
+        "verify", help="compare a GitHub release with the signed local manifest (read-only)"
+    ).add_argument("manifest", type=Path)
+    commands.add_parser(
         "check-key-backup", help="read a backed-up private key from a pipe and check it"
     ).add_argument("platform", choices=sorted(ACCOUNTS))
     args = parser.parse_args()
+    if args.command == "verify":
+        args.manifest = args.manifest.resolve()  # relative to where the command was run
     os.chdir(Path(__file__).resolve().parents[1])
     if args.command == "candidate":
         candidate()
@@ -805,6 +916,10 @@ if __name__ == "__main__":
         benchmark()
     elif args.command == "versions":
         print(check_versions())
+    elif args.command == "verify":
+        openssl()
+        repo = output("gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+        verify_release(repo, args.manifest, update_key("windows"))
     elif args.command == "check-key-backup":
         require(not sys.stdin.isatty(), "Pipe the backup in; typing it would show it on screen")
         check_key_backup(args.platform, sys.stdin.read())

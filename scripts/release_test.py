@@ -538,54 +538,135 @@ class ReleaseChecks(unittest.TestCase):
                     release.check_mac_candidate(app, info, "0.2.0", key, self.root)
                 (resources / text).write_text(f"committed {text}\n")
 
-    def test_appcast_build(self):
-        feed = (
-            f"<rss {self.sparkle}><channel>"
-            "<item><sparkle:version>100</sparkle:version><enclosure url='a'/></item>"
-            "<item><enclosure url='b' sparkle:version='200'/></item>"
-            "</channel></rss>"
-        )
-        self.assertEqual(release.appcast_build(feed), 200)
-        for invalid in (
-            f"<rss {self.sparkle}/>",
-            f"<rss {self.sparkle}><sparkle:version>1.0b</sparkle:version></rss>",
-        ):
-            with self.subTest(feed=invalid), self.assertRaises(SystemExit):
-                release.appcast_build(invalid)
+    def test_floor_covers_every_published_stable_release(self):
+        def published(tag, draft=False, prerelease=False):
+            return {"tag_name": tag, "draft": draft, "prerelease": prerelease}
 
-    def test_published_build(self):
-        drafts = [{"draft": True, "prerelease": False, "tag_name": "v0.2.0"}]
-        with patch.object(release, "output", side_effect=AssertionError("no network")):
-            self.assertEqual(release.published_build("upstream/project", drafts), 0)
-        latest = {"tag_name": "v0.1.0", "assets": [{"name": "appcast.xml", "id": 7}]}
-        feed = f"<rss {self.sparkle}><channel><item><sparkle:version>100</sparkle:version></item></channel></rss>"
-        published = [*drafts, {"draft": False, "prerelease": False, "tag_name": "v0.1.0"}]
-        with patch.object(release, "output", side_effect=[json.dumps(latest), feed]) as gh:
-            self.assertEqual(release.published_build("upstream/project", published), 100)
-        self.assertIn("repos/upstream/project/releases/assets/7", gh.call_args.args)
-        latest["assets"] = []
-        with (
-            patch.object(release, "output", side_effect=[json.dumps(latest)]),
-            self.assertRaisesRegex(SystemExit, "appcast"),
-        ):
-            release.published_build("upstream/project", published)
+        self.assertEqual(release.release_floor([]), 0)
+        self.assertEqual(release.release_floor([published("v0.2.0", draft=True)]), 0)
+        # GitHub may mark an older release latest; the newest stable one still sets the floor.
+        releases = [published("v0.3.0"), published("v0.1.0"), published("v9.0.0", prerelease=True)]
+        self.assertEqual(release.release_floor(releases), 300)
+        for odd in ("0.4.0", "v0.4", "v0.4.0-hotfix"):
+            with self.subTest(tag=odd), self.assertRaisesRegex(SystemExit, "Inspect"):
+                release.release_floor([*releases, published(odd)])
 
-    def test_rerun_refuses_an_existing_draft_or_tag(self):
-        draft = [{"tag_name": "v0.2.0", "draft": True, "prerelease": False}]
-        with (
-            patch.object(release, "output", side_effect=AssertionError("checked first")),
-            self.assertRaisesRegex(SystemExit, "gh release delete v0.2.0"),
-        ):
-            release.require_new_release("upstream/project", "v0.2.0", draft)
+    def test_existing_release_draft_or_tag_is_refused_with_safe_advice(self):
+        existing = {"tag_name": "v0.2.0", "id": 42, "created_at": "2026-12-01T00:00:00Z"}
+        offline = patch.object(release, "output", side_effect=AssertionError("checked first"))
+        with offline, self.assertRaises(SystemExit) as refused:
+            release.require_new_release("upstream/project", "v0.2.0", [{**existing, "draft": False}])
+        self.assertIn("already published", str(refused.exception))
+        self.assertNotIn("DELETE", str(refused.exception))
+        self.assertNotIn("delete v0.2.0", str(refused.exception))
+        with offline, self.assertRaises(SystemExit) as refused:
+            release.require_new_release("upstream/project", "v0.2.0", [{**existing, "draft": True}])
+        self.assertIn("gh api -X DELETE repos/upstream/project/releases/42", str(refused.exception))
         tag = json.dumps([{"ref": "refs/tags/v0.2.0"}])
         with (
             patch.object(release, "output", return_value=tag),
-            self.assertRaisesRegex(SystemExit, "Tag already exists"),
+            self.assertRaisesRegex(SystemExit, "exists without a release"),
         ):
             release.require_new_release("upstream/project", "v0.2.0", [])
         other = json.dumps([{"ref": "refs/tags/v0.2.0-rc"}])
         with patch.object(release, "output", return_value=other):
             release.require_new_release("upstream/project", "v0.2.0", [])
+
+
+class ReleaseManifest(unittest.TestCase):
+    commit = "c" * 40
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.key = Throwaway(self.root)
+        self.files = []
+        for name in ("Draupnir.Paste-win-Setup.exe", "appcast.xml", "releases.win.json.sig"):
+            (self.root / name).write_bytes(os.urandom(100))
+            self.files.append(self.root / name)
+        self.manifest = release.write_manifest(
+            self.root / release.MANIFEST, "0.2.0", self.commit, self.files
+        )
+        release.sign_updates([self.manifest], self.key.sign)
+
+    def test_lists_every_asset_with_version_and_commit(self):
+        manifest = release.read_manifest(self.manifest, self.key.public)
+        self.assertEqual((manifest["version"], manifest["commit"]), ("0.2.0", self.commit))
+        self.assertEqual(
+            manifest["assets"],
+            [
+                {"name": f.name, "size": 100, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()}
+                for f in sorted(self.files)
+            ],
+        )
+        # One asset per line, so a user can find a digest with grep or Select-String.
+        setup = self.files[0]
+        digest = hashlib.sha256(setup.read_bytes()).hexdigest()
+        (line,) = [line for line in self.manifest.read_text().splitlines() if digest in line]
+        self.assertIn(setup.name, line)
+
+    def test_openssl_verifies_the_signature_as_users_do(self):
+        der = release.ED25519_SPKI + base64.b64decode(self.key.public)
+        key = self.root / "key.der"
+        key.write_bytes(der)
+        signature = self.root / "signature.bin"
+        signature.write_bytes(base64.b64decode(release.signature_path(self.manifest).read_text()))
+        openssl(
+            *("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(key)),
+            *("-rawin", "-in", str(self.manifest), "-sigfile", str(signature)),
+        )
+
+    def test_tampered_or_foreign_manifest_is_refused(self):
+        with self.assertRaisesRegex(SystemExit, "does not verify"):
+            release.read_manifest(self.manifest, Throwaway(self.root).public)
+        self.manifest.write_text(self.manifest.read_text().replace("0.2.0", "0.3.0"))
+        with self.assertRaisesRegex(SystemExit, "does not verify"):
+            release.read_manifest(self.manifest, self.key.public)
+
+    def github(self, draft=True, target=None, assets=None, content=None):
+        uploads = {f.name: f.read_bytes() for f in [*self.files, self.manifest]}
+        uploads[self.manifest.name + ".sig"] = release.signature_path(self.manifest).read_bytes()
+        uploads.update(content or {})
+        listed = [
+            {"name": name, "id": index, "size": len(data)}
+            for index, (name, data) in enumerate(uploads.items())
+            if assets is None or name in assets
+        ]
+        published = {
+            "tag_name": "v0.2.0",
+            "draft": draft,
+            "target_commitish": target or self.commit,
+            "assets": listed,
+        }
+        data = list(uploads.values())
+        return (
+            patch.object(release, "github_releases", return_value=[published]),
+            patch.object(release, "release_asset", side_effect=lambda repo, i: data[i]),
+            patch("builtins.print"),
+        )
+
+    def verify(self, **github):
+        mocks = self.github(**github)
+        with mocks[0], mocks[1], mocks[2]:
+            release.verify_release("upstream/project", self.manifest, self.key.public)
+
+    def test_verify_accepts_exactly_the_signed_files(self):
+        self.verify()
+        self.verify(draft=False)
+
+    def test_verify_refuses_any_difference(self):
+        setup = self.files[0].name
+        for github in (
+            {"target": "d" * 40},
+            {"assets": {setup, "appcast.xml"}},
+            {"content": {setup: os.urandom(100)}},
+            {"content": {setup: os.urandom(101)}},
+            {"content": {"unlisted.zip": b"x"}},
+            {"content": {release.MANIFEST + ".sig": b"other\n"}},
+        ):
+            with self.subTest(github=list(github)), self.assertRaises(SystemExit):
+                self.verify(**github)
 
 
 class MacSigningIdentity(unittest.TestCase):

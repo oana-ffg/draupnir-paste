@@ -24,10 +24,28 @@
 Download the latest release from this repository's **Releases** page.
 
 - **macOS:** unzip `Draupnir-X.Y.Z-macos-arm64.zip`, move `Draupnir.app` to Applications and open it. For direct paste, grant Accessibility from Settings. Without it, ⌘C in the drawer copies an ordinary clip. When macOS asks about pasteboard access, allow it only if you want automatic history. To import a Pesty export, choose its folder in Settings; the source stays in place.
-- **Windows:** run `Draupnir.Paste-win-Setup.exe`. It installs for the current user under `%LOCALAPPDATA%\Draupnir.Paste` and can install the .NET 10 Desktop Runtime and the Visual C++ runtime, which may need elevation. The installer has no Authenticode signature, so SmartScreen may warn on first run.
+- **Windows:** [verify](#verify-a-download) `Draupnir.Paste-win-Setup.exe`, then run it. It installs for the current user under `%LOCALAPPDATA%\Draupnir.Paste` and can install the .NET 10 Desktop Runtime and the Visual C++ runtime, which may need elevation. The installer has no Authenticode signature, so SmartScreen warns on first run and Windows cannot tell you who made it; the signed manifest below is what does.
 - **iPhone:** see [the iOS build](ios/README.md).
 
 Run the app and the CLI under the same user account. Update checks are off until you enable them in Settings. Builds made without the project's update key (see [releases](docs/releases.md#update-trust)) cannot update and show the update controls disabled.
+
+### Verify a download
+
+Each release has `release-manifest.json`, listing every file's SHA-256 with the version and the commit it was built from, and `release-manifest.json.sig`, its Ed25519 signature. Check the signature against the Windows update key committed in this repository, never against a key that came with the download. You need OpenSSL 3 or newer: on macOS from Homebrew (`openssl@3`; the system `openssl` cannot verify Ed25519), on Windows the one in Git Bash, which also runs these commands. In the folder with the downloads, set `key` to the path of `assets/update-public-key-windows.txt` in a clone of this repository, then run:
+
+```sh
+openssl pkeyutl -verify -pubin -keyform DER -rawin -in release-manifest.json \
+  -inkey <({ printf '\060\052\060\005\006\003\053\145\160\003\041\000'; base64 -d < "$key"; }) \
+  -sigfile <(base64 -d < release-manifest.json.sig)
+```
+
+It must print `Signature Verified Successfully`. The `printf` bytes turn the raw key into the standard public key format. Then look up the file's digest in the manifest; the line must name the file you downloaded:
+
+```sh
+grep "$(openssl dgst -sha256 -r Draupnir.Paste-win-Setup.exe | cut -d' ' -f1)" release-manifest.json
+```
+
+In PowerShell, `Select-String (Get-FileHash .\Draupnir.Paste-win-Setup.exe).Hash release-manifest.json` does the same once the signature is checked. If either step fails, do not run the file.
 
 ### Put the CLI on PATH
 
