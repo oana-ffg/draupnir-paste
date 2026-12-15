@@ -363,3 +363,29 @@ extension Tests {
         expect(sharing.calls.operations.filter { $0 == "capture" }.count == 1)
     }
 }
+
+extension Tests {
+    @MainActor
+    static func deferredDeletion(_ root: URL) async throws {
+        let rig = try ModelRig(root)
+        let model = rig.model()
+        await model.activate()
+        let pending = ["code": "storage_unavailable", "message": "1 file waiting for removal."]
+        try rig.calls.reply("delete", ["problems": [pending]])
+        await model.delete(try ModelRig.clip(hidden: false))
+        expect(model.problems.all.count == 1)
+        try rig.calls.reply("maintain", ["problems": [pending], "more": false])
+        await model.tick()
+        expect(model.problems.all.count == 1)
+        rig.clock.advance(3600)
+        await model.tick()
+        expect(model.problems.all.isEmpty)
+        var reports = Problems()
+        let entry = Problems.Entry(code: "storage_unavailable", message: "Unavailable")
+        reports.set(.history, [entry])
+        reports.set(.maintenance, [entry])
+        expect(reports.all == [entry])
+        reports.set(.maintenance, [Problems.Entry]())
+        expect(reports.all == [entry])
+    }
+}

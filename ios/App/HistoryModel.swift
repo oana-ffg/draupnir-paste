@@ -42,6 +42,7 @@ final class HistoryModel: ObservableObject {
     private var shown: (query: String, board: Board)?
     private let coordinator: SyncCoordinator
     private var maintaining = false
+    private var deletionRevision = 0
     private var nextMaintenance = Date.distantPast
     private var active = false
     private var startupComplete = false
@@ -194,7 +195,11 @@ final class HistoryModel: ObservableObject {
         defer { maintaining = false }
         do {
             while !Task.isCancelled && services.system.protectedDataAvailable {
+                let revision = deletionRevision
                 let reply = try await core.maintain(syncEnabled: sync.enabled)
+                // Maintenance reports the current removal queue. A newer
+                // deletion may have completed while this batch was running.
+                if revision == deletionRevision { problems.set(.deletion, [Problems.Entry]()) }
                 problems.set(.maintenance, reply.problems)
                 if reply.more { continue }
                 nextMaintenance = services.clock.now.addingTimeInterval(3600)
@@ -347,7 +352,9 @@ final class HistoryModel: ObservableObject {
 
     func delete(_ item: Clip) async {
         do {
-            problems.set(.deletion, try await core.delete(item.id))
+            let remaining = try await core.delete(item.id)
+            deletionRevision += 1
+            problems.set(.deletion, remaining)
             await coordinator.changed()
             await load()
         } catch { failure = readable(error) }
