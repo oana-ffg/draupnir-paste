@@ -23,6 +23,9 @@ CREATE INDEX by_ord ON clips(ord);
 -- The detector generation that last classified the clip. Every clip written
 -- before this version is classified again at open, in resumable batches.
 ALTER TABLE clips ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+-- A peer may have cleared text our detector would refuse to share. Cache
+-- that decision at ingestion, invalidated with checked on detector upgrades.
+ALTER TABLE clips ADD COLUMN agent_blocked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX by_checked ON clips(checked);
 
 -- Mutating agent requests of the last 15 minutes, so a retry with the same

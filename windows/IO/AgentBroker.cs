@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
@@ -12,9 +13,14 @@ internal interface IAgentDesktop
 {
     // "<executable>#<decimal HWND>" of the foreground window, or null when it cannot take a paste.
     string? ForegroundTarget();
-    // Paste into the foreground window, which must still be target. Throws PasteRefusedException,
-    // or OperationCanceledException when the deadline passes first.
-    Task<PasteOutcome> PasteAsync(string target, string text, bool concealed, DateTimeOffset deadline, CancellationToken token);
+    long ForegroundGeneration { get; }
+    uint ClipboardSequence { get; }
+    Task AuditAsync(Guid id, string outcome, string? code);
+    void AuditFailed(Exception error);
+    // Paste text into the foreground window, which must still be target. Every agent paste is
+    // offered as sensitive content. Throws PasteRefusedException, or OperationCanceledException
+    // when the deadline passes or the agent hangs up first.
+    Task<PasteOutcome> PasteAsync(string target, string text, long generation, uint sequence, DateTimeOffset deadline, CancellationToken token);
     // Added to `config` as on macOS: the shelf shortcut ("" when none is registered) and whether
     // capture is paused.
     string Shortcut { get; }
@@ -26,51 +32,111 @@ internal interface IAgentDesktop
 // to the agent holds the paste status, never the text or the target.
 internal static class AgentBroker
 {
-    // Operations that can change what the shelf shows; read-only ones never refresh it.
-    private static readonly HashSet<string> Changing = ["stage", "archive.restore", "paste-once"];
+    // How far ahead a deadline may lie, as in the core.
+    private static readonly TimeSpan MaxDeadline = TimeSpan.FromSeconds(60);
+    // Operations that can change what the shelf or Activity shows; read-only ones never refresh it.
+    private static readonly HashSet<string> Changing = ["stage", "archive.restore", "paste-once", "slot.put", "slot.delete"];
 
-    // token cancels only when Draupnir shuts down.
+    // token cancels when Draupnir shuts down or the agent hangs up.
     internal static async Task<string> RespondAsync(string request, Func<string, Task<string>> core, IAgentDesktop desktop,
-        Action changed, CancellationToken token)
+        Action changed, TimeProvider clock, CancellationToken token)
     {
         string op;
-        long deadline;
+        DateTimeOffset deadline;
         try
         {
-            using var input = JsonDocument.Parse(request);
+            token.ThrowIfCancellationRequested();
+            using var input = JsonDocument.Parse(request, new JsonDocumentOptions { AllowDuplicateProperties = false });
             var root = input.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return Failure(CoreCode.Invalid, "The request must be a JSON object.");
+            if (Envelope(root, clock.GetUtcNow()) is { } problem) return Failure(CoreCode.Invalid, problem);
             op = root.Text("op");
-            deadline = root.Number("deadline");
+            long milliseconds = root.Number("deadline");
+            if (milliseconds <= clock.GetUtcNow().ToUnixTimeMilliseconds()) return Failure(CoreCode.Expired, "The request deadline passed.");
+            deadline = DateTimeOffset.FromUnixTimeMilliseconds(milliseconds);
         }
         catch (JsonException) { return Failure(CoreCode.Invalid, "The request is not valid JSON."); }
         if (op == "target")
+        {
             return desktop.ForegroundTarget() is { } target
                 ? JsonSerializer.Serialize(new { ok = true, target })
                 : Failure(CoreCode.NotFound, "No window that can take a paste is in the foreground.");
+        }
 
-        string reply = await core(request).WaitAsync(token);
+        long generation = desktop.ForegroundGeneration;
+        uint sequence = op == "paste-once" ? desktop.ClipboardSequence : 0;
+        // The core checks the deadline again when it gets the store lock. Never start a
+        // desktop action from a late reply, even if the core completed successfully.
+        var left = deadline - clock.GetUtcNow();
+        if (left <= TimeSpan.Zero) return Failure(CoreCode.Expired, "The request deadline passed.");
+        string reply;
+        // An approval carries the only audit token. Even after disconnect, consume its reply
+        // and record a refusal. AgentConnection bounds the pipe wait independently.
+        try
+        {
+            var pending = core(request);
+            reply = op == "paste-once" ? await pending : await pending.WaitAsync(left, clock, token);
+        }
+        catch (TimeoutException) { return Failure(CoreCode.Expired, "The request timed out. Check Activity before retrying."); }
         using var output = JsonDocument.Parse(reply);
         var result = output.RootElement;
         if (!result.TryGetProperty("inject", out var inject))
         {
+            if (result.TryGetProperty("auditId", out _) || (op == "paste-once" && result.Flag("ok")))
+                return Failure(CoreCode.Error, "Invalid paste approval.");
             if (result.Flag("ok") && Changing.Contains(op)) changed();
             return op == "config" && result.Flag("ok") ? WithShellState(reply, desktop) : reply;
         }
-        if (!result.Flag("ok") || inject.ValueKind != JsonValueKind.True)
-            return Aborted(CoreCode.Refused, "The paste was refused.");
+        if (op != "paste-once" || !result.Flag("ok") || inject.ValueKind != JsonValueKind.True)
+            return Aborted(CoreCode.Refused, "The paste was refused.", cleanupFailed: false);
+        if (!Guid.TryParseExact(result.Text("auditId"), "D", out Guid auditId))
+            return Aborted(CoreCode.Error, "Missing paste approval.", false);
+        string delivery = "refused";
+        string? code = CoreCode.Error;
         try
         {
-            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), result.Flag("concealed"),
-                DateTimeOffset.FromUnixTimeMilliseconds(deadline), token);
-            changed();
-            return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery = outcome.Delivery });
+            token.ThrowIfCancellationRequested();
+            if (deadline <= clock.GetUtcNow())
+                throw new PasteRefusedException(PasteRefusal.Expired, "The request expired during approval.");
+            if (generation != desktop.ForegroundGeneration)
+                throw new PasteRefusedException(PasteRefusal.TargetChanged, "The foreground changed during approval.");
+            var outcome = await desktop.PasteAsync(result.Text("target"), result.Text("text"), generation, sequence, deadline, token);
+            delivery = outcome.Delivery;
+            code = null;
+            return JsonSerializer.Serialize(new { ok = true, status = outcome.Status, delivery });
         }
-        catch (PasteRefusedException ex) { return Aborted(ex.Code, ex.Message); }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (PasteRefusedException ex)
         {
-            return Aborted(CoreCode.Expired, "The request deadline passed before the paste.");
+            code = ex.Code;
+            return Aborted(code, ex.AgentMessage, ex.CleanupFailed);
         }
+        catch (OperationCanceledException)
+        {
+            code = token.IsCancellationRequested ? CoreCode.Refused : CoreCode.Expired;
+            if (token.IsCancellationRequested) throw;
+            return Aborted(code, "The request deadline passed before the paste.", cleanupFailed: false);
+        }
+        finally
+        {
+            try { await desktop.AuditAsync(auditId, delivery, code); }
+            catch (Exception ex) { desktop.AuditFailed(ex); }
+            changed();
+        }
+    }
+
+    // Why the common fields of a request are malformed, or null. They are checked before anything
+    // is dispatched; the core checks them again.
+    private static string? Envelope(JsonElement root, DateTimeOffset now)
+    {
+        if (root.Text("op").Length == 0) return "The request has no op.";
+        string agent = root.Text("agent");
+        if (agent.Length is < 1 or > 64 || !agent.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-'))
+            return "agent must be 1–64 letters, digits, '.', '_' or '-'.";
+        if (!Guid.TryParseExact(root.Text("requestId"), "D", out _)) return "requestId must be a UUID.";
+        if (!root.TryGetProperty("deadline", out var value) || value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out long deadline))
+            return "deadline must be Unix milliseconds.";
+        if (deadline > (now + MaxDeadline).ToUnixTimeMilliseconds()) return "The deadline is too far ahead.";
+        return null;
     }
 
     private static string WithShellState(string reply, IAgentDesktop desktop)
@@ -83,5 +149,8 @@ internal static class AgentBroker
 
     internal static string Failure(string code, string error) => JsonSerializer.Serialize(new { ok = false, code, error });
 
-    private static string Aborted(string code, string error) => JsonSerializer.Serialize(new { ok = false, status = "aborted", code, error });
+    // cleanupFailed: something had been written and the previous clipboard could not be put back.
+    private static string Aborted(string code, string error, bool cleanupFailed) => cleanupFailed
+        ? JsonSerializer.Serialize(new { ok = false, status = "aborted", code, error, clipboard = "restore_failed" })
+        : JsonSerializer.Serialize(new { ok = false, status = "aborted", code, error });
 }

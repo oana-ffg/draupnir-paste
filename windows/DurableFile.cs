@@ -81,6 +81,18 @@ internal sealed class DurableFile(string path, IDataProtector protector)
         }
     }
 
+    // A single, uniquely named pending capture. Its .new name is deterministic
+    // so the capture queue can recover it even if the rename was interrupted.
+    internal void Write(byte[] plain) => DurableMove(WriteNew(plain, "new"), path, replace: false);
+
+    internal FileCopy<T> Load<T>(Func<byte[], T> parse) where T : class
+    {
+        string source = File.Exists(path) ? path : path + ".new";
+        var value = Read(source, parse) ?? throw new InvalidDataException("A pending capture could not be decrypted or parsed.");
+        if (source != path) DurableMove(source, path, replace: false);
+        return new(path, value);
+    }
+
     // Replace the current copy. With keepBackup the replaced copy becomes the backup.
     internal void Write(byte[] plain, bool keepBackup)
     {

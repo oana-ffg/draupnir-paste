@@ -266,8 +266,9 @@ internal static class Dialogs
             try
             {
                 if (copy.Tag is not string text || expires <= DateTimeOffset.UtcNow) return;
-                await io.CopyConcealedAsync(new Content("text", text));
-                copy.Content = "Copied. It clears from the clipboard in 60 seconds.";
+                await io.CopyConcealedAsync(new Content("text", text), expires: expires);
+                copy.Content = expires == null ? "Copied. It clears from the clipboard in 60 seconds." :
+                    "Copied. It clears in 60 seconds or when the code expires, whichever comes first.";
             }
             catch (Exception ex) { copy.Content = "Copy failed. " + ex.Message; }
         };

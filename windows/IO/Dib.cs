@@ -4,7 +4,18 @@ using System.Buffers.Binary;
 namespace Draupnir;
 
 // An image in the clipboard formats ordinary Windows apps read.
-internal sealed record ConvertedImage(byte[] Png, byte[] Dib);
+internal sealed record ConvertedImage(byte[] Png, byte[] Dib)
+{
+    internal ClipboardData Payload(uint pngFormat)
+    {
+        if (Dib.Length is <= 124 or > ImagePolicy.MaxDib || Png.Length > Content.MaxBlob)
+            throw new System.IO.InvalidDataException("Invalid clipboard image size.");
+        var payload = new ClipboardData([]);
+        if (Png.Length != 0) payload.Formats.Add((pngFormat, Png));
+        payload.Formats.Add((ClipboardFormats.DibV5, Dib));
+        return payload;
+    }
+}
 
 internal static class Dib
 {

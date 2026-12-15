@@ -101,6 +101,7 @@ struct State {
     keycheck: Option<String>,
     routes: Vec<String>,
     throttle: bool,
+    blob_status: Option<u16>,
 }
 
 fn status(code: u16) -> Reply {
@@ -558,6 +559,14 @@ impl Http for Link {
         }
         let mut state = self.0.state.borrow_mut();
         state.routes.push(route.clone());
+        if route == "/v2/blob"
+            && let Some(code) = state.blob_status.take()
+        {
+            if code == 0 {
+                return Err(coded("offline", "Test timeout."));
+            }
+            return Ok(status(code));
+        }
         Ok(state.handle(&route, &request))
     }
 }
@@ -695,6 +704,18 @@ fn code_of(error: anyhow::Error) -> &'static str {
 
 fn text(body: &str) -> Value {
     json!({"kind":"text","text":body,"source":"editor"})
+}
+
+impl Store {
+    fn next_upload(&self, root: &[u8; 32], skip: &[String]) -> Result<Option<Upload>> {
+        match self.prepare_next(root, skip)? {
+            Preparation::Ready(upload) => Ok(Some(upload)),
+            Preparation::Idle => Ok(None),
+            Preparation::Deferred | Preparation::Expired { .. } => {
+                anyhow::bail!("unexpected deferred upload")
+            }
+        }
+    }
 }
 
 /// An upload as the relay would deliver it, for engine-level tests.
@@ -1073,6 +1094,7 @@ fn a_repeated_copy_of_an_item_the_relay_expired_is_republished() -> Result<()> {
     b.sync()?;
     relay.advance(GRACE + DAY);
     relay.sweep();
+    relay.state.borrow_mut().time = now();
     assert!(relay.row(&id).unwrap().expired);
     // Copied again before the desk heard of the expiry.
     a.native("capture", text("old news"))?;
@@ -1358,6 +1380,8 @@ fn snapshot_after_pruning_delivers_manual_deletes_and_expiries() -> Result<()> {
     relay.advance(GRACE + 2 * DAY);
     relay.sweep();
     relay.prune();
+    // Age the relay fixtures, not the clock reported to the device.
+    relay.state.borrow_mut().time = now();
     b.native("edit", json!({"id":kept,"pinned":true,"label":"Board"}))?;
     b.sync()?;
     assert!(!b.has(&kept) && !b.has(&old));
@@ -1440,7 +1464,7 @@ fn bad_records_are_set_aside_and_the_stream_continues() -> Result<()> {
 }
 
 #[test]
-fn missing_storage_defers_attachments_but_not_text() -> Result<()> {
+fn spool_receives_attachments_and_maintenance_alone_reports_storage() -> Result<()> {
     let relay = Relay::new();
     let a = Node::first(&relay, "Desk");
     let b = Node::joined(&relay, &a, "Laptop");
@@ -1452,8 +1476,11 @@ fn missing_storage_defers_attachments_but_not_text() -> Result<()> {
     let note = a.capture(text("note"));
     a.sync()?;
     let result = b.sync()?;
-    assert!(b.has(&note) && !b.has(&image));
-    assert!(codes(&result).contains(&STORAGE.to_owned()));
+    assert!(b.has(&note) && b.has(&image));
+    assert_eq!(b.store.borrow().full(&image)?["data"], b64(b"pixels"));
+    assert!(!codes(&result).contains(&STORAGE.to_owned()));
+    let maintenance = b.store(|db| db.maintain(&json!({"syncEnabled":true})))?;
+    assert!(codes(&maintenance).contains(&STORAGE.to_owned()));
     assert_eq!(result["quarantined"], 0);
     assert_eq!(
         b.query::<String>("SELECT v FROM settings WHERE k='cursor'"),
@@ -2263,6 +2290,7 @@ fn archive_receipts_and_a_manual_delete_after_relay_expiry() -> Result<()> {
     );
     relay.advance(32 * DAY);
     relay.sweep();
+    relay.state.borrow_mut().time = now();
     a.sync()?;
     a.store
         .borrow_mut()
@@ -2370,12 +2398,330 @@ fn version_three_upgrades_a_populated_version_one_database() -> Result<()> {
         2
     );
     db.execute(
-        "INSERT INTO unapplied VALUES('x','n',1,'invalid','0.1.0',0)",
+        "INSERT INTO unapplied(id,nonce,cursor,reason,version,at) VALUES('x','n',1,'invalid','0.1.0',0)",
         [],
     )?;
     db.execute("INSERT INTO tombstones VALUES('y',1,0)", [])?;
     let cursor: String =
         db.query_row("SELECT v FROM settings WHERE k='cursor'", [], |r| r.get(0))?;
     assert_eq!(cursor, "42");
+    Ok(())
+}
+
+fn photo(name: &str) -> Value {
+    json!({"kind":"png","text":name,"source":"app","data":b64(name.as_bytes())})
+}
+
+#[test]
+fn retry_missing_local_attachment_does_not_block_later_uploads() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(photo("first"));
+    let later = a.capture(photo("second"));
+    let source = a.store.borrow().blobs.join(&id);
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&source, &away)?;
+    let note = a.capture(text("independent"));
+    let report = a.sync()?;
+    assert!(relay.row(&note).is_some() && relay.row(&later).is_some());
+    assert!(relay.row(&id).is_none());
+    assert!(codes(&report).contains(&"attachment_unreadable".into()));
+    std::fs::rename(&away, &source)?;
+    assert!(codes(&a.sync()?).contains(&"attachment_unreadable".into()));
+    a.execute_sql("UPDATE pending SET retry_at=0", []);
+    assert!(codes(&a.sync()?).is_empty());
+    assert!(relay.row(&id).is_some());
+    Ok(())
+}
+
+#[test]
+fn retry_storage_failures_do_not_monopolize_the_window() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let ids = (0..=RETRIES)
+        .map(|i| a.capture(photo(&format!("frame {i}"))))
+        .collect::<Vec<_>>();
+    a.sync()?;
+    let blobs = b.store.borrow().blobs.clone();
+    let away = b.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let spool = b.store(|db| store::spool(&db.db))?;
+    std::fs::write(&spool, b"occupied")?;
+    b.sync()?;
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM unapplied") as usize,
+        ids.len()
+    );
+    std::fs::rename(&away, &blobs)?;
+    for id in &ids[..RETRIES] {
+        std::fs::create_dir(blobs.join(id))?;
+    }
+    b.sync()?;
+    assert!(b.has(&ids[RETRIES]));
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM unapplied") as usize,
+        RETRIES
+    );
+    let attempts = relay.routes("/v2/record");
+    b.sync()?;
+    assert_eq!(relay.routes("/v2/record"), attempts);
+    Ok(())
+}
+
+#[test]
+fn retry_large_text_needs_no_local_attachment_storage() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text(&"The text is a long article. ".repeat(1700)));
+    a.sync()?;
+    assert!(relay.row(&id).unwrap().object.is_some());
+    std::fs::rename(&b.store.borrow().blobs, b.dir.path().join("unplugged"))?;
+    b.sync()?;
+    assert!(b.has(&id));
+    Ok(())
+}
+
+#[test]
+fn retry_blob_failure_advances_the_page_but_auth_and_service_failures_stop_sync() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(photo(&"frame ".repeat(7500)));
+    a.sync()?;
+    let after = a.capture(text("next page"));
+    a.sync()?;
+    for (status, code) in [(401, "unauthorized"), (503, "offline")] {
+        relay.state.borrow_mut().blob_status = Some(status);
+        assert_eq!(code_of(b.sync_once().unwrap_err()), code);
+        assert_eq!(b.store.borrow().cursor()?, 0);
+    }
+    relay.state.borrow_mut().blob_status = Some(429);
+    assert_eq!(b.sync_once()?["retryAfter"], 30);
+    assert_eq!(b.store.borrow().cursor()?, 0);
+    relay.state.borrow_mut().blob_status = Some(0);
+    let reply = b.sync()?;
+    assert!(b.has(&after) && !b.has(&id));
+    assert!(codes(&reply).contains(&"transfer_failed".into()));
+    assert_eq!(b.store.borrow().cursor()?, relay.head());
+    b.execute_sql("UPDATE unapplied SET retry_at=0", []);
+    let key = relay.row(&id).unwrap().object.unwrap();
+    let size = relay.state.borrow().uploads[&key].1;
+    relay.state.borrow_mut().uploads.get_mut(&key).unwrap().1 = usize::MAX;
+    assert!(codes(&b.sync()?).contains(&"transfer_failed".into()));
+    relay.state.borrow_mut().uploads.get_mut(&key).unwrap().1 = size;
+    b.execute_sql("UPDATE unapplied SET retry_at=0", []);
+    assert!(codes(&b.sync()?).is_empty());
+    assert!(b.has(&id));
+    Ok(())
+}
+
+#[test]
+fn retry_one_failed_receipt_does_not_hold_up_the_others() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    a.capture(photo("left"));
+    a.capture(photo("right"));
+    a.sync()?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    let due = a.store.borrow().receipts_due()?;
+    let id = &due[0].0;
+    std::fs::rename(
+        archive.join(format!("{id}.clip")),
+        a.dir.path().join("lost"),
+    )?;
+    std::fs::rename(
+        a.store.borrow().blobs.join(id),
+        a.dir.path().join("missing"),
+    )?;
+    let result = a.sync()?;
+    assert!(!codes(&result).is_empty());
+    assert!(relay.row(&due[1].0).unwrap().preserved);
+    assert!(!relay.row(id).unwrap().preserved);
+    Ok(())
+}
+
+#[test]
+fn health_overdue_survives_throttled_and_incomplete_polls_until_confirmed_clear() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(text("late"));
+    a.sync()?;
+    relay.advance(35 * DAY);
+    let late = a.sync()?;
+    assert!(codes(&late).contains(&"archive_overdue".into()));
+    relay.state.borrow_mut().throttle = true;
+    let throttled = a.sync_once()?;
+    assert_eq!(throttled["overdueSince"], late["overdueSince"]);
+    assert!(codes(&throttled).contains(&"archive_overdue".into()));
+    relay
+        .state
+        .borrow_mut()
+        .history
+        .get_mut(&id)
+        .unwrap()
+        .preserved = true;
+    b.capture(text("another page"));
+    b.sync()?;
+    let partial = a.sync_once()?;
+    assert_eq!(partial["more"], true);
+    assert_eq!(partial["overdueSince"], late["overdueSince"]);
+    let complete = a.sync()?;
+    assert!(!codes(&complete).contains(&"archive_overdue".into()));
+    assert!(complete.get("overdueSince").is_none());
+    Ok(())
+}
+
+#[test]
+fn health_damage_survives_relay_expiry() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let archive = a.dir.path().join("archive");
+    a.store(|s| s.paths(&json!({"blobs":s.blobs,"archive":archive})))?;
+    let id = a.capture(json!({"kind":"text","text":"late","created":now()-48*DAY,"source":"app"}));
+    a.sync()?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id));
+    std::fs::rename(
+        archive.join(format!("{id}.clip")),
+        a.dir.path().join("missing"),
+    )?;
+    assert!(codes(&a.sync()?).contains(&"archive_corrupt".into()));
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(codes(&a.sync()?).contains(&"archive_corrupt".into()));
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM versions"), 0);
+    assert_eq!(
+        a.query::<i64>("SELECT count(*) FROM archives WHERE damaged"),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn health_skew_pauses_both_maintenance_and_incoming_expiry_until_corrected() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(json!({"kind":"text","text":"old","created":now()-52*DAY,"source":"app"}));
+    let local=a.capture(json!({"kind":"text","text":"personal","private":true,"created":now()-52*DAY,"source":"app"}));
+    a.sync()?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(codes(&a.sync()?).contains(&"clock_skew".into()));
+    relay.state.borrow_mut().throttle = true;
+    assert!(codes(&a.sync_once()?).contains(&"clock_skew".into()));
+    a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(a.has(&id) && a.has(&local));
+    relay.state.borrow_mut().time = now();
+    assert!(!codes(&a.sync()?).contains(&"clock_skew".into()));
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id) && !a.has(&local));
+    Ok(())
+}
+
+#[test]
+fn intent_offline_unpin_after_local_expiry_without_an_active_copy() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id = a.capture(
+        json!({"kind":"text","text":"old","source":"app","pinned":true,"created":now()-52*DAY}),
+    );
+    a.sync()?;
+    b.sync()?;
+    b.native("edit", json!({"id":id,"pinned":false,"label":""}))?;
+    b.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+    b.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(!b.has(&id));
+    b.sync()?;
+    a.sync()?;
+    assert!(!relay.row(&id).unwrap().keep);
+    assert!(!a.query::<bool>("SELECT pinned FROM clips"));
+    assert!(!b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    Ok(())
+}
+
+#[test]
+fn intent_fallback_counts_from_grace_and_rescan_restores_the_same_nonce() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let id = a.capture(json!({"kind":"text","text":"old","source":"app","created":now()-52*DAY}));
+    a.sync()?;
+    a.execute_sql("UPDATE clips SET grace=?", [now() - 1]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(a.has(&id));
+    a.execute_sql("UPDATE clips SET grace=?", [now() - 17 * DAY]);
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(!a.has(&id));
+    a.native("retention", json!({"days":90}))?;
+    a.store(|s| s.rescan())?;
+    a.sync()?;
+    assert!(a.has(&id));
+    Ok(())
+}
+
+#[test]
+fn spool_local_capture_reissue_and_cleanup_work_while_offline() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let mut image = photo("frame");
+    image["created"] = json!(now() - 48 * DAY);
+    let id = a.capture(image.clone());
+    let size = a.query::<i64>("SELECT spooled FROM clips");
+    assert_eq!(size, 45);
+    assert_eq!(a.native("capture", image.clone())?["id"], id);
+    assert_eq!(a.store.borrow().full(&id)?["data"], image["data"]);
+    a.sync()?;
+    b.sync()?;
+    assert!(b.has(&id));
+    relay.advance(16 * DAY);
+    relay.sweep();
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let new_id = replacement_id(&a.root(), &id);
+    assert_eq!(a.store.borrow().full(&new_id)?["data"], image["data"]);
+    assert!(!blobs.exists());
+    std::fs::rename(&away, &blobs)?;
+    a.store(|s| s.maintain(&json!({"syncEnabled":true})))?;
+    assert!(blobs.join(&new_id).is_file());
+    assert_eq!(a.query::<i64>("SELECT spooled FROM clips"), 0);
+    assert_eq!(a.store.borrow().full(&new_id)?["data"], image["data"]);
+    Ok(())
+}
+
+#[test]
+fn spool_limit_and_drain_failure_preserve_the_only_copy() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let blobs = a.store.borrow().blobs.clone();
+    let away = a.dir.path().join("unplugged");
+    std::fs::rename(&blobs, &away)?;
+    let id = a.capture(photo("frame"));
+    a.execute_sql("UPDATE clips SET spooled=512*1024*1024", []);
+    assert_eq!(
+        code_of(a.native("capture", photo("overflow")).unwrap_err()),
+        STORAGE
+    );
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM clips"), 1);
+    a.execute_sql("UPDATE clips SET spooled=45", []);
+    std::fs::rename(&away, &blobs)?;
+    // An unexpected existing destination is never overwritten or journalled for deletion.
+    std::fs::write(blobs.join(&id), b"other")?;
+    let result = a.store(|s| s.maintain(&json!({"syncEnabled":false})))?;
+    assert!(codes(&result).contains(&STORAGE.to_string()));
+    assert_eq!(std::fs::read(blobs.join(&id))?, b"other");
+    assert_eq!(a.store.borrow().full(&id)?["data"], b64(b"frame"));
+    a.native("delete", json!({"id":id}))?;
+    assert_eq!(a.query::<i64>("SELECT count(*) FROM garbage"), 0);
+    assert_eq!(std::fs::read(blobs.join(&id))?, b"other");
     Ok(())
 }

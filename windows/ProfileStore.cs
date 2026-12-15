@@ -135,7 +135,8 @@ internal sealed class ProfileStore
     private static bool Owned(string name) => Path.GetFileName(name) == name && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
         (History(name) || name == "images" || Copy(name, "profile.dat") || Copy(name, "keys.dat") ||
          Copy(name, "settings.dat") || Copy(name, "accounts.dat") || Copy(name, "incidents.dat"));
-    internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFiles(root).Any(path => History(Path.GetFileName(path)));
+    private static bool OwnedFolder(string name) => name is "images" or "history.sqlite.spool";
+    internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFileSystemEntries(root).Any(path => History(Path.GetFileName(path)));
     internal bool MissingDatabase => HasHistory && !File.Exists(Database);
 
     // FileShare.None fences other logon sessions too. Keep this handle through shutdown.
@@ -154,7 +155,7 @@ internal sealed class ProfileStore
     {
         if (ResumeMove() is { } resumed) return resumed;
         var entries = Directory.EnumerateFileSystemEntries(root).Select(path => Path.GetFileName(path)).Where(Owned).Order().ToArray();
-        foreach (var name in entries) CheckEntry(Path.Combine(root, name), name == "images");
+        foreach (var name in entries) CheckEntry(Path.Combine(root, name), OwnedFolder(name));
         var plan = new Move(Guid.NewGuid(), now, entries);
         string aside = Path.Combine(root, plan.Folder);
         if (Path.Exists(aside)) throw new IOException("Recovery folder already exists.");
@@ -183,11 +184,11 @@ internal sealed class ProfileStore
             string from = Path.Combine(root, name), to = Path.Combine(aside, name);
             if (Path.Exists(from))
             {
-                CheckEntry(from, name == "images");
+                CheckEntry(from, OwnedFolder(name));
                 DurableFile.DurableMove(from, to, replace: false);
                 afterMove?.Invoke();
             }
-            CheckEntry(to, name == "images");
+            CheckEntry(to, OwnedFolder(name));
         }
         if (Directory.EnumerateFileSystemEntries(root).Any(path => Owned(Path.GetFileName(path))))
             throw new IOException("New profile material appeared during recovery. Check the data folder before continuing.");

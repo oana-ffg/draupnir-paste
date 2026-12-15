@@ -44,6 +44,7 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
   - `importId` makes an import idempotent: a repeat replies `{class, duplicate:true}` without `id`. Imports keep their `label`, `pinned` and `created`; their retention counts from the import, so an old import stays for a full retention period.
   - An unlabelled, unpinned capture identical in kind, text and data to an existing clip inserts nothing and replies `{id:<existing>, class, duplicate:true}`. The existing clip moves to the top (and syncs again) unless it is pinned or labelled, also within the same second; a copy agents may read starts the clip's agent read window again on this device only. A labelled or pinned capture always creates its own clip.
   - Identical content takes the stronger verdict, and `class` is the existing clip's after it: a duplicate found private or secret makes every ordinary copy private (withdrawn from sync and the archive, out of agent reach) and never enters the vault a second time; an ordinary duplicate never makes a private clip ordinary. Copies the user declared "Not a secret" (`declassify`, `rescue`) stay ordinary.
+  - If the configured attachment drive is disconnected, incoming and locally captured attachments go into the encrypted `<db>.spool` folder. This reserves up to 512 MiB including encryption overhead. A full spool refuses attachment captures with `storage_unavailable`. Maintenance reports `storage_unavailable` while files wait, and drains in verified batches after reconnection. Keep the spool with the database.
   - Before a duplicate's bytes are discarded, the existing attachment is read back; if it is missing or damaged it is rewritten from the capture. While the attachment folder is unplugged the existing copy is trusted.
   - `thumb` is a Base64 PNG or JPEG preview of at most 96 KiB and 512 px per side. It is stored encrypted in the database, never synced, and deleted with its clip.
   - `private: true` stores the capture as at least `private`, for example an image whose OCR failed, so its text was never checked. It never lowers a verdict.
@@ -55,6 +56,14 @@ Link `target/[target-triple/]release/libdraupnir_paste_core.a` (Windows `draupni
 - `edit {id, pinned, label}` → `{}`. A new label follows the capture rules; a label already on the clip, for example from a peer, is kept as is. `delete {id}` → `{problems}`; files that cannot be removed yet are reported as `storage_unavailable` (see [storage](storage.md)).
 - `thumbnail {id}` → `{data, private}` or `not_found`. The current privacy flag and data come from one snapshot. On a cache hit call `privacy {id}` → `{private}` or `not_found` before displaying anything. Mask private previews and discard cached data on failure. `setThumbnail {id, data}` → `{}`; generate one lazily for clips that arrived by sync.
 - `declassify {id}` → `{}`. A private clip becomes ordinary history and syncs. A private clip that was withdrawn after it synced syncs under a new ID (see [sync](sync.md)). It stays hidden from agent history; use `grant` to share it.
+
+## Native attachment buffers
+
+The JSON operations remain available. Native callers can instead use the additive functions in [draupnir.h](../core/draupnir.h). Both functions return the usual owned JSON reply (release it with `draupnir_free`). Strings are NUL-terminated UTF-8. These functions are never exposed to agents.
+
+- `draupnir_capture_bytes(request, data, length)` borrows a capture request including `op:"capture"` and a separate contiguous buffer of 1 byte through 25 MiB for the call. Omit the JSON `data` field. The caller owns and clears the input. The capture rules and reply are unchanged. A missing buffer, zero length or competing JSON data is `invalid`. Oversize is `too_large`.
+- `draupnir_get_bytes(id, out)` takes the clip ID itself and a writable `DraupnirBytes`. Success returns `{id, kind, private}` and the matching raw attachment in `out.data` with `out.length` bytes. Check privacy before display. An absent clip gives `not_found`, a clip without an attachment gives `invalid`, an unreadable or damaged attachment gives `storage_unavailable`. Null arguments or malformed UTF-8 give `invalid`. Failure leaves a supplied output empty.
+- Keep a single owner of the unmodified output. After all readers finish, call `draupnir_bytes_free(out)` to wipe the buffer, release it and reset the fields to NULL and zero. This also works for an empty result. Never reuse the output before freeing it.
 
 ## Sensitive Vault
 

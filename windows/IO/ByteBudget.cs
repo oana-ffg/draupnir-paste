@@ -1,7 +1,9 @@
+using System;
+
 namespace Draupnir;
 
-// Admits work while the bytes in flight stay within a limit. One item is always admitted when
-// nothing is in flight, so a single large item is never refused. Thread-safe.
+// Claim the actual HGLOBAL size before allocating a managed copy. A successful read transfers
+// that claim to the queue until persistence finishes.
 internal sealed class ByteBudget(long limit)
 {
     private readonly object gate = new();
@@ -9,16 +11,33 @@ internal sealed class ByteBudget(long limit)
 
     internal bool TryTake(long size)
     {
+        ArgumentOutOfRangeException.ThrowIfNegative(size);
         lock (gate)
         {
-            if (used > 0 && used + size > limit) return false;
+            if (size > limit - used) return false;
             used += size;
             return true;
         }
     }
 
+    internal FormatRead Read(int size, Func<byte[]?> copy)
+    {
+        if (!TryTake(size)) return new(ReadStatus.TooLarge);
+        byte[]? data = null;
+        try
+        {
+            data = copy();
+            return data == null ? new(ReadStatus.Unreadable) : new(ReadStatus.Data, data);
+        }
+        finally { if (data == null) Return(size); }
+    }
+
     internal void Return(long size)
     {
-        lock (gate) used -= size;
+        lock (gate)
+        {
+            if (size < 0 || size > used) throw new ArgumentOutOfRangeException(nameof(size));
+            used -= size;
+        }
     }
 }

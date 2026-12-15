@@ -111,7 +111,12 @@ internal static class SyncReport
         var problems = reply.Problems().Select(problem => (problem.Code,
             problem.Code == ProblemCode.ArchiveOverdue && reply.Number("overdueSince") is > 0 and var since
                 ? ArchiveOverdue(since, reply.Number("serverTime") is > 0 and var relay ? relay : now.ToUnixTimeSeconds())
-                : problem.Message)).ToList();
+                : problem.Code switch
+                {
+                    "attachment_unreadable" => "An attachment could not be prepared for upload or archive confirmation. Draupnir will retry it separately.",
+                    "transfer_failed" => "An attachment download failed. It retries separately, with delays up to 64 minutes. Other items can still sync.",
+                    _ => problem.Message
+                })).ToList();
         if (reply.Number("retryAfter") is > 0 and var wait)
             problems.Add(("rate_limited", $"The sync relay asked Draupnir to wait {Duration(TimeSpan.FromSeconds(wait))} before syncing again."));
         return problems;

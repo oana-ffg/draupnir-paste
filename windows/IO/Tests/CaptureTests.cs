@@ -1,0 +1,174 @@
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using static Draupnir.Tests.Expect;
+
+namespace Draupnir.Tests;
+
+internal static class CaptureTests
+{
+    private static readonly TimeSpan Limit = TimeSpan.FromSeconds(5);
+    private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private static CaptureCopy Text(uint n) => new(new("text", n.ToString()), "Synthetic", n);
+
+    internal static async Task RunAsync()
+    {
+        await BurstAsync();
+        await DrainAsync();
+        await ImagesAsync();
+        Policy();
+    }
+
+    private static async Task BurstAsync()
+    {
+        var started = Signal();
+        var third = Signal();
+        var release = Signal();
+        var saved = new ConcurrentQueue<long>();
+        var lost = new ConcurrentQueue<string>();
+        var queue = new CaptureQueue(n =>
+        {
+            if (n == 3) third.SetResult();
+            return Task.FromResult<CaptureCopy?>(Text(n));
+        }, async copy =>
+        {
+            if (copy.Created == 1) { started.SetResult(); await release.Task; }
+            saved.Enqueue(copy.Created);
+        }, _ => throw new Exception("unexpected image"), new(100), lost.Enqueue, lost.Enqueue);
+        queue.Signal(1);
+        await started.Task.WaitAsync(Limit);
+        queue.Signal(3);
+        await third.Task.WaitAsync(Limit);
+        queue.Signal(4);
+        var draining = queue.CompleteAsync();
+        Check(!draining.IsCompleted, "accepted copies must drain on quit");
+        release.SetResult();
+        await draining.WaitAsync(Limit);
+        Check(saved.SequenceEqual([1L, 3L, 4L]) && lost.IsEmpty, "storage cannot block clipboard reads and shutdown drains FIFO");
+
+        var reading = Signal();
+        var resume = Signal();
+        int missed = 0;
+        var coalescing = new CaptureQueue(async n =>
+        {
+            if (n == 5) { reading.SetResult(); await resume.Task; return null; }
+            return Text(n);
+        }, copy => { saved.Enqueue(copy.Created); return Task.CompletedTask; }, _ => throw new Exception(),
+            new(100), _ => Interlocked.Increment(ref missed), lost.Enqueue);
+        coalescing.Signal(5);
+        await reading.Task.WaitAsync(Limit);
+        coalescing.Signal(6);
+        coalescing.Signal(6);
+        coalescing.Signal(7);
+        resume.SetResult();
+        await coalescing.CompleteAsync().WaitAsync(Limit);
+        Check(missed == 1 && lost.IsEmpty && saved.Last() == 7, "count a displaced change once, ignore duplicates and intentional skips");
+    }
+
+    private static async Task DrainAsync()
+    {
+        var budget = new ByteBudget(30);
+        var skipped = new ConcurrentQueue<string>();
+        var queue = new CaptureQueue(n =>
+        {
+            Check(budget.TryTake(30), "claim");
+            return Task.FromResult<CaptureCopy?>(new(new("png", "", new byte[30]), "Synthetic", n));
+        }, _ => throw new Exception(), _ => throw new IOException("worker exit"), budget, skipped.Enqueue, skipped.Enqueue);
+        queue.Signal(1);
+        await queue.CompleteAsync().WaitAsync(Limit);
+        Check(skipped.Count == 1 && budget.TryTake(30), "a failed worker is counted and releases its claim even during quit");
+        var blocked = Signal();
+        var release = Signal();
+        var stuck = new CaptureQueue(async n =>
+        {
+            blocked.SetResult();
+            await release.Task;
+            return null;
+        }, _ => throw new Exception(), _ => throw new Exception(), budget, skipped.Enqueue, skipped.Enqueue);
+        stuck.Signal(2);
+        await blocked.Task.WaitAsync(Limit);
+        await stuck.CompleteAsync(TimeSpan.Zero).WaitAsync(Limit);
+        Check(skipped.Count == 2, "a stalled foreign renderer does not block the shutdown drain");
+        release.SetResult();
+    }
+
+    private static void Policy()
+    {
+        var settings = new Preferences();
+        Check(CapturePolicy.Excluded("keepassxc.EXE", settings) && !CapturePolicy.Excluded("Unknown", settings) &&
+            !CapturePolicy.Excluded("broker.exe", settings), "unknown or brokered owners cannot identify a password manager");
+        Check(CapturePolicy.Excluded("Unknown", settings with { Denylist = ["unknown"] }), "unknown owners can be excluded");
+        Check(!CapturePolicy.Paused(settings, () => throw new Exception()) &&
+            CapturePolicy.Paused(settings with { Paused = true }, () => throw new Exception()) &&
+            CapturePolicy.Paused(settings with { PauseFullscreen = true }, () => WindowTarget.FullscreenState(2)) &&
+            !WindowTarget.FullscreenState(6), "only opt-in presentation and full-screen states pause capture, not quiet time");
+        var budget = new ByteBudget(6);
+        var result = CapturePolicy.Images([(1u, "png"), (2u, "jpeg"), (3u, "dib")], _ => true,
+            format => format == 1 ? new(ReadStatus.Unreadable) : budget.Read(3, () => new byte[3]), budget);
+        Check(result is { Clip.Kind: "jpeg", Alternate.Kind: "dib", Failures: 1 } && !budget.TryTake(1),
+            "skip a failed advertised format and retain a bounded alternate for decode failure");
+        var unsupported = CapturePolicy.Images([(1u, "png")], _ => false, _ => throw new Exception(), budget);
+        Check(unsupported.Skipped != null, "unsupported data is distinct from a deliberate exclusion");
+    }
+
+    private static async Task ImagesAsync()
+    {
+        var dir = Directory.CreateTempSubdirectory("capture-");
+        try
+        {
+            var pending = new PendingImages(dir.FullName, new FakeProtector());
+            byte[] bytes = "synthetic-image"u8.ToArray();
+            var copy = new CaptureCopy(new("png", "", [0]), "Synthetic", 17, new("dib", "", [1]));
+            int failures = 0;
+            Task<Content> Normalize(Content data) => data.Kind == "dib" ? Task.FromResult(new Content("png", "", bytes)) :
+                Task.FromException<Content>(new InvalidDataException("corrupt encoding"));
+            var stored = new ConcurrentQueue<ImageSave>();
+            var ready = Signal();
+            var release = Signal();
+            async Task<ImageDetails> Analyze(Content data)
+            {
+                Check(data.Data == bytes, "only the normalized still is inspected");
+                ready.SetResult();
+                await release.Task;
+                return new([2], "checked");
+            }
+            var work = pending.ProcessAsync(copy, Normalize, Analyze, save => { stored.Enqueue(save); return Task.CompletedTask; },
+                _ => failures++, default);
+            await ready.Task.WaitAsync(Limit);
+            var file = dir.GetFiles().Single();
+            Check(File.ReadAllBytes(file.FullName).AsSpan().IndexOf(bytes) == -1 && stored.IsEmpty,
+                "only encrypted local bytes exist before the verdict");
+            release.SetResult();
+            await work.WaitAsync(Limit);
+            Check(stored.Single() is { Details.Ocr: "checked", Copy.Created: 17 } && failures == 1 && !dir.GetFiles().Any(),
+                "a bad encoding is counted, a valid one is classified, and the staging file is retired");
+
+            Task<ImageDetails> Broken(Content _) => throw new IOException("decoder stopped");
+            string? interrupted = null;
+            await Reject<IOException>(() => pending.ProcessAsync(copy, Normalize, Broken, save =>
+            {
+                Check(save.Details == null, "a preview failure keeps the still private");
+                interrupted = save.ImportId;
+                throw new IOException("store offline");
+            }, _ => failures++, default));
+            Check(interrupted != null && dir.GetFiles().Length == 1, "an interrupted commit remains recoverable");
+            var orphan = dir.GetFiles().Single().FullName;
+            File.Move(orphan, orphan + ".new");
+            var restart = new PendingImages(dir.FullName, new FakeProtector());
+            await restart.RecoverAsync(save =>
+            {
+                Check(save.Details == null && save.Copy.Clip.Data!.AsSpan().SequenceEqual(bytes) && save.ImportId == interrupted,
+                    "recovery is private and uses the same idempotency key");
+                return Task.CompletedTask;
+            }, _ => throw new Exception("recover failed"));
+            Check(!dir.GetFiles().Any(), "recovery retires the durable record");
+            await pending.ProcessAsync(copy, Normalize, _ => throw new Exception("do not start optional work on quit"),
+                save => { stored.Enqueue(save); return Task.CompletedTask; }, _ => failures++, new CancellationToken(true));
+            Check(stored.Count == 2 && stored.Last().Details == null, "normal quit persists accepted images privately");
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+}

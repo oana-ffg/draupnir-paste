@@ -16,7 +16,7 @@ internal static class RecoveryTests
     internal static void Run()
     {
         string[] names = ["history.sqlite", "history.sqlite-wal", "history.sqlite-shm", "keys.dat.bak",
-            "settings.dat", "profile.dat", "accounts.dat", "images"];
+            "settings.dat", "profile.dat", "accounts.dat", "history.sqlite.spool", "images"];
         for (int stop = 1; stop <= names.Length; stop++)
         {
             var root = Directory.CreateTempSubdirectory("Recovery-");
@@ -32,7 +32,8 @@ internal static class RecoveryTests
                 catch (IOException) { Require(owner.CanWrite, "One owner across sessions"); }
                 var when = new DateTime(2026, 3, 4, 5, 6, 7);
                 var occupied = Directory.CreateDirectory(Path.Combine(store.Root, "unreadable-20260304-050607"));
-                foreach (string name in names[..^1]) File.WriteAllText(Path.Combine(store.Root, name), "synthetic");
+                Directory.CreateDirectory(store.Database + ".spool");
+                foreach (string name in names[..^2]) File.WriteAllText(Path.Combine(store.Root, name), "synthetic");
                 Directory.CreateDirectory(store.Images);
                 var extra = Path.Combine(store.Root, "history.sqlite2");
                 File.WriteAllText(extra, "unrelated");
