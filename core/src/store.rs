@@ -1695,6 +1695,28 @@ mod tests {
     }
 
     #[test]
+    fn unpin_preserves_the_longer_import_grace() -> Result<()> {
+        let (_dir, mut db) = test_store();
+        let clip = db.native(
+            "capture",
+            &json!({"kind":"text","source":"editor","text":"old note",
+            "created":now()-40*DAY,"importId":"note","pinned":true}),
+        )?;
+        let grace: i64 = db
+            .db
+            .query_row("SELECT grace FROM clips WHERE pinned", [], |row| row.get(0))?;
+        assert!(grace > now() + DAY);
+        db.native("edit", &json!({"id":clip["id"],"pinned":false,"label":""}))?;
+        let after: i64 =
+            db.db
+                .query_row("SELECT grace FROM clips WHERE NOT pinned", [], |row| {
+                    row.get(0)
+                })?;
+        assert_eq!(after, grace);
+        Ok(())
+    }
+
+    #[test]
     fn encrypted_file_and_idempotent_import() -> Result<()> {
         let (t, mut db) = test_store();
         let q = json!({"kind":"text","text":"synthetic private history","source":"editor","importId":"source2"});

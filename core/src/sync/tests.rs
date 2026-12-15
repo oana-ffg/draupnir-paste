@@ -1588,6 +1588,25 @@ fn expired_unpin_for_private_reimport() -> Result<SyncedCapture> {
 }
 
 #[test]
+fn private_reimport_keeps_the_offline_unpin_until_peer_clearance() -> Result<()> {
+    let (relay, a, b, id) = expired_unpin_for_private_reimport()?;
+    a.sync()?;
+    assert!(a.query::<bool>("SELECT private AND NOT pinned FROM clips"));
+    assert!(relay.row(&id).unwrap().keep);
+    // A peer still has the pin. Its clearance permits the waiting unpin
+    // to travel, without erasing the label it added in the meantime.
+    b.native("edit", json!({"id":id,"pinned":true,"label":"New"}))?;
+    b.native("declassify", json!({"id":id}))?;
+    b.sync()?;
+    a.sync()?;
+    b.sync()?;
+    for node in [&a, &b] {
+        assert!(node.query::<bool>("SELECT NOT private AND NOT pinned AND label='New' FROM clips"));
+    }
+    Ok(())
+}
+
+#[test]
 fn private_reimport_resets_backoff_before_the_next_snapshot() -> Result<()> {
     let (_relay, a, _, id) = expired_unpin_for_private_reimport()?;
     a.execute_sql(
@@ -3523,6 +3542,32 @@ fn intent_offline_unpin_after_local_expiry_without_an_active_copy() -> Result<()
     assert!(!relay.row(&id).unwrap().keep);
     assert!(!a.query::<bool>("SELECT pinned FROM clips"));
     assert!(!b.has(&id));
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    Ok(())
+}
+
+#[test]
+fn pull_without_local_edits_preserves_a_later_grace() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let id =
+        a.capture(json!({"kind":"text","source":"editor","text":"past note","importId":"old"}));
+    a.sync()?;
+    b.sync()?;
+    let grace = b.query::<i64>("SELECT grace FROM clips");
+    assert!(grace > 0);
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
+    // Simulate a sender carrying a shorter deadline on a real metadata edit.
+    a.execute_sql("UPDATE clips SET grace=0", []);
+    a.native("edit", json!({"id":id,"pinned":false,"label":"New"}))?;
+    a.sync()?;
+    assert_eq!(relay.row(&id).unwrap().grace, 0);
+    b.sync()?;
+    assert_eq!(
+        b.query::<i64>("SELECT grace FROM clips WHERE label='New'"),
+        grace
+    );
     assert_eq!(b.query::<i64>("SELECT count(*) FROM pending"), 0);
     Ok(())
 }
