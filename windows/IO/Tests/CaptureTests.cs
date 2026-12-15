@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -20,6 +21,13 @@ internal static class CaptureTests
         await DrainAsync();
         await ImagesAsync();
         Policy();
+        int failures = 0;
+        void Denied() => throw new Win32Exception(5);
+        WorkerJob.Stop(Denied, () => true, _ => failures++);
+        Check(failures == 0, "a child that exited during termination no longer needs stopping");
+        WorkerJob.Stop(Denied, () => false, _ => failures++);
+        WorkerJob.Stop(() => throw new Win32Exception(6), () => true, _ => failures++);
+        Check(failures == 2, "a live child or an unrelated handle failure must still be reported");
     }
 
     private static async Task BurstAsync()

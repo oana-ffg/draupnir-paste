@@ -52,6 +52,7 @@ internal static class WindowsTests
             }
             await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
             Check(child.HasExited, "closing the only job handle stops a blocked worker");
+            WorkerJob.Stop(child.Kill, () => child.HasExited, ex => throw new Exception("stopping an exited child", ex));
         }
         finally { if (!child.HasExited) child.Kill(); }
     }

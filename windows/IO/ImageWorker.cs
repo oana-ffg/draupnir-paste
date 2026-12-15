@@ -141,9 +141,7 @@ internal static class ImageWorker
 
         private void Kill()
         {
-            try { process?.Kill(); }
-            catch (InvalidOperationException) when (process is { HasExited: true }) { return; }
-            catch (Exception ex) { failed(ex); }
+            if (process is { } child) WorkerJob.Stop(child.Kill, () => child.HasExited, failed);
         }
 
         public void Dispose()

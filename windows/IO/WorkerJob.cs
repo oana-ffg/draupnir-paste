@@ -10,6 +10,15 @@ namespace Draupnir;
 // Attach before writing untrusted input. This limits lifetime, not the worker's access rights.
 internal static class WorkerJob
 {
+    internal static void Stop(Action kill, Func<bool> exited, Action<Exception> failed)
+    {
+        try { kill(); }
+        // TerminateProcess can lose a race with exit. Recheck only for an expected
+        // termination error. The process may have exited since the runtime checked.
+        catch (Exception ex) when (ex is InvalidOperationException or Win32Exception { NativeErrorCode: 5 } && exited()) { return; }
+        catch (Exception ex) { failed(ex); }
+    }
+
     internal static SafeFileHandle Attach(Process child)
     {
         const int ExtendedLimitInformation = 9;
