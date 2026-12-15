@@ -23,6 +23,14 @@ internal sealed class TrayIcon : IDisposable
     private readonly nint window;
     private readonly nint icon;
     private readonly nint badge;
+    private string? feedback;
+
+    internal void Feedback(string? message)
+    {
+        if (feedback == message) return;
+        feedback = message;
+        Update();
+    }
 
     internal TrayIcon(Drawer drawer)
     {
@@ -48,8 +56,8 @@ internal sealed class TrayIcon : IDisposable
         return new()
         {
             Size = Marshal.SizeOf<NotifyData>(), Window = window, Id = 1, Flags = flags, Callback = Callback,
-            Icon = count > 0 && badge != 0 ? badge : icon,
-            Tip = count switch { 0 => "Draupnir Paste", 1 => "Draupnir Paste: 1 problem", _ => $"Draupnir Paste: {count} problems" }
+            Icon = (count > 0 || feedback != null) && badge != 0 ? badge : icon,
+            Tip = feedback != null ? "Draupnir Paste — " + feedback[..Math.Min(105, feedback.Length)] : count switch { 0 => "Draupnir Paste", 1 => "Draupnir Paste: 1 problem", _ => $"Draupnir Paste: {count} problems" }
         };
     }
 

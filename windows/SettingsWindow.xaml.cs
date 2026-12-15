@@ -183,9 +183,9 @@ internal partial class SettingsWindow : Window
         catch (FormatException) { saved = Current.Shortcut; }
         showingShortcut = true;
         ShortcutChoice.Items.Clear();
-        foreach (var preset in Shortcut.Presets) ShortcutChoice.Items.Add(preset);
-        if (!Shortcut.Presets.Contains(saved)) ShortcutChoice.Items.Add(saved);
-        ShortcutChoice.SelectedItem = saved;
+        foreach (var preset in Shortcut.Presets) ShortcutChoice.Items.Add(Shortcut.Display(preset));
+        if (!Shortcut.Presets.Contains(saved)) ShortcutChoice.Items.Add(Shortcut.Display(saved));
+        ShortcutChoice.SelectedItem = Shortcut.Display(saved);
         showingShortcut = false;
     }
 
@@ -197,7 +197,8 @@ internal partial class SettingsWindow : Window
 
     private void ShortcutChosen(object sender, SelectionChangedEventArgs e)
     {
-        if (!showingShortcut && ShortcutChoice.SelectedItem is string chosen && Shortcut.Presets.Contains(chosen)) UseShortcut(chosen);
+        if (!showingShortcut && ShortcutChoice.SelectedItem is string chosen &&
+            Shortcut.Presets.FirstOrDefault(preset => Shortcut.Display(preset) == chosen) is string chord) UseShortcut(chord);
     }
 
     // A shortcut Windows refuses leaves the saved one working and says why.
@@ -206,7 +207,7 @@ internal partial class SettingsWindow : Window
         try { drawer.ChangeShortcut(name); }
         catch (Win32Exception ex)
         {
-            ShowShortcutNote($"{name} is unavailable. {Shortcut.Reason(ex)} Choose another shortcut.");
+            ShowShortcutNote($"{Shortcut.Display(name)} is unavailable. {Shortcut.Reason(ex)} Choose another shortcut.");
             if (suspended) drawer.RegisterShortcut();
             ShowShortcut();
             return;

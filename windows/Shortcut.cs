@@ -58,6 +58,8 @@ internal sealed class Shortcut(Func<int, int, int, int?> register, Func<int, boo
         return (Check(modifiers, key), key);
     }
 
+    internal static string Display(string chord) => chord.Replace("Alt+", "Left Alt+", StringComparison.OrdinalIgnoreCase);
+
     internal static bool IsValid(string value)
     {
         try { Parse(value); return true; }
@@ -120,6 +122,18 @@ internal enum ShelfAction { Open, Hide, RetryFocus, DialogRaised, DialogDenied, 
 // focused shelf. A second press there must retry activation, never hide it.
 internal static class ShelfActivation
 {
+    internal static bool Raise(Action refreshTarget, Action position, Action? show, Func<bool> activate)
+    {
+        refreshTarget();
+        position();
+        if (show != null)
+        {
+            show();
+            position(); // First show can resize the window on a new DPI.
+        }
+        return activate();
+    }
+
     internal static ShelfAction Route(bool security, Func<bool>? modal, bool pasting, bool visible, bool foreground)
     {
         if (security) return ShelfAction.Security;

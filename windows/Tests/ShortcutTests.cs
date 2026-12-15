@@ -55,6 +55,13 @@ internal static class ShortcutTests
         Require(rejected && Disclosure.Check(false, Deny) != null && Disclosure.Check(true, () => { }) == null,
             "Screen exclusion is required for secrets while ordinary recovery remains usable");
 
+        string steps = "";
+        Require(!ShelfActivation.Raise(() => steps += "target", () => steps += "place", null, () => { steps += "focus"; return false; }) &&
+            steps == "targetplacefocus", "Reposition and recapture the target even on denied-focus retry");
+        Require(DrawerPlacement.AttentionOrigin(new(-1920, -500, 0, 600), 1.5) == (-1893, -473),
+            "Overlay uses secondary work area and physical pixels");
+        Require(Shortcut.Display("Alt+Win+V") == "Left Alt+Win+V" && Shortcut.Parse("Alt+Win+V").Modifiers == 0x4009,
+            "AltGr guidance leaves the registered modifier mask alone");
         int raises = 0;
         bool Denied() { raises++; return false; }
         Require(ShelfActivation.Route(false, null, false, false, false) == ShelfAction.Open, "Normal Settings is modeless");

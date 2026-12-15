@@ -32,7 +32,11 @@ internal static class Dialogs
 
     // Independent of Explorer, notifications and foreground permission. Only non-secret
     // instructions belong here. Never start a nested modal loop or take the paste target.
+    [DllImport("user32", SetLastError = true)]
+    private static extern bool SetWindowPos(nint hwnd, nint after, int x, int y, int width, int height, uint flags);
+
     private static Window? attention;
+    internal static void ClearAttention() => attention?.Close();
     internal static void Attention(string text)
     {
         attention?.Close();
@@ -49,6 +53,20 @@ internal static class Dialogs
         timer.Tick += (_, _) => note.Close();
         note.Closed += (_, _) => { timer.Stop(); attention = null; };
         note.MouseLeftButtonDown += (_, _) => note.Close();
+        try
+        {
+            var (work, scale) = DrawerPlacement.PointerMonitor();
+            var (x, y) = DrawerPlacement.AttentionOrigin(work, scale);
+            var handle = new WindowInteropHelper(note).EnsureHandle();
+            if (!SetWindowPos(handle, -1, x, y, 0, 0, 0x0011)) // HWND_TOPMOST, no activate or resize
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            App.Problems.Clear("attention-position");
+        }
+        catch (System.ComponentModel.Win32Exception ex)
+        {
+            App.Problems.Report("attention-position", CoreCode.Error,
+                "Draupnir is showing notices on the primary display. " + ex.Message, App.Problems.Dismiss("attention-position"));
+        }
         note.Show();
         timer.Start();
     }

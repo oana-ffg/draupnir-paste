@@ -122,7 +122,7 @@ internal partial class Drawer : Window
         catch (Exception ex) when (ex is Win32Exception or FormatException)
         {
             string why = ex is Win32Exception error ? Shortcut.Reason(error) : ex.Message;
-            string message = $"{App.Preferences.Shortcut} is unavailable. {why} Choose another shortcut in Settings › General.";
+            string message = $"{Shortcut.Display(App.Preferences.Shortcut)} is unavailable. {why} Choose another shortcut in Settings › General.";
             App.Problems.Report(HotkeyProblem, ProblemCode.HotkeyUnavailable, message,
                 new("Change shortcut…", () =>
                 {
@@ -193,53 +193,67 @@ internal partial class Drawer : Window
         base.OnClosing(e);
     }
 
+    private static void Attention(string message)
+    {
+        App.ShelfFeedback(message);
+        Dialogs.Attention(message);
+    }
+
+    private PixelRect placed;
     internal void Toggle()
     {
-        switch (ShelfActivation.Route(Modal.PromptOpen, Modal.Top, pasting, IsVisible, Modal.Foreground(this)))
+        switch (ShelfActivation.Route(Modal.PromptOpen, Modal.Top, pasting, IsVisible, Modal.Foreground(this) && DrawerPlacement.Exposed(handle, placed)))
         {
             case ShelfAction.Security:
-                Dialogs.Attention("Finish the Windows Security prompt to continue.");
+                Attention("Finish the Windows Security prompt to continue.");
                 break;
             case ShelfAction.DialogDenied:
-                Dialogs.Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
+                Attention("Windows did not bring the waiting dialog forward. Use Alt+Tab to switch to it.");
                 break;
             case ShelfAction.DialogRaised: break;
             case ShelfAction.AfterPaste:
                 openAfterPaste = true;
-                Dialogs.Attention("The shelf will open when the current paste finishes.");
+                Attention("The shelf will open when the current paste finishes.");
                 break;
             case ShelfAction.Hide: Dismiss(); break;
-            case ShelfAction.RetryFocus: FocusShelf(); break;
+            case ShelfAction.RetryFocus:
             case ShelfAction.Open: Run(OpenAsync); break;
         }
     }
 
-    private void FocusShelf()
-    {
-        if (Modal.Activate(this)) ShowSearch();
-        else Dialogs.Attention("Windows kept focus in another app. Click the Draupnir shelf or press the shortcut again.");
-    }
-
     internal async Task OpenAsync()
     {
-        target = PasteTarget();
-        if (vaultKey != null && !session.UseVault(renew: false)) LockVault();
-        // A vault unlocked in this session reopens on the Vault, so a generated password can be
-        // pasted into the website and then into the password manager with one authentication.
-        pane = vaultKey != null ? Pane.Vault : Pane.All;
-        board = null;
-        query = "";
-        Search.Clear();
-        Capture.Content = App.Preferences.Paused ? "Resume" : "Pause";
+        bool retry = IsVisible;
+        if (!retry)
+        {
+            if (vaultKey != null && !session.UseVault(renew: false)) LockVault();
+            // A vault unlocked in this session reopens on the Vault, so a generated password can be
+            // pasted into the website and then into the password manager with one authentication.
+            pane = vaultKey != null ? Pane.Vault : Pane.All;
+            board = null;
+            query = "";
+            Search.Clear();
+            Capture.Content = App.Preferences.Paused ? "Resume" : "Pause";
+        }
         var (work, scale) = DrawerPlacement.PointerMonitor();
         var bounds = DrawerPlacement.Bounds(work, scale);
         Width = DrawerPlacement.Width(work, scale);
         Height = DrawerPlacement.Height;
-        Place(bounds);
-        Show();
-        // The first show and a move to a monitor with another scale can resize the window.
-        Place(bounds);
-        FocusShelf();
+        bool focused = ShelfActivation.Raise(() =>
+        {
+            confirmUnrestorable = null;
+            target = PasteTarget();
+        }, () => Place(bounds), retry ? null : Show, () => Modal.Activate(this));
+        placed = bounds;
+        if (focused) ShowSearch();
+        if (!focused) Attention("Windows kept focus in another app. Click the shelf or press the shortcut again.");
+        else if (!DrawerPlacement.Exposed(handle, bounds)) Attention("Another window covers the shelf. Leave full screen and press the shortcut again.");
+        else
+        {
+            Dialogs.ClearAttention();
+            App.ShelfFeedback(null);
+        }
+        if (retry) return;
         App.RequestSync(SyncTrigger.Now);
         await LoadAsync();
     }
@@ -1258,7 +1272,8 @@ internal partial class Drawer : Window
             {
                 openAfterPaste = false;
                 if (!IsVisible || Modal.Active) Toggle();
-                else FocusShelf();
+                else if (!Modal.Foreground(this)) Run(OpenAsync);
+                else App.ShelfFeedback(null);
             }
         }
     }
