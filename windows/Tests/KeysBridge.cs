@@ -49,6 +49,8 @@ internal static class KeysBridge
             "Distinct wrapping tags cannot be discarded as identical keys");
         var bad = vault with { Vault = password with { Nonce = null! } };
         Require(KeyStore.Parse(KeyStore.Serialize(bad)).VaultDamaged, "Damaged wrap loses no history key");
+        byte[] malformed = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { history.Key, PublicKey = "%", Vault = 1 });
+        Require(KeyStore.Parse(malformed).VaultDamaged, "An invalid Vault field cannot destroy a history key");
         var store = new KeyStore(file.Current, protector, [], _ => throw new InvalidDataException("No legacy copies."));
         var selection = await store.SelectAsync(HistoryCheck.For(db));
         Require(selection.Fit == KeyFit.Fits && KeyStore.Same(selection.Keys!, vault), "The binding chooses the key copy");

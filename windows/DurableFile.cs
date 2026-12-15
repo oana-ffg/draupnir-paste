@@ -127,7 +127,8 @@ internal sealed class DurableFile(string path, IDataProtector protector)
     {
         if (!OperatingSystem.IsWindows())
         {
-            File.Move(from, to, overwrite: replace);
+            if (Directory.Exists(from) && !replace) Directory.Move(from, to);
+            else File.Move(from, to, overwrite: replace);
             return;
         }
         const uint ReplaceExisting = 0x1, WriteThrough = 0x8;

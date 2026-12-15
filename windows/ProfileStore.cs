@@ -120,18 +120,77 @@ internal sealed class ProfileStore
     internal string Root => root;
     internal string Database => Path.Combine(root, "history.sqlite");
     internal string Images => Path.Combine(root, "images");
-    internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFiles(root, "history.sqlite*").Any();
     private string Legacy => Path.Combine(root, "profile.dat");
-
-    // Move a history that cannot be opened, with its key files and (when they belong to it) the
-    // default image folder, into a new folder inside the data folder. Nothing is deleted.
-    internal string MoveAside(DateTime now, bool images)
+    private DurableFile Manifest => new(Path.Combine(root, "recovery.dat"), protector);
+    private sealed record Move(Guid Id, DateTime When, string[] Entries)
     {
-        string aside = Path.Combine(root, "unreadable-" + now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture));
-        Directory.CreateDirectory(aside);
-        foreach (var file in Directory.EnumerateFiles(root, "history.sqlite*").Concat(Directory.EnumerateFiles(root, "keys.dat*")).ToList())
-            File.Move(file, Path.Combine(aside, Path.GetFileName(file)));
-        if (images && Directory.Exists(Images)) Directory.Move(Images, Path.Combine(aside, "images"));
+        internal string Folder => "unreadable-" + When.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture) + "-" + Id.ToString("N");
+    }
+
+    private static bool Copy(string name, string file) =>
+        name.Equals(file, StringComparison.OrdinalIgnoreCase) || name.StartsWith(file + ".", StringComparison.OrdinalIgnoreCase);
+    private static bool History(string name) =>
+        Copy(name, "history.sqlite") || name.StartsWith("history.sqlite-", StringComparison.OrdinalIgnoreCase);
+    private static bool Owned(string name) => Path.GetFileName(name) == name && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 &&
+        (History(name) || name == "images" || Copy(name, "profile.dat") || Copy(name, "keys.dat") ||
+         Copy(name, "settings.dat") || Copy(name, "accounts.dat") || Copy(name, "incidents.dat"));
+    internal bool HasHistory => Directory.Exists(root) && Directory.EnumerateFiles(root).Any(path => History(Path.GetFileName(path)));
+    internal bool MissingDatabase => HasHistory && !File.Exists(Database);
+
+    // FileShare.None fences other logon sessions too. Keep this handle through shutdown.
+    internal FileStream Lock() => new(Path.Combine(root, "profile.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+
+    private static void CheckEntry(string path, bool folder)
+    {
+        var attributes = File.GetAttributes(path);
+        if (attributes.HasFlag(FileAttributes.ReparsePoint) || attributes.HasFlag(FileAttributes.Directory) != folder)
+            throw new InvalidDataException("A profile entry has an unexpected type or is a link. Check " + Path.GetFileName(path) + ".");
+    }
+
+    // Only app-owned entries directly under the profile may move. No external storage
+    // path comes from settings, which might itself be missing, corrupt or untrusted.
+    internal string MoveAside(DateTime now, Action<string> createPrivateFolder, Action? afterMove = null)
+    {
+        if (ResumeMove() is { } resumed) return resumed;
+        var entries = Directory.EnumerateFileSystemEntries(root).Select(path => Path.GetFileName(path)).Where(Owned).Order().ToArray();
+        foreach (var name in entries) CheckEntry(Path.Combine(root, name), name == "images");
+        var plan = new Move(Guid.NewGuid(), now, entries);
+        string aside = Path.Combine(root, plan.Folder);
+        if (Path.Exists(aside)) throw new IOException("Recovery folder already exists.");
+        createPrivateFolder(aside);
+        CheckEntry(aside, true);
+        if (Directory.EnumerateFileSystemEntries(aside).Any()) throw new IOException("Recovery folder is not empty.");
+        Manifest.Write(JsonSerializer.SerializeToUtf8Bytes(plan), keepBackup: false);
+        return ResumeMove(afterMove) ?? throw new IOException("The recovery plan was not saved.");
+    }
+
+    // Every rename is its own progress marker. Never guess which of two copies
+    // wins, overwrite anything, or start a new profile with an unfinished plan.
+    internal string? ResumeMove(Action? afterMove = null)
+    {
+        var journal = Manifest;
+        if (!Directory.EnumerateFileSystemEntries(root).Contains(journal.Current, StringComparer.OrdinalIgnoreCase)) return null;
+        CheckEntry(journal.Current, false);
+        var plan = journal.Read(journal.Current, data => JsonSerializer.Deserialize<Move>(data)!);
+        if (plan?.Entries == null || plan.Entries.Any(name => name == null || !Owned(name)) ||
+            plan.Entries.Distinct(StringComparer.OrdinalIgnoreCase).Count() != plan.Entries.Length)
+            throw new InvalidDataException("The profile recovery manifest is damaged.");
+        string aside = Path.Combine(root, plan.Folder);
+        CheckEntry(aside, true);
+        foreach (var name in plan.Entries)
+        {
+            string from = Path.Combine(root, name), to = Path.Combine(aside, name);
+            if (Path.Exists(from))
+            {
+                CheckEntry(from, name == "images");
+                DurableFile.DurableMove(from, to, replace: false);
+                afterMove?.Invoke();
+            }
+            CheckEntry(to, name == "images");
+        }
+        if (Directory.EnumerateFileSystemEntries(root).Any(path => Owned(Path.GetFileName(path))))
+            throw new IOException("New profile material appeared during recovery. Check the data folder before continuing.");
+        DurableFile.DurableMove(journal.Current, Path.Combine(aside, "manifest.dat"), replace: false);
         return aside;
     }
 
@@ -145,9 +204,10 @@ internal sealed class ProfileStore
             .ThenBy(copy => copy.Path == settings.Current ? 0 : copy.Path == settings.Backup ? 1 : 2).FirstOrDefault();
         if (chosen == null)
         {
-            if (scan.Damaged.Count == 0 && !HasHistory) return new(new Preferences(), SettingsState.New, null, [], []);
+            if (scan.Damaged.Count == 0 && !HasHistory && (!Directory.Exists(root) || !Directory.EnumerateDirectories(root, "unreadable-*").Any()))
+                return new(new Preferences { Blobs = Images }, SettingsState.New, null, [], []);
             notes.Add(scan.Damaged.Count > 0 ? "Every copy of the settings is damaged, so defaults are in use." : "The settings file is missing, so defaults are in use.");
-            return new(new Preferences(), SettingsState.Recovered, null, scan.Damaged, notes);
+            return new(new Preferences { Blobs = Images }, SettingsState.Recovered, null, scan.Damaged, notes);
         }
         var (value, problems) = chosen.Value.Validated(Images);
         notes.AddRange(problems);
@@ -194,6 +254,7 @@ internal sealed class ProfileStore
             var legacy = JsonSerializer.Deserialize<LegacyProfile>(plain) ?? throw new InvalidDataException("The legacy profile is empty.");
             var migrated = LegacyKeys(plain);
             var existing = Keys.Scan().Intact;
+            if (legacy.Settings == null || legacy.Settings.Denylist == null) throw new InvalidDataException("Missing legacy preferences.");
             if (existing.Count == 0) Keys.Create(migrated);
             else if (existing.Any(copy => !copy.Keys.Key.AsSpan().SequenceEqual(legacy.Key)))
                 throw new InvalidDataException("keys.dat and profile.dat hold different history keys.");
@@ -201,7 +262,7 @@ internal sealed class ProfileStore
                 throw new IOException("The migrated history key did not read back.");
             if (settings.Scan(ParseSettings).Intact.Count == 0) SaveSettings(legacy.Settings.WithPasswordManagers());
             if (settings.Scan(ParseSettings).Intact.Count == 0) throw new IOException("The migrated settings did not read back.");
-            DurableFile.DurableMove(Legacy, Legacy + ".migrated");
+            DurableFile.DurableMove(Legacy, Legacy + ".migrated", replace: false);
             return true;
         }
         finally { CryptographicOperations.ZeroMemory(plain); }

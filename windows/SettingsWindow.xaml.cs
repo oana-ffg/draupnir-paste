@@ -71,7 +71,7 @@ internal partial class SettingsWindow : Window
         Deactivated += (_, _) => CancelRecording();
         PreviewKeyDown += KeyRecorded;
         // Closing with an invalid device label keeps the window open to say why.
-        Closing += (_, e) => e.Cancel = busy || (!Dispatcher.HasShutdownStarted && !SaveFields());
+        Closing += (_, e) => e.Cancel = !Dispatcher.HasShutdownStarted && (busy || (App.Keys != null && !SaveFields()));
         Closed += (_, _) =>
         {
             CancelRecording();
@@ -91,6 +91,12 @@ internal partial class SettingsWindow : Window
         ShowShortcut();
         ShowStorage();
         RefreshSync();
+    }
+
+    internal static void CloseForRecovery()
+    {
+        if (open?.busy == true) throw new InvalidOperationException("Finish the current Settings action first.");
+        open?.Close();
     }
 
     // Show the settings window, or bring the open one to the front.

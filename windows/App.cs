@@ -31,7 +31,8 @@ internal sealed class App : Application
     private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
     private static readonly SyncSchedule sync = new(TimeProvider.System);
     private static readonly HttpClient web = new();
-    private static bool updating, servicesStarted;
+    private static bool updating, servicesStarted, preparing;
+    private static FileStream? profileLock;
 
     internal static Problems Problems { get; } = new(TimeProvider.System);
     private static readonly Preferences defaults = new();
@@ -107,22 +108,24 @@ internal sealed class App : Application
         try
         {
             SecureFolder.Create(store.Root);
+            try { profileLock = store.Lock(); }
+            catch (IOException ex)
+            {
+                throw new IOException("Cannot lock this profile. Close Draupnir in any other Windows session and check the data folder.", ex);
+            }
             drawer = new Drawer();
             MainWindow = drawer;
             tray = new TrayIcon(drawer);
             Problems.Changed += () => Current.Dispatcher.InvokeAsync(() => tray?.Update());
             Problems.Announce += problem => Current.Dispatcher.InvokeAsync(() => tray?.Balloon(problem.Text, warning: true));
-            bool migrated = Migrate();
-            LoadPreferences();
             CheckCliPath();
             var review = new DispatcherTimer { Interval = TimeSpan.FromMinutes(1) };
             review.Tick += (_, _) => Problems.Review();
             review.Start();
-            drawer.RegisterShortcut();
             var updates = new DispatcherTimer { Interval = TimeSpan.FromHours(24) };
             updates.Tick += async (_, _) => await CheckUpdates();
             updates.Start();
-            if (migrated) await OpenHistoryAsync();
+            await PrepareAsync();
             await CheckUpdates();
         }
         catch (Exception ex)
@@ -165,25 +168,67 @@ internal sealed class App : Application
         }
     }
 
-    // Split a legacy profile.dat. On failure the old file stays untouched and startup is blocked.
-    private static bool Migrate()
+    // Before open there is exactly one writer. Never let a second problem action,
+    // a stale Settings window or a partially completed move reopen the same core.
+    private static async Task PrepareAsync(bool fresh = false)
     {
+        if (preparing || Keys != null) throw new InvalidOperationException("The profile is already opening or open.");
+        preparing = true;
         try
         {
-            store.MigrateLegacy();
-            return true;
+            if (fresh && !Dialogs.Confirm(null, "Start with an empty clipboard history? Your history, keys, local images, settings and pairing " +
+                "will move together to a dated recovery folder inside the data folder. External folders stay where they are. " +
+                "Nothing is deleted. This device will be unpaired and capture paused. The old device may still need revocation from another device.",
+                "Start fresh", "Cancel")) return;
+            SettingsWindow.CloseForRecovery();
+            if (account != null) account.Changed -= AccountChanged;
+            account = null;
+            string? aside;
+            try { aside = fresh ? store.MoveAside(DateTime.Now, SecureFolder.Create) : store.ResumeMove(); }
+            catch (Exception ex) when (ProfileError(ex))
+            {
+                Block(CoreCode.StorageUnavailable, "Recovery did not complete. Check the data folder and retry. " + ex.Message, Retry);
+                drawer.RegisterShortcut();
+                return;
+            }
+            if (aside != null) Notice("The old profile was moved to " + aside + ".");
+            try
+            {
+                store.MigrateLegacy();
+                LoadPreferences();
+            }
+            catch (Exception ex) when (ProfileError(ex))
+            {
+                Block(CoreCode.StorageUnavailable, "Draupnir could not convert or read this profile. " + ex.Message, Retry);
+                Problems.Report("legacy", ProblemCode.HistoryUnreadable, "Keep this profile aside and start with empty history.", StartFresh);
+                drawer.RegisterShortcut();
+                return;
+            }
+            Problems.Clear("legacy");
+            drawer.RegisterShortcut();
+            await OpenHistoryAsync();
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException or JsonException or InvalidDataException)
-        {
-            Block(CoreCode.StorageUnavailable, "Your profile could not be converted to the new key and settings files. " + ex.Message,
-                new("Try again", async () =>
+        finally { preparing = false; }
+    }
+
+    private static bool ProfileError(Exception ex) => ex is IOException or UnauthorizedAccessException or
+        CryptographicException or JsonException or InvalidDataException or InvalidOperationException or OverflowException;
+
+    private static ProblemAction Retry => new("Try again", () => PrepareAsync());
+    private static ProblemAction StartFresh => new("Start with an empty history…", () => PrepareAsync(fresh: true));
+
+    private static void NeedsUpgrade()
+    {
+        const string message = "A newer version of Draupnir wrote this clipboard history. Update the app to open it.";
+        if (UpdatesUnavailable == null)
+            Block(CoreCode.NewerSchema, message, new("Check for updates", () => CheckUpdates(manual: true)));
+        else
+            Block(CoreCode.NewerSchema, message + " Automatic updates are unavailable in this copy. Install a newer signed release.",
+                new("Open GitHub Releases", () =>
                 {
-                    if (!Migrate()) return;
-                    LoadPreferences();
-                    await OpenHistoryAsync();
+                    Process.Start(new ProcessStartInfo(SignedUpdateSource.Releases) { UseShellExecute = true });
+                    return Task.CompletedTask;
                 }));
-            return false;
-        }
     }
 
     // Setup puts draupnir.exe on the user PATH once; say so only when that never happened. A
@@ -286,6 +331,12 @@ internal sealed class App : Application
         bool created = false;
         try
         {
+            if (store.MissingDatabase)
+            {
+                Block(ProblemCode.HistoryUnreadable, "The history database is missing but its sidecar or backup files remain. " +
+                    "Restore the complete set and restart, or park it for recovery.", StartFresh);
+                return;
+            }
             bool exists = store.HasHistory;
             selection = await store.Keys.SelectAsync(exists ? HistoryCheck.For(store.Database) : null);
             if (selection.Keys == null)
@@ -303,13 +354,13 @@ internal sealed class App : Application
             else
             {
                 keys = selection.Keys;
-                RepairKeys(selection);
             }
         }
-        catch (Exception ex) when (ex is CoreException or IOException or UnauthorizedAccessException)
+        catch (CoreException ex) when (ex.Code == CoreCode.NewerSchema) { NeedsUpgrade(); return; }
+        catch (Exception ex) when (ex is CoreException || ProfileError(ex))
         {
             Block(ex is CoreException core ? core.Code : CoreCode.StorageUnavailable,
-                "Draupnir could not check the key file of your clipboard history. " + ex.Message, new("Try again", OpenHistoryAsync));
+                "Draupnir could not check the key file of your clipboard history. " + ex.Message, Retry);
             return;
         }
         var (vault, lost) = VaultOnOpen(keys, selection);
@@ -322,8 +373,7 @@ internal sealed class App : Application
         }
         catch (CoreException ex) when (ex.Code == CoreCode.NewerSchema)
         {
-            Block(ex.Code, "Your clipboard history was written by a newer version of Draupnir. Update the app to open it.",
-                new("Check for updates", () => CheckUpdates(manual: true)));
+            NeedsUpgrade();
             return;
         }
         catch (CoreException ex) when (ex.Code == CoreCode.Unauthorized)
@@ -334,11 +384,20 @@ internal sealed class App : Application
         catch (Exception ex)
         {
             Block(ex is CoreException core ? core.Code : CoreCode.StorageUnavailable,
-                "Draupnir could not open your clipboard history. " + ex.Message, new("Try again", OpenHistoryAsync));
+                "Draupnir could not open your clipboard history. " + ex.Message, Retry);
             return;
         }
         Keys = keys;
         Problems.Clear(StartupProblem);
+        if (!created)
+        {
+            try { RepairKeys(selection); }
+            catch (Exception ex) when (ProfileError(ex))
+            {
+                Problems.Report(KeyRepairProblem, CoreCode.StorageUnavailable, "The history opened but its key copies could not be repaired. " +
+                    "Check disk space and restart. " + ex.Message, Problems.Dismiss(KeyRepairProblem));
+            }
+        }
         ShowVaultState(reply, vault, lost);
         Problems.ReportGroup("open", reply.Problems());
         try
@@ -405,15 +464,6 @@ internal sealed class App : Application
         }
         return (VaultState.Ready, null);
     }
-
-    private static ProblemAction StartFresh => new("Start with an empty history…", async () =>
-    {
-        if (!Dialogs.Confirm(null, "Start with an empty clipboard history? The history that cannot be opened and its key files move " +
-            "to a folder named “unreadable-…” in the Draupnir data folder. Nothing is deleted.", "Start fresh", "Cancel")) return;
-        string aside = store.MoveAside(DateTime.Now, images: Preferences.Blobs == store.Images);
-        Notice("The old history was moved to " + aside + ".");
-        await OpenHistoryAsync();
-    });
 
     private static void Block(string code, string message, ProblemAction action)
     {
@@ -559,10 +609,15 @@ internal sealed class App : Application
     {
         SystemEvents.PowerModeChanged -= PowerChanged;
         StopDesktop();
+        profileLock?.Dispose();
         base.OnExit(e);
     }
 
-    internal static void Save(Preferences value) => Account.Save(value);
+    internal static void Save(Preferences value)
+    {
+        if (Keys == null) throw new InvalidOperationException("Finish opening or recovering the history first.");
+        Account.Save(value);
+    }
 
     // The history changed on this device.
     public static void Refresh() => Current.Dispatcher.InvokeAsync(() =>

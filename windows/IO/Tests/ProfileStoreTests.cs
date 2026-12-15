@@ -300,10 +300,10 @@ internal static class ProfileStoreTests
         Directory.CreateDirectory(store.Images);
         store.SaveSettings(new Preferences());
         Check(store.HasHistory, "history files are found");
-        string aside = store.MoveAside(new DateTime(2026, 3, 4, 5, 6, 7), images: true);
-        Check(Path.GetFileName(aside) == "unreadable-20260304-050607", "the folder is dated");
+        string aside = store.MoveAside(new DateTime(2026, 3, 4, 5, 6, 7), path => Directory.CreateDirectory(path));
+        Check(Path.GetFileName(aside).StartsWith("unreadable-20260304-050607-", StringComparison.Ordinal), "the folder is dated");
         Check(!store.HasHistory && store.Keys.Scan().Intact.Count == 0 && !Directory.Exists(store.Images), "history, keys and images moved");
         Check(File.Exists(Path.Combine(aside, "history.sqlite-wal")) && Directory.Exists(Path.Combine(aside, "images")), "nothing is deleted");
-        Check(store.LoadSettings().State == SettingsState.Current, "settings stay");
+        Check(store.LoadSettings().State == SettingsState.Recovered && File.Exists(Path.Combine(aside, "settings.dat")), "settings parked");
     }
 }

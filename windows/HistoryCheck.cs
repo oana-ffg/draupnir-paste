@@ -4,7 +4,7 @@ using System.Threading.Tasks;
 namespace Draupnir;
 
 // How a copy of the keys fits the history database, from the core's read-only
-// checkVaultEnrollment: it opens the database with the history key and compares the vault
+// vaultBinding and checkVaultEnrollment: the core opens the database with the history key and compares the vault
 // binding without changing anything, so every key copy can be tried before one is chosen.
 internal static class HistoryCheck
 {

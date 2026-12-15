@@ -124,6 +124,7 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
                 if (File.Exists(target) && Holds(target)) continue;
                 if (File.Exists(target)) kept.Add(file.Keep(target, Reason(target)));
                 write();
+                Verify(target, keys);
             }
             // Unfinished writes and staged generations: redundant when they hold the chosen keys,
             // otherwise set aside. Copies set aside earlier stay where they are.
@@ -147,7 +148,9 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         try
         {
             file.Write(content, keepBackup: false);
+            Verify(file.Current, keys);
             file.WriteBackup(content);
+            Verify(file.Backup, keys);
         }
         finally { CryptographicOperations.ZeroMemory(content); }
         return keys;
@@ -161,21 +164,34 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
         long generation = checked(Scan().Intact.Select(copy => copy.Keys.Generation).DefaultIfEmpty(0).Max() + 1);
         var staged = next with { Generation = generation };
         byte[] content = Serialize(staged);
-        try { return (staged, file.WriteNew(content, $"staged-{generation}-{Guid.NewGuid():N}")); }
+        try
+        {
+            string copy = file.WriteNew(content, $"staged-{generation}-{Guid.NewGuid():N}");
+            Verify(copy, staged);
+            return (staged, copy);
+        }
         finally { CryptographicOperations.ZeroMemory(content); }
     }
 
     // The transition committed: the staged copy becomes current and the backup a second copy of it.
     internal void Promote(string staged, Keys keys)
     {
+        Verify(staged, keys);
         file.Promote(staged);
+        Verify(file.Current, keys);
         byte[] content = Serialize(keys);
-        try { file.WriteBackup(content); }
+        try { file.WriteBackup(content); Verify(file.Backup, keys); }
         finally { CryptographicOperations.ZeroMemory(content); }
     }
 
     // The transition failed before the core changed anything: the staged copy never applied.
     internal static void Discard(string staged) => File.Delete(staged);
+
+    private void Verify(string copy, Keys expected)
+    {
+        if (file.Read(copy, Parse) is not { VaultDamaged: false } saved || !Same(saved.Keys, expected))
+            throw new IOException("The saved key file did not read back intact.");
+    }
 
     private static bool IsTransient(string copy)
     {
@@ -204,10 +220,21 @@ internal sealed class KeyStore(string path, IDataProtector protector, IEnumerabl
     // then dropped, so a damaged vault never costs the history (AR-W10).
     internal static KeyCopy Parse(byte[] data)
     {
-        var value = JsonSerializer.Deserialize<Keys>(data) ?? throw new InvalidDataException("Empty key file.");
+        Keys value;
+        try { value = JsonSerializer.Deserialize<Keys>(data) ?? throw new InvalidDataException("Empty key file."); }
+        catch (JsonException)
+        {
+            // Invalid base64 or a malformed field in the optional wrapper must
+            // not make the independently usable history key disappear.
+            var history = JsonSerializer.Deserialize<HistoryFields>(data);
+            if (history?.Key is not { Length: 32 } || history.Generation < 0) throw;
+            return new("", new Keys(history.Key, null, null) { Generation = history.Generation }, true);
+        }
         if (value.Key is not { Length: 32 } || value.Generation < 0) throw new InvalidDataException("Invalid key file.");
         return ParseVault(value, "");
     }
+
+    private sealed record HistoryFields(byte[] Key, long Generation);
 
     internal static KeyCopy ParseVault(Keys value, string path)
     {

@@ -23,7 +23,7 @@ internal sealed record UpdateDeadlines(TimeSpan Feed, TimeSpan Package)
 // throws TimeoutException.
 internal sealed class SignedUpdateSource(byte[] key, SemanticVersion installed, HttpClient http, UpdateDeadlines deadlines) : IUpdateSource
 {
-    private const string Releases = "https://github.com/oana-ffg/draupnir-paste/releases/";
+    internal const string Releases = "https://github.com/oana-ffg/draupnir-paste/releases/";
     private const string Feed = Releases + "latest/download/releases.win.json";
     private const int MaxFeed = 1024 * 1024, MaxSignature = 1024;
     private VelopackAsset? offered;
