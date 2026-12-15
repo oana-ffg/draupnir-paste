@@ -300,6 +300,13 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
         // A second attempt must not discard the only live slot if selection still fails.
         try expect(failure { try Startup.resetVault(store: store, context: LAContext(), enclave: nil, active: reset.keys) } != nil)
         try usable(reset.keys)
+        // The switch might have committed without the caller learning the outcome.
+        // Its cached "active" key would then be the old one until the next open.
+        let before = keychain.items
+        try expect(failure { try Startup.resetVault(store: keychain.store, context: LAContext(),
+                                                    enclave: { throw Failure("Unavailable") }, active: old) } != nil)
+        try expect(keychain.items == before)
+        try usable(reset.keys)
     case "damagedReset":
         keychain.items[.vaultPrivateB] = nil
         let pending = keychain.items[.vaultPublicB]

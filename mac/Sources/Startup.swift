@@ -322,8 +322,10 @@ enum Startup {
         let current = active?.slot ?? slots.current
         let next = current.other
         if let active {
-            // The core verified this slot at open or at the last committed reset.
-            guard (slots.current == current || slots.resetting == current),
+            // After an ambiguous reset the caller can still hold the old key.
+            // Only a confirmed switch to the pending slot can supersede it
+            // without reopening and checking the database binding.
+            guard (slots.resetting ?? slots.current) == current,
                   try store.read(current.publicKey) == active.publicKey else {
                 throw Failure("Vault keys changed. Reopen Draupnir before resetting.")
             }
