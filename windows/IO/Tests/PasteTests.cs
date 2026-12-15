@@ -21,6 +21,7 @@ internal static class PasteTests
         Timings();
         await AgentAsync();
         await WipeFramesAsync();
+        await ReplyDeadlineAsync();
         Bitmaps();
     }
 
@@ -361,6 +362,25 @@ internal static class PasteTests
             await Framing.WriteLineAsync(stream, Secret, default);
             Check(!stream.Reply.IsEmpty && !stream.Reply.Span.ContainsAnyExcept((byte)0), "reply bytes are wiped after writing");
         }
+    }
+
+    private static async Task ReplyDeadlineAsync()
+    {
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        string request = Request("target");
+        clock.Now += TimeSpan.FromSeconds(30);
+        string expired = await AgentBroker.RespondAsync(request, _ => throw new Exception(), new Desktop(),
+            () => { }, () => { }, clock, default);
+        using var pipe = new MemoryStream();
+        var peer = new TaskCompletionSource<PeerEnd>();
+        TimeSpan budget = default;
+        clock.Scheduled = due => budget = due;
+        var writing = AgentConnection.ReplyAsync(pipe, expired, peer.Task, clock, default);
+        Check(JsonSerializer.Deserialize<JsonElement>(pipe.ToArray()).Text("code") == CoreCode.Expired && !writing.IsCompleted,
+            "even a request past its deadline can write a refusal and wait for EOF");
+        Check(budget == TimeSpan.FromSeconds(1), "only a second is reserved for reply and EOF");
+        clock.AdvanceTo(clock.Now.AddSeconds(1));
+        await Reject<OperationCanceledException>(() => writing.WaitAsync(TimeSpan.FromSeconds(2)));
     }
 
     private static void Bitmaps()

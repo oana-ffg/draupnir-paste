@@ -53,6 +53,16 @@ internal static class AgentConnection
         return await response;
     }
 
+    // Give even an expired refusal a fresh budget. DisconnectNamedPipe discards unread
+    // data, so keep the connection until the client closes or the write budget runs out.
+    internal static async Task ReplyAsync(Stream pipe, string reply, Task<PeerEnd> peer, TimeProvider time, CancellationToken stop)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1), time);
+        using var writing = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token, stop);
+        await Framing.WriteLineAsync(pipe, reply, writing.Token);
+        CheckClose(await peer.WaitAsync(writing.Token));
+    }
+
     private static Exception Disconnected(PeerEnd end)
     {
         CheckClose(end);
