@@ -7,12 +7,11 @@ use std::path::{Path, PathBuf};
 const MAX_HEADER: usize = 8 * 1024 * 1024;
 const MAX_BLOB: usize = 25 * 1024 * 1024 + 40;
 /// Archive files written or verified per maintenance call.
-const ARCHIVE_BATCH: usize = 16;
-
-/// A current condition for the shell's problem list. Never clip content or paths.
-pub(super) fn problem(code: &str, message: impl Into<String>) -> Value {
-    json!({"code":code,"message":message.into()})
-}
+const ARCHIVE_FILES: usize = 16;
+/// Clip content archived or verified per maintenance call. The call holds the
+/// history lock, so a slow drive must not keep it long. The first file of a
+/// call always runs, so one larger attachment still makes progress.
+const ARCHIVE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(super) fn storage_problem(waiting: i64) -> Value {
     problem(
@@ -143,8 +142,10 @@ fn forget_archive(db: &Connection, root: Option<&Path>, id: &str) -> Result<bool
 
 /// Bounded archive work of one maintenance call.
 struct Work {
-    budget: usize,
-    done: usize,
+    files: usize,
+    bytes: u64,
+    /// Work was left for the next call.
+    more: bool,
     failed: usize,
     repaired: usize,
     waiting: i64,
@@ -154,8 +155,9 @@ struct Work {
 impl Default for Work {
     fn default() -> Self {
         Self {
-            budget: ARCHIVE_BATCH,
-            done: 0,
+            files: ARCHIVE_FILES,
+            bytes: ARCHIVE_BYTES,
+            more: false,
             failed: 0,
             repaired: 0,
             waiting: 0,
@@ -165,18 +167,31 @@ impl Default for Work {
 }
 
 impl Work {
-    /// Archive or verify one clip. Failures keep it in history and are
-    /// reported once per call with the first error.
+    /// Archive or verify one clip within the call's budget. Returns whether
+    /// it is preserved. Failures keep it in history and are reported once per
+    /// call with the first error.
     fn archive(&mut self, store: &mut Store, id: &str) -> bool {
-        self.budget -= 1;
-        match store.archive_one(id) {
-            Ok(outcome) => {
-                self.done += 1;
+        if self.files == 0 {
+            self.more = true;
+            return false;
+        }
+        let outcome = store.archive_size(id).and_then(|size| {
+            if self.files < ARCHIVE_FILES && size > self.bytes {
+                self.more = true;
+                return Ok(None);
+            }
+            self.files -= 1;
+            self.bytes = self.bytes.saturating_sub(size);
+            store.archive_one(id).map(Some)
+        });
+        match outcome {
+            Ok(Some(outcome)) => {
                 if outcome == Archived::Repaired {
                     self.repaired += 1;
                 }
                 true
             }
+            Ok(None) => false,
             Err(error) => {
                 self.failed += 1;
                 self.error.get_or_insert_with(|| error.to_string());
@@ -387,7 +402,7 @@ impl Store {
         if work.waiting + pending > 0 {
             problems.push(storage_problem(work.waiting + pending));
         }
-        Ok(json!({"problems":problems,"more":work.budget == 0 && work.done > 0}))
+        Ok(json!({"problems":problems,"more":work.more}))
     }
 
     fn mirror(&mut self, work: &mut Work) -> Result<()> {
@@ -404,7 +419,8 @@ impl Store {
         let ids = self
             .db
             .prepare(&format!("{unarchived} ORDER BY created LIMIT ?"))?
-            .query_map([work.budget as i64], |r| r.get::<_, String>(0))?
+            // One more than fits, so a full batch reports `more`.
+            .query_map([ARCHIVE_FILES as i64 + 1], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
             work.archive(self, &id);
@@ -447,13 +463,28 @@ impl Store {
                     }
                     continue;
                 }
-                if work.budget == 0 || !work.archive(self, &id) {
+                if !work.archive(self, &id) {
                     continue;
                 }
             }
             self.remove_clip(&id, false, false)?;
         }
         Ok(())
+    }
+
+    /// Clip content `archive_one` writes or verifies for `id`.
+    fn archive_size(&self, id: &str) -> Result<u64> {
+        let (text, blob): (i64, bool) = self.db.query_row(
+            "SELECT length(CAST(text AS BLOB))+length(CAST(ocr AS BLOB)),blob FROM clips WHERE id=?",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let attachment = if blob {
+            fs::metadata(self.blobs.join(id))?.len()
+        } else {
+            0
+        };
+        Ok(text.unsigned_abs() + attachment)
     }
 
     // Framing: encrypted JSON header length, encrypted JSON, optional encrypted
@@ -810,6 +841,35 @@ mod tests {
         assert_eq!(count(&store, "archives")?, 1);
         store.delete_remote(&id, true)?;
         assert_eq!(count(&store, "archives")?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn each_maintenance_call_archives_a_bounded_batch() -> Result<()> {
+        let (root, mut store) = test_store();
+        store.paths(&json!({"blobs":store.blobs,"archive":root.path().join("archive")}))?;
+        let large = b64(vec![7; 1536 * 1024]);
+        for n in 0..3 {
+            store.capture(
+                &json!({"kind":"png","text":format!("large {n}"),"source":"test","data":large}),
+                Origin::Native,
+            )?;
+        }
+        // The first file of a call always runs; a second would exceed the byte budget.
+        for archived in 1..=3 {
+            assert_eq!(store.maintain(&unsynced())?["more"], archived < 3);
+            assert_eq!(count(&store, "archives")?, archived);
+        }
+        for n in 0..=ARCHIVE_FILES {
+            store.capture(
+                &json!({"kind":"text","text":format!("small {n}"),"source":"test"}),
+                Origin::Native,
+            )?;
+        }
+        assert_eq!(store.maintain(&unsynced())?["more"], true);
+        assert_eq!(count(&store, "archives")?, 3 + ARCHIVE_FILES as i64);
+        assert_eq!(store.maintain(&unsynced())?["more"], false);
+        assert_eq!(count(&store, "archives")?, 4 + ARCHIVE_FILES as i64);
         Ok(())
     }
 

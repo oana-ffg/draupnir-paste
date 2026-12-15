@@ -3,7 +3,7 @@
 //! attachment is in flight. One change that cannot be applied is set aside
 //! and never blocks the rest of the stream.
 use super::*;
-use archive::{Preserved, problem};
+use archive::Preserved;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use transport::{Change, Client, Http, Payload, Push, Throttled, Ureq};
