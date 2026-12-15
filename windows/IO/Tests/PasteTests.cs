@@ -20,6 +20,7 @@ internal static class PasteTests
         await TransactionTests.RunAsync();
         Timings();
         await AgentAsync();
+        await WipeFramesAsync();
         Bitmaps();
     }
 
@@ -294,6 +295,36 @@ internal static class PasteTests
         stalled.SetResult("late");
         await Reject<OperationCanceledException>(() => AskAsync(Request("paste-once"), Inject,
             new Desktop { Failure = new OperationCanceledException() }, shutdown.Token));
+    }
+
+    private sealed class ObservedStream(byte[] data) : MemoryStream(data)
+    {
+        internal Memory<byte> Frame { get; private set; }
+        internal ReadOnlyMemory<byte> Reply { get; private set; }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken token = default)
+        {
+            Reply = buffer;
+            return ValueTask.CompletedTask;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            if (Frame.IsEmpty) Frame = buffer;
+            return base.ReadAsync(buffer, token);
+        }
+    }
+
+    private static async Task WipeFramesAsync()
+    {
+        foreach (bool truncated in new[] { false, true })
+        {
+            using var stream = new ObservedStream(Content.Utf8.GetBytes(Secret + (truncated ? "" : "\n")));
+            if (truncated) await Reject<EndOfStreamException>(() => Framing.ReadLineAsync(stream, default));
+            else Check(await Framing.ReadLineAsync(stream, default) == Secret, "framed request survives decoding");
+            Check(!stream.Frame.IsEmpty && !stream.Frame.Span.ContainsAnyExcept((byte)0),
+                "a completed or rejected frame leaves no plaintext in the pipe buffer");
+            await Framing.WriteLineAsync(stream, Secret, default);
+            Check(!stream.Reply.IsEmpty && !stream.Reply.Span.ContainsAnyExcept((byte)0), "reply bytes are wiped after writing");
+        }
     }
 
     private static void Bitmaps()

@@ -89,7 +89,7 @@ internal sealed class AgentPipe : IDisposable
                 if (Content.Utf8.GetByteCount(reply) >= Framing.Limit)
                     reply = AgentBroker.Failure(CoreCode.TooLarge, "The reply exceeds the agent message limit.");
                 watching.CancelAfter(Transfer);
-                await pipe.WriteAsync(Content.Utf8.GetBytes(reply + "\n"), watching.Token);
+                await Framing.WriteLineAsync(pipe, reply, watching.Token);
                 // DisconnectNamedPipe discards unread data: wait until the client closes its end.
                 if (await peer != 0) throw new InvalidDataException("An agent sent more than one request on a connection.");
             }
