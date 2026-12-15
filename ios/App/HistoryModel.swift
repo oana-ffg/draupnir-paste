@@ -180,7 +180,9 @@ final class HistoryModel: ObservableObject {
     }
 
     private func maintain() async {
-        guard !maintaining else { return }
+        // An unreadable pairing is not consent to expire synced items
+        // under the local-only policy. Retry once the binding is known.
+        guard !maintaining, sync.unreadable == nil, sync.pending == nil, !configuring else { return }
         maintaining = true
         defer { maintaining = false }
         do {

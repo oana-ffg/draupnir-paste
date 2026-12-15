@@ -106,7 +106,11 @@ extension Tests {
         expect(model.sync.health.contains { $0.code == "quarantined" && $0.message.contains("4") })
         expect(model.sync.health.contains { $0.code == "archive_overdue" && $0.message.contains("3 days") })
         expect(model.sync.health.filter { $0.code == "conflict" }.count == 1)
+        rig.pairing.fail(.read)
         await model.refresh(userInitiated: true)
+        expect(model.sync.unreadable != nil && !model.sync.enabled)
+        await model.refresh(userInitiated: true)
+        expect(model.sync.health.contains { $0.code == "attachment_unreadable" })
         expect(model.problems.all.contains { $0.code == "storage_unavailable" })
         await model.edit(try ModelRig.clip(hidden: false), pinned: true, label: "")
         rig.clock.advance(3)
@@ -281,5 +285,6 @@ extension Tests {
         await wrong.activate()
         await wrong.tick()
         expect(wrong.sync.unreadable != nil && mismatched.relay.isEmpty)
+        expect(!mismatched.calls.operations.contains("maintain"))
     }
 }

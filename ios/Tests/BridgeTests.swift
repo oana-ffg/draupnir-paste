@@ -50,6 +50,7 @@ extension Tests {
         try await paging(core)
         try await previews(core, photos: photos)
         try await editing(core)
+        try await richText(rig)
         let maintained = try await core.maintain(syncEnabled: false)
         expect(maintained.problems.isEmpty && !maintained.more)
     }
@@ -533,6 +534,30 @@ extension Tests {
         expect(try await thumbnails.image(for: broken).width == 256)
         expect(try await core.delete(damaged).isEmpty)
         for photo in photos { expect(try await core.delete(photo.id).isEmpty) }
+    }
+
+    /// Rich text has both a text fallback and an independently stored
+    /// attachment. Text-only modes remain usable with storage disconnected.
+    static func richText(_ rig: Rig) async throws {
+        struct Captured: Decodable { let id: String }
+        let markup = Data("<b>example</b>".utf8)
+        let id = try Bridge.native.call("capture", ["kind": "html", "source": "Test", "text": "**example**"],
+                                        attachment: markup, as: Captured.self).id
+        guard let clip = try await rig.core.page(query: "", board: .all, after: nil).first(where: { $0.id == id })
+        else { fatalError("Missing HTML clip") }
+        let full = try await rig.core.item(clip, mode: "original")
+        expect(full.kind == "html" && full.text == "**example**" && full.data == markup)
+        let blob = rig.database.deletingLastPathComponent().appending(path: "Images").appending(path: id)
+        let offline = blob.appendingPathExtension("offline")
+        try FileManager.default.moveItem(at: blob, to: offline)
+        expect(try await rig.core.item(clip, mode: "plain").text == "**example**")
+        expect(try await rig.core.item(clip, mode: "strip").text == "example")
+        do {
+            _ = try await rig.core.item(clip, mode: "original")
+            fatalError("Unavailable HTML must not silently become plain text")
+        } catch let error as CoreError { expect(error.code == .storageUnavailable) }
+        try FileManager.default.moveItem(at: offline, to: blob)
+        expect(try await rig.core.delete(id).isEmpty)
     }
 
     static func editing(_ core: Core) async throws {

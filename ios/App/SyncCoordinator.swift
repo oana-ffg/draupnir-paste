@@ -81,6 +81,7 @@ actor SyncCoordinator {
         await exclusive {
             do {
                 if needsSave { try save() }
+                let previousID = state.device
                 loaded = false
                 let saved = try services.journal.load()
                 loaded = true
@@ -123,7 +124,9 @@ actor SyncCoordinator {
                     }
                 }
                 guard state.device == identity else { throw Problem("The saved device identity does not match the sync state.") }
-                if account != status.account { status = Status() }
+                // A temporary Keychain failure hides the account but says
+                // nothing about the previous poll's unresolved problems.
+                if identity != previousID { status = Status() }
                 connection = savedConnection
                 status.account = account
                 status.pendingFailure = nil
