@@ -40,6 +40,7 @@ await TestRun.Portable(nameof(QueueTests), QueueTests.RunAsync);
 await TestRun.Portable(nameof(ImageProcessTests), ImageProcessTests.RunAsync);
 await TestRun.Portable(nameof(CaptureTests), CaptureTests.RunAsync);
 await TestRun.Portable(nameof(PasteTests), PasteTests.RunAsync);
+await TestRun.Portable(nameof(ClipboardShutdownTests), ClipboardShutdownTests.RunAsync);
 await TestRun.Portable(nameof(ProblemsTests), ProblemsTests.RunAsync);
 await TestRun.Portable(nameof(ProfileStoreTests), ProfileStoreTests.RunAsync);
 await TestRun.Portable(nameof(VaultTransitionTests), VaultTransitionTests.RunAsync);

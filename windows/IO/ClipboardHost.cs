@@ -760,7 +760,8 @@ internal sealed class ClipboardHost : IDisposable
         lock (pending)
         {
             drained = true;
-            bool unresolved = !done && pending.Count == 0;
+            // An explicit concealed copy can replace a deferred offer before its retry.
+            bool unresolved = !done && (pending.Count == 0 || system.Owner is Copied { Expires: not null } && system.Owned);
             foreach (var (_, offer) in pending)
                 unresolved |= offer == null || Abandon(offer);
             pending.Clear();

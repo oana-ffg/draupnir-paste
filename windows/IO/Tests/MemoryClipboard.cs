@@ -24,7 +24,8 @@ internal sealed class MemoryClipboard : IClipboardSystem
     private bool opened, written;
 
     public event Action? Changed;
-    public IClipboardOwner? Owner { get; set; }
+    private volatile IClipboardOwner? owner;
+    public IClipboardOwner? Owner { get => owner; set => owner = value; }
     public nint OwnerWindow => Owned ? 1 : 2;
     public bool Owned { get; private set; }
     internal Action? CheckingOpen, Opening;
