@@ -16,6 +16,8 @@ internal static class ClipboardShutdownTests
         foreach (var job in Enum.GetValues<Writer>())
             await TestRun.Portable($"Shutdown during {job}", () => BuffersInUse(job));
         await TestRun.Portable(nameof(LostWindow), LostWindow);
+        await TestRun.Portable(nameof(DisplacedSessionRetry), DisplacedSessionRetry);
+        await TestRun.Portable(nameof(SettlementDuringDrain), SettlementDuringDrain);
         await TestRun.Portable(nameof(CloseTimeout), CloseTimeout);
         await TestRun.Portable(nameof(DrainFailure), DrainFailure);
         await TestRun.Portable(nameof(LateSettlement), LateSettlement);
@@ -249,6 +251,61 @@ internal static class ClipboardShutdownTests
         copy.Host.Dispose();
         Check(copy.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && copy.Board.Text == 9,
             "a sequence change alone cannot dismiss a concealed copy after owner loss");
+    }
+
+    private static async Task DisplacedSessionRetry()
+    {
+        using var f = new Fixture();
+        await f.Host.CopyAsync(Text(9), true, null, default);
+        f.Board.FailedPosts = 1;
+        await f.Host.RevokeAsync();
+        Check(f.Failures == 1 && f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+            "the failed post queued a session-wide revoke");
+        f.Board.Foreign(7);
+        BusyStop(f);
+        Check(f.Failures == 1 && f.Problems.Current.Count == 0 && f.Board.Text == 7,
+            "a stale session retry adds no shutdown incident for a foreign copy");
+    }
+
+    private static async Task SettlementDuringDrain()
+    {
+        using var f = new Fixture();
+        using var pump = new Pump(f.Board);
+        var offer = await Deferred(f);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var abandoned = new ManualResetEventSlim();
+        using var notified = new ManualResetEventSlim();
+        f.Board.Fail = (_, format) =>
+        {
+            if (format != 0) return false;
+            writing.TrySetResult();
+            Check(abandoned.Wait(TestRun.Limit), "the drain abandoned the pending offer");
+            return true;
+        };
+        // Shutdown can still be notifying observers while the clipboard thread
+        // returns from a failed Empty. It must not re-enter the retry queue.
+        f.Problems.Changed += () =>
+        {
+            if (offer.Result != SettleResult.Failed || abandoned.IsSet) return;
+            abandoned.Set();
+            Check(notified.Wait(TestRun.Limit), "the caller received its terminal outcome");
+        };
+        var settling = f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero);
+        await writing.Task.Bounded("second settlement reached Empty");
+        pump.RejectPosts = true;
+        var closing = Task.Run(f.Host.Dispose);
+        try
+        {
+            var first = await Task.WhenAny(settling, closing).Bounded("settlement during the final notification");
+            Check(first == settling && await settling.Bounded() == SettleResult.Failed && abandoned.IsSet,
+                "a terminal settlement returns without blocking on the ongoing shutdown notification");
+        }
+        finally
+        {
+            notified.Set();
+            await closing.Bounded();
+            await settling.Bounded();
+        }
     }
 
     private static async Task CloseTimeout()
