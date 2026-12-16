@@ -12,8 +12,23 @@ internal static class ImageProcessTests
 
     internal static async Task RunAsync()
     {
+        await TestRun.Portable(nameof(InterruptedLaunch), InterruptedLaunch);
         foreach (var phase in Enum.GetValues<Phase>())
             await TestRun.Portable($"image worker {phase}", () => InterruptAsync(phase));
+    }
+
+    private static void InterruptedLaunch()
+    {
+        using var stop = new CancellationTokenSource();
+        using var handle = new MemoryStream();
+        using var child = TestRun.StartChild("--image-blocked");
+        Throws<OperationCanceledException>(() => ImageProcess.Attach(child, ex => throw new Exception("worker termination failed", ex), stop.Token, _ =>
+        {
+            // Stop after acquiring a job, before the worker takes ownership.
+            stop.Cancel();
+            return handle;
+        }), "a stop during job attachment cancels launch");
+        Check(!handle.CanRead, "failed launch releases the job handle");
     }
 
     private static async Task InterruptAsync(Phase phase)
@@ -40,10 +55,19 @@ internal static class ImageProcessTests
         await child.WaitForExitAsync().Bounded("killed worker");
         // Force HasExited before FinishAsync, exactly as with a synchronous pipe
         // that only returned EOF once the process had already died.
-        if (phase is Phase.Failure or Phase.Timeout)
+        if (phase == Phase.Timeout)
         {
-            if (phase == Phase.Timeout) await Reject<IOException>(() => worker.ReadAsync(1024));
-            await Reject<IOException>(worker.FinishAsync);
+            const string timeout = "Reading the image took too long.";
+            var read = await Reject<IOException>(() => worker.ReadAsync(1024));
+            var finish = await Reject<IOException>(worker.FinishAsync);
+            Check(read.Message == timeout && finish.Message == timeout, "both read and finish identify the worker timeout");
+            return;
+        }
+        if (phase == Phase.Failure)
+        {
+            var crash = await Reject<IOException>(worker.FinishAsync);
+            Check(child.ExitCode == 3 && crash.Message.Contains("exit code 3", StringComparison.Ordinal),
+                "a crash retains the child's exit code after a late stop");
             return;
         }
         try { await (pending ?? worker.FinishAsync()).Bounded("stopped worker"); }

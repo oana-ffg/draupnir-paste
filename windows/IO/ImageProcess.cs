@@ -16,6 +16,25 @@ internal sealed class ImageProcess(Process process, Action<Exception> failed, Ca
     private readonly CancellationTokenSource deadline = CancellationTokenSource.CreateLinkedTokenSource(stop);
     private CancellationTokenRegistration kill;
 
+    internal static ImageProcess Attach(Process process, Action<Exception> failed, CancellationToken stop,
+        Func<Process, IDisposable> attachJob)
+    {
+        IDisposable? handle = null;
+        try
+        {
+            handle = attachJob(process);
+            stop.ThrowIfCancellationRequested();
+            return new ImageProcess(process, failed, stop, handle);
+        }
+        catch
+        {
+            using (process)
+            using (handle)
+                WorkerJob.Stop(process.Kill, () => process.HasExited, failed);
+            throw;
+        }
+    }
+
     private void Interrupt()
     {
         // Remember why we killed the child before a broken pipe or EOF wakes

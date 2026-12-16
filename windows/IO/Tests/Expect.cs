@@ -11,10 +11,10 @@ internal static class Expect
         if (!success) throw new Exception(reason);
     }
 
-    internal static async Task Reject<T>(Func<Task> operation, [CallerMemberName] string caller = "") where T : Exception
+    internal static async Task<T> Reject<T>(Func<Task> operation, [CallerMemberName] string caller = "") where T : Exception
     {
         try { await operation().Bounded(caller); }
-        catch (T) { return; }
+        catch (T error) { return error; }
         throw new Exception($"Expected {typeof(T).Name}.");
     }
 

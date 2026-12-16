@@ -5,6 +5,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Threading;
@@ -38,6 +39,7 @@ internal static partial class WindowsTests
         }
 
         await Section("worker job", JobAsync);
+        await Section("interrupted worker job attachment", InterruptedJobAsync);
         await Section("window and clipboard queue", WindowAsync);
         await Section("clipboard guard and final restore", () => ClipboardAsync((name, run) => Section(name, run, clipboard: true)));
         await Section("agent pipe sessions", PipeAsync);
@@ -86,6 +88,26 @@ internal static partial class WindowsTests
             WorkerJob.Stop(child.Kill, () => child.HasExited, ex => throw new Exception("stopping an exited child", ex));
         }
         finally { if (!child.HasExited) child.Kill(); }
+    }
+
+    private static async Task InterruptedJobAsync()
+    {
+        using var child = TestRun.StartChild("--job-child");
+        using var stop = new CancellationTokenSource();
+        Microsoft.Win32.SafeHandles.SafeFileHandle? job = null;
+        try
+        {
+            Check(await child.StandardOutput.ReadLineAsync().Bounded("worker ready") == "ready", "the worker is waiting");
+            Throws<OperationCanceledException>(() => ImageProcess.Attach(child,
+                ex => throw new Exception("worker termination failed", ex), stop.Token, process =>
+                {
+                    job = WorkerJob.Attach(process);
+                    stop.Cancel();
+                    return job;
+                }), "interrupted worker launch");
+            Check(job is { IsClosed: true }, "the native job handle closes even if launch is cancelled");
+        }
+        finally { job?.Dispose(); }
     }
 
     private static async Task WindowAsync()
@@ -153,7 +175,7 @@ internal static partial class WindowsTests
     }
 
     private static async Task HostedPasteAsync(ClipboardHost host, ClipboardSnapshot prior,
-        uint requested = ClipboardFormats.Unicode, bool allowMismatch = false)
+        uint requested = ClipboardFormats.Unicode)
     {
         using var child = TestRun.StartChild("--reader-child");
         try
@@ -170,11 +192,6 @@ internal static partial class WindowsTests
             await child.WaitForExitAsync().Bounded("helper exit");
             Check(child.ExitCode == 0 && outcome is { Status: "restored", Delivery: "delivered" },
                 "the helper read the sensitive offer and the host recognized its rendered generation");
-        }
-        catch (PasteRefusedException ex) when (allowMismatch && ex is
-            { Reason: PasteRefusal.ClipboardChanged, Cleanup: SettleResult.Done })
-        {
-            Console.WriteLine($"[clipboard] Hosted refusal requested={requested} cleanup={ex.Cleanup}");
         }
         finally { if (!child.HasExited) child.Kill(); }
     }
@@ -210,10 +227,11 @@ internal static partial class WindowsTests
     private static async Task ClipboardAsync(Func<string, Func<Task>, Task> section)
     {
         var failures = new ConcurrentQueue<Exception>();
-        ClipboardHost Host()
+        ClipboardHost Host(out Problems problems)
         {
             var window = new ClipboardWindow(failures.Enqueue);
-            return new(window, new Problems(TimeProvider.System), TimeProvider.System, failures.Enqueue, () => false)
+            problems = new Problems(TimeProvider.System);
+            return new(window, problems, TimeProvider.System, failures.Enqueue, () => false)
             {
                 Trace = (operation, placement) => Trace(window, operation, placement)
             };
@@ -221,14 +239,24 @@ internal static partial class WindowsTests
 
         // Give each section independent owners, pending cleanups and synthetic inputs.
         // A failed offer must never become the next section's prior clipboard.
-        Task Test(string name, Func<ClipboardHost, ClipboardHost, Task> test) => section(name, async () =>
+        Task Test(string name, Func<ClipboardHost, ClipboardHost, Task> test, bool checkProblems = false) => section(name, async () =>
         {
-            using var host = Host();
-            using var reader = Host();
-            await test(host, reader);
+            Problems hostProblems, readerProblems;
+            using (var host = Host(out hostProblems))
+            using (var reader = Host(out readerProblems))
+                await test(host, reader);
+            if (checkProblems)
+            {
+                Check(hostProblems.Current.Count == 0, "unexpected host problems: " + string.Join(",", hostProblems.Current.Select(p => p.Key)));
+                Check(readerProblems.Current.Count == 0, "unexpected reader problems: " + string.Join(",", readerProblems.Current.Select(p => p.Key)));
+            }
         });
 
-        using var guard = Host();
+        Task Synthesis(string name, Func<ClipboardData> prepare, bool foreign = false,
+            uint requested = ClipboardFormats.Unicode) =>
+            Test(name, (host, reader) => SynthesisAsync(host, reader, prepare(), foreign, requested), checkProblems: true);
+
+        using var guard = Host(out _);
         var original = await guard.SnapshotAsync(Budget, default).Bounded();
         if (original.Unrestorable != null)
         {
@@ -247,18 +275,16 @@ internal static partial class WindowsTests
             });
             await Test("hosted paste and protected restore", HostedRestoreAsync);
             await Test("delayed bitmap", BitmapAsync);
-            await Test("eager PNG and CF_DIBV5 restore", (host, reader) =>
-                SynthesisAsync(host, reader, Picture(), foreign: false));
-            await Test("foreign paletted CF_DIB restore", (host, reader) =>
-                SynthesisAsync(host, reader, Paletted(), foreign: true));
-            await Test("foreign CF_ENHMETAFILE restore", (host, reader) =>
-                SynthesisAsync(host, reader, Metafile(), foreign: true));
+            await Synthesis("eager PNG and CF_DIBV5 restore", Picture);
+            await Synthesis("foreign paletted CF_DIB restore", Paletted, foreign: true);
+            await Synthesis("own paletted CF_DIB-only copy and restore", Paletted);
+            await Synthesis("foreign CF_ENHMETAFILE restore", Metafile, foreign: true);
             foreach (var (name, format) in new[] { ("CF_TEXT", Ansi), ("CF_DIB", ClipboardFormats.Dib), ("CF_BITMAP", Bitmap) })
-                await Test($"helper reads synthesized {name}", (host, reader) =>
-                    SynthesisAsync(host, reader, Text("prior"), foreign: false, requested: format));
+                await Synthesis($"helper reads synthesized {name}", () => Text("prior"), requested: format);
             await Test("early reader", EarlyAsync);
             await Test("late reader", LateAsync);
             await Test("held reader and pending cleanup", HeldAsync);
+            await section("late destroy notification", LateDestroyAsync);
             await Test("fallback and session lock", FallbackAsync);
             await Test("concealed copy and supersession", ConcealedAsync);
             await Test("capture image budgets", CaptureImageAsync);
@@ -309,6 +335,26 @@ internal static partial class WindowsTests
             Check(await host.SettleAsync(offer, Settlement.Restore, Budget).Bounded() == SettleResult.Done, "bitmap paste restores");
         }
         finally { offer.Release(); }
+    }
+
+    [DllImport("user32", ExactSpelling = true)]
+    private static extern nint SendMessageTimeoutW(nint window, uint message, nuint wParam, nint lParam,
+        uint flags, uint milliseconds, out nuint result);
+
+    private static async Task LateDestroyAsync()
+    {
+        var failures = new ConcurrentQueue<Exception>();
+        var window = new ClipboardWindow(failures.Enqueue);
+        using var host = new ClipboardHost(window, new Problems(TimeProvider.System), TimeProvider.System, failures.Enqueue, () => false);
+        await host.CopyAsync(Text("first"), false, null, default).Bounded();
+        await host.CopyAsync(Text("concealed"), true, null, default).Bounded();
+        // Force a late notification on our own test HWND without relying on OS scheduling.
+        const uint DestroyClipboard = 0x0307;
+        Check(SendMessageTimeoutW(window.Handle, DestroyClipboard, 0, 0, 0, (uint)TestRun.Limit.TotalMilliseconds, out _) != 0,
+            "the clipboard window handled the late destroy notification");
+        await host.RevokeAsync().Bounded();
+        Check((await host.SnapshotAsync(Budget, default).Bounded()).Data.Formats.Count == 0 && failures.IsEmpty,
+            "a stale destroy message cannot prevent clearing a newer concealed copy");
     }
 
     private static async Task ConcealedAsync(ClipboardHost host, ClipboardHost reader)

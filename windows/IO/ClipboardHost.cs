@@ -25,7 +25,7 @@ internal sealed class ClipboardWriteException(bool emptied, Exception inner) : I
 // back on failure) happens within one opening of the clipboard.
 //
 // Acting on a placement requires the exact generation. Cleanup requires the same live placement
-// and window: EmptyClipboard sends WM_DESTROYCLIPBOARD even when the next owner is the same HWND.
+// and window. Each successful EmptyClipboard retires our previous placement, even on the same HWND.
 // An unexpected conversion or a format added without emptying must not strand protected bytes.
 //
 // Cleanup that another app blocks (it holds the clipboard open) is not given up: it stays pending,
@@ -118,7 +118,7 @@ internal sealed class ClipboardHost : IDisposable
         uint observed = system.Sequence;
         if (placement.Generation == before && Held(placement))
             ConfirmConversions(placement, formats, observed);
-        Trace?.Invoke($"CloseClipboard before={before} after={observed}", placement);
+        Trace?.Invoke($"CloseClipboard before={before} after={observed} delta={unchecked(observed - before)}", placement);
     }
 
     private void ConfirmConversions(Placed placement, HashSet<uint> formats, uint observed)
@@ -165,14 +165,16 @@ internal sealed class ClipboardHost : IDisposable
     private bool Held(Placed placed) => system.Owner == placed && !placed.Gone && system.Owned;
 
     // Replace the clipboard with formats owned by next. Clipboard thread, clipboard open. The
-    // previous owner learns it is gone through WM_DESTROYCLIPBOARD inside EmptyClipboard; when
-    // emptying fails nothing changed, the previous owner included.
+    // exact predecessor is displaced on success, regardless of notification timing.
+    // When emptying fails nothing changed, the previous owner included.
     private void Write(IEnumerable<(uint Format, byte[]? Data)> formats, Placed? next, Action? check = null)
     {
         var supplied = new HashSet<uint>();
         check?.Invoke();
+        var previous = system.Owner;
         try { system.Empty(); }
         catch (Win32Exception ex) { throw new ClipboardWriteException(emptied: false, ex); }
+        previous?.Destroyed();
         system.Owner = next;
         try
         {
@@ -384,6 +386,24 @@ internal sealed class ClipboardHost : IDisposable
         return result;
     }
 
+    // The window cannot service retries or expiry timers once destruction starts.
+    // Clipboard thread, clipboard open. Only an ordinary snapshot can outlive it.
+    private void SettleOnClose(Offer offer)
+    {
+        var settlement = offer.Prior is { Unrestorable: null, ConcealedUntil: null }
+            ? Settlement.Restore : Settlement.Clear;
+        if (Settle(offer, settlement) == SettleResult.Pending) FailedOnClose(offer);
+    }
+
+    private void FailedOnClose(Offer offer)
+    {
+        offer.Invalidated = true;
+        offer.Finish(SettleResult.Failed);
+        problems.Report(RestoreProblem, CoreCode.Error,
+            "Draupnir could not restore or clear the clipboard while closing. Check the clipboard before pasting.",
+            problems.Dismiss(RestoreProblem));
+    }
+
     // Keep the offer's buffers until a later attempt settles it.
     private SettleResult DeferSettle(Offer offer, Settlement settlement)
     {
@@ -400,6 +420,7 @@ internal sealed class ClipboardHost : IDisposable
         var result = SettleResult.Superseded;
         if (Held(placement))
         {
+            Trace?.Invoke($"Settle {settlement}", placement);
             if (system.Sequence != placement.Generation) ReportChange(placement);
             result = Replace(offer, settlement);
         }
@@ -689,8 +710,7 @@ internal sealed class ClipboardHost : IDisposable
         {
             bool settled = ResolvePending();
             if (system.Owner is Copied { Expires: not null } copy && !ClearIfHeld(copy)) return false;
-            if (system.Owner is Offer offer && Held(offer))
-                return RollBack(offer) != SettleResult.Pending;
+            if (system.Owner is Offer offer && Held(offer)) SettleOnClose(offer);
             return settled;
         }, TimeSpan.FromSeconds(2), CancellationToken.None));
         try
@@ -832,11 +852,15 @@ internal sealed class ClipboardHost : IDisposable
         public override void RenderAll()
         {
             var system = host.system;
-            if (!system.TryOpen()) throw new ClipboardBusyException();
+            if (!system.TryOpen())
+            {
+                if (host.Held(this)) host.FailedOnClose(this);
+                return;
+            }
             try
             {
                 if (!host.Held(this)) return;
-                if (Sensitive || Invalidated || !host.Ours(this)) host.RollBack(this);
+                if (Sensitive || Invalidated || !host.Ours(this)) host.SettleOnClose(this);
                 else foreach (var (format, data) in Payload.Formats) system.Set(format, data);
             }
             finally { host.Close(); }

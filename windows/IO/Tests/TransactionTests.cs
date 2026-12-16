@@ -44,12 +44,12 @@ internal static class TransactionTests
         internal readonly Target Target;
         internal readonly PasteFlow Flow;
         internal int Failures, Stuck;
-        internal Fixture()
+        internal Fixture(Action<string, ClipboardHost.Placed>? trace = null)
         {
             Board.Foreign(1);
             Target = new(Board);
             Problems = new(Clock);
-            Host = new(Board, Problems, Clock, _ => Failures++, () => Board.Excluded);
+            Host = new(Board, Problems, Clock, _ => Failures++, () => Board.Excluded) { Trace = trace };
             Flow = new(Host, Clock, () => Stuck++);
         }
         internal Task<ClipboardSnapshot> Snapshot() => Host.SnapshotAsync(TimeSpan.FromSeconds(1), default);
@@ -66,8 +66,10 @@ internal static class TransactionTests
     {
         await TestRun.Portable(nameof(FormatQueryRace), FormatQueryRace);
         await TestRun.Portable(nameof(SynthesisMismatch), SynthesisMismatch);
+        await TestRun.Portable(nameof(UnverifiedPlacement), UnverifiedPlacement);
         await TestRun.Portable(nameof(RestoredConversions), RestoredConversions);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
+        await TestRun.Portable(nameof(DestroyNotifications), DestroyNotifications);
         await TestRun.Portable(nameof(Generations), Generations);
         await TestRun.Portable(nameof(Faults), Faults);
         await TestRun.Portable(nameof(ExplicitCopy), ExplicitCopy);
@@ -75,6 +77,7 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(HumanSessionAsync), HumanSessionAsync);
         await TestRun.Portable(nameof(Protection), Protection);
         await TestRun.Portable(nameof(Rendering), Rendering);
+        await TestRun.Portable(nameof(FinalSettlement), FinalSettlement);
         await TestRun.Portable(nameof(Cleanup), Cleanup);
         await TestRun.Portable(nameof(Fallback), Fallback);
         await TestRun.Portable(nameof(DestructivePaste), DestructivePaste);
@@ -252,14 +255,64 @@ internal static class TransactionTests
         }
     }
 
+    private static async Task UnverifiedPlacement()
+    {
+        foreach (bool quit in new[] { false, true })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), sensitive: false);
+            try
+            {
+                f.Board.SkipTextConversions = true;
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                Check(offer.Unverified && offer.Generation == f.Board.Sequence && !offer.Invalidated,
+                    "the zero-delta offer has matching sequence numbers but missing formats");
+                Check(!f.Host.Current(offer), "the input thread independently rejects an unverified generation");
+                Check(!await f.Host.ArmAsync(offer, default), "the clipboard thread refuses to arm an unverified generation");
+                Check(f.Board.Request(88) == null && !offer.ReadEarly,
+                    "an unverified ordinary offer cannot render even without the sensitive early-read guard");
+
+                f.Board.SkipTextConversions = false;
+                if (quit) f.Host.Dispose();
+                else offer.RenderAll();
+                Check(offer.Result == SettleResult.Done && f.Board.Text == 1, "final cleanup restores even an unverified ordinary offer");
+                if (!quit) Check((await f.Snapshot()).Unrestorable == null,
+                    "render-all verifies the restored placement after close-time conversions");
+            }
+            finally { offer.Release(); }
+        }
+
+        using var copy = new Fixture();
+        copy.Board.SkipTextConversions = true;
+        await copy.Host.CopyAsync(Payload(), true, null, default);
+        Check((await copy.Snapshot()).Unrestorable != null && copy.Board.Reads.Count == 0,
+            "a concealed copy without verified conversions does not bypass snapshot protection");
+
+        using var amended = new Fixture();
+        await amended.Host.CopyAsync(Payload(), true, null, default);
+        Check(amended.Problems.Current.Count == 0, "the original concealed copy verified");
+        amended.Board.Amend(0xC456, 3);
+        await ExpireCopyAsync(amended);
+        Check(amended.Board.Data.Count == 0 && amended.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+            "expiry warns about an amendment made after a verified close");
+    }
+
     private static async Task RestoredConversions()
     {
         foreach (var (source, alias) in new[] { (ClipboardFormats.Dib, 2u), (ClipboardFormats.EnhancedMetafile, 3u) })
         {
-            using var f = new Fixture();
+            uint? settling = null, rendered = null;
+            using var f = new Fixture((_, placement) =>
+            {
+                if (placement is ClipboardHost.Offer { Armed: true, Invalidated: true, Gone: false })
+                    settling = placement.Generation;
+            });
+            f.Board.AdvanceOnRender = true;
+            f.Target.AfterSend = () => rendered = f.Board.Sequence;
             f.Board.Data.Clear();
             f.Board.Data[source] = [42];
             Check(await f.Run() is { Delivered: true, Status: "restored" }, "paste over a foreign graphic restores");
+            Check(settling != null && settling == rendered, "trace observes the live rendered generation before restoration");
             Check(f.Board.Data[source] is [42] && f.Board.Data.ContainsKey(alias) &&
                 f.Board.Writes.All(write => write.Format != alias) && f.Board.Text == null,
                 "restore writes graphic data and Windows supplies the corresponding GDI handle");
@@ -326,6 +379,49 @@ internal static class TransactionTests
             Check(!f.Target.Sent && f.Board.Text == 1 && f.Problems.Current.Single().Key == ClipboardHost.RestoreProblem,
                 "adding or rewriting a format without emptying blocks input but leaves the offer ours to restore");
         }
+    }
+
+    private static async Task DestroyNotifications()
+    {
+        foreach (var cleanup in new[] { "lock", "expiry", "quit" })
+        {
+            using var f = new Fixture();
+            await f.Host.CopyAsync(Payload(), false, null, default);
+            var first = (ClipboardHost.Placed)f.Board.Owner!;
+            f.Board.Foreign(7, delayDestroy: true);
+            await f.Host.CopyAsync(Payload(), true, null, default);
+            var secret = (ClipboardHost.Placed)f.Board.Owner!;
+            f.Board.DeliverDestroy();
+            if (cleanup == "lock") await f.Host.RevokeAsync();
+            else if (cleanup == "expiry") await ExpireCopyAsync(f);
+            else f.Host.Dispose();
+            Check(f.Board.Data.Count == 0 && f.Board.Owner == null && first.Gone && secret.Gone,
+                $"a late destroy notification leaves the new concealed copy eligible for {cleanup}");
+        }
+
+        using var same = new Fixture();
+        await same.Host.CopyAsync(Payload(), false, null, default);
+        var previous = (ClipboardHost.Placed)same.Board.Owner!;
+        same.Board.Fail = (_, format) => format == 0;
+        await Reject<PasteRefusedException>(() => same.Host.CopyAsync(Payload(), false, null, default));
+        Check(!previous.Gone && same.Board.Owner == previous, "a failed empty leaves the original placement alive");
+        same.Board.Fail = null;
+        await same.Host.CopyAsync(Payload(), true, null, default);
+        var next = (ClipboardHost.Placed)same.Board.Owner!;
+        same.Board.DeliverDestroy();
+        Check(previous.Gone && !next.Gone, "same-window replacement retires just the original placement");
+        same.Board.Foreign(9, delayDestroy: true);
+        same.Board.DeliverDestroy();
+        await same.Host.RevokeAsync();
+        Check(next.Gone && same.Board.Text == 9, "a foreign empty retires the displaced copy and preserves its replacement");
+
+        using var partial = new Fixture();
+        partial.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
+        Check((await partial.Run()).Status == "restore_failed", "the partial restoration is awaiting cleanup");
+        partial.Board.DeliverDestroy();
+        partial.Board.Fail = null;
+        Check((await partial.Snapshot()).Unrestorable == null && partial.Board.Text == 1,
+            "a stale destroy cannot disown the partial placement before retry");
     }
 
     private static async Task Generations()
@@ -416,6 +512,7 @@ internal static class TransactionTests
             catch (PasteRefusedException ex) { Check(ex.CleanupFailed, "a blocked clear remains visible"); }
             busy.Board.Fail = null;
             if (superseded) busy.Board.Foreign(7);
+            else busy.Board.Amend(0xC456, 3);
             await busy.Snapshot();
             Check(superseded ? busy.Board.Text == 7 : busy.Board.Data.Count == 0,
                 "a deferred clear only removes the partial copy it owns");
@@ -620,6 +717,47 @@ internal static class TransactionTests
         f.Board.AfterPublish = () => f.Board.Owner!.RenderAll();
         await Reject<PasteRefusedException>(() => f.Run());
         Check(f.Board.Text == 1, "closing restores the snapshot without persisting sensitive bytes");
+    }
+
+    private static async Task FinalSettlement()
+    {
+        using var timed = new Fixture();
+        await timed.Host.CopyAsync(Payload(), true, null, default);
+        var overSecret = timed.Host.Prepare(await timed.Snapshot(), Payload(), true);
+        try
+        {
+            await timed.Host.PublishAsync(overSecret, DateTimeOffset.MaxValue, default);
+            Check(!overSecret.Revoked && overSecret.Prior.ConcealedUntil > timed.Clock.Now,
+                "the window can close without prior revocation");
+            overSecret.RenderAll();
+            Check(overSecret.Result == SettleResult.Cleared && timed.Board.Data.Count == 0 && timed.Board.Owner == null,
+                "a disappearing window cannot restore a timed copy that it can no longer clear");
+        }
+        finally { overSecret.Release(); }
+
+        foreach (var closing in new[] { "render", "busy", "dispose" })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), true);
+            byte[] secret = offer.Payload.Formats.First().Data, prior = offer.Prior.Data.Formats.First().Data;
+            try
+            {
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                f.Board.Fail = (_, format) => format == 0;
+                f.Board.Busy = closing == "busy";
+                if (closing == "dispose") f.Host.Dispose();
+                else offer.RenderAll();
+            }
+            finally
+            {
+                f.Board.Busy = false;
+                offer.Release();
+            }
+            Check(secret[0] == 0 && prior[0] == 0 && offer.Result == SettleResult.Failed,
+                $"a failed final {closing} cannot retain either buffer");
+            Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                $"a failed final {closing} reports a permanent problem without scheduling retries");
+        }
     }
 
     private static async Task Cleanup()
