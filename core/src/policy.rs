@@ -16,11 +16,8 @@ use base64::{
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
 use pulldown_cmark::{Event, Parser, TagEnd};
-#[cfg(not(test))]
 use regex::Regex;
 use std::{borrow::Cow, sync::LazyLock};
-#[cfg(test)]
-use tests::CountedRegex as Regex;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 /// How a clip may be stored and shared. Ordered from least to most restricted
@@ -78,8 +75,6 @@ pub fn signature(text: &str) -> bool {
 /// selectors 15/16 and zero-width joiners survive only inside emoji sequences,
 /// where they are visible as part of a single glyph.
 pub fn visible(text: &str) -> String {
-    #[cfg(test)]
-    tests::scanned(text.len());
     let mut out = String::with_capacity(text.len());
     let mut kept: Option<char> = None;
     let mut chars = text.chars().peekable();
@@ -165,8 +160,6 @@ fn pictographic(c: char) -> bool {
 /// The text the detector inspects: visible characters only, with fullwidth
 /// ASCII forms folded so `ｐａｓｓｗｏｒｄ：` reads as `password:`.
 fn normalized(text: &str) -> Cow<'_, str> {
-    #[cfg(test)]
-    tests::scanned(text.len());
     // Large RTF and HTML representations are often already plain ASCII.
     if text
         .bytes()
@@ -389,15 +382,6 @@ fn bearer(text: &str) -> bool {
 /// `f(password=password)`) is not a credential, and neither is a pagination
 /// cursor (`nextPageToken=2`).
 fn assignment(text: &str) -> Class {
-    scan_assignments(text, |_bytes| {
-        #[cfg(test)]
-        tests::scanned(_bytes);
-    })
-}
-
-/// Report matched spans and the lookaround outside those spans. The
-/// production caller has no counter and the callback compiles away.
-fn scan_assignments(text: &str, mut scanned: impl FnMut(usize)) -> Class {
     let mut verdict = Class::Ordinary;
     // The current line's end and whether the line ends a statement (`…;`),
     // found once per line so that many assignments on one long line stay
@@ -405,7 +389,6 @@ fn scan_assignments(text: &str, mut scanned: impl FnMut(usize)) -> Class {
     let mut line_end = 0;
     let mut statement_line = false;
     for found in ASSIGNMENT.captures_iter(text) {
-        scanned(found[0].len());
         let key = &found["key"];
         let value = &found["value"];
         // `:=` is an assignment; `==`, `===` and `= =` are comparisons.
@@ -443,11 +426,11 @@ fn scan_assignments(text: &str, mut scanned: impl FnMut(usize)) -> Class {
         }
         if let Some(inner) = quoted(value) {
             // `"Bearer " + token`: the literal only starts an expression.
-            if placeholder(inner) || same_word(inner, key) || version(inner) || {
-                let suffix = rest.trim_start();
-                scanned(rest.len() - suffix.len());
-                suffix.starts_with('+')
-            } {
+            if placeholder(inner)
+                || same_word(inner, key)
+                || version(inner)
+                || rest.trim_start().starts_with('+')
+            {
                 continue;
             }
             if inner.contains(char::is_whitespace) {
@@ -476,9 +459,7 @@ fn scan_assignments(text: &str, mut scanned: impl FnMut(usize)) -> Class {
             let literal_context = at_line_start || preceding == Some(';');
             if line_end < value_end {
                 line_end = rest.find('\n').map_or(text.len(), |i| value_end + i);
-                let trimmed = text[..line_end].trim_end();
-                scanned(line_end - value_end + line_end - trimmed.len());
-                statement_line = trimmed.ends_with(';');
+                statement_line = text[..line_end].trim_end().ends_with(';');
             }
             // `token = parent2;`, `token = a ? b : c;` and `token = !other`:
             // in code, credentials are quoted.
@@ -508,7 +489,6 @@ fn scan_assignments(text: &str, mut scanned: impl FnMut(usize)) -> Class {
             // (`{user: demo, password: …}`) hold literals. In braces a plain
             // identifier is a variable (`{ token: token2 }`).
             let prefix = text[..key_start].trim_end_matches([' ', '\t']);
-            scanned(key_start - prefix.len());
             let before = prefix.chars().next_back();
             let literal_context = at_line_start
                 || matches!(before, Some('"' | '\''))
@@ -872,8 +852,6 @@ static CARD: LazyLock<Regex> =
 /// above `QFXgNnV9ghYO3P`). A token on its own line is at most `Private`:
 /// lines of code and data are often single tokens.
 fn lone_tokens(text: &str) -> Class {
-    #[cfg(test)]
-    tests::scanned(text.len());
     let clip = text.trim();
     if clip.is_empty() || clip.len() > WHOLE_CLIP_MAX {
         return Class::Ordinary;
@@ -1134,8 +1112,6 @@ fn class_count(text: &str) -> usize {
 
 /// Shannon entropy in bits per byte.
 fn entropy(text: &str) -> f64 {
-    #[cfg(test)]
-    tests::scanned(text.len());
     let mut counts = [0u32; 256];
     for c in text.bytes() {
         counts[usize::from(c)] += 1;
@@ -1200,8 +1176,6 @@ fn common_pair(first: u8, second: u8) -> bool {
 /// pair per three letters. `Authentication` and `two` pass; `QFXg` and `kfjdh`
 /// do not.
 fn wordlike(atom: &str) -> bool {
-    #[cfg(test)]
-    tests::scanned(atom.len());
     let letters = atom.as_bytes();
     letters.len() >= 3
         && letters.iter().all(u8::is_ascii_alphabetic)
@@ -1244,8 +1218,6 @@ fn letter_atoms(text: &str) -> Vec<&str> {
 /// off by separators (`is`, `of`, `le`) are ignored, unless password symbols
 /// separate them.
 fn identifier_ish(token: &str) -> bool {
-    #[cfg(test)]
-    tests::scanned(token.len());
     let separated = token
         .bytes()
         .all(|c| c.is_ascii_alphanumeric() || b"_-./:\\".contains(&c));
@@ -1320,49 +1292,6 @@ pub fn strip(text: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use rand::{Rng, SeedableRng, rngs::StdRng};
-    use std::cell::Cell;
-
-    thread_local! {
-        static SCANNED: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(super) fn scanned(bytes: usize) {
-        SCANNED.set(SCANNED.get().saturating_add(bytes));
-    }
-
-    // Charge each search its whole input, even on an early hit. Iterator
-    // matches consume disjoint spans. Single captures are anchored (e.g.
-    // TYPED_LITERAL only looks at the start of the remaining line), so the
-    // whole suffix would be a false charge there.
-    pub(super) struct CountedRegex(regex::Regex);
-
-    impl CountedRegex {
-        pub(super) fn new(pattern: &str) -> Result<Self, regex::Error> {
-            regex::Regex::new(pattern).map(Self)
-        }
-
-        pub(super) fn is_match(&self, text: &str) -> bool {
-            scanned(text.len());
-            self.0.is_match(text)
-        }
-
-        pub(super) fn find_iter<'h>(&self, text: &'h str) -> regex::Matches<'_, 'h> {
-            scanned(text.len());
-            self.0.find_iter(text)
-        }
-
-        pub(super) fn captures_iter<'h>(&self, text: &'h str) -> regex::CaptureMatches<'_, 'h> {
-            scanned(text.len());
-            self.0.captures_iter(text)
-        }
-    }
-
-    impl std::ops::Deref for CountedRegex {
-        type Target = regex::Regex;
-        fn deref(&self) -> &Self::Target {
-            &self.0
-        }
-    }
 
     #[test]
     fn corpus() {
@@ -1763,85 +1692,172 @@ mod tests {
         );
     }
 
-    /// Bound the aggregate byte ranges handed to the scanners by *each*
-    /// entry point. Sixteen KiB still gives hundreds of potential restarts
-    /// even for the longest repeated string, well beyond the pass budget.
-    #[test]
-    fn large_clip_scans_are_bounded_by_input_size() {
-        const SIZE: usize = 16 * 1024;
-        let repeat = |part: &str| part.repeat(SIZE / part.len());
-        let mut rng = StdRng::seed_from_u64(1);
-        let base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let inputs = [
-            ("one random token", draw(&mut rng, base64, SIZE)),
-            ("short password tokens", repeat("Xk9#mPq2vL7n ")),
-            ("letters", repeat("a")),
-            ("unterminated quote", format!("password=\"{}", repeat("x"))),
-            ("repeated assignments", repeat("password=\"")),
-            ("type annotations", repeat("token: String = \"")),
-            ("spaced assignments", repeat("token = abc1 ")),
-            ("links", repeat("https://example.org/a1B2c3D4e5F6g7H8i9J0 ")),
-            ("userinfo prefixes", repeat("https://a:")),
-            ("command prefixes", repeat("mysql -u ")),
-            ("environment lines", repeat("SESSION_TIMEOUT=3600\n")),
-            ("JWT prefixes", repeat("eyJhbGciOi.")),
-            ("invisible and fullwidth", repeat("👨‍👩‍👧ｐａｓｓ\u{200b}")),
-        ];
-        let mut failures = Vec::new();
-        for (name, input) in inputs {
-            for (path, detect) in [
-                ("plain", classify as fn(&str) -> Class),
-                ("markup", classify_markup),
-            ] {
-                SCANNED.set(0);
-                detect(&input);
-                let bytes = SCANNED.get();
-                // Under twenty whole-input searches, plus normalization,
-                // assignment lookaround and per-match checks. The lower
-                // bound guards against accidentally disabling the counter.
-                let n = input.len();
-                if !(2 * n..=32 * n).contains(&bytes) {
-                    failures.push(format!("{path} / {name}: scanned {bytes} bytes for {n}"));
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-    }
+    #[cfg(any(
+        windows,
+        all(
+            target_pointer_width = "64",
+            any(target_os = "linux", target_vendor = "apple")
+        )
+    ))]
+    mod scaling {
+        use super::*;
 
-    /// Count work at the scanner itself so scheduler load cannot turn
-    /// linear work into a timing failure. A repeated suffix scan would
-    /// exceed this budget by orders of magnitude on the long lines.
-    #[test]
-    fn assignment_scan_is_bounded_by_input_size() {
-        const N: usize = 32 * 1024;
-        type Input = (&'static str, fn(usize) -> String);
-        let inputs: [Input; 5] = [
-            ("assignments before trailing spaces", |size| {
-                let half = "token = abc1 ".repeat(size / 26);
-                format!("{half}{}", " ".repeat(size / 2))
-            }),
-            ("assignment lines", |size| {
-                "token = abc1 \n".repeat(size / 14)
-            }),
-            ("flow mapping keys", |size| {
-                "{ token:\t value1, ".repeat(size / 19)
-            }),
-            ("query parameters", |size| {
-                "?nextPageToken=1&".repeat(size / 17)
-            }),
-            ("statements", |size| "token = abc1;".repeat(size / 13)),
-        ];
-        for (name, make) in inputs {
-            for size in [N, 4 * N] {
-                let input = make(size);
-                let mut scanned = 0;
-                scan_assignments(&input, |bytes| scanned += bytes);
+        #[cfg(unix)]
+        fn cpu() -> u64 {
+            #[cfg(target_vendor = "apple")]
+            type ClockId = u32;
+            #[cfg(target_os = "linux")]
+            type ClockId = i32;
+            const CLOCK_THREAD_CPUTIME_ID: ClockId =
+                if cfg!(target_vendor = "apple") { 16 } else { 3 };
+            #[repr(C)]
+            #[derive(Default)]
+            struct Timespec {
+                seconds: i64,
+                nanos: i64,
+            }
+            unsafe extern "C" {
+                fn clock_gettime(id: ClockId, out: *mut Timespec) -> i32;
+            }
+            let mut stamp = Timespec::default();
+            // SAFETY: On 64-bit Darwin and Linux both fields are 64-bit longs.
+            // The thread clock writes a single timespec to our live buffer.
+            let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut stamp) };
+            assert_eq!(
+                status,
+                0,
+                "clock_gettime: {}",
+                std::io::Error::last_os_error()
+            );
+            stamp.seconds as u64 * 1_000_000_000 + stamp.nanos as u64
+        }
+
+        // GetThreadTimes can be quantized to scheduler ticks. Compare cycle
+        // counts directly, without assuming any particular CPU frequency.
+        #[cfg(windows)]
+        fn cpu() -> u64 {
+            use std::ffi::c_void;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetCurrentThread() -> *mut c_void;
+                fn QueryThreadCycleTime(thread: *mut c_void, cycles: *mut u64) -> i32;
+            }
+            let mut cycles = 0;
+            // SAFETY: The current thread's pseudo-handle needs no close.
+            // The output pointer is valid for one ULONG64.
+            let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+            assert_ne!(
+                ok,
+                0,
+                "QueryThreadCycleTime: {}",
+                std::io::Error::last_os_error()
+            );
+            cycles
+        }
+
+        const BASE: usize = 2 * 1024;
+        const SCALE: usize = 16;
+
+        fn check(name: &str, plain: Class, make: impl Fn(usize) -> String) {
+            let small = make(BASE);
+            let large = make(BASE * SCALE);
+            for (path, detect, expected) in [
+                ("plain", classify as fn(&str) -> Class, plain),
+                ("markup", classify_markup, Class::Ordinary),
+            ] {
+                // Warm the regex caches. Every base case must stay non-secret,
+                // yet a credential in the last line must still be found.
+                assert_eq!(detect(&small), expected, "{path} / {name}");
+                assert_eq!(
+                    detect(&format!("{large}\npassword=\"Demo42!\"\n")),
+                    Class::Secret,
+                    "{path} / {name}"
+                );
+                let measure = |text: &str, repeats| {
+                    let before = cpu();
+                    for _ in 0..repeats {
+                        assert_eq!(
+                            detect(std::hint::black_box(text)),
+                            expected,
+                            "{path} / {name}"
+                        );
+                    }
+                    cpu()
+                        .checked_sub(before)
+                        .expect("thread CPU clock went backwards")
+                };
+                // Batch fast cases until comfortably above clock resolution
+                // (250 us on Unix, 250,000 cycles on Windows). Use exactly the
+                // same number of calls on both sides, including release builds.
+                let mut repeats = 1;
+                while measure(&small, repeats) < 250_000 {
+                    assert!(
+                        repeats < 4096,
+                        "{path} / {name}: thread CPU clock did not advance enough"
+                    );
+                    repeats *= 2;
+                }
+                let mut short = u64::MAX;
+                let mut long = u64::MAX;
+                for _ in 0..3 {
+                    short = short.min(measure(&small, repeats));
+                    long = long.min(measure(&large, repeats));
+                }
+                assert!(short > 0 && long > 0, "{path} / {name}: zero CPU sample");
+                let ratio = long as f64 / short as f64;
+                eprintln!("{path} / {name}: {ratio:.2}x");
+                // Linear work grows 16x and a full suffix rescan grows 256x.
+                // Allow for changes of core, cache behaviour and CPU frequency.
                 assert!(
-                    scanned > 0 && scanned <= 4 * input.len(),
-                    "{name}: scanned {scanned} bytes for {} bytes of input",
-                    input.len()
+                    ratio < 3.0 * SCALE as f64,
+                    "{path} / {name}: {ratio:.2}x CPU for {SCALE}x input ({short} to {long} ticks)"
                 );
             }
+        }
+
+        #[test]
+        fn large_clip_cpu_scales_with_input() {
+            // Pure letters make the signature searches particularly cheap.
+            // Use a longer run to expose even fast repeated substring scans.
+            check("letters", Class::Ordinary, |size| "a".repeat(4 * size));
+            for (name, pattern) in [
+                ("spaced assignments", "token = abc1 "),
+                ("type annotations", "token: String\n"),
+                // Near matches make a mistakenly multiline typed-literal
+                // regex search beyond the start of every remaining suffix.
+                ("unterminated typed literals", "token: String\n= \"\n"),
+                ("short password tokens", "Xk9#mPq2vL7n "),
+                ("repeated assignments", "password=\""),
+                ("links", "https://example.org/a1B2c3D4e5F6g7H8i9J0 "),
+                ("userinfo prefixes", "https://a:"),
+                ("command prefixes", "mysql -u "),
+                ("environment lines", "SESSION_TIMEOUT=3600\n"),
+                ("JWT prefixes", "eyJhbGciOi."),
+                ("invisible and fullwidth", "👨‍👩‍👧ｐａｓｓ\u{200b}"),
+                ("assignment lines", "token = abc1 \n"),
+                ("flow mapping keys", "{ token:\t value1, "),
+                ("query parameters", "?nextPageToken=1&"),
+                ("statements", "token = abc1;"),
+            ] {
+                check(name, Class::Ordinary, |size| {
+                    pattern.repeat(size / pattern.len())
+                });
+            }
+            check(
+                "assignments before trailing spaces",
+                Class::Ordinary,
+                |size| {
+                    let half = "token = abc1 ".repeat(size / 26);
+                    format!("{half}{}", " ".repeat(size / 2))
+                },
+            );
+            check("unterminated quote", Class::Ordinary, |size| {
+                format!("password=\"{}", "x".repeat(size))
+            });
+            check("one random token", Class::Private, |size| {
+                let base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                draw(&mut StdRng::seed_from_u64(1), base64, size)
+            });
         }
     }
 }
