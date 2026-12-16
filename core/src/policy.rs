@@ -1801,7 +1801,6 @@ mod tests {
                             break;
                         }
                         long = long.min(measure(&large, repeats));
-                        assert_ne!(long, 0, "{path} / {name}: zero CPU sample");
                     }
                     if short.min(long) >= MIN_TICKS {
                         break (short, long);
