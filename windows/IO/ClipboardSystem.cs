@@ -34,7 +34,8 @@ internal interface IClipboardSystem : IDisposable
 {
     // Raised on the clipboard thread after the clipboard changed.
     event Action? Changed;
-    // Last local placement, which can outlast ownership. Check Owned on use. Clipboard thread only.
+    // Last local placement. Written by the clipboard thread, readable during shutdown from any thread.
+    // Check Owned separately: a foreign copy can displace this placement at any time.
     IClipboardOwner? Owner { get; set; }
 
     // Run short clipboard work on the clipboard thread. The work does not start once token is
@@ -46,6 +47,8 @@ internal interface IClipboardSystem : IDisposable
     nint OwnerWindow { get; }
     // Whether this app's clipboard window owns the clipboard.
     bool Owned { get; }
+    // A failed format count cannot prove the clipboard is empty.
+    bool DefinitelyEmpty { get; }
     // Whether any app holds the clipboard open.
     bool InUse { get; }
     uint Register(string name);

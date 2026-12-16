@@ -26,7 +26,8 @@ internal sealed class ClipboardWindow : IClipboardSystem
     // Raised on the clipboard thread after the clipboard changed.
     public event Action? Changed;
     // The last placement by this window. Check Owned for live ownership.
-    public IClipboardOwner? Owner { get; set; }
+    private volatile IClipboardOwner? owner;
+    public IClipboardOwner? Owner { get => owner; set => owner = value; }
     internal nint Handle { get; }
 
     internal ClipboardWindow(Action<Exception> failed)
@@ -80,6 +81,7 @@ internal sealed class ClipboardWindow : IClipboardSystem
     public uint Sequence => NativeClipboard.Sequence;
     public nint OwnerWindow => NativeClipboard.Owner;
     public bool Owned => NativeClipboard.Owner == Handle;
+    public bool DefinitelyEmpty => NativeClipboard.DefinitelyEmpty;
     public bool InUse => NativeClipboard.InUse;
     public uint Register(string name) => NativeClipboard.Register(name);
     public uint[] FormatIds() => NativeClipboard.FormatIds();

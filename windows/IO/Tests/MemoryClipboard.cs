@@ -8,7 +8,7 @@ using static Draupnir.Tests.Expect;
 
 namespace Draupnir.Tests;
 
-// No callbacks race the test thread. Each interleaving is driven at a particular API boundary.
+// Tests drive each interleaving at an API boundary. Some also supply a dedicated clipboard queue.
 internal sealed class MemoryClipboard : IClipboardSystem
 {
     private readonly Dictionary<string, uint> registered = [];
@@ -24,9 +24,17 @@ internal sealed class MemoryClipboard : IClipboardSystem
     private bool opened, written;
 
     public event Action? Changed;
-    public IClipboardOwner? Owner { get; set; }
-    public nint OwnerWindow => Owned ? 1 : 2;
-    public bool Owned { get; private set; }
+    private volatile IClipboardOwner? owner;
+    public IClipboardOwner? Owner { get => owner; set => owner = value; }
+    public nint OwnerWindow { get; private set; }
+    public bool Owned => OwnerWindow == 1;
+    public bool DefinitelyEmpty => Data.Count == 0;
+
+    internal void LoseOwner()
+    {
+        OwnerWindow = 0;
+        Stopped = true;
+    }
     internal Action? CheckingOpen, Opening;
     public bool InUse
     {
@@ -43,8 +51,12 @@ internal sealed class MemoryClipboard : IClipboardSystem
         return registered[name];
     }
 
+    internal ClipboardQueue? Queue;
+    internal CancellationToken LastToken { get; private set; }
     public Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token)
     {
+        LastToken = token;
+        if (Queue != null) return Queue.InvokeAsync(body, token);
         if (Stopped) throw new ClipboardStoppedException("pump stopped");
         token.ThrowIfCancellationRequested();
         if (FailedPosts > 0) { FailedPosts--; throw new Win32Exception(1816); }
@@ -96,7 +108,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
         Empties++;
         if (Fail?.Invoke(Empties, 0) == true) throw new Win32Exception(5);
         Data.Clear();
-        Owned = true;
+        OwnerWindow = 1;
         written = true;
         Sequence++;
     }
@@ -133,7 +145,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal void Foreign(byte value)
     {
         Check(!opened, "another app cannot replace an open clipboard");
-        Owned = false;
+        OwnerWindow = 2;
         Data.Clear();
         Data[13] = [value];
         Sequence++;
