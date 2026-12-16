@@ -77,6 +77,7 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(HumanSessionAsync), HumanSessionAsync);
         await TestRun.Portable(nameof(Protection), Protection);
         await TestRun.Portable(nameof(Rendering), Rendering);
+        await TestRun.Portable(nameof(RenderAll), RenderAll);
         await TestRun.Portable(nameof(FinalSettlement), FinalSettlement);
         await TestRun.Portable(nameof(PendingAtClose), PendingAtClose);
         await TestRun.Portable(nameof(Cleanup), Cleanup);
@@ -741,6 +742,54 @@ internal static class TransactionTests
         f.Board.AfterPublish = () => f.Board.Owner!.RenderAll();
         await Reject<PasteRefusedException>(() => f.Run());
         Check(f.Board.Text == 1, "closing restores the snapshot without persisting sensitive bytes");
+    }
+
+    private static async Task RenderAll()
+    {
+        foreach (bool withdrawn in new[] { false, true })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), sensitive: false);
+            try
+            {
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                offer.Invalidated = withdrawn;
+                offer.RenderAll();
+                if (withdrawn)
+                    Check(offer.Result == SettleResult.Done && f.Board.Text == 1 && !f.Board.Data.ContainsKey(0xC123),
+                        "closing over a withdrawn ordinary offer restores the prior data");
+                else
+                    Check(f.Board.Text == 2 && f.Board.Data[0xC123] is [4] && f.Board.Empties == 1,
+                        "closing renders every offered ordinary format without replacing the clipboard");
+            }
+            finally { offer.Release(); }
+        }
+
+        using var protectedCopy = new Fixture();
+        protectedCopy.Board.Excluded = true;
+        var sensitive = protectedCopy.Host.Prepare(await protectedCopy.Snapshot(), Payload(), true);
+        try
+        {
+            await protectedCopy.Host.PublishAsync(sensitive, DateTimeOffset.MaxValue, default);
+            sensitive.RenderAll();
+            Check(sensitive.Result == SettleResult.Cleared && protectedCopy.Board.Owner == null && protectedCopy.Board.Data.Count == 0,
+                "an unrestorable prior leaves no restored placement on the clipboard");
+        }
+        finally { sensitive.Release(); }
+
+        using var displaced = new Fixture();
+        var stale = displaced.Host.Prepare(await displaced.Snapshot(), Payload(), true);
+        try
+        {
+            await displaced.Host.PublishAsync(stale, DateTimeOffset.MaxValue, default);
+            displaced.Board.Foreign(7);
+            displaced.Board.Busy = true;
+            stale.RenderAll();
+            Check(stale.Result == SettleResult.Superseded && displaced.Board.Text == 7 &&
+                displaced.Failures == 0 && displaced.Problems.Current.Count == 0,
+                "a busy foreign clipboard needs no cleanup or warning");
+        }
+        finally { stale.Release(); }
     }
 
     private static async Task FinalSettlement()

@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -8,27 +9,58 @@ namespace Draupnir.Tests;
 
 internal static class ImageProcessTests
 {
+    private enum Launch { Success, AttachFailure, Stop }
     private enum Phase { Finish, Read, Write, Timeout, Failure }
 
     internal static async Task RunAsync()
     {
-        await TestRun.Portable(nameof(InterruptedLaunch), InterruptedLaunch);
+        foreach (var launch in Enum.GetValues<Launch>())
+            await TestRun.Portable($"worker attachment {launch}", () => AttachmentAsync(launch));
         foreach (var phase in Enum.GetValues<Phase>())
             await TestRun.Portable($"image worker {phase}", () => InterruptAsync(phase));
     }
 
-    private static void InterruptedLaunch()
+    private static async Task AttachmentAsync(Launch launch)
     {
         using var stop = new CancellationTokenSource();
+        // This stand-in cannot stop the child. Disposing it cannot mask a missing Kill.
         using var handle = new MemoryStream();
-        using var child = TestRun.StartChild("--image-blocked");
-        Throws<OperationCanceledException>(() => ImageProcess.Attach(child, ex => throw new Exception("worker termination failed", ex), stop.Token, _ =>
+        using var child = TestRun.StartChild(launch == Launch.Success ? "--image-failed" : "--image-blocked");
+        using var observer = Process.GetProcessById(child.Id);
+        var exited = observer.WaitForExitAsync();
+        try
         {
-            // Stop after acquiring a job, before the worker takes ownership.
-            stop.Cancel();
-            return handle;
-        }), "a stop during job attachment cancels launch");
-        Check(!handle.CanRead, "failed launch releases the job handle");
+            Check(await child.StandardOutput.ReadLineAsync().Bounded("worker ready") == "ready", "worker is alive before attachment");
+            ImageProcess Attach() => ImageProcess.Attach(child, ex => throw new Exception("worker termination failed", ex), stop.Token, _ =>
+            {
+                if (launch == Launch.AttachFailure) throw new IOException("job rejected");
+                if (launch == Launch.Stop) stop.Cancel();
+                return handle;
+            });
+
+            if (launch == Launch.Success)
+            {
+                using (Attach())
+                {
+                    Check(handle.CanRead && child.Id == observer.Id, "the running worker owns both resources");
+                    child.StandardInput.Close();
+                    await exited.Bounded("worker finished");
+                }
+            }
+            else if (launch == Launch.AttachFailure)
+                Throws<IOException>(() => Attach(), "job attachment failed");
+            else
+                Throws<OperationCanceledException>(() => Attach(), "a stop during job attachment cancels launch");
+
+            Throws<InvalidOperationException>(() => _ = child.Id, "the process object was disposed");
+            Check(handle.CanRead == (launch == Launch.AttachFailure), "only an acquired job handle is closed");
+            await exited.Bounded($"worker terminated after {launch}");
+        }
+        finally
+        {
+            if (!observer.HasExited) observer.Kill();
+            await exited.Bounded("worker cleanup");
+        }
     }
 
     private static async Task InterruptAsync(Phase phase)
