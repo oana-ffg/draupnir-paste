@@ -93,7 +93,8 @@ internal static class AgentBroker
             var pending = core(request.Line, () => Ended() ? SessionEnded() : null);
             reply = op == "paste-once" ? await pending : await pending.WaitAsync(left, clock, token);
         }
-        catch (TimeoutException) { return Failure(CoreCode.Expired, "The request timed out. Check Activity before retrying."); }
+        // The core may still run the request after this reply, so its outcome is unknown, not refused.
+        catch (TimeoutException) { return Failure(CoreCode.Error, "The request timed out and may still run. Check Activity before retrying."); }
         using var output = JsonDocument.Parse(reply);
         var result = output.RootElement;
         if (!result.TryGetProperty("inject", out var inject))

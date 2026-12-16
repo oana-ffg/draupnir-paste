@@ -19,12 +19,12 @@ For a paste, use `draupnir target --agent review` while the intended window is f
 
 ## Results and exit statuses
 
-The CLI prints the reply as one JSON object on stdout and diagnostics on stderr. Each request gets a fresh `requestId` and a deadline five seconds ahead, which also covers connection setup. The app refuses a request that reaches it after its deadline. Once sending starts, the CLI allows up to 10 seconds on macOS and 15 seconds on Windows, measured from the start of the request, for delivery, clipboard restoration and the reply. This does not extend the five-second request deadline. A native call can stall indefinitely on either platform. If the CLI has started sending and receives no complete result in time, it reports “outcome unknown” (exit 75). The CLI never resends a request.
+When the app replies, the CLI prints the reply as one JSON object on stdout. Diagnostics go to stderr; when nothing was sent, contact was lost or the command was unusable, stderr is the only output. Each request gets a fresh `requestId` and a deadline five seconds ahead, which also covers connection setup. The app refuses a request that reaches it after its deadline. Once sending starts, the CLI allows up to 10 seconds on macOS and 15 seconds on Windows, measured from the start of the request, for delivery, clipboard restoration and the reply. This does not extend the five-second request deadline. A native call can stall indefinitely on either platform. If the CLI has started sending and receives no complete result in time, it reports “outcome unknown” (exit 75). The CLI never resends a request.
 
 | exit | meaning |
 | --- | --- |
 | 0 | done (`ok:true`) |
-| 1 | refused or failed; nothing changed (`ok:false` with a definite `code`, an aborted paste, or nothing was sent) |
+| 1 | refused or failed; nothing was pasted or stored (`ok:false` with a definite `code`, an aborted paste, or nothing was sent). An aborted paste with `clipboard:"restore_failed"` could not put the previous clipboard back; on Windows the restore may still be pending. |
 | 2 | usage error: bad arguments, missing `--agent`, or unusable stdin |
 | 75 | outcome unknown: the request may have run (timeout after sending, lost contact, or an unclassified failure in the app) |
 
