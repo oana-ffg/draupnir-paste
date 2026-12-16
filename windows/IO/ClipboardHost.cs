@@ -46,7 +46,7 @@ internal sealed class ClipboardHost : IDisposable
     private readonly ClipboardProtection protection;
     // Queueing a cleanup cannot itself depend on PostMessage succeeding. Any thread can
     // register one, but only the clipboard thread can execute it, with the clipboard open.
-    private readonly List<(Func<bool> Retry, Offer? Offer)> pending = [];
+    private readonly List<(Func<bool> Retry, Placed? Placement)> pending = [];
     private int reportedCloseFailure;
     // Only the last write of this opening can gain synthesized formats at close.
     // A read-only opening must never revalidate an earlier placement.
@@ -404,20 +404,26 @@ internal sealed class ClipboardHost : IDisposable
     {
         lock (pending)
         {
-            if (pending.RemoveAll(entry => entry.Offer == offer) != 0 && pending.Count == 0)
+            if (pending.RemoveAll(entry => entry.Placement == offer) != 0 && pending.Count == 0)
                 problems.Clear(CleanupProblem);
             if (Abandon(offer)) ReportCloseFailure();
         }
     }
 
     // No open is required. Only a live placement can still need cleanup.
-    private bool Abandon(Offer offer)
+    private bool MayRemain(Placed placement) => !placement.Gone && system.Owned;
+
+    private bool Abandon(Placed? placement)
     {
+        // A failed revoke post targets the session, not a particular placement.
+        // The live placement is checked independently in the final drain.
+        if (placement == null) return false;
+        if (placement is not Offer offer) return MayRemain(placement);
         if (offer.Result != null) return false;
         offer.Invalidated = true;
-        bool displaced = (offer.Partial ?? offer).Gone || !system.Owned;
-        offer.Finish(displaced ? SettleResult.Superseded : SettleResult.Failed);
-        return !displaced;
+        bool remaining = MayRemain(offer.Partial ?? offer);
+        offer.Finish(remaining ? SettleResult.Failed : SettleResult.Superseded);
+        return remaining;
     }
 
     private void ReportCloseFailure(Exception? cause = null)
@@ -573,7 +579,7 @@ internal sealed class ClipboardHost : IDisposable
         }
 
         bool cleared = ClearIfHeld(copy);
-        if (!cleared) Defer(() => ClearIfHeld(copy));
+        if (!cleared) Defer(() => ClearIfHeld(copy), copy);
         problems.Report(RestoreProblem, CoreCode.Error, cleared
             ? "Copy stopped after replacing the previous clipboard. The clipboard was cleared."
             : "Copy stopped after replacing the previous clipboard. Check the clipboard before pasting.",
@@ -614,7 +620,7 @@ internal sealed class ClipboardHost : IDisposable
             finally { Close(); }
         }
         if (current is Offer waiting) DeferSettle(waiting, waiting.Prior.Unrestorable == null ? Settlement.Restore : Settlement.Clear);
-        else Defer(Clear);
+        else Defer(Clear, current);
         return false;
     }
 
@@ -630,7 +636,7 @@ internal sealed class ClipboardHost : IDisposable
             try { cleared = await LockedAsync(() => ClearIfHeld(copy), CopyBudget, stop.Token); }
             catch (ClipboardBusyException) { cleared = false; }
             catch (Win32Exception ex) { failed(ex); cleared = false; }
-            if (!cleared) Defer(() => ClearIfHeld(copy));
+            if (!cleared) Defer(() => ClearIfHeld(copy), copy);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested)
         {
@@ -660,18 +666,18 @@ internal sealed class ClipboardHost : IDisposable
         }
     }
 
-    private void Defer(Func<bool> cleanup, Offer? offer = null)
+    private void Defer(Func<bool> cleanup, Placed? placement = null)
     {
         lock (pending)
         {
             // A failed post can return after the final drain.
             if (drained)
             {
-                if (offer != null && Abandon(offer)) ReportCloseFailure();
+                if (Abandon(placement)) ReportCloseFailure();
                 return;
             }
-            if (offer?.Result != null) return;
-            pending.Add((cleanup, offer));
+            if (placement is Offer { Result: not null }) return;
+            pending.Add((cleanup, placement));
             problems.Report(CleanupProblem, CoreCode.Busy,
                 "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
             if (retrying || stop.IsCancellationRequested) return;
@@ -761,9 +767,10 @@ internal sealed class ClipboardHost : IDisposable
         {
             drained = true;
             // An explicit concealed copy can replace a deferred offer before its retry.
-            bool unresolved = !done && (pending.Count == 0 || system.Owner is Copied { Expires: not null } && system.Owned);
-            foreach (var (_, offer) in pending)
-                unresolved |= offer == null || Abandon(offer);
+            bool unresolved = !done && system.Owner is Placed live &&
+                live is Offer or Copied { Expires: not null } && MayRemain(live);
+            foreach (var (_, placement) in pending)
+                unresolved |= Abandon(placement);
             pending.Clear();
             problems.Clear(CleanupProblem);
             if (unresolved) ReportCloseFailure(error);

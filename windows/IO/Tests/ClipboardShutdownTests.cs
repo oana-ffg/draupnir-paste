@@ -10,6 +10,7 @@ internal static class ClipboardShutdownTests
     internal static async Task RunAsync()
     {
         await TestRun.Portable(nameof(ConcealedAtStop), ConcealedAtStop);
+        await TestRun.Portable(nameof(NoCleanupAtStop), NoCleanupAtStop);
     }
 
     private static ClipboardData Text(byte value) => new([(ClipboardFormats.Unicode, new[] { value })]);
@@ -61,5 +62,55 @@ internal static class ClipboardShutdownTests
                     old.Payload.Formats.Count == 0 && old.Prior.Data.Formats.Count == 0,
                     "the earlier offer ends independently of the live copy");
         }
+    }
+
+    private static async Task NoCleanupAtStop()
+    {
+        foreach (var placement in new[] { "foreign", "ordinary", "restored", "displaced", "replaced" })
+        {
+            using var f = new Fixture();
+            switch (placement)
+            {
+                case "ordinary":
+                    await f.Host.CopyAsync(Text(8), false, null, default);
+                    break;
+                case "restored":
+                    Check((await f.Run()).Status == "restored", "an ordinary snapshot is on the clipboard");
+                    break;
+                case "displaced":
+                case "replaced":
+                    await f.Host.CopyAsync(Text(9), true, null, default);
+                    f.Board.Busy = true;
+                    await f.Host.RevokeAsync();
+                    f.Board.Busy = false;
+                    Check(f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }], "the copy awaits cleanup");
+                    if (placement == "displaced") f.Board.Foreign(7);
+                    else await f.Host.CopyAsync(Text(8), false, null, default);
+                    break;
+            }
+            var before = f.Board.Sequence;
+            BusyStop(f);
+            Check(before == f.Board.Sequence && f.Problems.Current.Count == 0 && f.Failures == 0,
+                $"a busy clipboard with a {placement} placement has no cleanup failure");
+        }
+
+        using var partial = new Fixture();
+        partial.Board.Fail = (attempt, format) => attempt == 1 && format == 15 || attempt == 2 && format == 0;
+        await Reject<PasteRefusedException>(() => partial.Host.CopyAsync(new([(13, [1]), (15, [2])]), false, null, default));
+        int beforeStop = partial.Failures;
+        BusyStop(partial);
+        Check(partial.Board.Text == 1 && partial.Failures == beforeStop + 1 &&
+            partial.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+            "a live partial explicit copy still requires its deferred clear");
+
+        using var active = new Fixture();
+        var offer = await Publish(active);
+        try
+        {
+            BusyStop(active);
+            Check(active.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && active.Failures == 1,
+                "an offer still on the clipboard must be reported even without a pending entry");
+        }
+        finally { offer.Release(); }
     }
 }
