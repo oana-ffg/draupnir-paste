@@ -12,8 +12,23 @@ internal static class ImageProcessTests
 
     internal static async Task RunAsync()
     {
+        await TestRun.Portable(nameof(InterruptedLaunch), InterruptedLaunch);
         foreach (var phase in Enum.GetValues<Phase>())
             await TestRun.Portable($"image worker {phase}", () => InterruptAsync(phase));
+    }
+
+    private static void InterruptedLaunch()
+    {
+        using var stop = new CancellationTokenSource();
+        using var handle = new MemoryStream();
+        using var child = TestRun.StartChild("--image-blocked");
+        Throws<OperationCanceledException>(() => ImageProcess.Attach(child, ex => throw new Exception("worker termination failed", ex), stop.Token, _ =>
+        {
+            // Stop after acquiring a job, before the worker takes ownership.
+            stop.Cancel();
+            return handle;
+        }), "a stop during job attachment cancels launch");
+        Check(!handle.CanRead, "failed launch releases the job handle");
     }
 
     private static async Task InterruptAsync(Phase phase)

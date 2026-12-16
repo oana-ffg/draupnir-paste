@@ -78,13 +78,7 @@ internal static class ImageWorker
         start.Environment["OMP_THREAD_LIMIT"] = "1";
         start.Environment.Remove("TESSDATA_PREFIX");
         var process = Process.Start(start) ?? throw new IOException("The image worker did not start.");
-        try { return new ImageProcess(process, failed, stop, WorkerJob.Attach(process)); }
-        catch
-        {
-            WorkerJob.Stop(process.Kill, () => process.HasExited, failed);
-            process.Dispose();
-            throw;
-        }
+        return ImageProcess.Attach(process, failed, stop, WorkerJob.Attach);
     }
 
     // Child process only. No profile, clipboard, history key or temporary files.

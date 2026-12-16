@@ -39,6 +39,7 @@ internal static partial class WindowsTests
         }
 
         await Section("worker job", JobAsync);
+        await Section("interrupted worker job attachment", InterruptedJobAsync);
         await Section("window and clipboard queue", WindowAsync);
         await Section("clipboard guard and final restore", () => ClipboardAsync((name, run) => Section(name, run, clipboard: true)));
         await Section("agent pipe sessions", PipeAsync);
@@ -87,6 +88,26 @@ internal static partial class WindowsTests
             WorkerJob.Stop(child.Kill, () => child.HasExited, ex => throw new Exception("stopping an exited child", ex));
         }
         finally { if (!child.HasExited) child.Kill(); }
+    }
+
+    private static async Task InterruptedJobAsync()
+    {
+        using var child = TestRun.StartChild("--job-child");
+        using var stop = new CancellationTokenSource();
+        Microsoft.Win32.SafeHandles.SafeFileHandle? job = null;
+        try
+        {
+            Check(await child.StandardOutput.ReadLineAsync().Bounded("worker ready") == "ready", "the worker is waiting");
+            Throws<OperationCanceledException>(() => ImageProcess.Attach(child,
+                ex => throw new Exception("worker termination failed", ex), stop.Token, process =>
+                {
+                    job = WorkerJob.Attach(process);
+                    stop.Cancel();
+                    return job;
+                }), "interrupted worker launch");
+            Check(job is { IsClosed: true }, "the native job handle closes even if launch is cancelled");
+        }
+        finally { job?.Dispose(); }
     }
 
     private static async Task WindowAsync()
