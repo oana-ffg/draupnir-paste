@@ -1807,9 +1807,12 @@ mod tests {
                 let ratio = long as f64 / short as f64;
                 eprintln!("{path} / {name}: {ratio:.2}x");
                 // Linear work grows 16x and a full suffix rescan grows 256x.
-                // Allow for changes of core, cache behaviour and CPU frequency.
+                // The limit is their geometric mean, 64x: linear work measured
+                // up to 28x on a fully loaded machine (core changes, cache
+                // behaviour, CPU frequency), and the weakest quadratic
+                // regression tried against this test measured 115x.
                 assert!(
-                    ratio < 3.0 * SCALE as f64,
+                    ratio < 4.0 * SCALE as f64,
                     "{path} / {name}: {ratio:.2}x CPU for {SCALE}x input ({short} to {long} ticks)"
                 );
             }
