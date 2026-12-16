@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System;
 using System.Threading;
 using System.Threading.Tasks;
@@ -15,6 +16,8 @@ internal static class ClipboardShutdownTests
         foreach (var job in Enum.GetValues<Writer>())
             await TestRun.Portable($"Shutdown during {job}", () => BuffersInUse(job));
         await TestRun.Portable(nameof(LostWindow), LostWindow);
+        await TestRun.Portable(nameof(CloseTimeout), CloseTimeout);
+        await TestRun.Portable(nameof(DrainFailure), DrainFailure);
     }
 
     private static ClipboardData Text(byte value) => new([(ClipboardFormats.Unicode, new[] { value })]);
@@ -240,5 +243,55 @@ internal static class ClipboardShutdownTests
         copy.Host.Dispose();
         Check(copy.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && copy.Board.Text == 9,
             "a sequence change alone cannot dismiss a concealed copy after owner loss");
+    }
+
+    private static async Task CloseTimeout()
+    {
+        var board = new MemoryClipboard();
+        using var pump = new Pump(board);
+        var clock = new ManualClock();
+        var problems = new Problems(clock);
+        var failures = new ConcurrentQueue<(Exception Error, bool Cancelled)>();
+        using var host = new ClipboardHost(board, problems, clock,
+            ex => failures.Enqueue((ex, board.LastToken.IsCancellationRequested)), () => false);
+        await host.CopyAsync(Text(9), true, null, default).Bounded();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var stalled = pump.Queue.InvokeAsync(() =>
+        {
+            entered.SetResult();
+            return resume.Wait(TestRun.Limit);
+        }, default);
+        try
+        {
+            await entered.Task.Bounded("clipboard thread stalled before cleanup");
+            host.Dispose();
+            Check(failures.ToArray() is [(TimeoutException, false)] && board.LastToken.IsCancellationRequested &&
+                problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                "the timeout wins before cancellation releases the queued cleanup");
+        }
+        finally
+        {
+            resume.Set();
+            Check(await stalled.Bounded(), "the clipboard thread was released");
+        }
+        Check(board.Text == 9, "a cancelled cleanup did not start after the timeout");
+    }
+
+    private static async Task DrainFailure()
+    {
+        using var f = new Fixture();
+        var offer = await Deferred(f);
+        f.Board.Foreign(7);
+        f.Problems.Changed += () => throw new InvalidOperationException("test observer failed");
+        BusyStop(f);
+        Check(f.Failures == 1 && offer.Result == SettleResult.Superseded && offer.Payload.Formats.Count == 0,
+            "a drain observer failure reaches the error sink without escaping Dispose");
+
+        using var post = new Fixture();
+        post.Board.FailedPosts = 1;
+        post.Host.Dispose();
+        Check(post.Failures == 1 && post.Problems.Current.Count == 0,
+            "a failed final post is reported even without a placement to clear");
     }
 }

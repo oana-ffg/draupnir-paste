@@ -787,16 +787,21 @@ internal sealed class ClipboardHost : IDisposable
         if (stop.IsCancellationRequested) return;
         BeginShutdown();
         stop.Cancel();
-        // Keep the drain off the UI thread. A job already using the buffers
-        // must finish there before they can be released, even on timeout.
+        // Observe drain failures on the worker, even if the UI has stopped waiting.
         using var limit = new CancellationTokenSource();
         var token = limit.Token;
+        var drain = Task.Run(async () =>
+        {
+            try { await FinalCleanupAsync(token); }
+            catch (Exception ex) { failed(ex); }
+        });
         try
         {
-            if (!Task.Run(() => FinalCleanupAsync(token)).Wait(TimeSpan.FromSeconds(3)))
+            if (!drain.Wait(TimeSpan.FromSeconds(3)))
             {
-                limit.Cancel();
-                ReportCloseFailure(new TimeoutException("The final clipboard cleanup timed out."));
+                // Cancellation can immediately wake the drain with a less useful error.
+                try { ReportCloseFailure(new TimeoutException("The final clipboard cleanup timed out.")); }
+                finally { limit.Cancel(); }
             }
         }
         finally { system.Dispose(); }

@@ -52,8 +52,10 @@ internal sealed class MemoryClipboard : IClipboardSystem
     }
 
     internal ClipboardQueue? Queue;
+    internal CancellationToken LastToken { get; private set; }
     public Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token)
     {
+        LastToken = token;
         if (Queue != null) return Queue.InvokeAsync(body, token);
         if (Stopped) throw new ClipboardStoppedException("pump stopped");
         token.ThrowIfCancellationRequested();
