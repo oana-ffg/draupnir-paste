@@ -283,6 +283,7 @@ internal static partial class WindowsTests
             await Test("late reader", LateAsync);
             await Test("held reader and pending cleanup", HeldAsync);
             await Test("clipboard ownership changes", OwnershipAsync, checkProblems: true);
+            await Test("revocation after rendered offer release", ReleasedOfferAsync, checkProblems: true);
             await Test("fallback and session lock", FallbackAsync);
             await Test("concealed copy and supersession", ConcealedAsync);
             await Test("capture image budgets", CaptureImageAsync);
@@ -351,6 +352,23 @@ internal static partial class WindowsTests
             Check(await host.SettleAsync(offer, Settlement.Restore, Budget).Bounded() == SettleResult.Done, "bitmap paste restores");
         }
         finally { offer.Release(); }
+    }
+
+    private static async Task ReleasedOfferAsync(ClipboardHost host, ClipboardHost reader)
+    {
+        var offer = host.Prepare(await PreviousAsync(host), Text("released"), true);
+        try
+        {
+            await host.PublishAsync(offer, DateTimeOffset.MaxValue, default).Bounded();
+            Check(await host.ArmAsync(offer, default).Bounded(), "the offer is armed before release");
+            var read = await reader.LockedAsync(() => NativeClipboard.Read(ClipboardFormats.Unicode, 4096L), Budget, default).Bounded();
+            Check(read.Status == ReadStatus.Data && Content.DecodeText(read.Data!) == "released",
+                "the delayed text is on the clipboard before release");
+        }
+        finally { offer.Release(); }
+        await host.RevokeAsync().Bounded();
+        Check(offer.Result == SettleResult.Cleared && NativeClipboard.DefinitelyEmpty,
+            "revocation removes every format even after the caller wiped the offer");
     }
 
     private static async Task OwnershipAsync(ClipboardHost host, ClipboardHost reader)

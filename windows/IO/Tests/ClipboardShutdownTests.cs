@@ -21,6 +21,8 @@ internal static class ClipboardShutdownTests
         await TestRun.Portable(nameof(LateSettlement), LateSettlement);
         await TestRun.Portable(nameof(RetryAtClose), RetryAtClose);
         await TestRun.Portable(nameof(RenderAllAtClose), RenderAllAtClose);
+        foreach (var path in Enum.GetValues<ReleasedPath>())
+            await TestRun.Portable($"Released offer / {path}", () => ReleasedOffer(path));
         await TestRun.Portable(nameof(LateRevoke), LateRevoke);
     }
 
@@ -383,11 +385,84 @@ internal static class ClipboardShutdownTests
         finally { armed.Release(); }
     }
 
+    private enum ReleasedPath { Revoke, BusyRevoke, Replaced, Quit, RenderAll, FailedClear, DisplacedRetry }
+
+    private static async Task<ClipboardHost.Offer> Rendered(Fixture f, Pump pump, bool sensitive = true)
+    {
+        var prior = await f.Snapshot().Bounded();
+        var offer = f.Host.Prepare(prior, Text(2), sensitive);
+        await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default).Bounded();
+        Check(await f.Host.ArmAsync(offer, default).Bounded() &&
+            await pump.Queue.InvokeAsync(() => f.Board.Request(8), default).Bounded() == 2,
+            "the reader rendered the offer before the caller released it");
+        return offer;
+    }
+
+    private static async Task ReleasedOffer(ReleasedPath path)
+    {
+        using var f = new Fixture();
+        using var pump = new Pump(f.Board);
+        // The ordinary keep-on-paste path also has nothing left to keep after release.
+        f.Board.Excluded = path == ReleasedPath.FailedClear;
+        var offer = await Rendered(f, pump, sensitive: path is not (ReleasedPath.RenderAll or ReleasedPath.FailedClear));
+        if (path == ReleasedPath.Replaced) f.Board.Foreign(7);
+        offer.Release();
+        Check(offer.Payload.Formats.Count == 0 && offer.Prior.Data.Formats.Count == 0 && offer.Result == null,
+            "the offer lost its buffers before settlement");
+        int writes = f.Board.Writes.Count;
+        switch (path)
+        {
+            case ReleasedPath.Revoke:
+                await f.Host.RevokeAsync().Bounded();
+                Check(f.Board.Data.Count == 0 && offer.Result == SettleResult.Cleared,
+                    "revoke clears a rendered offer even when its buffers were wiped");
+                break;
+            case ReleasedPath.BusyRevoke:
+            case ReleasedPath.DisplacedRetry:
+                f.Board.Busy = true;
+                await f.Host.RevokeAsync().Bounded();
+                Check(f.Board.Text == 2 && offer.Result == null &&
+                    f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+                    "a blocked clear stays pending and visible");
+                f.Board.Busy = false;
+                if (path == ReleasedPath.DisplacedRetry) f.Board.Foreign(7);
+                break;
+            case ReleasedPath.Quit:
+                break; // Let Dispose make the first cleanup attempt.
+            case ReleasedPath.Replaced:
+                Check(await f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero).Bounded() == SettleResult.Superseded,
+                    "a displaced offer ends as superseded even after release");
+                break;
+            case ReleasedPath.RenderAll:
+                await pump.Queue.InvokeAsync(() => { offer.RenderAll(); return true; }, default).Bounded();
+                Check(offer.Result == SettleResult.Cleared && f.Board.Data.Count == 0,
+                    "render-all withdraws an ordinary offer that can no longer be served");
+                break;
+            case ReleasedPath.FailedClear:
+                f.Board.Fail = (_, format) => format == 0;
+                Check(await f.Host.SettleAsync(offer, Settlement.Keep, TimeSpan.Zero).Bounded() == SettleResult.Pending &&
+                    f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }] && f.Board.Text == 2,
+                    "a failed empty stays pending without republishing the wiped clip");
+                f.Board.Fail = null;
+                (await f.Snapshot().Bounded()).Data.Wipe();
+                Check(offer.Result == SettleResult.Cleared, "the next open retries the buffer-free clear");
+                break;
+        }
+        f.Host.Dispose();
+        bool displaced = path is ReleasedPath.Replaced or ReleasedPath.DisplacedRetry;
+        Check(displaced ? offer.Result == SettleResult.Superseded && f.Board.Text == 7 :
+            offer.Result == SettleResult.Cleared && f.Board.Data.Count == 0 && f.Board.Owner == null,
+            "quit clears only our remaining placement and preserves a replacement");
+        Check(f.Board.Writes.Count == writes && f.Problems.Current.Count == 0 &&
+            f.Failures == (path == ReleasedPath.FailedClear ? 1 : 0),
+            "no wiped data was written and the completed clear has no outstanding warning");
+    }
+
     private static async Task LateRevoke()
     {
         using var f = new Fixture();
         using var pump = new Pump(f.Board);
-        var offer = await Publish(f);
+        var offer = await Rendered(f, pump);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim();
         f.Board.Busy = true;
@@ -411,7 +486,10 @@ internal static class ClipboardShutdownTests
             resume.Set();
             await revoke.Bounded();
         }
-        Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && offer.Result == SettleResult.Failed,
-            "a late revoke cannot register a retry over already wiped buffers");
+        Check(f.Board.Text == 2 && offer.Result == null && f.Problems.Current.Count == 2,
+            "the late revoke still owes a clear after the queue stops");
+        f.Host.Dispose();
+        Check(f.Board.Text == 2 && f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] &&
+            offer.Result == SettleResult.Failed, "a stopped queue leaves a final warning for the rendered bytes");
     }
 }
