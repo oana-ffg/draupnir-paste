@@ -166,16 +166,17 @@ internal sealed class ClipboardHost : IDisposable
     private bool Held(Placed placed) => system.Owner == placed && !placed.Gone && system.Owned;
 
     // Replace the clipboard with formats owned by next. Clipboard thread, clipboard open. The
-    // exact predecessor is displaced on success, regardless of notification timing.
-    // When emptying fails nothing changed, the previous owner included.
+    // only way we regain ownership is through this write. Retire our exact predecessor
+    // on success. Foreign replacements are detected by the live owner check, without
+    // depending on the timing of WM_DESTROYCLIPBOARD.
     private void Write(IEnumerable<(uint Format, byte[]? Data)> formats, Placed? next, Action? check = null)
     {
         var supplied = new HashSet<uint>();
         check?.Invoke();
-        var previous = system.Owner;
+        var previous = system.Owner as Placed;
         try { system.Empty(); }
         catch (Win32Exception ex) { throw new ClipboardWriteException(emptied: false, ex); }
-        previous?.Destroyed();
+        previous?.Retire();
         system.Owner = next;
         try
         {
@@ -809,7 +810,7 @@ internal sealed class ClipboardHost : IDisposable
         internal bool Gone => gone;
         public virtual void Render(uint format) { }
         public virtual void RenderAll() { }
-        public void Destroyed() => gone = true;
+        internal void Retire() => gone = true;
     }
 
     // A snapshot put back after a paste.
