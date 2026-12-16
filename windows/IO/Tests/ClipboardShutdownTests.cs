@@ -18,6 +18,10 @@ internal static class ClipboardShutdownTests
         await TestRun.Portable(nameof(LostWindow), LostWindow);
         await TestRun.Portable(nameof(CloseTimeout), CloseTimeout);
         await TestRun.Portable(nameof(DrainFailure), DrainFailure);
+        await TestRun.Portable(nameof(LateSettlement), LateSettlement);
+        await TestRun.Portable(nameof(RetryAtClose), RetryAtClose);
+        await TestRun.Portable(nameof(RenderAllAtClose), RenderAllAtClose);
+        await TestRun.Portable(nameof(LateRevoke), LateRevoke);
     }
 
     private static ClipboardData Text(byte value) => new([(ClipboardFormats.Unicode, new[] { value })]);
@@ -293,5 +297,121 @@ internal static class ClipboardShutdownTests
         post.Host.Dispose();
         Check(post.Failures == 1 && post.Problems.Current.Count == 0,
             "a failed final post is reported even without a placement to clear");
+    }
+
+    private static async Task LateSettlement()
+    {
+        foreach (bool displaced in new[] { true, false })
+        {
+            using var f = new Fixture();
+            var offer = await Publish(f);
+            if (displaced) f.Board.Foreign(7);
+            BusyStop(f);
+            f.Problems.Clear(ClipboardHost.RestoreProblem);
+            try
+            {
+                var result = await f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero);
+                Check(result == offer.Result && result == (displaced ? SettleResult.Superseded : SettleResult.Failed),
+                    "a settlement arriving after the drain returns the terminal outcome");
+                Check(displaced ? f.Problems.Current.Count == 0 : f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                    "late work can warn about a live placement but never promises another retry");
+            }
+            finally { offer.Release(); }
+            Check(offer.Payload.Formats.Count == 0 && offer.Prior.Data.Formats.Count == 0,
+                "registration after the final drain cannot leave a hold");
+        }
+
+        using var completed = new Fixture();
+        var done = await Publish(completed);
+        try
+        {
+            Check(await completed.Host.SettleAsync(done, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done,
+                "the first settlement completed");
+            completed.Board.Busy = true;
+            Check(await completed.Host.SettleAsync(done, Settlement.Restore, TimeSpan.Zero) == SettleResult.Done &&
+                completed.Problems.Current.Count == 0, "a duplicate failed open cannot enqueue a finished offer");
+        }
+        finally { done.Release(); }
+    }
+
+    private static async Task RetryAtClose()
+    {
+        using var f = new Fixture();
+        var offer = await Publish(f);
+        f.Board.Busy = true;
+        // Hold the first retry at timer creation until the host has drained.
+        f.Clock.Scheduled = _ =>
+        {
+            f.Clock.Scheduled = null;
+            BusyStop(f);
+            throw new InvalidOperationException("test retry timer failed");
+        };
+        try
+        {
+            var result = await f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero);
+            Check(f.Failures == 2 && f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                "the failed retry is reported without reviving a drained cleanup");
+            Check(result == SettleResult.Failed && offer.Result == result, "the drain won while the retry was starting");
+        }
+        finally { offer.Release(); }
+    }
+
+    private static async Task RenderAllAtClose()
+    {
+        using var f = new Fixture();
+        var old = await Deferred(f);
+        await f.Host.CopyAsync(Text(9), true, null, default);
+        f.Board.Busy = true;
+        await f.Host.RevokeAsync();
+        old.RenderAll();
+        Check(old.Result == SettleResult.Superseded && f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+            "finishing a displaced offer preserves another placement's pending warning");
+        f.Board.Busy = false;
+        (await f.Snapshot()).Data.Wipe();
+        Check(f.Board.Data.Count == 0 && f.Problems.Current.Count == 0, "the other cleanup still runs");
+
+        using var active = new Fixture();
+        var armed = await Publish(active);
+        try
+        {
+            Check(await active.Host.ArmAsync(armed, default) && active.Host.Current(armed), "the offer is ready");
+            active.Board.Busy = true;
+            armed.RenderAll();
+            Check(armed.Invalidated && !active.Host.Current(armed) && armed.Result == SettleResult.Failed,
+                "a failed close withdraws an armed offer before the next input check");
+        }
+        finally { armed.Release(); }
+    }
+
+    private static async Task LateRevoke()
+    {
+        using var f = new Fixture();
+        using var pump = new Pump(f.Board);
+        var offer = await Publish(f);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        f.Board.Busy = true;
+        f.Board.Opening = () =>
+        {
+            entered.SetResult();
+            Check(resume.Wait(TestRun.Limit), "the revoke resumed");
+        };
+        var revoke = f.Host.RevokeAsync();
+        try
+        {
+            await entered.Task.Bounded("revoke reached OpenClipboard");
+            var settling = f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero);
+            pump.Queue.Stop(new ClipboardStoppedException("stopped during revoke"));
+            Check(await settling.Bounded() == SettleResult.Failed, "the queued settlement lost its window");
+            offer.Release();
+            Check(offer.Prior.Data.Formats.Count == 0, "the caller had no pending retry when it released the offer");
+        }
+        finally
+        {
+            resume.Set();
+            await revoke.Bounded();
+        }
+        Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && offer.Result == SettleResult.Failed,
+            "a late revoke cannot register a retry over already wiped buffers");
     }
 }

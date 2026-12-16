@@ -388,8 +388,7 @@ internal sealed class ClipboardHost : IDisposable
     private SettleResult SettleOrDefer(Offer offer, Settlement settlement)
     {
         var result = Settle(offer, settlement);
-        if (result == SettleResult.Pending) DeferSettle(offer, settlement);
-        return result;
+        return result == SettleResult.Pending ? DeferSettle(offer, settlement) : result;
     }
 
     // The window cannot service retries or expiry timers once destruction starts.
@@ -447,8 +446,9 @@ internal sealed class ClipboardHost : IDisposable
     // Keep the offer's buffers until a later attempt settles it.
     private SettleResult DeferSettle(Offer offer, Settlement settlement)
     {
-        if (offer.TryHold(out var result)) Defer(() => Settle(offer, settlement) != SettleResult.Pending, offer);
-        return result;
+        Defer(() => Settle(offer, settlement) != SettleResult.Pending, offer);
+        // A concurrent drain can finish the offer during registration.
+        return offer.Result ?? SettleResult.Pending;
     }
 
     // Clipboard thread, clipboard open. Once this runs, the offer serves no more requests.
@@ -680,7 +680,7 @@ internal sealed class ClipboardHost : IDisposable
                 if (Abandon(placement)) ReportCloseFailure();
                 return;
             }
-            if (placement is Offer { Result: not null }) return;
+            if (placement is Offer offer && !offer.TryHold()) return;
             pending.Add((cleanup, placement));
             problems.Report(CleanupProblem, CoreCode.Busy,
                 "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
@@ -961,13 +961,19 @@ internal sealed class ClipboardHost : IDisposable
         }
 
         // A failed post on the caller thread may coincide with revocation on the window
-        // thread. Register the lifetime exactly once, or return the already settled result.
-        internal bool TryHold(out SettleResult result)
+        // thread. Register the lifetime exactly once while adding to pending.
+        internal bool TryHold()
         {
             lock (wipe)
             {
-                result = Result ?? SettleResult.Pending;
                 if (held || Result != null) return false;
+                // The queue may have stopped while a revoke was opening the
+                // clipboard. The caller has already reported failure and wiped.
+                if (released)
+                {
+                    Result = SettleResult.Failed;
+                    return false;
+                }
                 held = true;
                 return true;
             }
