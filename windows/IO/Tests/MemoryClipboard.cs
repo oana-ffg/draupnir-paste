@@ -8,7 +8,7 @@ using static Draupnir.Tests.Expect;
 
 namespace Draupnir.Tests;
 
-// No callbacks race the test thread. Each interleaving is driven at a particular API boundary.
+// Tests drive each interleaving at an API boundary. Some also supply a dedicated clipboard queue.
 internal sealed class MemoryClipboard : IClipboardSystem
 {
     private readonly Dictionary<string, uint> registered = [];
@@ -44,8 +44,10 @@ internal sealed class MemoryClipboard : IClipboardSystem
         return registered[name];
     }
 
+    internal ClipboardQueue? Queue;
     public Task<T> InvokeAsync<T>(Func<T> body, CancellationToken token)
     {
+        if (Queue != null) return Queue.InvokeAsync(body, token);
         if (Stopped) throw new ClipboardStoppedException("pump stopped");
         token.ThrowIfCancellationRequested();
         if (FailedPosts > 0) { FailedPosts--; throw new Win32Exception(1816); }

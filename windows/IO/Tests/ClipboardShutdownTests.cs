@@ -1,4 +1,5 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using static Draupnir.Tests.Expect;
 using Fixture = Draupnir.Tests.TransactionTests.Fixture;
@@ -11,6 +12,8 @@ internal static class ClipboardShutdownTests
     {
         await TestRun.Portable(nameof(ConcealedAtStop), ConcealedAtStop);
         await TestRun.Portable(nameof(NoCleanupAtStop), NoCleanupAtStop);
+        foreach (var job in Enum.GetValues<Writer>())
+            await TestRun.Portable($"Shutdown during {job}", () => BuffersInUse(job));
     }
 
     private static ClipboardData Text(byte value) => new([(ClipboardFormats.Unicode, new[] { value })]);
@@ -112,5 +115,97 @@ internal static class ClipboardShutdownTests
                 "an offer still on the clipboard must be reported even without a pending entry");
         }
         finally { offer.Release(); }
+    }
+
+    // Real queue semantics, including cancellation of an unclaimed job while
+    // the clipboard thread is inside another job's synchronous Set.
+    private sealed class Pump : IDisposable
+    {
+        private readonly AutoResetEvent work = new(false);
+        private readonly Thread thread;
+        private volatile bool stopped;
+        internal volatile bool RejectPosts;
+        internal readonly ClipboardQueue Queue;
+
+        internal Pump(MemoryClipboard board)
+        {
+            board.Queue = Queue = new(() => !RejectPosts && work.Set());
+            thread = new Thread(() =>
+            {
+                while (work.WaitOne(TestRun.Limit) && !stopped) Queue.Drain();
+            }) { IsBackground = true };
+            thread.Start();
+        }
+
+        public void Dispose()
+        {
+            Queue.Stop(new ClipboardStoppedException("test pump closed"));
+            stopped = true;
+            work.Set();
+            Check(thread.Join(TestRun.Limit), "the test clipboard thread exited");
+            work.Dispose();
+        }
+    }
+
+    private enum Writer { Settlement, Revoke, RenderAll, Render, OrdinaryRenderAll }
+
+    private static async Task BuffersInUse(Writer job)
+    {
+        using var f = new Fixture();
+        using var pump = new Pump(f.Board);
+        bool rendering = job is Writer.Render or Writer.OrdinaryRenderAll;
+        var offer = rendering ? f.Host.Prepare(await f.Snapshot(), Text(2), job == Writer.Render) : await Deferred(f);
+        if (rendering)
+        {
+            await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await f.Host.ArmAsync(offer, default), "the reader can request the live offer");
+        }
+        byte[] source = (rendering ? offer.Payload : offer.Prior.Data).Formats[0].Data;
+        byte expected = source[0];
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        f.Board.Fail = (_, format) =>
+        {
+            if (format != ClipboardFormats.Unicode) return false;
+            entered.TrySetResult();
+            Check(resume.Wait(TestRun.Limit), "the blocked clipboard write resumed");
+            return false;
+        };
+
+        Task writer = job switch
+        {
+            Writer.Settlement => f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero),
+            Writer.Revoke => f.Host.RevokeAsync(),
+            Writer.Render => pump.Queue.InvokeAsync(() => f.Board.Request(8), default),
+            _ => pump.Queue.InvokeAsync(() => { offer.RenderAll(); return true; }, default)
+        };
+        try
+        {
+            await entered.Task.Bounded("clipboard thread reached Set");
+            if (rendering)
+            {
+                var settling = f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero);
+                pump.Queue.Stop(new ClipboardStoppedException("closed during render"));
+                Check(await settling.Bounded() == SettleResult.Failed, "the queued settlement did not start");
+                offer.Release();
+            }
+            else
+            {
+                pump.RejectPosts = true;
+                f.Host.Dispose();
+            }
+            Check(source[0] == expected, "an in-flight clipboard write still has its original bytes");
+            if (!rendering)
+                Check(offer.Result == SettleResult.Failed && f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                    "the unfinished replacement is still ours when cleanup cannot be confirmed");
+        }
+        finally
+        {
+            resume.Set();
+            await writer.Bounded("clipboard write finished");
+        }
+        Check(f.Board.Text == expected && source[0] == 0 && offer.Prior.Data.Formats.Count == 0 && offer.Payload.Formats.Count == 0,
+            "the reader gets intact data and the last user wipes both buffers");
+        if (!rendering) Check(offer.Result == SettleResult.Failed, "a late completion cannot change the terminal result");
     }
 }
