@@ -1755,7 +1755,9 @@ mod tests {
             cycles
         }
 
-        const BASE: usize = 2 * 1024;
+        // A quarter millisecond on Unix, or about that at 4 GHz on Windows.
+        const MIN_TICKS: u64 = if cfg!(windows) { 1_000_000 } else { 250_000 };
+        const BASE: usize = 4 * 1024;
         const SCALE: usize = 16;
 
         fn check(name: &str, plain: Class, make: impl Fn(usize) -> String) {
@@ -1786,31 +1788,36 @@ mod tests {
                         .checked_sub(before)
                         .expect("thread CPU clock went backwards")
                 };
-                // Batch fast cases until comfortably above clock resolution
-                // (250 us on Unix, 250,000 cycles on Windows). Use exactly the
-                // same number of calls on both sides, including release builds.
+                // A faster core can invalidate calibration partway through.
+                // Discard the whole batch if either minimum falls below the
+                // floor, so both sides always use the same number of calls.
                 let mut repeats = 1;
-                while measure(&small, repeats) < 250_000 {
+                let (short, long) = loop {
+                    let mut short = u64::MAX;
+                    let mut long = u64::MAX;
+                    for _ in 0..3 {
+                        short = short.min(measure(&small, repeats));
+                        if short < MIN_TICKS {
+                            break;
+                        }
+                        long = long.min(measure(&large, repeats));
+                        assert_ne!(long, 0, "{path} / {name}: zero CPU sample");
+                    }
+                    if short.min(long) >= MIN_TICKS {
+                        break (short, long);
+                    }
                     assert!(
                         repeats < 4096,
                         "{path} / {name}: thread CPU clock did not advance enough"
                     );
                     repeats *= 2;
-                }
-                let mut short = u64::MAX;
-                let mut long = u64::MAX;
-                for _ in 0..3 {
-                    short = short.min(measure(&small, repeats));
-                    long = long.min(measure(&large, repeats));
-                }
-                assert!(short > 0 && long > 0, "{path} / {name}: zero CPU sample");
+                };
                 let ratio = long as f64 / short as f64;
                 eprintln!("{path} / {name}: {ratio:.2}x");
                 // Linear work grows 16x and a full suffix rescan grows 256x.
-                // The limit is their geometric mean, 64x: linear work measured
-                // up to 28x on a fully loaded machine (core changes, cache
-                // behaviour, CPU frequency), and the weakest quadratic
-                // regression tried against this test measured 115x.
+                // Their geometric mean leaves room for CPU and cache changes.
+                // A cheap quadratic term can still hide behind linear work at
+                // these sizes, especially for optimized substring searches.
                 assert!(
                     ratio < 4.0 * SCALE as f64,
                     "{path} / {name}: {ratio:.2}x CPU for {SCALE}x input ({short} to {long} ticks)"
@@ -1824,6 +1831,18 @@ mod tests {
             // Use a longer run to expose even fast repeated substring scans.
             check("letters", Class::Ordinary, |size| "a".repeat(4 * size));
             for (name, pattern) in [
+                (
+                    "empty password inputs",
+                    "<input type=\"password\" value=\"\">\n",
+                ),
+                ("hex digests", "0123456789abcdef0123456789abcdef "),
+                // Eight masked characters reach the header check but stay
+                // below the standalone Bearer pattern's twelve-character minimum.
+                ("masked authorization", "Authorization: Bearer xxxxxxxx\n"),
+                ("bearer prose", "Bearer authentication\n"),
+                // The period reaches the six-character prose match, then
+                // gets trimmed before the credential check.
+                ("password prose", "password is short.\n"),
                 ("spaced assignments", "token = abc1 "),
                 ("type annotations", "token: String\n"),
                 // Near matches make a mistakenly multiline typed-literal
