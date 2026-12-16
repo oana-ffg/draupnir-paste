@@ -27,7 +27,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     public IClipboardOwner? Owner { get; set; }
     public nint OwnerWindow => Owned ? 1 : 2;
     public bool Owned { get; private set; }
-    internal Action? CheckingOpen;
+    internal Action? CheckingOpen, Opening;
     public bool InUse
     {
         get
@@ -59,6 +59,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
 
     public bool TryOpen()
     {
+        Opening?.Invoke();
         if (Busy || opened) return false;
         opening++;
         return opened = true;

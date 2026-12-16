@@ -78,6 +78,7 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(Protection), Protection);
         await TestRun.Portable(nameof(Rendering), Rendering);
         await TestRun.Portable(nameof(FinalSettlement), FinalSettlement);
+        await TestRun.Portable(nameof(PendingAtClose), PendingAtClose);
         await TestRun.Portable(nameof(Cleanup), Cleanup);
         await TestRun.Portable(nameof(Fallback), Fallback);
         await TestRun.Portable(nameof(DestructivePaste), DestructivePaste);
@@ -758,6 +759,65 @@ internal static class TransactionTests
             Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
                 $"a failed final {closing} reports a permanent problem without scheduling retries");
         }
+    }
+
+    private static async Task PendingAtClose()
+    {
+        foreach (var scenario in new[] { "partial", "keep", "offer", "busy", "displaced", "busy displaced", "render", "restored" })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), sensitive: scenario != "keep");
+            byte[] secret = offer.Payload.Formats.First().Data, prior = offer.Prior.Data.Formats.First().Data;
+            try
+            {
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                bool partial = scenario is "partial" or "keep";
+                if (partial)
+                    f.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
+                else f.Board.Busy = true;
+                var settlement = scenario == "keep" ? Settlement.Keep : Settlement.Restore;
+                Check(await f.Host.SettleAsync(offer, settlement, TimeSpan.Zero) == SettleResult.Pending &&
+                    (offer.Partial != null) == partial, "defer the expected placement before closing");
+            }
+            finally { offer.Release(); }
+            Check(secret[0] == 2 && prior[0] == 1 && f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+                "the retry holds the offer and the snapshot until settlement");
+
+            int failures = f.Failures, attempts = f.Board.Empties;
+            f.Board.Busy = scenario is "busy" or "busy displaced";
+            f.Board.Opening = () => { if (f.Board.Busy) f.Clock.Now += TimeSpan.FromSeconds(3); };
+            f.Board.Fail = (_, format) => scenario != "restored" && format == 0;
+            if (scenario is "displaced" or "busy displaced" or "render") f.Board.Foreign(7);
+            if (scenario == "render") offer.RenderAll();
+            else f.Host.Dispose();
+
+            Check(secret[0] == 0 && prior[0] == 0, $"final {scenario} cleanup releases both buffers");
+            if (scenario is "displaced" or "busy displaced" or "render" or "restored")
+            {
+                bool restored = scenario == "restored";
+                Check(offer.Result == (restored ? SettleResult.Done : SettleResult.Superseded) &&
+                    f.Board.Text == (restored ? 1 : 7) && f.Failures == failures && f.Problems.Current.Count == 0,
+                    $"final {scenario} leaves the correct clipboard without a stale warning");
+            }
+            else
+            {
+                Check(offer.Result == SettleResult.Failed && f.Failures == failures + 1 &&
+                    f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                    $"final {scenario} reports one permanent failure and no retry");
+                Check(f.Board.Empties - attempts == (scenario == "busy" ? 0 : 3),
+                    $"final {scenario} attempts one settlement including its fallback clear");
+            }
+        }
+
+        using var copy = new Fixture();
+        await copy.Host.CopyAsync(Payload(), true, null, default);
+        copy.Board.Busy = true;
+        await copy.Host.RevokeAsync();
+        copy.Board.Busy = false;
+        copy.Board.Fail = (_, format) => format == 0;
+        copy.Host.Dispose();
+        Check(copy.Board.Empties == 2 && copy.Failures == 1 && copy.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+            "a deferred copy gets one last clear and one final failure");
     }
 
     private static async Task Cleanup()
