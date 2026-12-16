@@ -60,6 +60,11 @@
         <Button Name="Undo" DockPanel.Dock="Right" Content="Undo  ·  Ctrl+Z" Click="UndoClicked" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
         <TextBlock Name="Status" TextWrapping="Wrap" MaxHeight="64" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
+      <Canvas Grid.RowSpan="4" IsHitTestVisible="False" ClipToBounds="True">
+        <Border Name="DragBadge" Background="{StaticResource Gold}" CornerRadius="9" Padding="10,3" Visibility="Collapsed">
+          <TextBlock Text="1 clip" Foreground="#101726" FontWeight="SemiBold" FontSize="12"/>
+        </Border>
+      </Canvas>
     </Grid>
   </Border>
 </Window>

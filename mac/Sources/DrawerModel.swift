@@ -56,8 +56,36 @@ enum DrawerTab: Hashable {
     }
 }
 
+/// A drawer-local gesture. Nothing is written to a drag pasteboard.
+struct LabelDrag {
+    let id: String
+
+    init?(_ clip: JSON, from tab: DrawerTab) {
+        guard ClipRules.canEdit(clip, in: tab) else { return nil }
+        id = clip.string("id")
+    }
+
+    func request(for clip: JSON, onto tab: DrawerTab) -> JSON? {
+        guard clip.string("id") == id, case .board(let label) = tab,
+              !label.utf8.elementsEqual(clip.string("label").utf8) else { return nil }
+        return ClipRules.edit(id: id, pinned: clip["pinned"] as? Bool == true, label: label)
+    }
+}
+
 /// What the drawer may do with a clip.
 enum ClipRules {
+    static func canEdit(_ clip: JSON, in tab: DrawerTab) -> Bool {
+        switch tab {
+        case .all, .pinned, .board, .staged:
+            return !clip.string("id").isEmpty && clip["private"] as? Bool != true
+        case .private, .vault, .archive, .activity: return false
+        }
+    }
+
+    static func edit(id: String, pinned: Bool, label: String) -> JSON {
+        ["op": "edit", "id": id, "pinned": pinned, "label": label]
+    }
+
     static func canSend(_ clip: JSON) -> Bool { clip["grantable"] as? Bool == true }
 
     /// New Prefill…: text the user types, kept as a clip with an optional

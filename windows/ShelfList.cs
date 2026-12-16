@@ -5,8 +5,27 @@ using System.Text.Json;
 
 namespace Draupnir;
 
+// In tab order. Board labels can have the same names as built-in tabs.
+internal enum Pane { All, Pinned, Board, Staged, Private, Vault, Archive, Activity }
+
+// Drawer-local mouse capture only. No OLE data object or card bitmap.
+internal sealed record LabelDrag(string Id)
+{
+    internal object? Request(ShelfItem item, Pane target, string? label)
+    {
+        if (item.Id != Id || target != Pane.Board || string.IsNullOrEmpty(label) || item.Row.Text("label") == label)
+            return null;
+        return item.Edit(item.Row.Flag("pinned"), label);
+    }
+}
+
 internal sealed record ShelfItem(string Id, long Created, JsonElement Row)
 {
+    internal bool CanEdit(Pane pane) => pane is (Pane.All or Pane.Pinned or Pane.Board or Pane.Staged) &&
+        Id.Length > 0 && !Row.Flag("private");
+
+    internal object Edit(bool pinned, string label) => new { op = "edit", id = Id, pinned, label };
+
     // Stable across insertions and outcome updates. Identical audit requests
     // have no distinct server ID, so use their occurrence within that group.
     internal static IEnumerable<ShelfItem> Activity(IEnumerable<JsonElement> rows, bool slots)

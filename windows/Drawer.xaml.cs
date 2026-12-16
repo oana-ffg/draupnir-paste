@@ -21,8 +21,6 @@ namespace Draupnir;
 
 internal partial class Drawer : Window
 {
-    // In tab order (SHELLS §4); boards come after Pinned.
-    private enum Pane { All, Pinned, Board, Staged, Private, Vault, Archive, Activity }
     private const string HotkeyProblem = "hotkey", OldHotkeyProblem = "hotkey-old", DesktopProblem = "desktop",
         ExclusionProblem = "capture-exclusion";
     private const int MaxThumbnailSide = 512;
@@ -51,6 +49,8 @@ internal partial class Drawer : Window
     private (UnrestorableChoice Choice, string Reason, string Warning)? confirmUnrestorable;
     private string query = "", archiveState = "";
     private Pane pane;
+    private (LabelDrag Payload, Point Start, int Version)? drag;
+    private Button? dropTarget;
     private VaultKey? vaultKey;
     private WindowTarget? target;
     private readonly string? targetingError;
@@ -322,6 +322,7 @@ internal partial class Drawer : Window
 
     internal void Dismiss()
     {
+        EndDrag();
         App.Overlay.ClearShelf();
         view.Begin();
         CommitDelete();
@@ -420,6 +421,7 @@ internal partial class Drawer : Window
     // the old selection, but never keep the old visuals or context menus active.
     private int InvalidateCards(bool keepSelection)
     {
+        EndDrag();
         int version = view.Begin();
         confirmUnrestorable = null;
         revealed.Clear();
@@ -646,6 +648,7 @@ internal partial class Drawer : Window
 
     private void Render()
     {
+        EndDrag();
         previewRange = null;
         painted.Clear();
         revealed.Clear();
@@ -819,6 +822,8 @@ internal partial class Drawer : Window
             if (!Current(item, version)) return;
             SelectId(item.Id);
             if (e.ClickCount == 2 && Pastes) Run(() => PasteAsync(item));
+            else if (item.CanEdit(pane) && CaptureMouse())
+                drag = (new LabelDrag(item.Id), e.GetPosition(this), version);
         };
         card.MouseRightButtonDown += (_, _) => { if (Current(item, version)) SelectId(item.Id); };
         // Built when opened, so a page does not allocate 40 menus and its labels are current.
@@ -828,6 +833,65 @@ internal partial class Drawer : Window
             if (Current(item, version)) ShowActions(card, item, PlacementMode.MousePoint);
         };
         return card;
+    }
+
+    // Mouse capture keeps the entire gesture in this window. In particular,
+    // a release outside the shelf cannot give another application any data.
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (drag is not { } source) return;
+        if (e.LeftButton != MouseButtonState.Pressed || source.Version != revision) { EndDrag(); return; }
+        var delta = e.GetPosition(this) - source.Start;
+        if (!DragBadge.IsVisible && Math.Abs(delta.X) < SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(delta.Y) < SystemParameters.MinimumVerticalDragDistance) return;
+        var point = e.GetPosition((Canvas)DragBadge.Parent);
+        Canvas.SetLeft(DragBadge, point.X + 10);
+        Canvas.SetTop(DragBadge, point.Y + 6);
+        DragBadge.Visibility = Visibility.Visible;
+        var target = DropAt(e.GetPosition(this))?.Button;
+        if (target == dropTarget) return;
+        dropTarget?.ClearValue(BackgroundProperty);
+        dropTarget = target;
+        if (target != null) target.Background = Brushes.DarkSlateBlue;
+    }
+
+    private (Button Button, object Edit, string Label)? DropAt(Point point)
+    {
+        if (drag is not { } source || shelf.Selected is not { } item || !Current(item, source.Version) ||
+            InputHitTest(point) is not DependencyObject hit) return null;
+        for (int i = 0; i < tabs.Count; i++)
+        {
+            var (target, label) = tabs[i];
+            if (label == null || Tabs.Children[i] is not Button button || !(button == hit || button.IsAncestorOf(hit))) continue;
+            if (source.Payload.Request(item, target, label) is { } edit) return (button, edit, label);
+        }
+        return null;
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (drag == null) return;
+        var drop = DragBadge.IsVisible ? DropAt(e.GetPosition(this)) : null;
+        EndDrag();
+        if (drop is { } result) Run(() => EditAsync(result.Edit, result.Label));
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        if (e.OriginalSource == this) EndDrag();
+    }
+
+    private void EndDrag()
+    {
+        if (drag == null) return;
+        drag = null;
+        dropTarget?.ClearValue(BackgroundProperty);
+        dropTarget = null;
+        DragBadge.Visibility = Visibility.Collapsed;
+        ReleaseMouseCapture();
     }
 
     private Brush DeviceBrush(string device)
@@ -1001,7 +1065,7 @@ internal partial class Drawer : Window
         Add("Paste literal plain text", () => PasteAsync(item, "plain"));
         Add("Strip markup and paste", () => PasteAsync(item, "strip"));
         Add("Copy", () => CopyAsync(item), "Ctrl+C");
-        Add("Pin or label…", () => PinOrLabelAsync(item));
+        if (item.CanEdit(pane)) Add("Pin or label…", () => PinOrLabelAsync(item));
         if (row.Flag("grantable")) Add("Send to agent", () => SendToAgentAsync(id));
         Add("Delete", () => DeleteAsync(item), "Del");
         return menu;
@@ -1010,8 +1074,14 @@ internal partial class Drawer : Window
     private async Task PinOrLabelAsync(ShelfItem item)
     {
         if (Dialogs.PinOrLabel(this, item.Row.Text("label"), item.Row.Flag("pinned")) is not { } choice) return;
-        await Core.CallAsync(new { op = "edit", id = item.Id, pinned = choice.Pinned, label = choice.Label });
+        await EditAsync(item.Edit(choice.Pinned, choice.Label));
+    }
+
+    private async Task EditAsync(object request, string? droppedLabel = null)
+    {
+        await Core.CallAsync(request);
         await ChangedAsync();
+        if (droppedLabel != null && view.Ready) Status.Text = $"Labelled “{droppedLabel}”";
     }
 
     // No confirmation; the answer shows inline.
@@ -1312,6 +1382,12 @@ internal partial class Drawer : Window
     {
         // F10 and Alt combinations arrive as system keys.
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (drag != null)
+        {
+            if (key == Key.Escape) EndDrag();
+            e.Handled = true;
+            return;
+        }
         var modifiers = Keyboard.Modifiers;
         bool control = modifiers == ModifierKeys.Control;
         // Keys the search box needs while it holds text or a selection.

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using static Draupnir.Bridge.Checks;
 
@@ -42,8 +43,32 @@ internal static class ShelfCommandTests
         catch (OperationCanceledException) { Require(stop.IsCancellationRequested, "Hidden shelf cancelled"); }
     }
 
+    private static void LabelDrops()
+    {
+        foreach (bool pinned in new[] { false, true })
+        {
+            var item = ShelfItem.From(JsonSerializer.SerializeToElement(new
+                { id = "clip-1", label = "Sites", pinned, text = "synthetic", data = "bytes" }));
+            Require(Enum.GetValues<Pane>().Where(item.CanEdit).SequenceEqual([Pane.All, Pane.Pinned, Pane.Board, Pane.Staged]),
+                "Only editable history cards can start a drag");
+            var drag = new LabelDrag(item.Id);
+            Require(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(drag), JsonSerializer.SerializeToElement(new { Id = "clip-1" })),
+                "The drag contains only the clip ID");
+            Require(Enum.GetValues<Pane>().Where(pane => drag.Request(item, pane, "Pinned") != null).SequenceEqual([Pane.Board]),
+                "Only a board accepts a drop, even if a built-in tab has the same title");
+            Require(drag.Request(item, Pane.Board, "Sites") == null && drag.Request(item with { Id = "other" }, Pane.Board, "Work") == null,
+                "Same-label and stale drops do nothing");
+            Require(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(drag.Request(item, Pane.Board, "Work")),
+                JsonSerializer.SerializeToElement(new { op = "edit", id = "clip-1", label = "Work", pinned })),
+                "Replacing a label preserves the pin");
+        }
+        var masked = ShelfItem.From(JsonSerializer.SerializeToElement(new { id = "masked", @private = true }));
+        Require(!masked.CanEdit(Pane.All), "Revealing a masked card never makes it editable");
+    }
+
     internal static async Task RunAsync()
     {
+        LabelDrops();
         var choice = new UnrestorableChoice("one", "plain", "app#5", 31, 100, 8, 77, false, 1);
         foreach (var other in new[] { choice with { Id = "two" }, choice with { Mode = "original" },
             choice with { Target = "next" }, choice with { Pid = 32 }, choice with { Started = 101 },
