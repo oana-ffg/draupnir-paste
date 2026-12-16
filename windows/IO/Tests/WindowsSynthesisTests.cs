@@ -11,10 +11,9 @@ internal static partial class WindowsTests
 {
     private const uint Ansi = 1, Bitmap = 2;
 
-    // Windows decides which conversions appear and how far the sequence moves.
-    // A strict refusal is safe only if the original formats really came back.
+    // Each observed conversion must permit delivery and a reusable protected restore.
     private static async Task SynthesisAsync(ClipboardHost host, ClipboardHost reader, ClipboardData original,
-        bool foreign, uint requested = ClipboardFormats.Unicode)
+        bool foreign, uint requested)
     {
         await (foreign ? reader : host).CopyAsync(original, false, null, default).Bounded("eager copy");
         var prior = await host.SnapshotAsync(Budget, default).Bounded("snapshot for synthesis");
@@ -23,7 +22,15 @@ internal static partial class WindowsTests
             Check(prior.Data.Formats.Any(item => item.Format == format && item.Data.AsSpan().StartsWith(bytes)),
                 $"the snapshot preserved format {format}");
 
-        await HostedPasteAsync(host, prior, requested, allowMismatch: true);
+        if (!foreign && original.Formats is [{ Format: ClipboardFormats.Dib }])
+        {
+            // The foreign case restores both encodings from the snapshot. Also
+            // exercise a restore where Windows has to synthesize V5 from DIB.
+            prior.Data.Formats.RemoveAll(item => item.Format == ClipboardFormats.DibV5);
+            Check(prior.Data.Formats is [{ Format: ClipboardFormats.Dib }], "only CF_DIB will be supplied on restore");
+        }
+
+        await HostedPasteAsync(host, prior, requested);
         await reader.LockedAsync(() =>
         {
             var ids = NativeClipboard.FormatIds();
@@ -38,6 +45,14 @@ internal static partial class WindowsTests
             }
             return true;
         }, Budget, default).Bounded("verify restored formats");
+
+        var after = await host.SnapshotAsync(Budget, default).Bounded("recognize protected restore");
+        try
+        {
+            Check(after.Unrestorable == null && after.Sequence == host.Sequence,
+                "the owner recognizes the protected restore as a stable snapshot for the next paste");
+        }
+        finally { after.Data.Wipe(); }
     }
 
     private static ClipboardData Picture()

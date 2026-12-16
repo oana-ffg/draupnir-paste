@@ -175,7 +175,7 @@ internal static partial class WindowsTests
     }
 
     private static async Task HostedPasteAsync(ClipboardHost host, ClipboardSnapshot prior,
-        uint requested = ClipboardFormats.Unicode, bool allowMismatch = false)
+        uint requested = ClipboardFormats.Unicode)
     {
         using var child = TestRun.StartChild("--reader-child");
         try
@@ -192,11 +192,6 @@ internal static partial class WindowsTests
             await child.WaitForExitAsync().Bounded("helper exit");
             Check(child.ExitCode == 0 && outcome is { Status: "restored", Delivery: "delivered" },
                 "the helper read the sensitive offer and the host recognized its rendered generation");
-        }
-        catch (PasteRefusedException ex) when (allowMismatch && ex is
-            { Reason: PasteRefusal.ClipboardChanged, Cleanup: SettleResult.Done })
-        {
-            Console.WriteLine($"[clipboard] Hosted refusal requested={requested} cleanup={ex.Cleanup}");
         }
         finally { if (!child.HasExited) child.Kill(); }
     }
@@ -232,10 +227,11 @@ internal static partial class WindowsTests
     private static async Task ClipboardAsync(Func<string, Func<Task>, Task> section)
     {
         var failures = new ConcurrentQueue<Exception>();
-        ClipboardHost Host()
+        ClipboardHost Host(out Problems problems)
         {
             var window = new ClipboardWindow(failures.Enqueue);
-            return new(window, new Problems(TimeProvider.System), TimeProvider.System, failures.Enqueue, () => false)
+            problems = new Problems(TimeProvider.System);
+            return new(window, problems, TimeProvider.System, failures.Enqueue, () => false)
             {
                 Trace = (operation, placement) => Trace(window, operation, placement)
             };
@@ -243,14 +239,24 @@ internal static partial class WindowsTests
 
         // Give each section independent owners, pending cleanups and synthetic inputs.
         // A failed offer must never become the next section's prior clipboard.
-        Task Test(string name, Func<ClipboardHost, ClipboardHost, Task> test) => section(name, async () =>
+        Task Test(string name, Func<ClipboardHost, ClipboardHost, Task> test, bool checkProblems = false) => section(name, async () =>
         {
-            using var host = Host();
-            using var reader = Host();
-            await test(host, reader);
+            Problems hostProblems, readerProblems;
+            using (var host = Host(out hostProblems))
+            using (var reader = Host(out readerProblems))
+                await test(host, reader);
+            if (checkProblems)
+            {
+                Check(hostProblems.Current.Count == 0, "unexpected host problems: " + string.Join(",", hostProblems.Current.Select(p => p.Key)));
+                Check(readerProblems.Current.Count == 0, "unexpected reader problems: " + string.Join(",", readerProblems.Current.Select(p => p.Key)));
+            }
         });
 
-        using var guard = Host();
+        Task Synthesis(string name, Func<ClipboardData> prepare, bool foreign = false,
+            uint requested = ClipboardFormats.Unicode) =>
+            Test(name, (host, reader) => SynthesisAsync(host, reader, prepare(), foreign, requested), checkProblems: true);
+
+        using var guard = Host(out _);
         var original = await guard.SnapshotAsync(Budget, default).Bounded();
         if (original.Unrestorable != null)
         {
@@ -269,15 +275,12 @@ internal static partial class WindowsTests
             });
             await Test("hosted paste and protected restore", HostedRestoreAsync);
             await Test("delayed bitmap", BitmapAsync);
-            await Test("eager PNG and CF_DIBV5 restore", (host, reader) =>
-                SynthesisAsync(host, reader, Picture(), foreign: false));
-            await Test("foreign paletted CF_DIB restore", (host, reader) =>
-                SynthesisAsync(host, reader, Paletted(), foreign: true));
-            await Test("foreign CF_ENHMETAFILE restore", (host, reader) =>
-                SynthesisAsync(host, reader, Metafile(), foreign: true));
+            await Synthesis("eager PNG and CF_DIBV5 restore", Picture);
+            await Synthesis("foreign paletted CF_DIB restore", Paletted, foreign: true);
+            await Synthesis("own paletted CF_DIB-only copy and restore", Paletted);
+            await Synthesis("foreign CF_ENHMETAFILE restore", Metafile, foreign: true);
             foreach (var (name, format) in new[] { ("CF_TEXT", Ansi), ("CF_DIB", ClipboardFormats.Dib), ("CF_BITMAP", Bitmap) })
-                await Test($"helper reads synthesized {name}", (host, reader) =>
-                    SynthesisAsync(host, reader, Text("prior"), foreign: false, requested: format));
+                await Synthesis($"helper reads synthesized {name}", () => Text("prior"), requested: format);
             await Test("early reader", EarlyAsync);
             await Test("late reader", LateAsync);
             await Test("held reader and pending cleanup", HeldAsync);

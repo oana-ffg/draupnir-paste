@@ -44,12 +44,12 @@ internal static class TransactionTests
         internal readonly Target Target;
         internal readonly PasteFlow Flow;
         internal int Failures, Stuck;
-        internal Fixture()
+        internal Fixture(Action<string, ClipboardHost.Placed>? trace = null)
         {
             Board.Foreign(1);
             Target = new(Board);
             Problems = new(Clock);
-            Host = new(Board, Problems, Clock, _ => Failures++, () => Board.Excluded);
+            Host = new(Board, Problems, Clock, _ => Failures++, () => Board.Excluded) { Trace = trace };
             Flow = new(Host, Clock, () => Stuck++);
         }
         internal Task<ClipboardSnapshot> Snapshot() => Host.SnapshotAsync(TimeSpan.FromSeconds(1), default);
@@ -301,10 +301,18 @@ internal static class TransactionTests
     {
         foreach (var (source, alias) in new[] { (ClipboardFormats.Dib, 2u), (ClipboardFormats.EnhancedMetafile, 3u) })
         {
-            using var f = new Fixture();
+            uint? settling = null, rendered = null;
+            using var f = new Fixture((_, placement) =>
+            {
+                if (placement is ClipboardHost.Offer { Armed: true, Invalidated: true, Gone: false })
+                    settling = placement.Generation;
+            });
+            f.Board.AdvanceOnRender = true;
+            f.Target.AfterSend = () => rendered = f.Board.Sequence;
             f.Board.Data.Clear();
             f.Board.Data[source] = [42];
             Check(await f.Run() is { Delivered: true, Status: "restored" }, "paste over a foreign graphic restores");
+            Check(settling != null && settling == rendered, "trace observes the live rendered generation before restoration");
             Check(f.Board.Data[source] is [42] && f.Board.Data.ContainsKey(alias) &&
                 f.Board.Writes.All(write => write.Format != alias) && f.Board.Text == null,
                 "restore writes graphic data and Windows supplies the corresponding GDI handle");

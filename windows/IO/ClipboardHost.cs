@@ -118,7 +118,7 @@ internal sealed class ClipboardHost : IDisposable
         uint observed = system.Sequence;
         if (placement.Generation == before && Held(placement))
             ConfirmConversions(placement, formats, observed);
-        Trace?.Invoke($"CloseClipboard before={before} after={observed}", placement);
+        Trace?.Invoke($"CloseClipboard before={before} after={observed} delta={unchecked(observed - before)}", placement);
     }
 
     private void ConfirmConversions(Placed placement, HashSet<uint> formats, uint observed)
@@ -420,6 +420,7 @@ internal sealed class ClipboardHost : IDisposable
         var result = SettleResult.Superseded;
         if (Held(placement))
         {
+            Trace?.Invoke($"Settle {settlement}", placement);
             if (system.Sequence != placement.Generation) ReportChange(placement);
             result = Replace(offer, settlement);
         }
