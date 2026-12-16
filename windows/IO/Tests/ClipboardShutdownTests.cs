@@ -16,11 +16,15 @@ internal static class ClipboardShutdownTests
         foreach (var job in Enum.GetValues<Writer>())
             await TestRun.Portable($"Shutdown during {job}", () => BuffersInUse(job));
         await TestRun.Portable(nameof(LostWindow), LostWindow);
+        await TestRun.Portable(nameof(DisplacedSessionRetry), DisplacedSessionRetry);
+        await TestRun.Portable(nameof(SettlementDuringDrain), SettlementDuringDrain);
         await TestRun.Portable(nameof(CloseTimeout), CloseTimeout);
         await TestRun.Portable(nameof(DrainFailure), DrainFailure);
         await TestRun.Portable(nameof(LateSettlement), LateSettlement);
         await TestRun.Portable(nameof(RetryAtClose), RetryAtClose);
         await TestRun.Portable(nameof(RenderAllAtClose), RenderAllAtClose);
+        foreach (var path in Enum.GetValues<ReleasedPath>())
+            await TestRun.Portable($"Released offer / {path}", () => ReleasedOffer(path));
         await TestRun.Portable(nameof(LateRevoke), LateRevoke);
     }
 
@@ -249,6 +253,61 @@ internal static class ClipboardShutdownTests
             "a sequence change alone cannot dismiss a concealed copy after owner loss");
     }
 
+    private static async Task DisplacedSessionRetry()
+    {
+        using var f = new Fixture();
+        await f.Host.CopyAsync(Text(9), true, null, default);
+        f.Board.FailedPosts = 1;
+        await f.Host.RevokeAsync();
+        Check(f.Failures == 1 && f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+            "the failed post queued a session-wide revoke");
+        f.Board.Foreign(7);
+        BusyStop(f);
+        Check(f.Failures == 1 && f.Problems.Current.Count == 0 && f.Board.Text == 7,
+            "a stale session retry adds no shutdown incident for a foreign copy");
+    }
+
+    private static async Task SettlementDuringDrain()
+    {
+        using var f = new Fixture();
+        using var pump = new Pump(f.Board);
+        var offer = await Deferred(f);
+        var writing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var abandoned = new ManualResetEventSlim();
+        using var notified = new ManualResetEventSlim();
+        f.Board.Fail = (_, format) =>
+        {
+            if (format != 0) return false;
+            writing.TrySetResult();
+            Check(abandoned.Wait(TestRun.Limit), "the drain abandoned the pending offer");
+            return true;
+        };
+        // Shutdown can still be notifying observers while the clipboard thread
+        // returns from a failed Empty. It must not re-enter the retry queue.
+        f.Problems.Changed += () =>
+        {
+            if (offer.Result != SettleResult.Failed || abandoned.IsSet) return;
+            abandoned.Set();
+            Check(notified.Wait(TestRun.Limit), "the caller received its terminal outcome");
+        };
+        var settling = f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero);
+        await writing.Task.Bounded("second settlement reached Empty");
+        pump.RejectPosts = true;
+        var closing = Task.Run(f.Host.Dispose);
+        try
+        {
+            var first = await Task.WhenAny(settling, closing).Bounded("settlement during the final notification");
+            Check(first == settling && await settling.Bounded() == SettleResult.Failed && abandoned.IsSet,
+                "a terminal settlement returns without blocking on the ongoing shutdown notification");
+        }
+        finally
+        {
+            notified.Set();
+            await closing.Bounded();
+            await settling.Bounded();
+        }
+    }
+
     private static async Task CloseTimeout()
     {
         var board = new MemoryClipboard();
@@ -383,11 +442,84 @@ internal static class ClipboardShutdownTests
         finally { armed.Release(); }
     }
 
+    private enum ReleasedPath { Revoke, BusyRevoke, Replaced, Quit, RenderAll, FailedClear, DisplacedRetry }
+
+    private static async Task<ClipboardHost.Offer> Rendered(Fixture f, Pump pump, bool sensitive = true)
+    {
+        var prior = await f.Snapshot().Bounded();
+        var offer = f.Host.Prepare(prior, Text(2), sensitive);
+        await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default).Bounded();
+        Check(await f.Host.ArmAsync(offer, default).Bounded() &&
+            await pump.Queue.InvokeAsync(() => f.Board.Request(8), default).Bounded() == 2,
+            "the reader rendered the offer before the caller released it");
+        return offer;
+    }
+
+    private static async Task ReleasedOffer(ReleasedPath path)
+    {
+        using var f = new Fixture();
+        using var pump = new Pump(f.Board);
+        // The ordinary keep-on-paste path also has nothing left to keep after release.
+        f.Board.Excluded = path == ReleasedPath.FailedClear;
+        var offer = await Rendered(f, pump, sensitive: path is not (ReleasedPath.RenderAll or ReleasedPath.FailedClear));
+        if (path == ReleasedPath.Replaced) f.Board.Foreign(7);
+        offer.Release();
+        Check(offer.Payload.Formats.Count == 0 && offer.Prior.Data.Formats.Count == 0 && offer.Result == null,
+            "the offer lost its buffers before settlement");
+        int writes = f.Board.Writes.Count;
+        switch (path)
+        {
+            case ReleasedPath.Revoke:
+                await f.Host.RevokeAsync().Bounded();
+                Check(f.Board.Data.Count == 0 && offer.Result == SettleResult.Cleared,
+                    "revoke clears a rendered offer even when its buffers were wiped");
+                break;
+            case ReleasedPath.BusyRevoke:
+            case ReleasedPath.DisplacedRetry:
+                f.Board.Busy = true;
+                await f.Host.RevokeAsync().Bounded();
+                Check(f.Board.Text == 2 && offer.Result == null &&
+                    f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+                    "a blocked clear stays pending and visible");
+                f.Board.Busy = false;
+                if (path == ReleasedPath.DisplacedRetry) f.Board.Foreign(7);
+                break;
+            case ReleasedPath.Quit:
+                break; // Let Dispose make the first cleanup attempt.
+            case ReleasedPath.Replaced:
+                Check(await f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero).Bounded() == SettleResult.Superseded,
+                    "a displaced offer ends as superseded even after release");
+                break;
+            case ReleasedPath.RenderAll:
+                await pump.Queue.InvokeAsync(() => { offer.RenderAll(); return true; }, default).Bounded();
+                Check(offer.Result == SettleResult.Cleared && f.Board.Data.Count == 0,
+                    "render-all withdraws an ordinary offer that can no longer be served");
+                break;
+            case ReleasedPath.FailedClear:
+                f.Board.Fail = (_, format) => format == 0;
+                Check(await f.Host.SettleAsync(offer, Settlement.Keep, TimeSpan.Zero).Bounded() == SettleResult.Pending &&
+                    f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }] && f.Board.Text == 2,
+                    "a failed empty stays pending without republishing the wiped clip");
+                f.Board.Fail = null;
+                (await f.Snapshot().Bounded()).Data.Wipe();
+                Check(offer.Result == SettleResult.Cleared, "the next open retries the buffer-free clear");
+                break;
+        }
+        f.Host.Dispose();
+        bool displaced = path is ReleasedPath.Replaced or ReleasedPath.DisplacedRetry;
+        Check(displaced ? offer.Result == SettleResult.Superseded && f.Board.Text == 7 :
+            offer.Result == SettleResult.Cleared && f.Board.Data.Count == 0 && f.Board.Owner == null,
+            "quit clears only our remaining placement and preserves a replacement");
+        Check(f.Board.Writes.Count == writes && f.Problems.Current.Count == 0 &&
+            f.Failures == (path == ReleasedPath.FailedClear ? 1 : 0),
+            "no wiped data was written and the completed clear has no outstanding warning");
+    }
+
     private static async Task LateRevoke()
     {
         using var f = new Fixture();
         using var pump = new Pump(f.Board);
-        var offer = await Publish(f);
+        var offer = await Rendered(f, pump);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var resume = new ManualResetEventSlim();
         f.Board.Busy = true;
@@ -411,7 +543,10 @@ internal static class ClipboardShutdownTests
             resume.Set();
             await revoke.Bounded();
         }
-        Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && offer.Result == SettleResult.Failed,
-            "a late revoke cannot register a retry over already wiped buffers");
+        Check(f.Board.Text == 2 && offer.Result == null && f.Problems.Current.Count == 2,
+            "the late revoke still owes a clear after the queue stops");
+        f.Host.Dispose();
+        Check(f.Board.Text == 2 && f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] &&
+            offer.Result == SettleResult.Failed, "a stopped queue leaves a final warning for the rendered bytes");
     }
 }

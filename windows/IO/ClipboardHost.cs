@@ -427,7 +427,7 @@ internal sealed class ClipboardHost : IDisposable
         if (offer.Result != null) return false;
         offer.Invalidated = true;
         bool remaining = MayRemain(offer.Partial ?? offer);
-        return offer.Finish(remaining ? SettleResult.Failed : SettleResult.Superseded) == SettleResult.Failed;
+        return offer.RecordSettlement(remaining ? SettleResult.Failed : SettleResult.Superseded) == SettleResult.Failed;
     }
 
     private void ReportCloseFailure(Exception? cause = null)
@@ -443,7 +443,7 @@ internal sealed class ClipboardHost : IDisposable
         if (!stop.IsCancellationRequested || Interlocked.Exchange(ref reportedCloseFailure, 1) == 0) failed(error);
     }
 
-    // Keep the offer's buffers until a later attempt settles it.
+    // Retain available buffers for a later attempt. A released offer can only be cleared.
     private SettleResult DeferSettle(Offer offer, Settlement settlement)
     {
         Defer(() => Settle(offer, settlement) != SettleResult.Pending, offer);
@@ -455,7 +455,7 @@ internal sealed class ClipboardHost : IDisposable
     private SettleResult Settle(Offer offer, Settlement settlement)
     {
         using var buffers = offer.UseBuffers();
-        if (!buffers.Active) return offer.Result ?? SettleResult.Failed;
+        if (!buffers.Active) return ClearReleased(offer);
         offer.Invalidated = true;
         var placement = offer.Partial ?? offer;
         var result = SettleResult.Superseded;
@@ -466,7 +466,16 @@ internal sealed class ClipboardHost : IDisposable
             result = Replace(offer, settlement);
         }
         if (result == SettleResult.Superseded) Trace?.Invoke("Settle superseded", placement);
-        return result == SettleResult.Pending ? offer.Result ?? result : offer.Finish(result);
+        return offer.RecordSettlement(result);
+    }
+
+    // The caller can release a rendered offer before cleanup, e.g. if the
+    // queue stops. Neither restoring nor keeping is possible after a wipe.
+    private SettleResult ClearReleased(Offer offer)
+    {
+        if (offer.Result is { } done) return done;
+        offer.Invalidated = true;
+        return offer.RecordSettlement(ClearPlacement(offer.Partial ?? offer));
     }
 
     // Clipboard thread, clipboard open: write the settlement, retrying once; a sensitive offer
@@ -654,19 +663,21 @@ internal sealed class ClipboardHost : IDisposable
     }
 
     // Clipboard thread, clipboard open. True once the copy is gone, by us or by anyone else.
-    private bool ClearIfHeld(Copied copy)
+    private bool ClearIfHeld(Copied copy) => ClearPlacement(copy) != SettleResult.Pending;
+
+    private SettleResult ClearPlacement(Placed placement)
     {
-        if (!Held(copy)) return true;
-        if (system.Sequence != copy.Generation) ReportChange(copy);
+        if (!Held(placement)) return SettleResult.Superseded;
+        if (system.Sequence != placement.Generation) ReportChange(placement);
         try
         {
             Write([], null);
-            return true;
+            return SettleResult.Cleared;
         }
         catch (ClipboardWriteException ex)
         {
             CleanupFailure(ex);
-            return false;
+            return SettleResult.Pending;
         }
     }
 
@@ -680,7 +691,11 @@ internal sealed class ClipboardHost : IDisposable
                 if (Abandon(placement)) ReportCloseFailure();
                 return;
             }
-            if (placement is Offer offer && !offer.TryHold()) return;
+            if (placement is Offer offer && !offer.TryHold())
+            {
+                if (offer.Result != null || pending.Exists(entry => entry.Placement == offer)) return;
+                cleanup = () => ClearReleased(offer) != SettleResult.Pending;
+            }
             pending.Add((cleanup, placement));
             problems.Report(CleanupProblem, CoreCode.Busy,
                 "Draupnir could not yet restore or clear the clipboard. It will keep trying. Check the clipboard before pasting.");
@@ -945,7 +960,7 @@ internal sealed class ClipboardHost : IDisposable
         public override void RenderAll()
         {
             using var buffers = UseBuffers();
-            if (!buffers.Active) return;
+            if (!buffers.Active && Result != null) return;
             var system = host.system;
             if (!system.TryOpen())
             {
@@ -954,7 +969,7 @@ internal sealed class ClipboardHost : IDisposable
             }
             try
             {
-                if (Sensitive || Invalidated || !host.Ours(this)) host.SettleOnClose(this);
+                if (!buffers.Active || Sensitive || Invalidated || !host.Ours(this)) host.SettleOnClose(this);
                 else foreach (var (format, data) in Payload.Formats) system.Set(format, data);
             }
             finally { host.Close(); }
@@ -966,14 +981,7 @@ internal sealed class ClipboardHost : IDisposable
         {
             lock (wipe)
             {
-                if (held || Result != null) return false;
-                // The queue may have stopped while a revoke was opening the
-                // clipboard. The caller has already reported failure and wiped.
-                if (released)
-                {
-                    Result = SettleResult.Failed;
-                    return false;
-                }
+                if (held || Result != null || released) return false;
                 held = true;
                 return true;
             }
@@ -1006,11 +1014,13 @@ internal sealed class ClipboardHost : IDisposable
             }
         }
 
-        internal SettleResult Finish(SettleResult result)
+        // The first terminal outcome wins, even if a concurrent attempt is still pending.
+        internal SettleResult RecordSettlement(SettleResult result)
         {
             lock (wipe)
             {
                 if (Result is { } done) return done;
+                if (result == SettleResult.Pending) return result;
                 Result = result;
                 held = false;
                 WipeIfUnused();
