@@ -73,7 +73,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Work with temporary, memory-only text (secrets allowed)
+    /// Work with temporary, memory-only text (secrets are refused)
     #[command(subcommand)]
     Slot(Slot),
     /// Add ordinary text to the user's history (may sync; secrets are refused)

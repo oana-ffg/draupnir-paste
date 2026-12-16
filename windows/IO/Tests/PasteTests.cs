@@ -28,6 +28,7 @@ internal static class PasteTests
         await TestRun.Portable(nameof(IdleListenerAsync), IdleListenerAsync);
         await TestRun.Portable(nameof(WipeFramesAsync), WipeFramesAsync);
         await TestRun.Portable(nameof(ReplyDeadlineAsync), ReplyDeadlineAsync);
+        await TestRun.Portable(nameof(SlowCoreAsync), SlowCoreAsync);
         var problems = new Problems(new ManualClock());
         var blocked = new TaskCompletionSource();
         AgentConnection.Drain(blocked.Task, problems, TimeSpan.Zero);
@@ -589,6 +590,21 @@ internal static class PasteTests
             await Framing.WriteLineAsync(stream, Secret, default);
             Check(!stream.Reply.IsEmpty && !stream.Reply.Span.ContainsAnyExcept((byte)0), "reply bytes are wiped after writing");
         }
+    }
+
+    private static async Task SlowCoreAsync()
+    {
+        // The deadline passes while the core still holds the request: it may yet run,
+        // so the reply must leave the outcome open (exit 75 in the CLI), not claim a refusal.
+        var clock = new ManualClock { Now = DateTimeOffset.UtcNow };
+        var running = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = AgentBroker.RespondAsync(new(Request("stage"), default), (_, _) => running.Task, new Desktop(),
+            () => { }, () => { }, clock, default);
+        Check(!pending.IsCompleted, "the broker waits for the core");
+        clock.AdvanceTo(clock.Now.AddSeconds(16));
+        var reply = JsonSerializer.Deserialize<JsonElement>(await pending.Bounded("slow core reply"));
+        Check(reply.Text("code") == CoreCode.Error, "a request still inside the core has an unknown outcome");
+        running.SetResult("""{"ok":true}""");
     }
 
     private static async Task ReplyDeadlineAsync()
