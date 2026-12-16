@@ -15,6 +15,16 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private let length = NSPopUpButton()
     private let passwordBar = row([])
     private var targetWindow: String?
+    private var drag: LabelDrag?
+    private let dragBadge = label("1 clip", 12, .midnight, .semibold)
+    private weak var dropTarget: NSView? {
+        didSet {
+            oldValue?.layer?.borderWidth = 0
+            dropTarget?.layer?.borderColor = NSColor.gold.cgColor
+            dropTarget?.layer?.cornerRadius = 6
+            dropTarget?.layer?.borderWidth = 2
+        }
+    }
     private var selectedTab = DrawerTab.all
     private var tabs = DrawerTab.tabs(labels: [])
     private var labels: [String] = []
@@ -190,6 +200,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     func hide() {
+        endDrag()
         cancelPaste()
         generation += 1
         searchTask?.cancel()
@@ -261,6 +272,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             let title = choice == .vault && vaultCount > 0 ? "Vault · \(vaultCount)" : choice.title
             let button = ActionButton(title) { [weak self] in self?.selectTab(choice) }
             button.isBordered = choice == selectedTab
+            if case .board = choice { button.wantsLayer = true }
             button.contentTintColor = choice == selectedTab ? .gold : .muted
             tabBar.addArrangedSubview(button)
         }
@@ -300,7 +312,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     /// Load the current page again, after the user changed something. The
     /// selected clip stays selected; when it is gone, the one now in its place is.
-    func reload() {
+    func reload(notice: String? = nil) {
+        endDrag()
         cancelPaste()
         guard isVisible else { return }
         generation += 1
@@ -336,7 +349,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                         self.loadedTop = PageTop(items)
                         self.showArrivals(0)
                     }
-                    self.show(items, labels: labels, notes: notes)
+                    self.show(items, labels: labels, notes: notes + [notice].compactMap { $0 })
                 case .locked:
                     self.show([], labels: labels, locked: true)
                 case .activity(let audit, let slots):
@@ -408,6 +421,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     }
 
     private func render(notes: [String] = []) {
+        endDrag()
         updateTabs()
         strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let items = shown
@@ -423,6 +437,11 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 self?.select(index)
                 self?.activateSelection()
             }
+            // AppKit only delivers the card's ordinary mouseDown if the pan fails.
+            // A drag on a masked card must not turn into a paste either.
+            let pan = NSPanGestureRecognizer(target: self, action: #selector(panCard))
+            pan.delaysPrimaryMouseButtonEvents = true
+            card.addGestureRecognizer(pan)
             card.actions = { [weak self, unowned card] in self?.menu(for: item, card: card) ?? NSMenu() }
             strip.addArrangedSubview(card)
         }
@@ -432,6 +451,47 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         loadPreviews()
         undo.isHidden = app.deletions.pending == nil
         footer.stringValue = (notes + [footerText()]).joined(separator: "     ")
+    }
+
+    // Stay inside the nonactivating panel. No system drag image, pasteboard or
+    // focus transfer, even if the pointer leaves the drawer.
+    @objc private func panCard(_ pan: NSPanGestureRecognizer) {
+        guard let card = pan.view as? Card else { return }
+        dragCard(card, state: pan.state, at: pan.location(in: contentView))
+    }
+
+    func dragCard(_ card: Card, state: NSGestureRecognizer.State, at point: NSPoint) {
+        guard card.window === self, let contentView else { return }
+        if state == .began {
+            guard let source = LabelDrag(card.clip, from: selectedTab) else { return }
+            drag = source
+            dragBadge.alignment = .center
+            dragBadge.wantsLayer = true
+            dragBadge.layer?.backgroundColor = NSColor.gold.cgColor
+            dragBadge.layer?.cornerRadius = 8
+            contentView.addSubview(dragBadge)
+        }
+        guard let drag else { return }
+        if state == .cancelled { endDrag(); return }
+        defer { if state == .ended { endDrag() } }
+        dragBadge.frame = NSRect(x: point.x + 10, y: point.y - 24, width: 54, height: 18)
+        let hit = contentView.hitTest(point)
+        guard let index = tabBar.arrangedSubviews.firstIndex(where: { $0 === hit }),
+              let request = drag.request(for: card.clip, onto: tabs[index]) else {
+            dropTarget = nil
+            return
+        }
+        if state == .ended {
+            app.change(request, notice: "Labelled “\(request.string("label"))”")
+        } else if dropTarget !== hit {
+            dropTarget = hit
+        }
+    }
+
+    private func endDrag() {
+        drag = nil
+        dragBadge.removeFromSuperview()
+        dropTarget = nil
     }
 
     private func footerText() -> String {
@@ -666,7 +726,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                 menu.addItem(ActionItem("Paste Literal Plain Text") { [weak self] in self?.paste(item, mode: "plain") })
                 menu.addItem(ActionItem("Strip Markdown / HTML") { [weak self] in self?.paste(item, mode: "strip") })
                 menu.addItem(.separator())
-                menu.addItem(ActionItem("Pin or Label…") { [weak self] in self?.edit(item) })
+                if ClipRules.canEdit(item, in: selectedTab) {
+                    menu.addItem(ActionItem("Pin or Label…") { [weak self] in self?.edit(item) })
+                }
                 if ClipRules.canSend(item) {
                     menu.addItem(ActionItem("Send to Agents for 15 Minutes") { [weak self] in self?.send(item) })
                 }
@@ -715,8 +777,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         accessory.setFrameSize(accessory.fittingSize)
         guard confirm("Pin or label", "Pinned and labelled clips stay until you delete them.", action: "Save",
                       accessory: accessory, focus: field) else { return }
-        app.change(["op": "edit", "id": item.string("id"), "pinned": pinned.state == .on,
-                    "label": field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)])
+        app.change(ClipRules.edit(id: item.string("id"), pinned: pinned.state == .on,
+                                  label: field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)))
     }
 
     /// New Prefill… in Pinned and the boards: text typed here, pinned by default.
@@ -892,6 +954,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown {
+            if drag != nil {
+                if event.keyCode == 53 { endDrag() }
+                return
+            }
             if searchUndo(event) { return }
             if firstResponder === editor && editor.owns(event) {
                 super.sendEvent(event)

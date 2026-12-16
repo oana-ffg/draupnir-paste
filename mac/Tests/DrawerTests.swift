@@ -23,6 +23,23 @@ func verifyDrawerModel() throws {
     try expect(tabs.filter(\.prefill.offered) == [.pinned, .board("Sites"), .board("Work")])
     try expect(DrawerTab.board("Work").prefill.label == "Work")
 
+    for pinned in [false, true] {
+        let clip: JSON = ["id": "clip-1", "label": "Sites", "pinned": pinned, "text": "synthetic", "data": "bytes"]
+        let sources = tabs.filter { LabelDrag(clip, from: $0) != nil }
+        try expect(sources == [.all, .pinned, .board("Sites"), .board("Work"), .staged])
+        guard let drag = LabelDrag(clip, from: .all) else { throw Failure("Missing drag") }
+        let fields = Mirror(reflecting: drag).children
+        try expect(fields.count == 1 && fields.first?.value as? String == "clip-1")
+        try expect(tabs.filter { drag.request(for: clip, onto: $0) != nil } == [.board("Work")])
+        let edit = drag.request(for: clip, onto: .board("Work")) ?? [:]
+        try expect(NSDictionary(dictionary: edit) == NSDictionary(dictionary: [
+            "op": "edit", "id": "clip-1", "label": "Work", "pinned": pinned]))
+        try expect(drag.request(for: ["id": "other"], onto: .board("Work")) == nil)
+        try expect(drag.request(for: clip, onto: .board("Pinned"))?.string("label") == "Pinned")
+    }
+    try expect(LabelDrag(["id": "masked", "private": true], from: .all) == nil)
+    try expect(LabelDrag([:], from: .all) == nil)
+
     try expect(ClipRules.canSend(["grantable": true]) && !ClipRules.canSend(["kind": "text", "grantable": false]))
     try expect(!ClipRules.canSend(["kind": "text", "private": true]) && !ClipRules.canSend(["kind": "png"])
                && !ClipRules.canSend(["kind": "file"]))
@@ -231,6 +248,25 @@ func verifyDrawerKeys(_ workspace: URL) throws {
     try expect(listed.first.map(ClipRules.canSend) == true)
     try expect(reply.string("class") == "ordinary" && listed.first?.string("id") == reply.string("id")
                && listed.first?["pinned"] as? Bool == true)
+
+    // Exercise AppKit routing in the offscreen drawer, without a paste target.
+    drawer.show(listed, labels: ["Replies", "All"])
+    guard let source = cards().first,
+          let board = descendants(content).compactMap({ $0 as? NSButton }).first(where: { $0.title == "• All" }),
+          let builtin = descendants(content).compactMap({ $0 as? NSButton }).first(where: { $0.title == "All" })
+    else { throw Failure("Missing drag source or target") }
+    func center(_ view: NSView) -> NSPoint {
+        view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: content)
+    }
+    try expect(source.gestureRecognizers.contains { $0 is NSPanGestureRecognizer && $0.delaysPrimaryMouseButtonEvents })
+    drawer.dragCard(source, state: .began, at: center(source))
+    drawer.dragCard(source, state: .changed, at: center(board))
+    try expect(board.layer?.borderWidth == 2 && builtin.layer?.borderWidth != 2)
+    drawer.dragCard(source, state: .changed, at: center(builtin))
+    try expect(board.layer?.borderWidth == 0 && builtin.layer?.borderWidth != 2)
+    drawer.dragCard(source, state: .cancelled, at: center(board))
+    drawer.dragCard(source, state: .changed, at: center(board))
+    try expect(board.layer?.borderWidth == 0)
 
     // ⌘⌫ removes the selected clip at once, ⌘Z brings it back, and the core
     // deletes it when the undo window ends, also after the drawer hides.

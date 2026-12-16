@@ -648,14 +648,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func change(_ request: JSON) { Core.background({ try Core.call(request) }, then: changed) }
+    func change(_ request: JSON, notice: String? = nil) {
+        Core.background({ try Core.call(request) }) { self.changed($0, notice: notice) }
+    }
 
     /// The result of something the user changed: the drawer shows it at once.
-    func changed(_ result: Result<JSON, Error>) {
+    func changed(_ result: Result<JSON, Error>, notice: String? = nil) {
         do {
             let reply = try result.get()
             if reply["problems"] != nil { problems.set(.mutation, Problems.parse(reply)) }
-            drawer?.reload()
+            drawer?.reload(notice: notice)
             cloud.modified()
         } catch { alert(error.localizedDescription) }
     }

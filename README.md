@@ -88,7 +88,7 @@ See [sync](docs/sync.md) for the protocol and what the relay can see.
 
 Press **⌘⌥V** on Mac or **Alt+Win+V** on Windows. Search across text, labels and on-device OCR. Use arrows and Return, click a card on Mac (double-click on Windows, where one click selects), or press ⌘/Ctrl and a number from 1 to 9. On Mac this shortcut overlaps Finder’s Move Item Here action. Pick another shortcut in Settings if needed.
 
-- Right-click for plain text, markup removal, pinning and labels. Pinned and labeled clips outlive normal retention.
+- Right-click for plain text, markup removal, pinning and labels. Drag a card onto a label tab to set or replace its label and keep its pin setting. Pinned and labeled clips outlive normal retention.
 - Settings controls capture, excluded apps, storage, retention and optional sync. History defaults to 30 days. Set zero for indefinite ordinary history.
 - The Vault keeps generated passwords and likely credentials local for 30 days. Unlock is interactive. Possible secrets that do not go to the Vault stay masked and on this device only until you mark them **Not a secret** or move them to the Vault. Like other history, they expire with the retention setting unless pinned or labeled. The detector can miss secrets or quarantine ordinary text. Prefer your password manager and keep clipboard capture off for sensitive apps.
 - Agent slots hold text, including concealed secrets, in memory for 15 minutes. A staged clip intentionally goes into regular history. See [CLI usage and permissions](docs/agent.md).

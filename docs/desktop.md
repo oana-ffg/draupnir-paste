@@ -1,6 +1,8 @@
 # Desktop design
 Bottom centered floating shelf, 94% of work area, max 1320x324 pt/dip, 18 radius, midnight #101726 background, gold #FFCE73 accent, ice #F2F5FF text, muted #A9B6CE. Header with gold ring mark and Draupnir left, focused search, pause and settings right. Second row All, Pinned, custom boards, Staged, Private, Vault, Archive, Activity. Horizontal scroll, 222x158 cards with 12 corner radius and #202D43 fill, selected gold border, device color dot, source, age, label/purpose, shortcut hints. Native system font. Enter pastes, arrows select, Escape closes, Cmd/Ctrl+1..9 quick paste. Context actions Original, Plain, Strip markup, Pin/Label, Send to agent, Delete. Explicit empty, busy, and error states. Confirm edits and settings in native UI. No external resources.
 
+On macOS and Windows, drag any card that offers **Pin or Label…** onto an existing board tab. The tab highlights when dropping would change the label. Dropping replaces the card’s single label and keeps its pin setting. Escape cancels the drag. Only the drawer tracks the gesture, so other apps receive nothing.
+
 ## Paste (Mac)
 
 A paste puts the clip on the clipboard, sends ⌘V to the target and puts the previous clipboard back.
