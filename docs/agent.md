@@ -24,7 +24,7 @@ When the app replies, the CLI prints the reply as one JSON object on stdout. Dia
 | exit | meaning |
 | --- | --- |
 | 0 | done (`ok:true`) |
-| 1 | refused or failed; nothing was pasted or stored (`ok:false` with a definite `code`, an aborted paste, or nothing was sent). An aborted paste with `clipboard:"restore_failed"` lost the previous clipboard. |
+| 1 | refused or failed; nothing was pasted or stored (`ok:false` with a definite `code`, an aborted paste, or nothing was sent). An aborted paste with `clipboard:"restore_failed"` could not put the previous clipboard back; on Windows the restore may still be pending. |
 | 2 | usage error: bad arguments, missing `--agent`, or unusable stdin |
 | 75 | outcome unknown: the request may have run (timeout after sending, lost contact, or an unclassified failure in the app) |
 
