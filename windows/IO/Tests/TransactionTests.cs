@@ -69,7 +69,7 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(UnverifiedPlacement), UnverifiedPlacement);
         await TestRun.Portable(nameof(RestoredConversions), RestoredConversions);
         await TestRun.Portable(nameof(ClosingGeneration), ClosingGeneration);
-        await TestRun.Portable(nameof(DestroyNotifications), DestroyNotifications);
+        await TestRun.Portable(nameof(OwnershipChanges), OwnershipChanges);
         await TestRun.Portable(nameof(Generations), Generations);
         await TestRun.Portable(nameof(Faults), Faults);
         await TestRun.Portable(nameof(ExplicitCopy), ExplicitCopy);
@@ -77,7 +77,9 @@ internal static class TransactionTests
         await TestRun.Portable(nameof(HumanSessionAsync), HumanSessionAsync);
         await TestRun.Portable(nameof(Protection), Protection);
         await TestRun.Portable(nameof(Rendering), Rendering);
+        await TestRun.Portable(nameof(RenderAll), RenderAll);
         await TestRun.Portable(nameof(FinalSettlement), FinalSettlement);
+        await TestRun.Portable(nameof(PendingAtClose), PendingAtClose);
         await TestRun.Portable(nameof(Cleanup), Cleanup);
         await TestRun.Portable(nameof(Fallback), Fallback);
         await TestRun.Portable(nameof(DestructivePaste), DestructivePaste);
@@ -321,6 +323,15 @@ internal static class TransactionTests
         }
     }
 
+    // The in-memory host runs a free opening synchronously. Use a real second
+    // Write to replace the placement under the same window, including retirement.
+    private static void CopyOnSameWindow(Fixture f, byte value)
+    {
+        var copy = f.Host.CopyAsync(new([(ClipboardFormats.Unicode, new[] { value })]), false, null, default);
+        Check(copy.IsCompleted, "the second copy completed at the chosen boundary");
+        copy.GetAwaiter().GetResult();
+    }
+
     private static async Task ClosingGeneration()
     {
         foreach (bool advance in new[] { false, true })
@@ -340,7 +351,7 @@ internal static class TransactionTests
             reading.Board.Closed = () =>
             {
                 reading.Board.Closed = null;
-                reading.Board.Foreign(7, sameOwner: true);
+                CopyOnSameWindow(reading, 7);
             };
             var snapshot = await reading.Snapshot();
             await reading.Host.RevokeAsync();
@@ -354,10 +365,10 @@ internal static class TransactionTests
             await bitmap.Host.RevokeAsync();
             Check(bitmap.Board.Data.Count == 0, "lock clears the concealed bitmap after format synthesis");
         }
-        foreach (var competing in new Action<MemoryClipboard>[]
+        foreach (var competing in new Action<Fixture>[]
         {
-            b => b.Foreign(7), b => b.Foreign(7, sameOwner: true),
-            b => b.QueriedFormats = () => b.Foreign(7)
+            f => f.Board.Foreign(7), f => CopyOnSameWindow(f, 7),
+            f => f.Board.QueriedFormats = () => f.Board.Foreign(7)
         })
         {
             using var f = new Fixture();
@@ -365,11 +376,11 @@ internal static class TransactionTests
             {
                 if (f.Board.Owner is not ClipboardHost.Offer) return;
                 f.Board.Closed = null;
-                competing(f.Board);
+                competing(f);
             };
             await Reject<PasteRefusedException>(() => f.Run());
-            Check(!f.Target.Sent && f.Board.Empties == 1 && f.Board.Data.Values.Any(value => value is [7]),
-                "a competing write between close and sampling cannot be adopted, even with the same HWND");
+            Check(!f.Target.Sent && f.Board.Empties == (f.Board.Owned ? 2 : 1) && f.Board.Text == 7,
+                "a second copy between close and sampling cannot be adopted even on the same window");
         }
         foreach (uint format in new uint[] { 13, 0xC456 })
         {
@@ -381,23 +392,43 @@ internal static class TransactionTests
         }
     }
 
-    private static async Task DestroyNotifications()
+    private static async Task OwnershipChanges()
     {
         foreach (var cleanup in new[] { "lock", "expiry", "quit" })
         {
             using var f = new Fixture();
-            await f.Host.CopyAsync(Payload(), false, null, default);
-            var first = (ClipboardHost.Placed)f.Board.Owner!;
-            f.Board.Foreign(7, delayDestroy: true);
             await f.Host.CopyAsync(Payload(), true, null, default);
-            var secret = (ClipboardHost.Placed)f.Board.Owner!;
-            f.Board.DeliverDestroy();
+            var first = (ClipboardHost.Placed)f.Board.Owner!;
+            f.Board.Foreign(7);
+            Check(!first.Gone && f.Board.Owner == first && !f.Board.Owned,
+                "the window has had no notification of the foreign write");
             if (cleanup == "lock") await f.Host.RevokeAsync();
             else if (cleanup == "expiry") await ExpireCopyAsync(f);
             else f.Host.Dispose();
-            Check(f.Board.Data.Count == 0 && f.Board.Owner == null && first.Gone && secret.Gone,
-                $"a late destroy notification leaves the new concealed copy eligible for {cleanup}");
+            Check(f.Board.Text == 7 && f.Board.Empties == 1 && f.Problems.Current.Count == 0,
+                $"live ownership protects a foreign copy at {cleanup}");
+
+            if (cleanup == "quit") continue;
+            await f.Host.CopyAsync(Payload(), true, null, default);
+            var next = (ClipboardHost.Placed)f.Board.Owner!;
+            Check(first.Gone && !next.Gone && f.Board.Owned, "a later write retires the old placement");
+            await f.Host.RevokeAsync();
+            Check(f.Board.Data.Count == 0 && f.Board.Owner == null && next.Gone, "a later concealed copy is cleared");
         }
+
+        using var displaced = new Fixture();
+        var offer = displaced.Host.Prepare(await displaced.Snapshot(), Payload(), true);
+        try
+        {
+            await displaced.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+            Check(await displaced.Host.ArmAsync(offer, default), "the offer is active");
+            displaced.Board.Foreign(9);
+            offer.Generation = displaced.Board.Sequence; // isolate owner identity even for a matching counter
+            Check(!offer.Gone && !displaced.Host.Current(offer), "a foreign owner blocks input without a notification");
+            Check(await displaced.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Superseded &&
+                displaced.Board.Text == 9, "a foreign owner blocks restoration");
+        }
+        finally { offer.Release(); }
 
         using var same = new Fixture();
         await same.Host.CopyAsync(Payload(), false, null, default);
@@ -407,21 +438,15 @@ internal static class TransactionTests
         Check(!previous.Gone && same.Board.Owner == previous, "a failed empty leaves the original placement alive");
         same.Board.Fail = null;
         await same.Host.CopyAsync(Payload(), true, null, default);
-        var next = (ClipboardHost.Placed)same.Board.Owner!;
-        same.Board.DeliverDestroy();
-        Check(previous.Gone && !next.Gone, "same-window replacement retires just the original placement");
-        same.Board.Foreign(9, delayDestroy: true);
-        same.Board.DeliverDestroy();
-        await same.Host.RevokeAsync();
-        Check(next.Gone && same.Board.Text == 9, "a foreign empty retires the displaced copy and preserves its replacement");
+        var replacement = (ClipboardHost.Placed)same.Board.Owner!;
+        Check(previous.Gone && !replacement.Gone, "same-window replacement retires just the original placement");
 
         using var partial = new Fixture();
         partial.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
         Check((await partial.Run()).Status == "restore_failed", "the partial restoration is awaiting cleanup");
-        partial.Board.DeliverDestroy();
         partial.Board.Fail = null;
         Check((await partial.Snapshot()).Unrestorable == null && partial.Board.Text == 1,
-            "a stale destroy cannot disown the partial placement before retry");
+            "retry recognizes the partial placement after a same-window replacement");
     }
 
     private static async Task Generations()
@@ -437,9 +462,9 @@ internal static class TransactionTests
         await Reject<PasteRefusedException>(() => f.Run());
         Check(!f.Target.Sent && f.Board.Text == 3 && f.Board.Empties == 0, "a copy during focus survives");
         f.Target.Focus = null;
-        f.Target.VerifyAction = () => f.Board.Foreign(5, sameOwner: true);
+        f.Target.VerifyAction = () => CopyOnSameWindow(f, 5);
         await Reject<PasteRefusedException>(() => f.Run());
-        Check(!f.Target.Sent && f.Board.Text == 5, "a later generation under the same owner is never sent or cleared");
+        Check(!f.Target.Sent && f.Board.Text == 5, "a second copy by this host blocks input and survives settlement");
         f.Target.VerifyAction = null;
         f.Target.AfterSend = () => f.Board.Foreign(7);
         Check((await f.Run()).Status == "superseded" && f.Board.Text == 7 && f.Target.Received == 2, "a copy after input wins");
@@ -719,6 +744,54 @@ internal static class TransactionTests
         Check(f.Board.Text == 1, "closing restores the snapshot without persisting sensitive bytes");
     }
 
+    private static async Task RenderAll()
+    {
+        foreach (bool withdrawn in new[] { false, true })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), sensitive: false);
+            try
+            {
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                offer.Invalidated = withdrawn;
+                offer.RenderAll();
+                if (withdrawn)
+                    Check(offer.Result == SettleResult.Done && f.Board.Text == 1 && !f.Board.Data.ContainsKey(0xC123),
+                        "closing over a withdrawn ordinary offer restores the prior data");
+                else
+                    Check(f.Board.Text == 2 && f.Board.Data[0xC123] is [4] && f.Board.Empties == 1,
+                        "closing renders every offered ordinary format without replacing the clipboard");
+            }
+            finally { offer.Release(); }
+        }
+
+        using var protectedCopy = new Fixture();
+        protectedCopy.Board.Excluded = true;
+        var sensitive = protectedCopy.Host.Prepare(await protectedCopy.Snapshot(), Payload(), true);
+        try
+        {
+            await protectedCopy.Host.PublishAsync(sensitive, DateTimeOffset.MaxValue, default);
+            sensitive.RenderAll();
+            Check(sensitive.Result == SettleResult.Cleared && protectedCopy.Board.Owner == null && protectedCopy.Board.Data.Count == 0,
+                "an unrestorable prior leaves no restored placement on the clipboard");
+        }
+        finally { sensitive.Release(); }
+
+        using var displaced = new Fixture();
+        var stale = displaced.Host.Prepare(await displaced.Snapshot(), Payload(), true);
+        try
+        {
+            await displaced.Host.PublishAsync(stale, DateTimeOffset.MaxValue, default);
+            displaced.Board.Foreign(7);
+            displaced.Board.Busy = true;
+            stale.RenderAll();
+            Check(stale.Result == SettleResult.Superseded && displaced.Board.Text == 7 &&
+                displaced.Failures == 0 && displaced.Problems.Current.Count == 0,
+                "a busy foreign clipboard needs no cleanup or warning");
+        }
+        finally { stale.Release(); }
+    }
+
     private static async Task FinalSettlement()
     {
         using var timed = new Fixture();
@@ -758,6 +831,65 @@ internal static class TransactionTests
             Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
                 $"a failed final {closing} reports a permanent problem without scheduling retries");
         }
+    }
+
+    private static async Task PendingAtClose()
+    {
+        foreach (var scenario in new[] { "partial", "keep", "offer", "busy", "displaced", "busy displaced", "render", "restored" })
+        {
+            using var f = new Fixture();
+            var offer = f.Host.Prepare(await f.Snapshot(), Payload(), sensitive: scenario != "keep");
+            byte[] secret = offer.Payload.Formats.First().Data, prior = offer.Prior.Data.Formats.First().Data;
+            try
+            {
+                await f.Host.PublishAsync(offer, DateTimeOffset.MaxValue, default);
+                bool partial = scenario is "partial" or "keep";
+                if (partial)
+                    f.Board.Fail = (attempt, format) => attempt is 2 or 3 && format == 13 || attempt == 4 && format == 0;
+                else f.Board.Busy = true;
+                var settlement = scenario == "keep" ? Settlement.Keep : Settlement.Restore;
+                Check(await f.Host.SettleAsync(offer, settlement, TimeSpan.Zero) == SettleResult.Pending &&
+                    (offer.Partial != null) == partial, "defer the expected placement before closing");
+            }
+            finally { offer.Release(); }
+            Check(secret[0] == 2 && prior[0] == 1 && f.Problems.Current is [{ Key: ClipboardHost.CleanupProblem }],
+                "the retry holds the offer and the snapshot until settlement");
+
+            int failures = f.Failures, attempts = f.Board.Empties;
+            f.Board.Busy = scenario is "busy" or "busy displaced";
+            f.Board.Opening = () => { if (f.Board.Busy) f.Clock.Now += TimeSpan.FromSeconds(3); };
+            f.Board.Fail = (_, format) => scenario != "restored" && format == 0;
+            if (scenario is "displaced" or "busy displaced" or "render") f.Board.Foreign(7);
+            if (scenario == "render") offer.RenderAll();
+            else f.Host.Dispose();
+
+            Check(secret[0] == 0 && prior[0] == 0, $"final {scenario} cleanup releases both buffers");
+            if (scenario is "displaced" or "busy displaced" or "render" or "restored")
+            {
+                bool restored = scenario == "restored";
+                Check(offer.Result == (restored ? SettleResult.Done : SettleResult.Superseded) &&
+                    f.Board.Text == (restored ? 1 : 7) && f.Failures == failures && f.Problems.Current.Count == 0,
+                    $"final {scenario} leaves the correct clipboard without a stale warning");
+            }
+            else
+            {
+                Check(offer.Result == SettleResult.Failed && f.Failures == failures + 1 &&
+                    f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+                    $"final {scenario} reports one permanent failure and no retry");
+                Check(f.Board.Empties - attempts == (scenario == "busy" ? 0 : 3),
+                    $"final {scenario} attempts one settlement including its fallback clear");
+            }
+        }
+
+        using var copy = new Fixture();
+        await copy.Host.CopyAsync(Payload(), true, null, default);
+        copy.Board.Busy = true;
+        await copy.Host.RevokeAsync();
+        copy.Board.Busy = false;
+        copy.Board.Fail = (_, format) => format == 0;
+        copy.Host.Dispose();
+        Check(copy.Board.Empties == 2 && copy.Failures == 1 && copy.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }],
+            "a deferred copy gets one last clear and one final failure");
     }
 
     private static async Task Cleanup()

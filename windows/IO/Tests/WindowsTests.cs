@@ -5,7 +5,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO.Pipes;
 using System.Linq;
-using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Text.Json;
 using System.Threading;
@@ -205,7 +204,6 @@ internal static partial class WindowsTests
             NativeClipboard.Set(format, Content.Utf16.GetBytes("previous delayed text\0"));
         }
         public void RenderAll() => Interlocked.Increment(ref Renders);
-        public void Destroyed() { }
     }
 
     private static async Task ReplaceDelayedAsync(ClipboardHost host, ConcurrentQueue<Exception> failures)
@@ -284,7 +282,7 @@ internal static partial class WindowsTests
             await Test("early reader", EarlyAsync);
             await Test("late reader", LateAsync);
             await Test("held reader and pending cleanup", HeldAsync);
-            await section("late destroy notification", LateDestroyAsync);
+            await Test("clipboard ownership changes", OwnershipAsync, checkProblems: true);
             await Test("fallback and session lock", FallbackAsync);
             await Test("concealed copy and supersession", ConcealedAsync);
             await Test("capture image budgets", CaptureImageAsync);
@@ -337,24 +335,17 @@ internal static partial class WindowsTests
         finally { offer.Release(); }
     }
 
-    [DllImport("user32", ExactSpelling = true)]
-    private static extern nint SendMessageTimeoutW(nint window, uint message, nuint wParam, nint lParam,
-        uint flags, uint milliseconds, out nuint result);
-
-    private static async Task LateDestroyAsync()
+    private static async Task OwnershipAsync(ClipboardHost host, ClipboardHost reader)
     {
-        var failures = new ConcurrentQueue<Exception>();
-        var window = new ClipboardWindow(failures.Enqueue);
-        using var host = new ClipboardHost(window, new Problems(TimeProvider.System), TimeProvider.System, failures.Enqueue, () => false);
-        await host.CopyAsync(Text("first"), false, null, default).Bounded();
-        await host.CopyAsync(Text("concealed"), true, null, default).Bounded();
-        // Force a late notification on our own test HWND without relying on OS scheduling.
-        const uint DestroyClipboard = 0x0307;
-        Check(SendMessageTimeoutW(window.Handle, DestroyClipboard, 0, 0, 0, (uint)TestRun.Limit.TotalMilliseconds, out _) != 0,
-            "the clipboard window handled the late destroy notification");
+        await host.CopyAsync(Text("first"), true, null, default).Bounded();
+        await reader.CopyAsync(Text("other window"), false, null, default).Bounded();
         await host.RevokeAsync().Bounded();
-        Check((await host.SnapshotAsync(Budget, default).Bounded()).Data.Formats.Count == 0 && failures.IsEmpty,
-            "a stale destroy message cannot prevent clearing a newer concealed copy");
+        Check(Unicode((await reader.SnapshotAsync(Budget, default).Bounded()).Data) == "other window",
+            "a foreign owner survives revocation");
+        await host.CopyAsync(Text("concealed"), true, null, default).Bounded();
+        await host.RevokeAsync().Bounded();
+        Check((await host.SnapshotAsync(Budget, default).Bounded()).Data.Formats.Count == 0,
+            "revocation clears a new concealed copy after regaining ownership");
     }
 
     private static async Task ConcealedAsync(ClipboardHost host, ClipboardHost reader)

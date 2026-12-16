@@ -15,7 +15,7 @@ namespace Draupnir;
 internal sealed class ClipboardWindow : IClipboardSystem
 {
     private const uint WmDestroy = 0x0002, WmClose = 0x0010, WmRenderFormat = 0x0305, WmRenderAllFormats = 0x0306,
-        WmDestroyClipboard = 0x0307, WmClipboardUpdate = 0x031D, WmWork = 0x8002;
+        WmClipboardUpdate = 0x031D, WmWork = 0x8002;
     private readonly ClipboardQueue work;
     private readonly TaskCompletionSource<nint> created = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly WindowProcedure procedure;
@@ -25,7 +25,7 @@ internal sealed class ClipboardWindow : IClipboardSystem
 
     // Raised on the clipboard thread after the clipboard changed.
     public event Action? Changed;
-    // The current content this app put on the clipboard; clipboard thread only.
+    // The last placement by this window. Check Owned for live ownership.
     public IClipboardOwner? Owner { get; set; }
     internal nint Handle { get; }
 
@@ -108,9 +108,6 @@ internal sealed class ClipboardWindow : IClipboardSystem
                     return 0;
                 case WmRenderAllFormats:
                     Owner?.RenderAll();
-                    return 0;
-                case WmDestroyClipboard:
-                    IClipboardSystem.RetireIfDisplaced(this);
                     return 0;
                 case WmClose:
                     if (!RemoveClipboardFormatListener(window)) failed(new Win32Exception(Marshal.GetLastWin32Error()));
