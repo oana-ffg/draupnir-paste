@@ -3,7 +3,7 @@ import UIKit
 
 @MainActor
 final class RefreshDelegate: NSObject, UIApplicationDelegate {
-    let model = HistoryModel()
+    let model = HistoryModel(services: .live)
     private var current: BGTask?
     private var job: Task<Void, Never>?
 
@@ -15,7 +15,7 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
                 self.start(task)
             }
         }
-        if !registered { model.failure = "Background refresh unavailable. Open Draupnir to import shares." }
+        if !registered { model.refreshUnavailable() }
         return true
     }
 
@@ -33,7 +33,16 @@ final class RefreshDelegate: NSObject, UIApplicationDelegate {
     }
 
     func applicationProtectedDataWillBecomeUnavailable(_ application: UIApplication) {
+        model.protectedDataLost()
         expire()
+    }
+
+    func applicationProtectedDataDidBecomeAvailable(_ application: UIApplication) {
+        model.protectedDataBecameAvailable()
+    }
+
+    func applicationDidReceiveMemoryWarning(_ application: UIApplication) {
+        Task { await model.thumbnails.clear() }
     }
 
     private func expire() {

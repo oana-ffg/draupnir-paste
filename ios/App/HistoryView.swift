@@ -19,24 +19,57 @@ struct Draupnir: App {
             HistoryView(model: delegate.model)
                 .preferredColorScheme(.dark)
                 .tint(.gold)
+                .onChange(of: phase) {
+                    if phase == .background { delegate.model.endVisit() }
+                    else if phase != .active { delegate.model.becameInactive() }
+                }
                 .task(id: phase) {
-                    if phase == .active { await delegate.model.run() }
-                    else {
-                        delegate.model.pause()
-                        if phase == .background { await delegate.model.scheduleIfEnabled() }
+                    if phase == .background {
+                        await delegate.model.scheduleRefresh()
                     }
                 }
-                .overlay {
-                    if phase != .active {
-                        Color.midnight.ignoresSafeArea()
-                            .overlay(Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(Color.gold))
-                    }
-                }
+                .obscuredWhenInactive()
+        }
+    }
+}
+
+/// Covers content whenever the scene is not active. Sheets appear above the
+/// root view's overlay, so each applies it too.
+private struct Obscured: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if phase != .active {
+                Color.midnight.ignoresSafeArea()
+                    .overlay(Image(systemName: "lock.fill").font(.largeTitle).foregroundStyle(Color.gold))
+            }
+        }
+    }
+}
+
+extension View {
+    func obscuredWhenInactive() -> some View { modifier(Obscured()) }
+}
+
+/// Search, except on the Private board: a match there would confirm a
+/// guess about a masked clip.
+private struct HistorySearch: ViewModifier {
+    @ObservedObject var model: HistoryModel
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if model.board == .private {
+            content
+        } else {
+            content.searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always),
+                               prompt: "Search history, boards and OCR")
         }
     }
 }
 
 private struct HistoryView: View {
+    @Environment(\.scenePhase) private var phase
     @ObservedObject var model: HistoryModel
     @State private var settings = false
     @State private var editing: Clip?
@@ -52,22 +85,26 @@ private struct HistoryView: View {
                             .foregroundStyle(.orange).padding(.horizontal)
                     }
                 }
-                if !model.imports.flagged.isEmpty {
-                    Button {
-                        settings = true
-                    } label: {
-                        Label("Review \(model.imports.flagged.count) potentially sensitive shares in Settings", systemImage: "lock.trianglebadge.exclamationmark")
+                if !model.problems.all.isEmpty {
+                    Button { settings = true } label: {
+                        Label(model.problems.all.count == 1 ? "1 problem needs attention"
+                                : "\(model.problems.all.count) problems need attention",
+                              systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline.bold()).foregroundStyle(.orange).padding(.horizontal)
                     }
                 }
-                if !model.imports.failed.isEmpty || model.syncWarning != nil || model.retentionWarning != nil {
-                    Button("Check Settings for a storage or sync warning") { settings = true }
-                        .font(.subheadline)
+                switch model.phase {
+                case .closed: Color.midnight
+                case .visible: history
+                case .openFailed:
+                    Button("Try again") { Task { await model.refresh(userInitiated: true) } }
+                        .frame(maxHeight: .infinity)
+                case .loadFailed:
+                    Button("Retry history") { Task { await model.load() } }.frame(maxHeight: .infinity)
+                case .opening, .loading: ProgressView().frame(maxHeight: .infinity)
                 }
-                history
                 HStack {
-                    Label(model.account?.enabled == true ? model.syncState : "Local history",
-                          systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")
+                    Label(model.syncState, systemImage: model.syncing ? "arrow.triangle.2.circlepath" : "lock.shield")
                         .foregroundStyle(Color.muted).font(.footnote)
                     Spacer()
                     PasteButton(supportedContentTypes: [.image, .url, .plainText]) { providers in
@@ -80,7 +117,16 @@ private struct HistoryView: View {
             .background(Color.midnight)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Image(systemName: "circle.circle").foregroundStyle(Color.gold).accessibilityHidden(true)
+                    if model.sync.enabled {
+                        if model.syncing {
+                            ProgressView().accessibilityLabel("Syncing")
+                        } else {
+                            Button("Sync now", systemImage: "arrow.triangle.2.circlepath") {
+                                Task { await model.syncNow() }
+                            }
+                            .disabled(model.configuring)
+                        }
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Settings", systemImage: "gearshape") { settings = true }
@@ -88,7 +134,13 @@ private struct HistoryView: View {
             }
             .navigationTitle("Draupnir")
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(text: $model.query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search history, boards and OCR")
+            .modifier(HistorySearch(model: model))
+            .task(id: phase == .active ? model.unlockRevision : nil) {
+                if phase == .active { await model.run() }
+            }
+            .onChange(of: model.listVisible) {
+                if !model.listVisible { editing = nil; deleting = nil }
+            }
             .task(id: model.query) {
                 do {
                     try await Task.sleep(for: .milliseconds(160))
@@ -97,13 +149,17 @@ private struct HistoryView: View {
                 catch { model.failure = error.localizedDescription }
             }
             .onChange(of: model.board) { Task { await model.load() } }
-            .sheet(isPresented: $settings) { SettingsView(model: model) }
-            .sheet(item: $editing) { EditView(model: model, clip: $0) }
+            .sheet(isPresented: $settings) { SettingsView(model: model).obscuredWhenInactive() }
+            .sheet(item: $editing) { EditView(model: model, clip: $0).obscuredWhenInactive() }
+            .sheet(item: Binding(get: { model.detail }, set: { if $0 == nil { model.closeDetail() } })) {
+                DetailView(model: model, detail: $0).obscuredWhenInactive()
+            }
             .alert("Delete from history?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { item in
                 Button("Delete", role: .destructive) { Task { await model.delete(item) } }
                 Button("Cancel", role: .cancel) {}
-            } message: { _ in
-                Text("This also removes the item from paired devices when you sync.")
+            } message: { clip in
+                Text(clip.isPrivate ? "Remove this private clip from this device?"
+                     : "Remove this clip here? For synced history, deletion can reach other devices on the next sync with its account.")
             }
             .overlay(alignment: .bottom) {
                 if let message = model.message {
@@ -112,7 +168,7 @@ private struct HistoryView: View {
                         .padding(.bottom, 80).allowsHitTesting(false)
                         .task(id: message) {
                             do {
-                                try await Task.sleep(for: .seconds(2))
+                                try await Task.sleep(for: .seconds(3))
                                 model.message = nil
                             } catch is CancellationError { return }
                             catch { model.failure = error.localizedDescription }
@@ -125,15 +181,16 @@ private struct HistoryView: View {
     private var boards: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack {
-                board("all", "History")
-                board("pinned", "Pinned")
-                board("staged", "Staged")
-                ForEach(model.labels, id: \.self) { board($0, $0) }
+                board(.all, "History")
+                board(.pinned, "Pinned")
+                ForEach(model.labels, id: \.self) { board(.label($0), "#\($0)") }
+                board(.staged, "Staged")
+                board(.private, "Private")
             }.padding()
         }
     }
 
-    private func board(_ id: String, _ title: String) -> some View {
+    private func board(_ id: Board, _ title: String) -> some View {
         let selected = id == model.board
         return Button {
             model.board = id
@@ -148,10 +205,11 @@ private struct HistoryView: View {
     private var history: some View {
         ScrollView {
             LazyVStack(spacing: 12) {
-                if !model.ready {
-                    if model.failure == nil { ProgressView() }
-                    else { Button("Try again") { Task { await model.refresh() } } }
-                } else if model.clips.isEmpty {
+                if model.board == .private {
+                    Text("Private clips are masked and kept on this device only. There is no search here.")
+                        .font(.footnote).foregroundStyle(Color.muted)
+                }
+                if model.clips.isEmpty {
                     ContentUnavailableView(
                         model.query.isEmpty ? "No clips yet" : "No results",
                         systemImage: "doc.on.clipboard",
@@ -163,15 +221,7 @@ private struct HistoryView: View {
                         Button { Task { await model.copy(clip) } } label: { card(clip) }
                             .buttonStyle(.plain)
                             .accessibilityHint("Copies this item")
-                        Menu {
-                            Button("Copy original", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
-                            if !clip.isImage {
-                                Button("Copy plain text") { Task { await model.copy(clip, mode: "plain") } }
-                                Button("Strip markup and copy") { Task { await model.copy(clip, mode: "strip") } }
-                            }
-                            Button("Pin or label", systemImage: "pin") { editing = clip }
-                            Button("Delete", systemImage: "trash", role: .destructive) { deleting = clip }
-                        } label: {
+                        Menu { actions(clip) } label: {
                             Image(systemName: "ellipsis.circle").font(.title2).frame(width: 44, height: 44)
                         }.accessibilityLabel("Clip actions")
                     }
@@ -182,7 +232,23 @@ private struct HistoryView: View {
             }
             .padding(.horizontal)
         }
-        .refreshable { await model.refresh() }
+        .refreshable { await model.refresh(userInitiated: true) }
+    }
+
+    @ViewBuilder
+    private func actions(_ clip: Clip) -> some View {
+        Button("Inspect…", systemImage: "eye") { Task { await model.inspect(clip) } }
+        if clip.isPrivate {
+            Button("Copy for one minute", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
+        } else {
+            Button("Copy original", systemImage: "doc.on.doc") { Task { await model.copy(clip) } }
+            if !clip.isImage {
+                Button("Copy plain text") { Task { await model.copy(clip, mode: "plain") } }
+                Button("Strip markup and copy") { Task { await model.copy(clip, mode: "strip") } }
+            }
+            Button("Pin or label", systemImage: "pin") { editing = clip }
+        }
+        Button("Delete", systemImage: "trash", role: .destructive) { deleting = clip }
     }
 
     private func card(_ clip: Clip) -> some View {
@@ -193,8 +259,13 @@ private struct HistoryView: View {
                 Spacer()
                 Text(Date(timeIntervalSince1970: Double(clip.created)), style: .relative)
             }.font(.caption).foregroundStyle(Color.muted)
-            if clip.isImage { ClipThumbnail(model: model, clip: clip) }
-            else { Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5) }
+            if clip.isPrivate {
+                Label(clip.masked, systemImage: "eye.slash").font(.subheadline).foregroundStyle(Color.muted)
+            } else if clip.isImage {
+                ClipThumbnail(thumbnails: model.thumbnails, clip: clip)
+            } else {
+                Text(verbatim: clip.text).multilineTextAlignment(.leading).lineLimit(5)
+            }
             if clip.pinned || !clip.label.isEmpty || !clip.agent.isEmpty {
                 HStack {
                     if clip.pinned { Image(systemName: "pin.fill") }
@@ -209,9 +280,11 @@ private struct HistoryView: View {
     }
 }
 
+/// A card's preview. Previews are cached by `Thumbnails`, so a card that
+/// scrolls back into view rechecks privacy before using cached pixels.
 private struct ClipThumbnail: View {
     @Environment(\.scenePhase) private var phase
-    let model: HistoryModel
+    let thumbnails: Thumbnails
     let clip: Clip
     @State private var image: CGImage?
     @State private var failure: String?
@@ -233,18 +306,21 @@ private struct ClipThumbnail: View {
         .background(Color.midnight.opacity(0.55), in: RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(failure ?? "\(clip.kind.uppercased()) image")
-        .task(id: phase == .active ? clip.id : nil) {
-            image = nil
-            failure = nil
-            guard phase == .active else { return }
+        .task(id: phase) {
+            guard phase == .active else {
+                if phase == .background { image = nil }
+                return
+            }
             do {
-                let preview = try await model.thumbnail(clip.id)
+                let loaded = try await thumbnails.image(for: clip)
                 try Task.checkCancellation()
-                image = preview
+                image = loaded
+                failure = nil
             } catch is CancellationError { return }
             catch {
                 guard !Task.isCancelled else { return }
-                failure = (error as? Problem)?.message ?? "Couldn’t create the preview."
+                image = nil
+                failure = readable(error)
             }
         }
         .onDisappear { image = nil }
@@ -257,6 +333,8 @@ private struct EditView: View {
     let clip: Clip
     @State private var pinned = false
     @State private var label = ""
+
+    private var trimmed: String { label.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     var body: some View {
         NavigationStack {
@@ -278,11 +356,11 @@ private struct EditView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
-                        let value = label.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let value = trimmed
                         Task { await model.edit(clip, pinned: pinned, label: value) }
                         dismiss()
                     }
-                    .disabled(label.utf8.count > 128 || ["all","staged","pinned"].contains(label.trimmingCharacters(in: .whitespacesAndNewlines)))
+                    .disabled(trimmed.utf8.count > 128)
                 }
             }
             .onAppear { pinned = clip.pinned; label = clip.label }

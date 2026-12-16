@@ -17,6 +17,7 @@
   <key>SUPublicEDKey</key><string>$(SPARKLE_PUBLIC_KEY)</string>
   <key>SUEnableAutomaticChecks</key><false/>
   <key>SURequireSignedFeed</key><true/>
+  <key>SUSignedFeedFailureExpirationInterval</key><integer>0</integer>
   <key>SUVerifyUpdateBeforeExtraction</key><true/>
 </dict>
 </plist>

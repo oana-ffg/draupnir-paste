@@ -9,8 +9,8 @@ enum VaultEnclave {
 
     // The Keychain holds only the hardware-bound representation. User presence
     // is enforced by the enclave on private operations, never on a deposit.
-    static func restore(_ context: LAContext) throws -> PrivateKey {
-        guard let value = try Keychain.read(.vaultEnclave), let data = Data(base64Encoded: value) else {
+    static func restore(_ value: String?, context: LAContext) throws -> PrivateKey {
+        guard let value, let data = Data(base64Encoded: value) else {
             throw Failure("The Secure Enclave vault key is unavailable.")
         }
         do { return try PrivateKey(dataRepresentation: data, authenticationContext: context) }
@@ -29,14 +29,15 @@ enum VaultEnclave {
         catch { throw Failure("Secure Enclave vault key creation failed (\((error as NSError).code)).") }
     }
 
-    static func prepare(checkEnrollment: () throws -> Void) throws -> Data {
+    static func prepare(_ keys: KeyStore, _ account: Keychain.Account, checkEnrollment: () throws -> Void) throws -> (publicKey: Data, tag: String) {
         let context = LAContext()
         context.interactionNotAllowed = true
-        if try Keychain.read(.vaultEnclave) == nil {
+        if try keys.read(account) == nil {
             try checkEnrollment()
             let key = try create(context)
-            try Keychain.add(.vaultEnclave, key.dataRepresentation.base64EncodedString())
+            try keys.add(account, key.dataRepresentation.base64EncodedString(), nil)
         }
-        return try restore(context).publicKey.rawRepresentation
+        guard let value = try keys.read(account) else { throw Failure("The Secure Enclave vault key is missing.") }
+        return try (restore(value, context: context).publicKey.rawRepresentation, KeyItem.tag(of: value))
     }
 }

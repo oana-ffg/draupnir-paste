@@ -2,22 +2,37 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <!-- Restore the runtime pack.ps1 publishes for, so the lock file and scripts/notices.py see
+         the SDK packs that ship (the apphost and the Windows SDK projection). -->
+    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <UseWPF>true</UseWPF>
     <!-- Keep idle memory predictable after opening and dismissing the drawer. -->
     <TieredCompilation>false</TieredCompilation>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <RootNamespace>Draupnir</RootNamespace>
+    <!-- Shown in the file properties; the Windows SDK licence requires a copyright notice (docs/releases.md). -->
+    <Copyright>Copyright (c) 2026 Draupnir Paste Manager contributors</Copyright>
     <ApplicationIcon>../assets/AppIcon.ico</ApplicationIcon>
     <ApplicationManifest Condition="'$(ApplicationManifest)' == ''">app.manifest</ApplicationManifest>
     <DebugType>embedded</DebugType>
     <PathMap>$(MSBuildProjectDirectory)=windows</PathMap>
+    <!-- The committed Windows Ed25519 key that update feeds and packages must be signed with.
+         Without the file the app has no key and must refuse updates (docs/releases.md). -->
+    <UpdatePublicKeyFile>$(MSBuildProjectDirectory)/../assets/update-public-key-windows.txt</UpdatePublicKeyFile>
+    <UpdatePublicKey Condition="Exists('$(UpdatePublicKeyFile)')">$([System.IO.File]::ReadAllText('$(UpdatePublicKeyFile)').Trim())</UpdatePublicKey>
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="IO/Tests/**/*.cs;Tests/**/*.cs" />
     <PackageReference Include="Velopack" Version="1.2.161" />
     <PackageReference Include="QRCoder" Version="1.9.0" />
+    <!-- Ed25519 for update signatures: .NET 10 has no standalone Ed25519 API. -->
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <AssemblyMetadata Include="UpdatePublicKey" Value="$(UpdatePublicKey)" />
+    <None Include="../THIRD_PARTY_NOTICES.txt;../LICENSE" Link="%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../target/release/draupnir_paste_core.dll;../target/release/draupnir.exe"
           Condition="Exists('../target/release/draupnir_paste_core.dll') and Exists('../target/release/draupnir.exe')"
           Link="%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

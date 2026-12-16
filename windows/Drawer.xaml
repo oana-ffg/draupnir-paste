@@ -31,15 +31,14 @@
   <Border Background="#101726" BorderBrush="#40516F" BorderThickness="1" CornerRadius="18" Padding="18,12">
     <Grid>
       <Grid.RowDefinitions>
-        <RowDefinition Height="38"/><RowDefinition Height="48"/><RowDefinition/><RowDefinition Height="26"/>
+        <RowDefinition Height="38"/><RowDefinition Height="48"/><RowDefinition/><RowDefinition Height="Auto" MinHeight="26"/>
       </Grid.RowDefinitions>
       <DockPanel>
         <Ellipse Width="21" Height="21" Stroke="{StaticResource Gold}" StrokeThickness="4"/>
         <TextBlock Text="Draupnir" Margin="9,0,24,0" VerticalAlignment="Center" FontSize="20" FontWeight="SemiBold"/>
         <Button DockPanel.Dock="Right" Content="Settings" Click="OpenSettings"/>
         <Button DockPanel.Dock="Right" Name="Capture" Click="TogglePause"/>
-        <Button DockPanel.Dock="Right" Content="Delete last" Click="DeleteLast"/>
-        <Border Background="#202D43" CornerRadius="8" Margin="0,0,12,0">
+        <Border Name="SearchBox" Background="#202D43" CornerRadius="8" Margin="0,0,12,0">
           <Grid Margin="12,0">
             <TextBlock x:Name="Hint" Text="Search text, labels or image text" VerticalAlignment="Center" Foreground="{StaticResource Muted}" IsHitTestVisible="False"/>
             <TextBox x:Name="Search" AutomationProperties.Name="Search history" Background="Transparent"
@@ -51,15 +50,15 @@
         <StackPanel x:Name="Tabs" Orientation="Horizontal" VerticalAlignment="Center"/>
       </ScrollViewer>
       <Grid Grid.Row="2">
-        <ScrollViewer Name="Viewport" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Auto" PreviewMouseWheel="Scroll">
+        <ScrollViewer Name="Viewport" VerticalScrollBarVisibility="Disabled" HorizontalScrollBarVisibility="Auto" PreviewMouseWheel="Scroll" ScrollChanged="ViewportScrolled">
           <StackPanel Name="Shelf" Orientation="Horizontal" VerticalAlignment="Top"/>
         </ScrollViewer>
         <TextBlock Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="16"/>
       </Grid>
       <DockPanel Grid.Row="3" VerticalAlignment="Bottom">
-        <Button Name="Next" DockPanel.Dock="Right" Content="Next →" Click="NextPage" Padding="8,2"/>
-        <Button Name="Previous" DockPanel.Dock="Right" Content="← Back" Click="PreviousPage" Padding="8,2"/>
-        <TextBlock Name="Status" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
+        <Button Name="Newer" DockPanel.Dock="Right" Click="ShowNewer" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
+        <Button Name="Undo" DockPanel.Dock="Right" Content="Undo  ·  Ctrl+Z" Click="UndoClicked" Padding="8,2" Visibility="Collapsed" Foreground="{StaticResource Gold}"/>
+        <TextBlock Name="Status" TextWrapping="Wrap" MaxHeight="64" VerticalAlignment="Center" Foreground="{StaticResource Muted}" FontSize="13" TextTrimming="CharacterEllipsis"/>
       </DockPanel>
     </Grid>
   </Border>

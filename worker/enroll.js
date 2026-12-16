@@ -15,8 +15,8 @@ if (!/^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/.test(digest)) {
 
 // Only public identifiers. The first token and encryption root never leave
 // secure local storage during operator enrollment. Pair further devices in-app.
-const sql = `INSERT INTO devices(id,digest)
-  SELECT '${device}','${digest}' WHERE NOT EXISTS(SELECT 1 FROM devices);
+const sql = `INSERT INTO devices(id,digest,created)
+  SELECT '${device}','${digest}',unixepoch() WHERE NOT EXISTS(SELECT 1 FROM devices);
   SELECT EXISTS(SELECT 1 FROM devices
     WHERE id='${device}' AND digest='${digest}' AND revoked=0) AS enrolled;`;
 const config = JSON.parse(readFileSync("wrangler.json", "utf8"));

@@ -23,8 +23,12 @@ internal static class Identity
 
     // The sparse package binds the external EXE to its identity. Newly launched
     // OCR workers acquire it immediately, even before restarting the tray app.
-    internal static Task RegisterAsync() =>
-        Available && !HasIdentity() ? RegisterPackageAsync() : Task.CompletedTask;
+    internal static Task RegisterAsync()
+    {
+        if (Available && !HasIdentity()) return RegisterPackageAsync();
+        App.Problems.Clear("ocr-identity");
+        return Task.CompletedTask;
+    }
 
     // Keep the WinRT types out of the unsigned tray process.
     private static async Task RegisterPackageAsync()
@@ -34,8 +38,14 @@ internal static class Identity
             var options = new AddPackageOptions { ExternalLocationUri = new Uri(AppContext.BaseDirectory) };
             var result = await new PackageManager().AddPackageByUriAsync(new Uri(FileName), options);
             if (result.ExtendedErrorCode != null) throw result.ExtendedErrorCode;
+            App.Problems.Clear("ocr-identity");
         }
-        catch (Exception ex) { App.Report($"Windows OCR identity registration failed (0x{ex.HResult:X8})."); }
+        catch (Exception ex)
+        {
+            App.Problems.Report("ocr-identity", CoreCode.Error,
+                $"Windows OCR is unavailable because its app identity could not be registered (0x{ex.HResult:X8}). Local OCR is used instead.",
+                App.Problems.Dismiss("ocr-identity"));
+        }
     }
 
     internal static void Remove()

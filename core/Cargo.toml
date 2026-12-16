@@ -1,7 +1,9 @@
 [package]
 name = "draupnir-paste-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
+license.workspace = true
+rust-version.workspace = true
 publish = false
 
 [lib]
@@ -26,8 +28,8 @@ pulldown-cmark = "0.13"
 html2text = "0.16"
 unicode-general-category = "1"
 [target.'cfg(target_vendor="apple")'.dependencies]
-rusqlite = {version="0.44",features=["bundled-sqlcipher"]}
+rusqlite = {version="0.44",features=["bundled-sqlcipher","backup"]}
 [target.'cfg(not(target_vendor="apple"))'.dependencies]
-rusqlite = {version="0.44",features=["bundled-sqlcipher-vendored-openssl"]}
+rusqlite = {version="0.44",features=["bundled-sqlcipher-vendored-openssl","backup"]}
 [dev-dependencies]
 tempfile = "3"

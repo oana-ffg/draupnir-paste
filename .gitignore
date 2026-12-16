@@ -12,8 +12,15 @@ node_modules/
 .wrangler/
 .dev.vars*
 .env*
+# Signing material never belongs in the repository.
 *.p12
+*.pfx
+*.p8
+*.cer
+*.pem
+*.key
 *.mobileprovision
+*.provisionprofile
 *.log
 
 .agents/skills/

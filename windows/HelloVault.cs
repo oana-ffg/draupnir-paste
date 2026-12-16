@@ -41,12 +41,15 @@ internal static class HelloVault
             throw new CryptographicException("Windows Hello cannot enforce vault authentication.");
     }
 
-    internal static Profile Enroll(byte[] secret, Func<WrappedKey, Profile> save)
+    // Create a Passport key, wrap the vault key with it and prove that it unwraps again. A cancelled
+    // or failed enrolment deletes the new key, so it stays retryable.
+    internal static WrappedKey Enroll(byte[] secret, nint owner)
     {
         var id = Guid.NewGuid();
         var options = new CngKeyCreationParameters
         {
             Provider = Passport,
+            ParentWindowHandle = owner,
             Parameters =
             {
                 new CngProperty("Length", BitConverter.GetBytes(2048), CngPropertyOptions.None),
@@ -64,17 +67,14 @@ internal static class HelloVault
             // The Passport provider can reject OAEP. This key is dedicated to
             // wrapping the local random 32-byte secret, never network input.
             var wrapped = Step("wrap vault", () => rsa.Encrypt(secret, RSAEncryptionPadding.Pkcs1));
-            var vault = new WrappedKey([], [], wrapped, [], id);
-            // Exercise the same fresh handle used on later unlocks before saving
-            // anything. A cancelled or unsupported enrollment must remain retryable.
-            var test = vault.Unlock(0);
+            var test = Unlock(id, wrapped, owner);
             try
             {
                 if (!CryptographicOperations.FixedTimeEquals(secret, test))
                     throw new CryptographicException("Windows Hello vault check failed.");
             }
             finally { CryptographicOperations.ZeroMemory(test); }
-            return save(vault);
+            return new WrappedKey([], [], wrapped, [], id);
         }
         catch (Exception failure)
         {
@@ -87,11 +87,31 @@ internal static class HelloVault
         }
     }
 
+    // Remove the Passport key of a replaced vault.
+    internal static void Delete(Guid id)
+    {
+        using var key = CngKey.Open(Name(id), Passport);
+        key.Delete();
+    }
+
+    // Whether the vault's Passport key still exists, asked without any prompt. Throws when the
+    // provider cannot answer, which is not the same as a missing key.
+    internal static bool Exists(Guid id) => CngKey.Exists(Name(id), Passport, CngKeyOpenOptions.Silent);
+
+    // NTE_BAD_KEYSET and NTE_NOT_FOUND: the key was removed, for example with the Windows Hello PIN.
+    private static bool Missing(CryptographicException ex) => ex.HResult is unchecked((int)0x80090016) or unchecked((int)0x80090011);
+
     internal static byte[] Unlock(Guid id, byte[] ciphertext, nint owner)
     {
         if (id == Guid.Empty || ciphertext.Length != 256)
             throw new CryptographicException("Invalid Windows Hello vault profile.");
-        using var key = CngKey.Open(Name(id), Passport);
+        CngKey opened;
+        try { opened = CngKey.Open(Name(id), Passport); }
+        catch (CryptographicException ex) when (Missing(ex))
+        {
+            throw new VaultKeyLostException("The Windows Hello key of the Sensitive Vault no longer exists on this computer.", ex);
+        }
+        using var key = opened;
         Check(key);
         if (owner != 0) key.ParentWindowHandle = owner;
         key.SetProperty(new CngProperty("Use Context",
