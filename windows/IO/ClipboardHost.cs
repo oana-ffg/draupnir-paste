@@ -414,8 +414,10 @@ internal sealed class ClipboardHost : IDisposable
         }
     }
 
-    // No open is required. Only a live placement can still need cleanup.
-    private bool MayRemain(Placed placement) => !placement.Gone && system.Owned;
+    // Warning only. Losing the window can leave rendered data with no owner.
+    // A foreign EmptyClipboard with no HWND also leaves no owner, but no formats.
+    private bool MayRemain(Placed placement) => !placement.Gone &&
+        (system.Owned || (system.OwnerWindow == 0 && !system.DefinitelyEmpty));
 
     private bool Abandon(Placed? placement)
     {

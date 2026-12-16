@@ -81,6 +81,7 @@ internal sealed class ClipboardWindow : IClipboardSystem
     public uint Sequence => NativeClipboard.Sequence;
     public nint OwnerWindow => NativeClipboard.Owner;
     public bool Owned => NativeClipboard.Owner == Handle;
+    public bool DefinitelyEmpty => NativeClipboard.DefinitelyEmpty;
     public bool InUse => NativeClipboard.InUse;
     public uint Register(string name) => NativeClipboard.Register(name);
     public uint[] FormatIds() => NativeClipboard.FormatIds();

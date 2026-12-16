@@ -26,8 +26,15 @@ internal sealed class MemoryClipboard : IClipboardSystem
     public event Action? Changed;
     private volatile IClipboardOwner? owner;
     public IClipboardOwner? Owner { get => owner; set => owner = value; }
-    public nint OwnerWindow => Owned ? 1 : 2;
-    public bool Owned { get; private set; }
+    public nint OwnerWindow { get; private set; }
+    public bool Owned => OwnerWindow == 1;
+    public bool DefinitelyEmpty => Data.Count == 0;
+
+    internal void LoseOwner()
+    {
+        OwnerWindow = 0;
+        Stopped = true;
+    }
     internal Action? CheckingOpen, Opening;
     public bool InUse
     {
@@ -99,7 +106,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
         Empties++;
         if (Fail?.Invoke(Empties, 0) == true) throw new Win32Exception(5);
         Data.Clear();
-        Owned = true;
+        OwnerWindow = 1;
         written = true;
         Sequence++;
     }
@@ -136,7 +143,7 @@ internal sealed class MemoryClipboard : IClipboardSystem
     internal void Foreign(byte value)
     {
         Check(!opened, "another app cannot replace an open clipboard");
-        Owned = false;
+        OwnerWindow = 2;
         Data.Clear();
         Data[13] = [value];
         Sequence++;

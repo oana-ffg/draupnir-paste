@@ -288,6 +288,7 @@ internal static partial class WindowsTests
             await Test("capture image budgets", CaptureImageAsync);
             await Test("capture protection", CaptureProtectionAsync);
             await Test("capture text formats", CaptureTextAsync);
+            await section("concealed copy after window destruction", LostOwnerAsync);
         }
         finally
         {
@@ -295,6 +296,23 @@ internal static partial class WindowsTests
             finally { original.Data.Wipe(); }
         }
         Check(failures.IsEmpty, "clipboard window errors: " + string.Join(", ", failures.Select(Describe)));
+    }
+
+    private static async Task LostOwnerAsync()
+    {
+        var failures = new ConcurrentQueue<Exception>();
+        var problems = new Problems(TimeProvider.System);
+        var window = new ClipboardWindow(failures.Enqueue);
+        using var host = new ClipboardHost(window, problems, TimeProvider.System, failures.Enqueue, () => false);
+        await host.CopyAsync(Text("Draupnir test: window loss"), true, null, default).Bounded();
+        Check(problems.Current.Count == 0, "the live window verified its copy");
+        window.Dispose();
+        Trace(window, "destroyed", (ClipboardHost.Placed)window.Owner!);
+        Check(window.OwnerWindow == 0 && !window.DefinitelyEmpty && window.FormatIds().Contains(ClipboardFormats.Unicode),
+            "destroying the owner leaves the eager text format on the clipboard");
+        host.Dispose();
+        Check(problems.Current is [{ Key: ClipboardHost.RestoreProblem }] &&
+            failures.ToArray() is [ClipboardStoppedException], "loss of the clipboard window must warn once");
     }
 
     private static async Task<ClipboardSnapshot> PreviousAsync(ClipboardHost host)

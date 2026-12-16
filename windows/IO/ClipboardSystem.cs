@@ -47,6 +47,8 @@ internal interface IClipboardSystem : IDisposable
     nint OwnerWindow { get; }
     // Whether this app's clipboard window owns the clipboard.
     bool Owned { get; }
+    // A failed format count cannot prove the clipboard is empty.
+    bool DefinitelyEmpty { get; }
     // Whether any app holds the clipboard open.
     bool InUse { get; }
     uint Register(string name);

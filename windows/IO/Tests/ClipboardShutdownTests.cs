@@ -14,6 +14,7 @@ internal static class ClipboardShutdownTests
         await TestRun.Portable(nameof(NoCleanupAtStop), NoCleanupAtStop);
         foreach (var job in Enum.GetValues<Writer>())
             await TestRun.Portable($"Shutdown during {job}", () => BuffersInUse(job));
+        await TestRun.Portable(nameof(LostWindow), LostWindow);
     }
 
     private static ClipboardData Text(byte value) => new([(ClipboardFormats.Unicode, new[] { value })]);
@@ -207,5 +208,37 @@ internal static class ClipboardShutdownTests
         Check(f.Board.Text == expected && source[0] == 0 && offer.Prior.Data.Formats.Count == 0 && offer.Payload.Formats.Count == 0,
             "the reader gets intact data and the last user wipes both buffers");
         if (!rendering) Check(offer.Result == SettleResult.Failed, "a late completion cannot change the terminal result");
+    }
+
+    private static async Task LostWindow()
+    {
+        foreach (bool empty in new[] { false, true })
+        {
+            using var f = new Fixture();
+            var offer = await Publish(f);
+            try
+            {
+                Check(await f.Host.ArmAsync(offer, default) && f.Board.Request(8) == 2, "the offer has rendered");
+                f.Board.Busy = true;
+                Check(await f.Host.SettleAsync(offer, Settlement.Restore, TimeSpan.Zero) == SettleResult.Pending,
+                    "the rendered offer is waiting for cleanup");
+            }
+            finally { offer.Release(); }
+            f.Board.LoseOwner();
+            if (empty) f.Board.Data.Clear();
+            f.Host.Dispose();
+            Check(offer.Result == (empty ? SettleResult.Superseded : SettleResult.Failed) &&
+                f.Problems.Current.Count == (empty ? 0 : 1) && f.Failures == 1,
+                "a null owner only proves displacement when the clipboard is verifiably empty");
+            if (!empty) Check(f.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }], "the user must check the remaining data");
+        }
+
+        using var copy = new Fixture();
+        await copy.Host.CopyAsync(Text(9), true, null, default);
+        copy.Board.Amend(0xC456, 7);
+        copy.Board.LoseOwner();
+        copy.Host.Dispose();
+        Check(copy.Problems.Current is [{ Key: ClipboardHost.RestoreProblem }] && copy.Board.Text == 9,
+            "a sequence change alone cannot dismiss a concealed copy after owner loss");
     }
 }
