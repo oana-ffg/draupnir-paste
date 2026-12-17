@@ -140,6 +140,16 @@ internal sealed class App : Application
     // Exercise the real drawer and SQLCipher without the user's profile, IPC or clipboard.
     private async Task Benchmark(string? reportPath)
     {
+        // A later recovery can clear the problem before we take the sample.
+        Problem? firstProblem = null;
+        void RememberProblem() => firstProblem ??= Problems.Current.FirstOrDefault();
+        void CheckProblems()
+        {
+            if (firstProblem is { } problem)
+                throw new InvalidOperationException($"Benchmark failed ({problem.Key}): {problem.Text}");
+        }
+
+        Problems.Changed += RememberProblem;
         try
         {
             string root = Directory.CreateTempSubdirectory("DraupnirBenchmark-").FullName;
@@ -152,11 +162,18 @@ internal sealed class App : Application
             await drawer.OpenAsync();
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             long open = stopwatch.ElapsedMilliseconds;
+            CheckProblems();
+            if (!drawer.IsVisible)
+                throw new InvalidOperationException("Benchmark failed: the shelf did not become visible.");
+            var cards = drawer.Shelf.Children;
+            if (cards.Count != 1 || cards[0] is not FrameworkElement { IsVisible: true, ActualWidth: > 0, ActualHeight: > 0 })
+                throw new InvalidOperationException($"Benchmark expected one visible card with positive dimensions (card count: {cards.Count}).");
             drawer.Dismiss();
             await Task.Delay(1500);
             GC.Collect();
             GC.WaitForPendingFinalizers();
             var rss = Process.GetCurrentProcess().WorkingSet64;
+            CheckProblems();
             string report = $"open_ms={open} idle_bytes={rss}";
             reportPath ??= Path.Combine(root, "result.txt");
             using (var file = new StreamWriter(new FileStream(reportPath, FileMode.CreateNew, FileAccess.Write)))
@@ -169,6 +186,7 @@ internal sealed class App : Application
             Console.Error.WriteLine(ex.GetType().Name + ": " + ex.Message);
             Shutdown(1);
         }
+        finally { Problems.Changed -= RememberProblem; }
     }
 
     // Before open there is exactly one writer. Never let a second problem action,

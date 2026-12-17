@@ -161,7 +161,9 @@ jobs:
         timeout-minutes: 3
         run: |
           $report = Join-Path $env:RUNNER_TEMP "DraupnirBenchmark-$([guid]::NewGuid()).txt"
-          $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList "--benchmark `"$report`"" -Wait -PassThru
+          $stderr = "$report.stderr"
+          $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList "--benchmark `"$report`"" -RedirectStandardError $stderr -Wait -PassThru
+          Get-Content -LiteralPath $stderr
           if (!(Test-Path -LiteralPath $report -PathType Leaf)) { throw "Missing benchmark report (exit $($process.ExitCode))" }
           Get-Content -LiteralPath $report
           if ($process.ExitCode -ne 0) { throw "Benchmark exited with $($process.ExitCode)" }
