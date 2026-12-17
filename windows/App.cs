@@ -3,7 +3,6 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Net.Http;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
@@ -31,7 +30,6 @@ internal sealed class App : Application
     internal static bool CloseMenuForShelf() => tray?.CloseMenuForShelf() == true;
     private static readonly DispatcherTimer syncTimer = new(), maintenanceTimer = new() { Interval = TimeSpan.FromHours(1) };
     private static readonly SyncSchedule sync = new(TimeProvider.System);
-    private static readonly HttpClient web = new();
     private static bool updating, servicesStarted, preparing;
     private static FileStream? profileLock;
 
@@ -66,7 +64,7 @@ internal sealed class App : Application
         // One instance per user, decided before anything touches the history database.
         using var owner = WindowsIdentity.GetCurrent();
         using var mutex = new Mutex(true, @"Local\Draupnir.Paste." + owner.User!.Value, out var first);
-        if (!first && args is not ["--benchmark"]) return 0;
+        if (!first && args is not ["--benchmark", ..]) return 0;
         // Avoid keeping a graphics driver context for a usually hidden shelf.
         System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         var app = new App { ShutdownMode = ShutdownMode.OnExplicitShutdown };
@@ -102,9 +100,10 @@ internal sealed class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        if (e.Args is ["--benchmark"])
+        if (e.Args is ["--benchmark", ..])
         {
-            await Benchmark();
+            if (e.Args.Length > 2) Shutdown(2);
+            else await Benchmark(e.Args.ElementAtOrDefault(1));
             return;
         }
         try
@@ -139,7 +138,7 @@ internal sealed class App : Application
     }
 
     // Exercise the real drawer and SQLCipher without the user's profile, IPC or clipboard.
-    private async Task Benchmark()
+    private async Task Benchmark(string? reportPath)
     {
         try
         {
@@ -158,8 +157,11 @@ internal sealed class App : Application
             GC.Collect();
             GC.WaitForPendingFinalizers();
             var rss = Process.GetCurrentProcess().WorkingSet64;
-            File.WriteAllText(Path.Combine(root, "result.txt"), $"open_ms={open} idle_bytes={rss}");
-            Console.WriteLine($"open_ms={open} idle_bytes={rss}");
+            string report = $"open_ms={open} idle_bytes={rss}";
+            reportPath ??= Path.Combine(root, "result.txt");
+            using (var file = new StreamWriter(new FileStream(reportPath, FileMode.CreateNew, FileAccess.Write)))
+                file.Write(report);
+            Console.WriteLine(report);
             Shutdown(rss > 100L * 1024 * 1024 ? 1 : 0);
         }
         catch (Exception ex)
@@ -889,7 +891,7 @@ internal sealed class App : Application
             UpdateInfo? update;
             try
             {
-                source = new SignedUpdateSource(UpdateTrust.EmbeddedKey!, locator.CurrentlyInstalledVersion!, web, UpdateDeadlines.Default);
+                source = new SignedUpdateSource(UpdateTrust.EmbeddedKey!, locator.CurrentlyInstalledVersion!);
                 manager = new UpdateManager(source);
                 update = await manager.CheckForUpdatesAsync();
             }
