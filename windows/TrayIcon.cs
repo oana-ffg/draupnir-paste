@@ -22,7 +22,8 @@ internal sealed class TrayIcon : IDisposable
     private readonly HwndSource source;
     private readonly nint window;
     private readonly nint icon;
-    private readonly nint badge;
+    private nint badge;
+    private bool badgeAttempted;
 
     internal TrayIcon(Drawer drawer)
     {
@@ -31,13 +32,6 @@ internal sealed class TrayIcon : IDisposable
         source = HwndSource.FromHwnd(window);
         if (taskbarCreated == 0 || ExtractIconExW(Environment.ProcessPath!, 0, 0, out icon, 1) != 1 || icon == 0)
             throw new InvalidOperationException("Could not load the tray icon.");
-        try { badge = Badge(icon); }
-        catch (Win32Exception ex)
-        {
-            // The tooltip still counts the problems.
-            App.Problems.Report("tray-badge", CoreCode.Error, "The tray icon cannot show a problem badge. " + ex.Message,
-                App.Problems.Dismiss("tray-badge"));
-        }
         source.AddHook(Receive);
         Register();
     }
@@ -45,6 +39,17 @@ internal sealed class TrayIcon : IDisposable
     private NotifyData Data(uint flags)
     {
         var (badged, tip) = App.Overlay.Tray(App.Problems.Current.Count);
+        if (badged && (flags & Icon) != 0 && !badgeAttempted)
+        {
+            // Reporting a failure requests a badge too. Attempt rendering only once.
+            badgeAttempted = true;
+            try { badge = Badge(icon); }
+            catch (Win32Exception ex)
+            {
+                App.Problems.Report("tray-badge", CoreCode.Error, "The tray icon cannot show a problem badge. " + ex.Message,
+                    App.Problems.Dismiss("tray-badge"));
+            }
+        }
         return new()
         {
             Size = Marshal.SizeOf<NotifyData>(), Window = window, Id = 1, Flags = flags, Callback = Callback,

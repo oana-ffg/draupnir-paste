@@ -228,8 +228,8 @@ static BEARER: LazyLock<Regex> = LazyLock::new(|| {
 });
 // A secret-named key, an optional closing quote, a separator and a value.
 // `lead` is present when the key starts its line (YAML, INI, env files).
-// Quoted values are bounded so an unterminated quote cannot make the scan
-// quadratic.
+// Match just the first non-space character so the value is required even
+// when the engine must backtrack over '='. Scan the rest in assignments().
 static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?mi)(?P<lead>^[ \t]*(?:(?:export|set)[ \t]+|-[ \t]+)?)?\b"#,
@@ -237,13 +237,9 @@ static ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
         r#"|authorization|private[_.-]?key|access[_.-]?key|secret[_.-]?key"#,
         r#"|kodeord|adgangskode|passwort|kennwort))"#,
         r#"(?P<close>["'])?(?P<before>[ \t]*)(?P<sep>[:=])(?P<eq>=*)(?P<after>[ \t]*)"#,
-        r#"(?P<value>"[^"\n]{0,256}"|'[^'\n]{0,256}'|`[^`\n]{0,256}`|\S+)"#,
+        r#"(?P<value>\S)"#,
     ))
     .expect("constant assignment pattern")
-});
-static TYPED_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"^[ \t]*=[ \t]*(?:"([^"\n]{0,256})"|'([^'\n]{0,256})')"#)
-        .expect("constant typed literal pattern")
 });
 static PROSE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -377,6 +373,48 @@ fn bearer(text: &str) -> bool {
     })
 }
 
+/// Return the quoted prefix, including delimiters. Count Unicode scalars
+/// like the regex, without compiling 256 copies of each negated class.
+/// A bare CR is allowed, but LF or a missing closer invalidates the prefix.
+fn quoted_prefix(text: &str) -> Option<&str> {
+    let quote = text.chars().next().filter(|c| "\"'`".contains(*c))?;
+    let (end, delimiter) = text
+        .char_indices()
+        .skip(1)
+        .take(257)
+        .find(|&(_, c)| c == quote || c == '\n')?;
+    (delimiter == quote).then(|| &text[..=end])
+}
+
+fn typed_literal(rest: &str) -> Option<&str> {
+    let value = rest
+        .trim_start_matches([' ', '\t'])
+        .strip_prefix('=')?
+        .trim_start_matches([' ', '\t']);
+    if value.starts_with('`') {
+        return None;
+    }
+    quoted(quoted_prefix(value)?)
+}
+
+/// Start the next search exactly after the chosen value. A bounded quote
+/// can span spaces or end before punctuation. If it fails, consume the
+/// whole non-whitespace token, including the opening quote.
+fn assignments(text: &str) -> impl Iterator<Item = (regex::Captures<'_>, std::ops::Range<usize>)> {
+    let mut cursor = 0;
+    std::iter::from_fn(move || {
+        let found = ASSIGNMENT.captures_at(text, cursor)?;
+        let start = found.name("value").expect("required value").start();
+        let tail = &text[start..];
+        let len = quoted_prefix(tail).map_or_else(
+            || tail.find(char::is_whitespace).unwrap_or(tail.len()),
+            str::len,
+        );
+        cursor = start + len;
+        Some((found, start..cursor))
+    })
+}
+
 /// A secret-named key with a literal value. Code that merely names a secret
 /// (`token: String`, `let token = getToken();`, `password == other`,
 /// `f(password=password)`) is not a credential, and neither is a pagination
@@ -388,9 +426,10 @@ fn assignment(text: &str) -> Class {
     // linear.
     let mut line_end = 0;
     let mut statement_line = false;
-    for found in ASSIGNMENT.captures_iter(text) {
+    for (found, range) in assignments(text) {
         let key = &found["key"];
-        let value = &found["value"];
+        let value_end = range.end;
+        let value = &text[range];
         // `:=` is an assignment; `==`, `===` and `= =` are comparisons.
         let sep = match (&found["sep"], &found["eq"]) {
             (sep, "") => sep,
@@ -407,7 +446,6 @@ fn assignment(text: &str) -> Class {
         if found.name("close").is_some() && !matches!(preceding, Some('"' | '\'')) {
             continue;
         }
-        let value_end = found.name("value").map_or(text.len(), |m| m.end());
         let rest = &text[value_end..];
         let tight = found["before"].is_empty() && found["after"].is_empty();
         if sep == "=" && tight && matches!(preceding, Some('?' | '&' | '#')) {
@@ -466,13 +504,9 @@ fn assignment(text: &str) -> Class {
             let expression =
                 !tight && (unquoted.ends_with(';') || statement_line || unquoted.starts_with('!'));
             (literal_context && tight) || (!expression && credential_like(bare))
-        } else if let Some(typed) = TYPED_LITERAL.captures(rest) {
+        } else if let Some(literal) = typed_literal(rest) {
             // `token: String = "…"`: the annotation names a type, the
             // literal after it is the value.
-            let literal = typed
-                .get(1)
-                .or_else(|| typed.get(2))
-                .map_or("", |m| m.as_str());
             if placeholder(literal) {
                 continue;
             }
@@ -1292,6 +1326,136 @@ pub fn strip(text: &str) -> anyhow::Result<String> {
 mod tests {
     use super::*;
     use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    // Frozen before the scanner change. Compare every match, even ones
+    // hidden behind an earlier Secret verdict, and every capture the
+    // classifier uses (including the exact value and remaining suffix).
+    static OLD_ASSIGNMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r#"(?mi)(?P<lead>^[ \t]*(?:(?:export|set)[ \t]+|-[ \t]+)?)?\b"#,
+            r#"(?P<key>[A-Za-z0-9_.-]*?(?:pass(?:word|wd|phrase)|pwd|secret|api[_.-]?key|token"#,
+            r#"|authorization|private[_.-]?key|access[_.-]?key|secret[_.-]?key"#,
+            r#"|kodeord|adgangskode|passwort|kennwort))"#,
+            r#"(?P<close>["'])?(?P<before>[ \t]*)(?P<sep>[:=])(?P<eq>=*)(?P<after>[ \t]*)"#,
+            r#"(?P<value>"[^"\n]{0,256}"|'[^'\n]{0,256}'|`[^`\n]{0,256}`|\S+)"#,
+        ))
+        .expect("constant assignment pattern")
+    });
+    static OLD_TYPED_LITERAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"^[ \t]*=[ \t]*(?:"([^"\n]{0,256})"|'([^'\n]{0,256})')"#)
+            .expect("constant typed literal pattern")
+    });
+
+    fn compare_assignments(text: &str) {
+        let mut actual = assignments(text);
+        for old in OLD_ASSIGNMENT.captures_iter(text) {
+            let (new, value) = actual
+                .next()
+                .unwrap_or_else(|| panic!("missed match in {text:?}"));
+            for name in ["lead", "key", "close", "before", "sep", "eq", "after"] {
+                assert_eq!(
+                    new.name(name).map(|m| m.range()),
+                    old.name(name).map(|m| m.range()),
+                    "{name} in {text:?}"
+                );
+            }
+            assert_eq!(value, old.name("value").unwrap().range(), "{text:?}");
+            let rest = &text[value.end..];
+            let literal = OLD_TYPED_LITERAL
+                .captures(rest)
+                .and_then(|c| c.get(1).or_else(|| c.get(2)))
+                .map(|m| m.as_str());
+            assert_eq!(typed_literal(rest), literal, "{text:?}");
+        }
+        assert!(actual.next().is_none(), "extra match in {text:?}");
+    }
+
+    #[test]
+    fn assignment_scanner_matches_original_regexes() {
+        for key in [
+            "pass",
+            "password",
+            "passwd",
+            "passphrase",
+            "pwd",
+            "secret",
+            "token",
+            "authorization",
+            "kodeord",
+            "adgangskode",
+            "passwort",
+            "kennwort",
+            "apiKey",
+            "api_key",
+            "api-key",
+            "api.key",
+            "privateKey",
+            "private_key",
+            "private-key",
+            "private.key",
+            "accessKey",
+            "access_key",
+            "access-key",
+            "access.key",
+            "secretKey",
+            "secret_key",
+            "secret-key",
+            "secret.key",
+        ] {
+            for lead in [
+                "",
+                "  export ",
+                "\n\tSET\t",
+                "\r\n - ",
+                "let db.",
+                "?app-",
+                "π ",
+                "π",
+                "K_",
+                "ſ_",
+            ] {
+                for sep in [
+                    "=",
+                    ": ",
+                    " := ",
+                    "==",
+                    "===",
+                    ": String\t= ",
+                    ": str =\t",
+                    "' : ",
+                ] {
+                    for value in [
+                        "",
+                        "bare",
+                        "=",
+                        "\"a b\"token=2",
+                        "'x' + more",
+                        "`a b`",
+                        "'a\"b'",
+                        "\"x\ny\"",
+                        "'x\r\ny'",
+                        "'x\ry'",
+                        "\"x\u{a0}y",
+                        "''",
+                        "\"",
+                    ] {
+                        compare_assignments(&format!("{lead}{key}{sep}{value} password='next'"));
+                    }
+                }
+            }
+        }
+        for quote in ['"', '\'', '`'] {
+            for unit in ["a", "æ", "界", "🦀", " "] {
+                for n in [0, 1, 254, 255, 256, 257, 258, 512] {
+                    for end in ["", "'", "\"", "`", "\n", "\r\n"] {
+                        let value = format!("{quote}{}{end}", unit.repeat(n));
+                        compare_assignments(&format!("  \"TOKEN\" : {value},pwd='x'"));
+                        compare_assignments(&format!("token: String = {value}; secret=42"));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn corpus() {

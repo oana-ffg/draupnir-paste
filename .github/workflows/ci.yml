@@ -160,10 +160,10 @@ jobs:
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         timeout-minutes: 3
         run: |
-          $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList '--benchmark' -Wait -PassThru
-          $report = Get-Item "$env:TEMP\DraupnirBenchmark-*\result.txt" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-          if (!$report) { throw 'Missing benchmark report' }
-          Get-Content $report.FullName
+          $report = Join-Path $env:RUNNER_TEMP "DraupnirBenchmark-$([guid]::NewGuid()).txt"
+          $process = Start-Process windows/bin/publish/Draupnir.Paste.exe -ArgumentList "--benchmark `"$report`"" -Wait -PassThru
+          if (!(Test-Path -LiteralPath $report -PathType Leaf)) { throw "Missing benchmark report (exit $($process.ExitCode))" }
+          Get-Content -LiteralPath $report
           if ($process.ExitCode -ne 0) { throw "Benchmark exited with $($process.ExitCode)" }
 
   mac:
