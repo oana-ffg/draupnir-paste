@@ -18,6 +18,8 @@ Velopack writes the installer, portable build and update feed to `windows/bin/re
 
 The drawer uses WPF software rendering. This spends CPU while drawing the shelf to avoid retaining a GPU driver context while hidden. Card menus are created on demand. The tray uses the existing shelf window and the Windows shell API, so no Windows Forms message loop or controls are needed. Only new profile enrollment and optional package registration need the Windows Runtime projections at startup. The updater, QR encoder and OCR engines stay separate from the rendering code.
 
+Ten seconds after the shelf hides, a single blocking, compacting full collection asks .NET to decommit unused managed heap pages. Reopening cancels the timer. If Settings or a modal prompt is open when the timer fires, the collection is skipped.
+
 Measure the total working set and its private portion separately on a live installation. DLL file sizes and mapped address ranges do not measure resident RAM. Compare the same session and drawer state, including the actual watcher, tray and IPC. The CI test below measures a smaller, repeatable baseline.
 
 ## Vault keys
@@ -55,6 +57,6 @@ The synthetic `--test-ocr` mode captures a generated bitmap through the image wo
 
 `--benchmark` opens an encrypted test database and shows one card. It fails if the shelf is hidden, the card is missing or has no visible layout, or the app reports a problem. The runner needs access to the cursor and monitor. CI captures stderr and passes `--benchmark <report-path>` to create a new report. Without a path the report is `result.txt` in a unique temporary directory.
 
-The benchmark measures open time through dispatcher idle and total working set after a 1.5-second wait and an ordinary forced GC. It exits nonzero above 100 MiB. This WPF and SQLCipher baseline excludes the live listener, tray, IPC, sync and OCR.
+The benchmark measures open time through dispatcher idle and total working set after a 1.5-second wait and an ordinary forced GC. It exits nonzero above 100 MiB. This WPF and SQLCipher baseline precedes the delayed collection and excludes the live listener, tray, IPC, sync and OCR.
 
 `IO/Tests` exercises the real clipboard and agent pipe only when `DRAUPNIR_DISPOSABLE_RUNNER=1`, which the CI Windows job sets, because it briefly replaces the clipboard; it refuses to start over a clipboard it could not put back. Interactive focus restoration, elevation, clipboard exclusions, OS password authentication, screen capture exclusion and signed package registration also require verification on a Windows desktop.
