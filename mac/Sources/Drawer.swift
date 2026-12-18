@@ -56,6 +56,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// A reload is on its way. Its page brings what changed meanwhile, so
     /// nothing fills in the strip until it arrives.
     private var awaitingPage = false
+    /// A check for arrivals came during a reload or a drag and runs after it.
+    private var checkDeferred = false
     /// The first page as it was loaded, and how many items arrived above it since.
     private var loadedTop: PageTop?
     private var arrived = 0
@@ -348,6 +350,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
             self.awaitingPage = false
+            self.runDeferredCheck()
             if let session, self.app.vault.context !== session { self.reload(); return }
             self.makeKeyAndOrderFront(nil)
             do {
@@ -363,8 +366,6 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                         self.showArrivals(0)
                     }
                     self.show(items, labels: labels, loading: loading, notes: notes + [notice].compactMap { $0 })
-                    // The catch-up ended during this read: read again for its last clips.
-                    if loading != nil && self.app.cloud.loading == nil { self.changed() }
                 case .locked:
                     self.show([], labels: labels, locked: true)
                 case .activity(let audit, let slots):
@@ -402,6 +403,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// this page, load the page again too and fill in below the row; the
     /// cards above it stay as they are, so ⌘1–9 above it keep their clips.
     private func checkArrivals() {
+        // A reload on its way may have read the history before this change.
+        guard !awaitingPage else { checkDeferred = true; return }
         // Before the first page has loaded, that load brings the new items.
         guard isVisible, loadedTop != nil else { return }
         let version = generation, tab = selectedTab, query = search.stringValue, limit = pageSize
@@ -421,8 +424,10 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             guard let self, self.generation == version, self.arrivalChecks == check, self.isVisible else { return }
             do {
                 let (top, current) = try result.get()
-                // A redraw would end the drag; the next change tries again.
-                if self.drag == nil, !self.awaitingPage {
+                // A redraw would end the drag, so check again after it.
+                if self.drag != nil {
+                    self.checkDeferred = true
+                } else {
                     self.loading = loading
                     var adopted = false
                     if case .clips(var items, let more, _)? = current, let row = self.loadingRow {
@@ -582,6 +587,13 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         drag = nil
         dragBadge.removeFromSuperview()
         dropTarget = nil
+        runDeferredCheck()
+    }
+
+    private func runDeferredCheck() {
+        guard checkDeferred else { return }
+        checkDeferred = false
+        changed()
     }
 
     private func footerText() -> String {
