@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using static Draupnir.Tests.Expect;
@@ -11,6 +12,7 @@ internal static class SyncTests
     {
         Schedule();
         Report();
+        Loading();
     }
 
     private static void Schedule()
@@ -26,7 +28,10 @@ internal static class SyncTests
         sync.Start();
         Check(sync.Succeeded(more: false, retryAfter: null) == SyncSchedule.Periodic, "otherwise every 60 seconds");
         sync.Start();
-        Check(sync.Succeeded(more: true, retryAfter: null) == SyncSchedule.Soon, "more work continues soon");
+        Check(sync.Succeeded(more: true, retryAfter: null) == SyncSchedule.Continuation, "more work continues after half a second");
+        sync.Start();
+        sync.Request(SyncTrigger.Change);
+        Check(sync.Succeeded(more: true, retryAfter: null) == SyncSchedule.Continuation, "more work does not wait for a local change's debounce");
 
         // The relay's Retry-After holds back every trigger until it passes.
         sync.Start();
@@ -65,6 +70,18 @@ internal static class SyncTests
         sync.Reset();
         Check(sync.Request(SyncTrigger.Now) == null, "the new settings wait for the running sync");
         Check(sync.Superseded() == SyncSchedule.Soon && sync.Start(), "then sync soon");
+    }
+
+    // `loading` is present only while a newest-first catch-up runs.
+    private static void Loading()
+    {
+        static SyncLoading? Read(object reply) => SyncReport.Loading(JsonSerializer.SerializeToElement(reply));
+        Check(Read(new { more = false }) == null, "no loading state: nothing is missing");
+        Check(Read(new { more = true, loading = new { } }) == new SyncLoading(null), "nothing of the gap has arrived yet");
+        Check(Read(new { more = true, loading = new { until = 1_780_000_000 } }) == new SyncLoading(1_780_000_000), "clips up to until may be missing");
+        foreach (var invalid in new object[] { new { loading = (object?)null }, new { loading = 5 }, new { loading = new[] { 1 } },
+            new { loading = new { until = "1780000000" } }, new { loading = new { until = 1.5 } }, new { loading = new { until = (object?)null } } })
+            Throws<InvalidDataException>(() => Read(invalid), $"a malformed loading state is refused: {JsonSerializer.Serialize(invalid)}");
     }
 
     private static void Report()

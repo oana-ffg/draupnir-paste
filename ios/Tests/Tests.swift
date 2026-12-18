@@ -61,6 +61,7 @@ struct Tests {
         try await offAndStopped(directory)
         try await timingAndHealth(directory)
         try await inFlight(directory)
+        try await loadingHistory(directory)
         try await transitions(directory)
         try packaging()
         try await recovery(directory)

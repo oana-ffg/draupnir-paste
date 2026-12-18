@@ -63,6 +63,9 @@ final class Cloud {
     /// The earliest time this account may sync: the relay's `retryAfter` or the backoff.
     private var notBefore: Date?
     private var lastSynced: Date?
+    /// What a newest-first catch-up has yet to bring, from the last sync that
+    /// answered. Nil whenever sync is not running, since nothing arrives then.
+    private(set) var loading: SyncReport.Loading?
     /// A credential `bootstrap` or `join` returned that could not be stored (`Cleanup.store`).
     private var unstored: CloudRecord.Pending?
     private(set) var state = State.unknown
@@ -219,6 +222,7 @@ final class Cloud {
             if enrolling { enrolled() }
             app.problems.clear(.sync)
             app.problems.set(.syncReport, report.problems)
+            loading = report.loading
             app.drawer?.changed()
             changed()
             schedule(report.delay(changedMeanwhile: again))
@@ -317,12 +321,23 @@ final class Cloud {
         timer = nil
         backoff = 0
         again = false
+        clearLoading()
     }
 
     private func set(_ state: State) {
         self.state = state
-        if state != .on { halted = false }
+        if state != .on {
+            halted = false
+            clearLoading()
+        }
         changed()
+    }
+
+    /// Nothing more arrives once sync stops, so the drawer drops its loading row.
+    private func clearLoading() {
+        guard loading != nil else { return }
+        loading = nil
+        app.drawer?.changed()
     }
 
     // MARK: Requests

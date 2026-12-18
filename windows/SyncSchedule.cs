@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 
@@ -11,12 +12,16 @@ internal enum SyncTrigger { Now, Change }
 
 // When the next sync runs (SHELLS §5, docs/sync.md). Only one runs at a time: a request that
 // arrives meanwhile runs soon after it. Failures back off from 30 s to 15 min, a relay's
-// Retry-After is honoured, `busy` retries quietly and `unauthorized` stops until Reset.
+// Retry-After is honoured, `busy` retries quietly and `unauthorized` stops until Reset. While the
+// relay has more, the next call follows shortly: the core paces its own requests below the relay's
+// rate limit, so a longer pause would only slow a catch-up.
 // Every method returns the delay to arm the timer with, or null to leave the timer as it is.
 // UI thread only.
 internal sealed class SyncSchedule(TimeProvider clock)
 {
-    internal static readonly TimeSpan Soon = TimeSpan.FromSeconds(2), Periodic = TimeSpan.FromSeconds(60), BusyRetry = TimeSpan.FromSeconds(5);
+    // Soon lets a burst of local changes share one sync; Continuation follows a reply with `more`.
+    internal static readonly TimeSpan Soon = TimeSpan.FromSeconds(2), Continuation = TimeSpan.FromSeconds(0.5),
+        Periodic = TimeSpan.FromSeconds(60), BusyRetry = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan FirstBackoff = TimeSpan.FromSeconds(30), LongestBackoff = TimeSpan.FromMinutes(15);
     private DateTimeOffset notBefore;
     private bool running, again;
@@ -65,7 +70,7 @@ internal sealed class SyncSchedule(TimeProvider clock)
             notBefore = clock.GetUtcNow() + wait;
             return wait;
         }
-        return more || again ? Soon : Periodic;
+        return more ? Continuation : again ? Soon : Periodic;
     }
 
     internal TimeSpan? Failed(string code)
@@ -129,6 +134,18 @@ internal static class SyncReport
     internal static TimeSpan? RetryAfter(JsonElement reply) =>
         reply.Number("retryAfter") is > 0 and var seconds ? TimeSpan.FromSeconds(seconds) : null;
 
+    // What a newest-first catch-up has yet to bring, or null when no clip is missing. A malformed
+    // value throws: guessing would hide or misplace the shelf's loading card.
+    internal static SyncLoading? Loading(JsonElement reply)
+    {
+        if (!reply.TryGetProperty("loading", out var loading)) return null;
+        if (loading.ValueKind != JsonValueKind.Object) throw new InvalidDataException("The sync reply has an invalid loading state.");
+        if (!loading.TryGetProperty("until", out var until)) return new(null);
+        if (until.ValueKind != JsonValueKind.Number || !until.TryGetInt64(out long seconds))
+            throw new InvalidDataException("The sync reply has an invalid loading time.");
+        return new(seconds);
+    }
+
     // overdueSince is when the oldest unconfirmed item fell due, in the relay's Unix seconds.
     private static string ArchiveOverdue(long since, long now)
     {
@@ -144,6 +161,10 @@ internal static class SyncReport
     private static string Duration(TimeSpan span) => span.TotalMinutes >= 2 ? $"{(int)Math.Ceiling(span.TotalMinutes)} minutes"
         : span.TotalSeconds == 1 ? "1 second" : $"{(int)span.TotalSeconds} seconds";
 }
+
+// Clips created at or before Until (Unix seconds) may still be arriving, and some from the day after
+// it may still complete; later ones are here. Without Until nothing of the gap has arrived yet.
+internal sealed record SyncLoading(long? Until);
 
 // Keep the earliest requested wake, even if a stale timer tick or more local work arrives.
 // A server floor takes precedence over that wake, including one recovered after a restart.

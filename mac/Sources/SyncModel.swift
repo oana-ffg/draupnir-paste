@@ -5,14 +5,27 @@ import Foundation
 struct SyncReport {
     /// The relay deletes items without a preservation receipt this long after they fall due.
     static let grace: TimeInterval = 14 * 86400
-    /// While the relay has more, or this device has more to send.
+    /// After history changed here or during a sync, so a burst of changes goes out together.
     static let soon: TimeInterval = 2
+    /// While the reply says `more`. The core paces its own requests below the
+    /// relay's rate limit, so a short pause between calls is enough.
+    static let continuation: TimeInterval = 0.5
     static let interval: TimeInterval = 60
+
+    /// What a newest-first catch-up has yet to bring, for the drawer's loading row.
+    struct Loading: Equatable {
+        /// Clips created at or before this (Unix seconds) may still be arriving, and some
+        /// from the day after it may still complete; later ones are here. Nil while
+        /// nothing of the gap has arrived, so any clip may still be missing.
+        let until: TimeInterval?
+    }
 
     let problems: [Problems.Problem]
     let more: Bool
     /// The relay asked for a pause of this many seconds.
     let retryAfter: TimeInterval?
+    /// Nil when nothing is missing.
+    let loading: Loading?
 
     init(_ reply: JSON, now: Date) throws {
         guard let more = reply["more"] as? Bool, reply["problems"] is [JSON], reply["quarantined"] is NSNumber
@@ -40,12 +53,21 @@ struct SyncReport {
         }
         self.problems = problems
         self.more = more
+        loading = try Self.loading(reply["loading"])
     }
 
-    /// When to sync next: when the relay allows, soon while there is more
-    /// or history changed during this sync, otherwise after the interval.
+    private static func loading(_ value: Any?) throws -> Loading? {
+        guard let value else { return nil }
+        guard let fields = value as? JSON else { throw Failure("Invalid sync reply") }
+        guard let until = fields["until"] else { return Loading(until: nil) }
+        guard let seconds = until as? NSNumber else { throw Failure("Invalid sync reply") }
+        return Loading(until: seconds.doubleValue)
+    }
+
+    /// When to sync next: when the relay allows, shortly while there is
+    /// more, soon when history changed during this sync, otherwise after the interval.
     func delay(changedMeanwhile: Bool) -> TimeInterval {
-        retryAfter ?? (more || changedMeanwhile ? Self.soon : Self.interval)
+        retryAfter ?? (more ? Self.continuation : changedMeanwhile ? Self.soon : Self.interval)
     }
 
     /// Whole days until the relay deletes the oldest unconfirmed item, never negative.

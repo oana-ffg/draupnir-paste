@@ -526,6 +526,14 @@ final class HistoryModel: ObservableObject {
 
     var account: Account? { sync.account }
 
+    /// Where the list shows that older synced clips are still arriving: the
+    /// index in `clips` of the clip the row precedes, `clips.count` after the
+    /// last one, or nil for no row. Private clips never sync.
+    var loadingRow: Int? {
+        guard sync.enabled, board != .private, let loading = sync.loading else { return nil }
+        return loading.row(in: clips, more: hasMore)
+    }
+
     private func syncTime(_ date: Date) -> String {
         let today = Calendar.current.isDate(date, inSameDayAs: services.clock.now)
         return date.formatted(date: today ? .omitted : .abbreviated, time: .shortened)

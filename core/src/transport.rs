@@ -4,9 +4,10 @@
 use crate::coded;
 use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use ureq::{Agent, http::Uri};
 use zeroize::Zeroizing;
 
@@ -55,6 +56,45 @@ pub(crate) trait Http {
 
 pub(crate) struct Ureq(Agent);
 
+/// Paces this process's requests below the relay's limit of 120 a minute per
+/// device and per source address: a burst, then a steady rate that leaves
+/// room for other devices behind the same address.
+struct Pace {
+    /// Requests that may start now. Negative while requests wait their turn.
+    tokens: f64,
+    at: Option<Instant>,
+}
+
+static PACE: Mutex<Pace> = Mutex::new(Pace {
+    tokens: Pace::BURST,
+    at: None,
+});
+
+impl Pace {
+    const BURST: f64 = 20.0;
+    const PER_SECOND: f64 = 1.5;
+
+    /// Reserves the next turn and says how long to wait for it.
+    fn reserve(&mut self, now: Instant) -> Duration {
+        if let Some(at) = self.at {
+            let refill = now.duration_since(at).as_secs_f64() * Self::PER_SECOND;
+            self.tokens = (self.tokens + refill).min(Self::BURST);
+        }
+        self.at = Some(now);
+        self.tokens -= 1.0;
+        Duration::from_secs_f64((-self.tokens).max(0.0) / Self::PER_SECOND)
+    }
+}
+
+fn wait_turn() {
+    // The lock guards only the pace, which a panic cannot leave invalid.
+    let wait = PACE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .reserve(Instant::now());
+    std::thread::sleep(wait);
+}
+
 impl Ureq {
     pub fn new() -> Self {
         Self(
@@ -88,6 +128,7 @@ fn unreachable(error: ureq::Error) -> anyhow::Error {
 
 impl Http for Ureq {
     fn send(&self, request: Request<'_>) -> Result<Reply> {
+        wait_turn();
         let mut builder = match request.method {
             Method::Post => self.0.post(&request.url),
             Method::Put => self.0.put(&request.url),
@@ -210,6 +251,11 @@ fn endpoint(url: &str, upload: bool) -> Result<Uri> {
 pub(crate) struct Page {
     pub changes: Vec<Change>,
     pub cursor: i64,
+    /// The newest cursor the relay issued, retired ones included. None from
+    /// a relay without newest-first gaps.
+    pub head: Option<i64>,
+    /// Where a gap continues after this page: the position of its last row.
+    pub last: Option<Position>,
     pub reset: bool,
     /// The relay database was restored: rescan and republish what it lost.
     pub restore: bool,
@@ -218,6 +264,24 @@ pub(crate) struct Page {
     pub overdue_since: Option<i64>,
     pub policy: Option<Policy>,
     pub keycheck: Option<String>,
+}
+
+/// Where a row stands in a gap: its rank, then its cursor, both descending.
+/// A live version ranks by its capture day. A live protocol v1 version has
+/// none and ranks `UNDATED`, after every dated one. Tombstones and signed
+/// deletions rank `ENDED` and come last, in stream order: their position holds
+/// the negated cursor, so an expiry precedes that of a replacement made from
+/// it. Capture days are never negative, so neither rank is a day.
+pub(crate) type Position = (i64, i64);
+pub(crate) const UNDATED: i64 = -1;
+pub(crate) const ENDED: i64 = -2;
+
+/// Changes a device far behind fills newest capture day first: cursors
+/// after its own, up to `top`, positioned below `before`.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Gap {
+    pub top: i64,
+    pub before: Option<Position>,
 }
 
 /// The account retention policy as a device set it, with its root-keyed MAC.
@@ -313,6 +377,7 @@ struct WirePage {
     overdue_since: Option<i64>,
     policy: Option<Policy>,
     keycheck: Option<String>,
+    head: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -331,6 +396,16 @@ struct WireChange {
     cipher: Option<String>,
     metadata: Option<String>,
     size: Option<usize>,
+}
+
+impl WireChange {
+    fn position(&self) -> Position {
+        match self.anchor {
+            _ if self.deleted => (ENDED, -self.cursor),
+            Some(anchor) => (anchor, self.cursor),
+            None => (UNDATED, self.cursor),
+        }
+    }
 }
 
 /// One record. Its identity must be valid to set it aside; anything else
@@ -537,8 +612,14 @@ impl Client {
         })
     }
 
-    pub fn pull(&self, cursor: i64) -> Result<Page> {
-        let reply = self.post("pull", &json!({"cursor":cursor}), JSON_LIMIT)?;
+    /// One page of the stream after `cursor`, or of the gap below it.
+    pub fn pull(&self, cursor: i64, gap: Option<&Gap>) -> Result<Page> {
+        let mut body = json!({"cursor":cursor});
+        if let Some(gap) = gap {
+            body["top"] = json!(gap.top);
+            body["before"] = json!(gap.before);
+        }
+        let reply = self.post("pull", &body, JSON_LIMIT)?;
         // A Worker without protocol v2 has no such route.
         ensure!(
             reply.status != 404,
@@ -554,25 +635,50 @@ impl Client {
                 && (!wire.reset || (wire.changes.is_empty() && wire.cursor == 0)),
             invalid_response()
         );
-        let mut previous = cursor.saturating_abs();
-        let mut changes = Vec::new();
-        for row in wire.changes {
-            ensure!(row.cursor > previous, invalid_response());
-            previous = row.cursor;
-            changes.push(change(row)?);
+        let floor = cursor.saturating_abs();
+        let mut last = None;
+        match gap {
+            // A relay without gaps ignored the gap and answered with the
+            // stream after `cursor`.
+            Some(gap) if wire.head.is_some() => {
+                ensure!(wire.reset || wire.cursor == cursor, invalid_response());
+                let mut previous = gap.before.unwrap_or((i64::MAX, i64::MAX));
+                for row in &wire.changes {
+                    let position = row.position();
+                    ensure!(
+                        row.cursor > floor && row.cursor <= gap.top && position < previous,
+                        invalid_response()
+                    );
+                    previous = position;
+                    last = Some(position);
+                }
+            }
+            _ => {
+                let mut previous = floor;
+                for row in &wire.changes {
+                    ensure!(row.cursor > previous, invalid_response());
+                    previous = row.cursor;
+                }
+                ensure!(
+                    wire.reset
+                        || if wire.changes.is_empty() {
+                            wire.cursor >= previous
+                        } else {
+                            wire.cursor.saturating_abs() == previous
+                        },
+                    invalid_response()
+                );
+            }
         }
-        ensure!(
-            wire.reset
-                || if changes.is_empty() {
-                    wire.cursor >= previous
-                } else {
-                    wire.cursor.saturating_abs() == previous
-                },
-            invalid_response()
-        );
         Ok(Page {
-            changes,
+            changes: wire
+                .changes
+                .into_iter()
+                .map(change)
+                .collect::<Result<_>>()?,
             cursor: wire.cursor,
+            head: wire.head,
+            last,
             reset: wire.reset,
             restore: wire.restore,
             epoch: wire.epoch,
@@ -757,6 +863,41 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_burst_then_keep_below_the_relay_limit() {
+        let mut pace = Pace {
+            tokens: Pace::BURST,
+            at: None,
+        };
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(pace.reserve(start), Duration::ZERO);
+        }
+        // Turns are reserved in order while the burst is spent.
+        let waits = (0..3).map(|_| pace.reserve(start)).collect::<Vec<_>>();
+        assert!(waits.windows(2).all(|w| w[0] < w[1]) && waits[0] > Duration::ZERO);
+        // Over any minute, the burst plus the steady rate stays below 120.
+        let mut pace = Pace {
+            tokens: Pace::BURST,
+            at: None,
+        };
+        let mut at = Duration::ZERO;
+        let mut started = 0;
+        while at < Duration::from_secs(60) {
+            at += pace.reserve(start + at);
+            if at < Duration::from_secs(60) {
+                started += 1;
+            }
+        }
+        assert!((100..120).contains(&started), "{started}");
+        // Idle time refills the burst, never beyond it.
+        assert_eq!(
+            pace.reserve(start + Duration::from_secs(3600)),
+            Duration::ZERO
+        );
+        assert_eq!(pace.tokens, Pace::BURST - 1.0);
+    }
     #[test]
     fn restrict_destinations_and_device_identity() {
         let token = STANDARD.encode(rand::random::<[u8; 32]>());

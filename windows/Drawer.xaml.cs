@@ -59,10 +59,21 @@ internal partial class Drawer : Window
     private bool pasting, openAfterPaste, loadingMore, exhausted, excluded;
     private Brush Gold => (Brush)Resources["Gold"];
     private Brush Muted => (Brush)Resources["Muted"];
+    // Shown in the history panes while a newest-first catch-up runs (`loading`). Not a clip:
+    // it is never selected or numbered, has no menu and does not drag.
+    private FrameworkElement? loadingCard;
+    // The catch-up when the read behind the shown cards began. The loading card goes only with a
+    // read begun after the catch-up ended, which holds the last of its clips.
+    private SyncLoading? loading;
+    private static SyncLoading? CatchUp => App.SyncActive ? App.SyncLoading : null;
     private bool Paged => pane is not (Pane.Vault or Pane.Activity);
     // Panes whose cards paste and copy: Enter, Ctrl+1–9 and Ctrl+C.
     private bool Pastes => pane is not (Pane.Archive or Pane.Activity);
     private bool Searchable => pane is not (Pane.Private or Pane.Vault or Pane.Activity);
+    // The panes a catch-up fills. Private clips, the Vault, the Archive and Activity never come from sync.
+    private bool ShowsLoading => pane is Pane.All or Pane.Pinned or Pane.Board or Pane.Staged;
+    // The clip cards, without the loading card.
+    private IEnumerable<Border> Cards => Shelf.Children.OfType<Border>();
 
     internal Drawer()
     {
@@ -458,7 +469,8 @@ internal partial class Drawer : Window
         if (pane == Pane.Activity) Refresh();
     }
 
-    // Reconcile loaded cards without inserting new arrivals under the pointer.
+    // Reconcile loaded cards without inserting new arrivals under the pointer, except after the
+    // loading card, where clips are still arriving (ShelfList.Refreshed). Also moves or removes that card.
     internal void Refresh()
     {
         if (!IsVisible || App.Keys == null) return;
@@ -467,30 +479,37 @@ internal partial class Drawer : Window
         {
             if (pane == Pane.Activity) { await LoadAsync(keepSelection: true); return; }
             int version = revision, request = ++refresh;
+            var catchUp = CatchUp;
             try
             {
-                var raw = await ShelfPages.ReadAsync(FetchAsync, shelf.Items.Count, shelf.Items.LastOrDefault(), view.Token, Paged);
+                // Only as deep as the shelf is loaded: following a deep card down could read and
+                // render thousands of arrivals on every sync. F5 restores a deep selection.
+                var raw = await ShelfPages.ReadAsync(FetchAsync, shelf.Items.Count, null, view.Token, Paged);
                 if (version != revision || request != refresh) return;
+                loading = catchUp;
                 var fresh = VisibleItems(raw.Items).ToList();
-                int count = shelf.NewerCount(fresh);
-                if (count > 0)
-                {
-                    Newer.Content = count >= ShelfList.PageSize ? $"↑ {count}+ new  ·  F5" : $"↑ {count} new  ·  F5";
-                    Newer.Visibility = Visibility.Visible;
-                }
-                var byId = fresh.ToDictionary(item => item.Id);
-                if (shelf.Items.All(item => byId.TryGetValue(item.Id, out var changed) &&
-                    JsonElement.DeepEquals(item.Row, changed.Row)) && shelf.Items.Count != 0) return;
-                if (shelf.Items.Count == 0) shelf.Reset(fresh);
-                else shelf.Reconcile(fresh);
-                cursor = raw.Before;
-                exhausted = raw.Exhausted;
+                long? reach = raw.Exhausted ? null : raw.Items[^1].Created;
+                int? loadingAt = LoadingShownAt;
+                var (next, cut) = shelf.Refreshed(fresh, reach, loadingAt);
+                bool complete = raw.Exhausted && !cut;
+                // Counted against the cards about to show, so clips that filled in are not called new.
+                // Set either way, so a count that filled in since does not linger.
+                string? newer = ShelfList.NewerLabel(ShelfList.NewerCount(next, fresh));
+                Newer.Content = newer;
+                Newer.Visibility = newer != null ? Visibility.Visible : Visibility.Collapsed;
+                // Rendering again replaces every card, so skip it when nothing visible changed.
+                if (shelf.Items.Count != 0 && LoadingAt(next, complete) == loadingAt && next.Count == shelf.Items.Count &&
+                    next.Zip(shelf.Items).All(pair => pair.First.Id == pair.Second.Id && JsonElement.DeepEquals(pair.First.Row, pair.Second.Row))) return;
+                shelf.Reset(next);
+                // Continue below the last card shown: cards the read did not reach or a cut left out load on scrolling.
+                cursor = shelf.Items.Count > 0 ? shelf.Before : raw.Before;
+                exhausted = complete;
                 revealed.Clear();
                 confirmUnrestorable = null;
                 version = view.Begin();
                 Render();
                 view.Complete(version);
-                Empty.Text = shelf.Items.Count == 0 ? "No items here" : "";
+                Empty.Text = Shelf.Children.Count == 0 ? "No items here" : "";
                 Highlight(scroll: false);
                 await ThumbnailsAsync(version);
             }
@@ -626,14 +645,16 @@ internal partial class Drawer : Window
             if (pane == Pane.Vault) Tabs.Children.Add(GenerateButton());
             if (pane == Pane.Activity) Tabs.Children.Add(PaneButton("Revoke agent access", RevokeAgentsAsync));
 
+            var catchUp = CatchUp;
             var page = await ShelfPages.ReadAsync(FetchAsync, shelf.Items.Count, shelf.Selected, view.Token, Paged);
             if (version != revision) return;
+            loading = catchUp;
             shelf.Reset(VisibleItems(page.Items));
             exhausted = page.Exhausted;
             cursor = shelf.Items.Count == page.Items.Count ? shelf.Before : page.Before;
             Render();
             view.Complete(version);
-            Empty.Text = shelf.Items.Count > 0 ? "" : pane == Pane.Archive && App.Preferences.Archive == null
+            Empty.Text = Shelf.Children.Count > 0 ? "" : pane == Pane.Archive && App.Preferences.Archive == null
                 ? "The archive is off. Choose an archive folder in Settings › Storage."
                 : query.Length > 0 ? "Nothing matches" : "No items here";
             Status.Text = pane == Pane.Archive && archiveState.Length > 0 ? archiveState : Hints();
@@ -668,6 +689,30 @@ internal partial class Drawer : Window
         revealed.Clear();
         Shelf.Children.Clear();
         for (int i = 0; i < shelf.Items.Count; i++) Shelf.Children.Add(Card(shelf.Items[i], i));
+        PlaceLoading();
+    }
+
+    // Where the loading card belongs among these cards, or null when it is not shown.
+    private int? LoadingAt(IReadOnlyList<ShelfItem> items, bool complete) =>
+        ShowsLoading && loading != null ? ShelfList.LoadingIndex(items, loading, complete) : null;
+
+    // Where the loading card is shown now: the number of cards before it.
+    private int? LoadingShownAt => loadingCard != null && Shelf.Children.IndexOf(loadingCard) is int at and >= 0 ? at : null;
+
+    // Put the loading card where it belongs among the rendered cards, or take it away.
+    private void PlaceLoading()
+    {
+        if (loadingCard != null) Shelf.Children.Remove(loadingCard);
+        loadingCard = null;
+        if (LoadingAt(shelf.Items, exhausted) is not int at) return;
+        // A card's size, so thumbnail ranges that count card widths stay about right.
+        loadingCard = new Grid
+        {
+            Width = 222, Height = 158, Margin = new Thickness(0, 0, 10, 0), IsHitTestVisible = false,
+            Children = { new TextBlock { Text = "Loading older items…", Foreground = Muted, FontSize = 15,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center } }
+        };
+        Shelf.Children.Insert(at, loadingCard);
     }
 
     // Startup could not open the history: say why and offer the fix.
@@ -797,6 +842,8 @@ internal partial class Drawer : Window
             exhausted = page.Count < ShelfList.PageSize || Equals(cursor, next);
             cursor = next;
             for (int i = 0; i < added.Count; i++) Shelf.Children.Add(Card(added[i], start + i));
+            // A loading card waiting for an older clip may belong among the new cards now.
+            PlaceLoading();
             await ThumbnailsAsync(version);
         }
         finally { loadingMore = false; }
@@ -938,7 +985,7 @@ internal partial class Drawer : Window
 
     private void SetBody(string id, UIElement body)
     {
-        foreach (Border card in Shelf.Children)
+        foreach (var card in Cards)
         {
             if ((string)card.Tag != id) continue;
             var layout = (DockPanel)card.Child;
@@ -1130,7 +1177,7 @@ internal partial class Drawer : Window
         shelf.Remove(item.Id);
         Render();
         Highlight(scroll: true);
-        Empty.Text = shelf.Items.Count == 0 ? "No items here" : "";
+        Empty.Text = Shelf.Children.Count == 0 ? "No items here" : "";
         Run(() => ThumbnailsAsync(revision));
         Status.Text = "Undo for 5 seconds. Closing, switching tabs or deleting another item commits now.";
         Undo.Visibility = Visibility.Visible;
@@ -1378,9 +1425,12 @@ internal partial class Drawer : Window
 
     private void Highlight(bool scroll)
     {
-        foreach (Border card in Shelf.Children)
-            card.BorderBrush = (string)card.Tag == shelf.SelectedId ? Gold : Brushes.Transparent;
-        if (scroll && shelf.SelectedIndex is int index and >= 0) ((Border)Shelf.Children[index]).BringIntoView();
+        foreach (var card in Cards)
+        {
+            bool selected = (string)card.Tag == shelf.SelectedId;
+            card.BorderBrush = selected ? Gold : Brushes.Transparent;
+            if (selected && scroll) card.BringIntoView();
+        }
     }
 
     private void Step(int delta)
@@ -1426,7 +1476,7 @@ internal partial class Drawer : Window
         else if (key == Key.Delete && modifiers == ModifierKeys.None && ShelfView.HandlesDelete(editing, e.IsRepeat) && pane != Pane.Activity && selected != null)
             Run(() => pane == Pane.Archive ? DeleteArchivedAsync(selected) : DeleteAsync(selected));
         else if ((key == Key.Apps || (key == Key.F10 && modifiers == ModifierKeys.Shift)) && pane != Pane.Activity && selected != null &&
-            Shelf.Children.Cast<Border>().FirstOrDefault(card => (string)card.Tag == selected.Id) is { } card)
+            Cards.FirstOrDefault(card => (string)card.Tag == selected.Id) is { } card)
             ShowActions(card, selected, PlacementMode.Bottom);
         else return;
         e.Handled = true;

@@ -124,12 +124,13 @@ final class ModelRig {
             authenticator: { phone }, pasteboard: phone, system: phone))
     }
 
-    static func row(id: String = "clip", text: String = "masked", hidden: Bool = true) -> [String: Any] {
+    static func row(id: String = "clip", text: String = "masked", hidden: Bool = true, created: Int64 = 123) -> [String: Any] {
         ["id": id, "kind": "text", "text": text, "private": hidden, "thumb": false,
          "device": "Device", "source": "Test", "label": "", "agent": "", "purpose": "",
-         "created": 123, "pinned": false, "remote": false]
+         "created": created, "pinned": false, "remote": false]
     }
-    static func clip(hidden: Bool = true) throws -> Clip {
-        try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(withJSONObject: row(hidden: hidden)))
+    static func clip(id: String = "clip", hidden: Bool = true, created: Int64 = 123) throws -> Clip {
+        try JSONDecoder().decode(Clip.self, from: JSONSerialization.data(
+            withJSONObject: row(id: id, hidden: hidden, created: created)))
     }
 }

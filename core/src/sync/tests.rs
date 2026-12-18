@@ -1,7 +1,7 @@
 //! Engine tests. The in-process relay follows `worker/index.js`: admission,
 //! paging, tombstones, pruning, tickets and the device registry.
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use transport::{Reply, Request};
@@ -104,6 +104,8 @@ struct State {
     routes: Vec<String>,
     throttle: Option<u64>,
     blob_status: Option<u16>,
+    /// Answer as a relay that predates newest-first gaps.
+    legacy: bool,
 }
 
 fn status(code: u16) -> Reply {
@@ -318,8 +320,14 @@ impl State {
     fn pull(&mut self, body: &Value) -> Reply {
         let cursor = body["cursor"].as_i64().unwrap();
         let from = cursor.abs();
+        let top = body["top"].as_i64().filter(|_| !self.legacy);
+        let before = body["before"]
+            .as_array()
+            .map(|p| (p[0].as_i64().unwrap(), p[1].as_i64().unwrap()))
+            .unwrap_or((i64::MAX, i64::MAX));
         let floor = self.retired.values().copied().max().unwrap_or(0);
-        let restore = cursor != 0 && from > self.head();
+        let restore =
+            (cursor != 0 && from > self.head()) || top.is_some_and(|top| top > self.head());
         let reset = restore || (cursor > 0 && cursor < floor);
         let mut rows = self
             .history
@@ -327,7 +335,20 @@ impl State {
             .chain(&self.deletions)
             .filter(|(_, row)| row.cursor > from)
             .collect::<Vec<_>>();
-        rows.sort_by_key(|(_, row)| row.cursor);
+        // A gap reads up to its top, newest capture day first, then what
+        // ended in stream order.
+        let position = |row: &Row| match row.anchor {
+            _ if row.deleted => (transport::ENDED, -row.cursor),
+            Some(anchor) => (anchor, row.cursor),
+            None => (transport::UNDATED, row.cursor),
+        };
+        match top {
+            Some(top) => {
+                rows.retain(|(_, row)| row.cursor <= top && position(row) < before);
+                rows.sort_by_key(|(_, row)| std::cmp::Reverse(position(row)));
+            }
+            None => rows.sort_by_key(|(_, row)| row.cursor),
+        }
         let mut changes = Vec::new();
         let mut last = None;
         if !reset {
@@ -350,12 +371,24 @@ impl State {
             .filter_map(|r| r.due(self.days()))
             .min();
         let overdue = due.filter(|due| *due <= self.time - 2 * DAY);
-        reply(json!({
+        let cursor = if reset {
+            0
+        } else if top.is_some() {
+            cursor
+        } else if next < floor {
+            -next
+        } else {
+            next
+        };
+        let mut page = json!({
             "changes":changes,"reset":reset,"restore":restore,"overdueSince":overdue,
             "policy":self.policy,"keycheck":self.keycheck,
-            "epoch":self.epoch,"serverTime":self.time,
-            "cursor":if reset { 0 } else if next < floor { -next } else { next },
-        }))
+            "epoch":self.epoch,"serverTime":self.time,"head":self.head(),"cursor":cursor,
+        });
+        if self.legacy {
+            page.as_object_mut().unwrap().remove("head");
+        }
+        reply(page)
     }
 
     fn push(&mut self, body: &Value) -> Reply {
@@ -480,6 +513,7 @@ impl State {
 struct Relay {
     state: RefCell<State>,
     before_push: RefCell<Option<Box<dyn FnOnce()>>>,
+    before_record: RefCell<Option<Box<dyn FnOnce()>>>,
 }
 
 impl Relay {
@@ -591,11 +625,13 @@ impl Http for Link {
             .strip_prefix(ORIGIN)
             .context("unexpected host")?
             .to_owned();
-        if route == "/v2/push" {
-            let hook = self.0.before_push.borrow_mut().take();
-            if let Some(hook) = hook {
-                hook();
-            }
+        let hook = match route.as_str() {
+            "/v2/push" => self.0.before_push.borrow_mut().take(),
+            "/v2/record" => self.0.before_record.borrow_mut().take(),
+            _ => None,
+        };
+        if let Some(hook) = hook {
+            hook();
         }
         let mut state = self.0.state.borrow_mut();
         state.routes.push(route.clone());
@@ -619,6 +655,8 @@ struct Node {
     dir: tempfile::TempDir,
     relay: Rc<Relay>,
     config: RefCell<Option<String>>,
+    /// One step per sync call unless a test gives it longer.
+    budget: Cell<Duration>,
 }
 
 impl Host for Node {
@@ -627,6 +665,9 @@ impl Host for Node {
     }
     fn http(&self) -> Box<dyn Http> {
         Box::new(Link(self.relay.clone()))
+    }
+    fn budget(&self) -> Duration {
+        self.budget.get()
     }
 }
 
@@ -641,6 +682,7 @@ impl Node {
             store: RefCell::new(store),
             relay: relay.clone(),
             config: RefCell::new(None),
+            budget: Cell::new(Duration::ZERO),
         })
     }
     /// Bootstrap and enroll the first device of a new account.
@@ -1014,7 +1056,7 @@ fn a_clip_made_private_after_it_synced_is_withdrawn_from_peers() -> Result<()> {
     b.sync()?;
     assert_eq!(b.query::<i64>("SELECT count(*) FROM clips"), 0);
     // A rescan replays the deletion and still leaves it alone.
-    a.store.borrow().rescan()?;
+    a.store.borrow_mut().rescan()?;
     a.sync()?;
     assert!(a.has(&image));
     // Declared not a secret after all, it syncs again under a new ID.
@@ -1906,7 +1948,7 @@ fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
 
 #[test]
 fn repeated_conflicts_rescan_once_then_wait_per_upload() -> Result<()> {
-    let (_a, a) = test_store();
+    let (_a, mut a) = test_store();
     a.db.execute("UPDATE settings SET v='9' WHERE k='cursor'", [])?;
     a.db.execute("INSERT INTO versions(id,nonce) VALUES('x','y')", [])?;
     a.db.execute_batch("INSERT INTO pending(id,op,nonce) VALUES('x','put','n'),('z','put','m')")?;
@@ -2067,6 +2109,639 @@ fn snapshot_after_pruning_delivers_manual_deletes_and_expiries() -> Result<()> {
     assert!(relay.row(&kept).is_none());
     a.sync()?;
     assert!(!a.has(&kept) && !a.has(&replacement_id(&a.root(), &kept)));
+    Ok(())
+}
+
+/// Clips captured `days` ago, oldest first, one per entry.
+fn captured(node: &Node, days: &[i64]) -> Vec<String> {
+    days.iter()
+        .enumerate()
+        .map(|(i, back)| {
+            node.capture(
+                json!({"kind":"text","text":format!("clip {i} {}", Uuid::new_v4()),"source":"app",
+                "created":now() - back * DAY}),
+            )
+        })
+        .collect()
+}
+
+/// The order in which `node` received clips, as its history rowids show.
+fn arrival(node: &Node) -> Vec<String> {
+    let store = node.store.borrow();
+    let mut statement = store
+        .db
+        .prepare("SELECT id FROM clips ORDER BY rowid")
+        .unwrap();
+    statement
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+}
+
+#[test]
+fn gap_a_device_far_behind_receives_the_newest_capture_days_first() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    // Five days, eight clips a day, captured oldest first.
+    let days = (0..40).map(|i| 4 - i / 8).collect::<Vec<_>>();
+    let ids = captured(&a, &days);
+    a.sync()?;
+    let b = Node::new(&relay, "Laptop");
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    // The first page finds more waiting and opens the gap.
+    let opened = b.sync_once()?;
+    assert_eq!(
+        (opened["more"].clone(), opened["loading"].clone()),
+        (json!(true), json!({}))
+    );
+    assert!(arrival(&b).is_empty());
+    let first = b.sync_once()?;
+    let newest = &ids[24..];
+    assert_eq!(arrival(&b).len(), 16);
+    assert!(arrival(&b).iter().all(|id| newest.contains(id)));
+    // Everything from the newest two days is here, so the row sits below
+    // the second newest day.
+    let anchor = round_up_to_day(now() - DAY);
+    assert_eq!(first["loading"], json!({"until": anchor - DAY}));
+    // A clip edited during the gap leaves it and follows above the top.
+    let edited = &ids[0];
+    a.native("edit", json!({"id":edited,"pinned":true,"label":""}))?;
+    let late = a.capture(text("captured during the gap"));
+    a.sync()?;
+    let reply = b.sync()?;
+    assert!(reply.get("loading").is_none());
+    assert_eq!(b.store.borrow().gap()?, None);
+    assert_eq!(b.store.borrow().cursor()?, relay.head());
+    let order = arrival(&b);
+    assert_eq!(order.len(), 41);
+    assert_eq!(&order[39..], &[edited.clone(), late.clone()]);
+    // Apart from the edit, capture days arrive newest first.
+    let day_of = |id: &String| days[ids.iter().position(|i| i == id).unwrap()];
+    let received = order[..39].iter().map(day_of).collect::<Vec<_>>();
+    assert!(received.windows(2).all(|w| w[0] <= w[1]), "{received:?}");
+    assert_eq!(
+        b.query::<i64>(&format!("SELECT pinned FROM clips WHERE id='{edited}'")),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn gap_catch_up_applies_deletions_after_the_clips_and_stops_loading_first() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let kept = captured(&a, &[9, 9, 9]);
+    a.sync()?;
+    b.sync()?;
+    let cursor = b.store.borrow().cursor()?;
+    a.native("delete", json!({"id":kept[0]}))?;
+    let fresh = captured(&a, &[0; 20]);
+    a.sync()?;
+    let mut loading = Vec::new();
+    loop {
+        let reply = b.sync_once()?;
+        loading.push(reply.get("loading").cloned());
+        if reply["more"] == false {
+            break;
+        }
+    }
+    // The gap covered only what b had not seen.
+    assert!(fresh.iter().all(|id| b.has(id)) && !b.has(&kept[0]) && b.has(&kept[1]));
+    assert!(b.store.borrow().cursor()? > cursor);
+    // The deletion ranks below every clip. Once only it remains, nothing
+    // is missing any more: the loading row goes before the gap closes.
+    let deletion = loading.iter().position(|l| l.is_none()).unwrap();
+    assert!(deletion > 0 && loading[..deletion].iter().all(Option::is_some));
+    Ok(())
+}
+
+#[test]
+fn gap_snapshot_reads_past_pruned_tombstones_without_a_reset() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let gone = captured(&a, &[3; 18]);
+    let removed = captured(&a, &[2]);
+    a.sync()?;
+    a.native("delete", json!({"id":removed[0]}))?;
+    for id in &gone[..2] {
+        a.native("delete", json!({"id":id}))?;
+    }
+    a.sync()?;
+    relay.prune();
+    let live = captured(&a, &[1; 20]);
+    a.sync()?;
+    let c = Node::joined(&relay, &a, "Phone");
+    assert!(live.iter().chain(&gone[2..]).all(|id| c.has(id)));
+    assert!(!c.has(&removed[0]) && !c.has(&gone[0]));
+    assert_eq!(c.store.borrow().cursor()?, relay.head());
+    // Deletions pruned from history still reach a snapshot.
+    for id in gone[..2].iter().chain(&removed) {
+        assert_eq!(
+            c.query::<i64>(&format!("SELECT count(*) FROM tombstones WHERE id='{id}'")),
+            1
+        );
+    }
+    let pulls = relay.routes("/v2/pull");
+    c.sync()?;
+    assert_eq!(relay.routes("/v2/pull"), pulls + 1);
+    Ok(())
+}
+
+#[test]
+fn gap_a_restore_during_the_gap_rescans_and_republishes_what_the_relay_lost() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    let ours = b.capture(text("only the relay copy is lost"));
+    b.sync()?;
+    captured(&a, &[1; 40]);
+    a.sync()?;
+    b.sync_once()?;
+    b.sync_once()?;
+    assert!(b.store.borrow().gap()?.is_some());
+    {
+        let mut state = relay.state.borrow_mut();
+        state.epoch = Uuid::new_v4().to_string();
+        state.history.remove(&ours);
+    }
+    b.sync_once()?;
+    assert_eq!(b.store.borrow().gap()?, None);
+    assert_eq!(b.store.borrow().cursor()?, 0);
+    b.sync()?;
+    assert!(relay.row(&ours).is_some_and(|row| !row.deleted));
+    assert_eq!(
+        b.query::<i64>("SELECT count(*) FROM settings WHERE k='restore'"),
+        0
+    );
+    assert_eq!(b.query::<i64>("SELECT count(*) FROM clips"), 41);
+    Ok(())
+}
+
+#[test]
+fn gap_without_relay_support_the_stream_is_read_in_order() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let ids = captured(&a, &[2; 20]);
+    a.sync()?;
+    let b = Node::new(&relay, "Laptop");
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    b.sync_once()?;
+    assert!(b.store.borrow().gap()?.is_some());
+    // The relay was rolled back while the gap was open. Its answer is the
+    // stream, which applies as it is, so alternating relays still progress.
+    relay.state.borrow_mut().legacy = true;
+    b.sync_once()?;
+    assert_eq!(b.store.borrow().gap()?, None);
+    assert_eq!(arrival(&b), ids[..16]);
+    relay.state.borrow_mut().legacy = false;
+    b.sync()?;
+    assert_eq!(arrival(&b), ids);
+    Ok(())
+}
+
+#[test]
+fn gap_one_call_takes_steps_until_its_budget_ends() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let ids = captured(&a, &[1; 40]);
+    a.sync()?;
+    let b = Node::new(&relay, "Laptop");
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    b.budget.set(Duration::from_secs(60));
+    let reply = b.sync_once()?;
+    assert_eq!(reply["more"], false);
+    assert!(reply.get("loading").is_none());
+    assert!(ids.iter().all(|id| b.has(id)));
+    Ok(())
+}
+
+#[test]
+fn gap_undated_v1_clips_follow_the_dated_ones_with_the_row_after_every_clip() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let dated = captured(&a, &[0; 20]);
+    let undated = captured(&a, &[1; 20]);
+    a.sync()?;
+    // Rewrite the second batch as protocol v1 did, with no capture day.
+    for id in &undated {
+        let mut legacy = a.store.borrow().full(id)?;
+        legacy["grace"] = json!(0);
+        legacy["detector"] = json!(0);
+        let nonce = Uuid::new_v4().to_string();
+        let aad = aad(id, &nonce, Retention::V1 { expires: 0 });
+        relay.insert_v1(
+            id,
+            &nonce,
+            0,
+            encrypt(&a.root(), &serde_json::to_vec(&legacy)?, &aad)?,
+        );
+    }
+    let b = Node::new(&relay, "Laptop");
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    let mut loading = Vec::new();
+    loop {
+        let reply = b.sync_once()?;
+        loading.push(reply.get("loading").cloned());
+        if reply["more"] == false {
+            break;
+        }
+    }
+    let order = arrival(&b);
+    assert_eq!(order.len(), 40);
+    assert!(order[..20].iter().all(|id| dated.contains(id)));
+    assert!(order[20..].iter().all(|id| undated.contains(id)));
+    // Open, 16 dated, 4 dated and 12 undated, 8 undated, then closed.
+    let undated_phase = Some(json!({"until": 0}));
+    assert_eq!(loading[2..4], [undated_phase.clone(), undated_phase]);
+    assert!(loading[4..].iter().all(Option::is_none));
+    Ok(())
+}
+
+#[test]
+fn gap_an_expiry_pruned_while_the_gap_is_open_still_reaches_the_device() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.native("retention", json!({"days":30}))?;
+    let old = a.capture(json!({"kind":"text","text":"old","created":now()-40*DAY,"source":"app"}));
+    let fresh = captured(&a, &[0; 20]);
+    a.sync()?;
+    let b = Node::new(&relay, "Laptop");
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    // The snapshot opens its gap and receives every clip, the old one last.
+    while !b.has(&old) {
+        b.sync_once()?;
+    }
+    assert!(b.store.borrow().gap()?.is_some());
+    // Suspended before the gap closes, long enough for the relay to expire
+    // the old clip and forget its tombstone.
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.prune();
+    relay.state.borrow_mut().time = now();
+    b.sync()?;
+    assert!(!b.has(&old));
+    assert!(fresh.iter().all(|id| b.has(id)));
+    assert_eq!(b.store.borrow().gap()?, None);
+    assert_eq!(b.store.borrow().cursor()?, relay.head());
+    Ok(())
+}
+
+#[test]
+fn gap_a_legacy_answer_during_a_snapshot_still_finds_a_pruned_expiry() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.native("retention", json!({"days":30}))?;
+    let old = a.capture(json!({"kind":"text","text":"old","created":now()-40*DAY,"source":"app"}));
+    let fresh = captured(&a, &[0; 20]);
+    a.sync()?;
+    let b = Node::new(&relay, "Laptop");
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    while !b.has(&old) {
+        b.sync_once()?;
+    }
+    relay.advance(16 * DAY);
+    relay.sweep();
+    relay.prune();
+    relay.state.borrow_mut().time = now();
+    // One answer from a relay without gaps, then the current one again.
+    relay.state.borrow_mut().legacy = true;
+    b.sync_once()?;
+    relay.state.borrow_mut().legacy = false;
+    b.sync()?;
+    assert!(!b.has(&old));
+    assert!(fresh.iter().all(|id| b.has(id)));
+    assert_eq!(b.store.borrow().cursor()?, relay.head());
+    Ok(())
+}
+
+#[test]
+fn a_call_past_its_budget_starts_one_operation_and_the_phases_take_turns() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.sync()?;
+    // More retries than calls, each of which spends the whole budget.
+    for cursor in 1..=8 {
+        a.execute_sql(
+            "INSERT INTO unapplied(id,nonce,cursor,reason,version,at) VALUES(?,?,?,'invalid','0.0.0',0)",
+            params![Uuid::new_v4().to_string(), Uuid::new_v4().to_string(), cursor],
+        );
+    }
+    let ids = captured(&a, &[0]);
+    let operations = || relay.routes("/v2/record") + relay.routes("/v2/push");
+    for _ in 0..4 {
+        let before = operations();
+        assert_eq!(a.sync_once()?["more"], true);
+        assert!(operations() <= before + 1);
+    }
+    // The upload had its turn while retries were still waiting.
+    assert!(relay.row(&ids[0]).is_some());
+    assert!(a.query::<i64>("SELECT count(*) FROM unapplied") > 0);
+    Ok(())
+}
+
+/// Fill `node`'s gap, asserting it never holds both `id` and its
+/// `replacement`. Returns whether the replacement waited for the expiry.
+fn fill_gap_without_two_copies(node: &Node, id: &str, replacement: &str) -> Result<bool> {
+    let mut waited = false;
+    while node.store.borrow().gap()?.is_some() {
+        node.sync_once()?;
+        assert!(!(node.has(id) && node.has(replacement)));
+        waited |= node.query::<bool>(&format!(
+            "SELECT EXISTS(SELECT 1 FROM unapplied WHERE id='{replacement}' AND reason='{AWAITING_ORIGINAL}')"
+        ));
+    }
+    Ok(waited)
+}
+
+#[test]
+fn gap_a_replacement_waits_for_the_expiry_of_the_capture_it_replaces() -> Result<()> {
+    let (_relay, a, b, id) = expired_capture()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    // The replacement fills a page with the news. The expiry of the
+    // original ranks below every clip and comes on the next page.
+    captured(&a, &[0; 15]);
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    b.sync_once()?;
+    assert!(b.store.borrow().gap()?.is_some());
+    // The device keeps editing the only copy it has.
+    b.native("edit", json!({"id":id,"pinned":false,"label":"Mine"}))?;
+    assert!(fill_gap_without_two_copies(&b, &id, &replacement)?);
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(!node.has(&id));
+        assert!(node.query::<bool>(&format!(
+            "SELECT pinned AND label='Mine' FROM clips WHERE id='{replacement}'"
+        )));
+        assert_eq!(node.query::<i64>("SELECT count(*) FROM unapplied"), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn joining_again_a_replacement_waits_for_the_capture_edited_before_forgetting() -> Result<()> {
+    let (relay, a, b, id) = expired_capture()?;
+    b.native("edit", json!({"id":id,"pinned":false,"label":"Mine"}))?;
+    b.call("forgetAccount", json!({}))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    captured(&a, &[0; 15]);
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    b.join(s(&a.call("pair", json!({}))?, "code"))?;
+    b.sync_once()?;
+    assert!(fill_gap_without_two_copies(&b, &id, &replacement)?);
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(!node.has(&id));
+        assert!(node.query::<bool>(&format!(
+            "SELECT pinned AND label='Mine' FROM clips WHERE id='{replacement}'"
+        )));
+    }
+    assert!(relay.row(&replacement).is_some_and(|row| row.keep));
+    Ok(())
+}
+
+#[test]
+fn gap_a_replacement_of_a_replacement_waits_for_both_expiries() -> Result<()> {
+    let (relay, a, b, x) = expired_capture()?;
+    b.native("edit", json!({"id":x,"pinned":false,"label":"Offline"}))?;
+    // A republishes X as Y, Y expires too, and A republishes Y as Z.
+    a.native("edit", json!({"id":x,"pinned":false,"label":"First"}))?;
+    a.sync()?;
+    let y = replacement_id(&a.root(), &x);
+    a.native("edit", json!({"id":y,"pinned":false,"label":""}))?;
+    a.sync()?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    assert!(relay.row(&y).unwrap().expired);
+    a.native("edit", json!({"id":y,"pinned":false,"label":"Second"}))?;
+    a.sync()?;
+    let z = replacement_id(&a.root(), &y);
+    assert!(a.has(&z) && relay.row(&z).is_some());
+    captured(&a, &[0; 15]);
+    a.sync()?;
+    b.sync_once()?;
+    assert!(b.store.borrow().gap()?.is_some());
+    // B never holds a copy of X next to a later one, during the gap or
+    // while it applies what the gap set aside.
+    while b.sync_once()?["more"] == true {
+        assert!([&x, &y, &z].iter().filter(|id| b.has(id)).count() <= 1);
+    }
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(!node.has(&x) && !node.has(&y));
+        assert_eq!(
+            node.query::<String>(&format!("SELECT label FROM clips WHERE id='{z}'")),
+            "Offline"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gap_replacements_wait_for_expiries_the_relay_pruned() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    let b = Node::joined(&relay, &a, "Laptop");
+    a.native("retention", json!({"days":30}))?;
+    let ids = captured(&a, &[40, 40]);
+    a.sync()?;
+    b.sync()?;
+    relay.advance(16 * DAY);
+    relay.sweep();
+    for id in &ids {
+        b.native("edit", json!({"id":id,"pinned":false,"label":"Offline"}))?;
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    }
+    a.sync()?;
+    relay.prune();
+    captured(&a, &[0; 16]);
+    a.sync()?;
+    while b.sync_once()?["more"] == true {
+        for id in &ids {
+            assert!(!(b.has(id) && b.has(&replacement_id(&a.root(), id))));
+        }
+    }
+    a.sync()?;
+    for node in [&a, &b] {
+        assert_eq!(
+            node.query::<i64>("SELECT count(*) FROM clips WHERE pinned AND label='Offline'"),
+            2
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn gap_loading_lasts_until_the_waiting_replacements_are_here() -> Result<()> {
+    let (relay, a, _b, id) = expired_capture()?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    let created = a.query::<i64>(&format!(
+        "SELECT created FROM clips WHERE id='{replacement}'"
+    ));
+    captured(&a, &[0; 16]);
+    a.sync()?;
+    let c = Node::new(&relay, "Phone");
+    c.join(s(&a.call("pair", json!({}))?, "code"))?;
+    let mut filled = false;
+    loop {
+        let reply = c.sync_once()?;
+        let loading = reply.get("loading");
+        assert_eq!(loading.is_none(), c.has(&replacement), "{reply}");
+        // The gap is over, and the row stands where the replacement goes.
+        if let Some(loading) = loading
+            && c.store.borrow().waiting_until()?.is_some()
+        {
+            assert!(loading["until"].as_i64() >= Some(created));
+            filled = true;
+        }
+        if reply["more"] == false {
+            break;
+        }
+    }
+    assert!(filled);
+    Ok(())
+}
+
+/// What a peer does to a waiting replacement just before it is fetched.
+enum Meanwhile {
+    Edits,
+    Deletes,
+    /// The relay forgets it without leaving a tombstone.
+    Loses,
+}
+
+#[test]
+fn gap_a_waiting_replacement_a_peer_changes_keeps_loading_until_it_is_settled() -> Result<()> {
+    for meanwhile in [Meanwhile::Edits, Meanwhile::Deletes, Meanwhile::Loses] {
+        let (relay, a, b, id) = expired_capture()?;
+        a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+        a.sync()?;
+        let replacement = replacement_id(&a.root(), &id);
+        captured(&a, &[0; 16]);
+        a.sync()?;
+        let (peer, server, target) = (a.clone(), relay.clone(), replacement.clone());
+        let stays = matches!(meanwhile, Meanwhile::Edits);
+        *relay.before_record.borrow_mut() = Some(Box::new(move || match meanwhile {
+            Meanwhile::Edits => {
+                let edit = json!({"id":target,"pinned":true,"label":"Newer"});
+                peer.native("edit", edit).unwrap();
+                peer.sync().unwrap();
+            }
+            Meanwhile::Deletes => {
+                peer.native("delete", json!({"id":target})).unwrap();
+                peer.sync().unwrap();
+            }
+            Meanwhile::Loses => {
+                server.state.borrow_mut().history.remove(&target);
+            }
+        }));
+        let mut calls = 0;
+        loop {
+            let waiting = relay.before_record.borrow().is_some();
+            let reply = b.sync_once()?;
+            // The call that missed it goes on, with the row still shown.
+            if waiting && relay.before_record.borrow().is_none() {
+                assert_eq!(reply["more"], true);
+                assert!(reply.get("loading").is_some());
+            }
+            calls += 1;
+            assert!(calls < 30, "the wait never ends");
+            if reply["more"] == false {
+                assert!(reply.get("loading").is_none());
+                break;
+            }
+        }
+        assert!(relay.before_record.borrow().is_none());
+        assert_eq!(b.has(&replacement), stays);
+        assert_eq!(b.query::<i64>("SELECT count(*) FROM unapplied"), 0);
+        if stays {
+            assert!(b.query::<bool>(&format!(
+                "SELECT label='Newer' FROM clips WHERE id='{replacement}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn loading_follows_the_gap_and_what_it_set_aside() {
+    let at = |before| Some(Gap { top: 9, before });
+    assert_eq!(loading(None, None), None);
+    assert_eq!(loading(at(None), Some(5)), Some(json!({})));
+    assert_eq!(
+        loading(at(Some((3 * DAY, 7))), None),
+        Some(json!({"until": 2 * DAY}))
+    );
+    // A capture day at the Unix epoch is a day like any other.
+    assert_eq!(loading(at(Some((0, 7))), None), Some(json!({"until": 0})));
+    assert_eq!(
+        loading(at(Some((transport::UNDATED, 7))), None),
+        Some(json!({"until": 0}))
+    );
+    assert_eq!(loading(at(Some((transport::ENDED, -7))), None), None);
+    assert_eq!(
+        loading(at(Some((transport::ENDED, -7))), Some(5)),
+        Some(json!({"until": 5}))
+    );
+    assert_eq!(
+        loading(at(Some((3 * DAY, 7))), Some(4 * DAY)),
+        Some(json!({"until": 4 * DAY}))
+    );
+    assert_eq!(loading(None, Some(5)), Some(json!({"until": 5})));
+}
+
+#[test]
+fn a_restore_reads_in_stream_order_and_protects_a_replacement() -> Result<()> {
+    let (relay, a, b, x) = expired_capture()?;
+    a.native("edit", json!({"id":x,"pinned":false,"label":"Kept"}))?;
+    a.sync()?;
+    b.sync()?;
+    let y = replacement_id(&a.root(), &x);
+    let old = relay.row(&y).unwrap();
+    b.native("edit", json!({"id":y,"pinned":true,"label":"Kept"}))?;
+    b.sync()?;
+    a.sync()?;
+    // Enough clips that any other rescan would open a gap.
+    captured(&a, &[0; 16]);
+    a.sync()?;
+    b.sync()?;
+    restore_relay(&relay, &y, old);
+    b.sync_once()?;
+    while b.query::<i64>("SELECT count(*) FROM settings WHERE k='restore'") > 0 {
+        b.sync_once()?;
+        assert!(b.store.borrow().gap()?.is_none());
+    }
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(node.query::<bool>(&format!("SELECT pinned FROM clips WHERE id='{y}'")));
+    }
+    assert!(relay.row(&y).unwrap().keep);
+    Ok(())
+}
+
+#[test]
+fn a_call_past_its_budget_starts_no_further_upload() -> Result<()> {
+    let relay = Relay::new();
+    let a = Node::first(&relay, "Desk");
+    a.sync()?;
+    captured(&a, &[0; 3]);
+    let pushes = relay.routes("/v2/push");
+    // The test budget is already spent when the first upload ends.
+    assert_eq!(a.sync_once()?["more"], true);
+    assert_eq!(relay.routes("/v2/push"), pushes + 1);
+    a.budget.set(Duration::from_secs(60));
+    assert_eq!(a.sync_once()?["more"], false);
+    assert_eq!(relay.routes("/v2/push"), pushes + 3);
     Ok(())
 }
 
@@ -2903,6 +3578,27 @@ fn deleting_a_replacement_purges_the_archived_original() -> Result<()> {
 }
 
 #[test]
+fn gap_a_peers_deletion_of_the_replacement_outlasts_a_reissue_of_the_original() -> Result<()> {
+    let (relay, a, b, id) = expired_capture()?;
+    b.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
+    a.sync()?;
+    let replacement = replacement_id(&a.root(), &id);
+    a.native("delete", json!({"id":replacement}))?;
+    captured(&a, &[0; 20]);
+    a.sync()?;
+    // The laptop reissues its pinned copy under the same replacement, which
+    // the relay already holds deleted.
+    b.sync()?;
+    a.sync()?;
+    for node in [&a, &b] {
+        assert!(!node.has(&id) && !node.has(&replacement));
+    }
+    assert!(relay.row(&replacement).unwrap().deleted);
+    Ok(())
+}
+
+#[test]
 fn a_reissue_never_cancels_a_deletion_of_its_replacement() -> Result<()> {
     let (relay, a, b, id) = expired_capture()?;
     a.native("edit", json!({"id":id,"pinned":true,"label":""}))?;
@@ -3445,13 +4141,20 @@ fn retry_blob_failure_advances_the_page_but_auth_and_service_failures_stop_sync(
     a.sync()?;
     let after = a.capture(text("next page"));
     a.sync()?;
+    // More than one page waits: the newer text arrives first, then the
+    // blob on a page of its own.
+    assert_eq!(b.sync_once()?["loading"], json!({}));
+    b.sync_once()?;
+    assert!(b.has(&after));
+    let gap = b.store.borrow().gap()?;
     for (status, code) in [(401, "unauthorized"), (503, "offline")] {
         relay.state.borrow_mut().blob_status = Some(status);
         assert_eq!(code_of(b.sync_once().unwrap_err()), code);
-        assert_eq!(b.store.borrow().cursor()?, 0);
+        assert_eq!(b.store.borrow().gap()?, gap);
     }
     relay.state.borrow_mut().blob_status = Some(429);
     assert_eq!(b.sync_once()?["retryAfter"], 30);
+    assert_eq!(b.store.borrow().gap()?, gap);
     assert_eq!(b.store.borrow().cursor()?, 0);
     relay.state.borrow_mut().blob_status = Some(0);
     let reply = b.sync()?;
@@ -4804,6 +5507,8 @@ fn stuck_conflicts_back_off_and_allow_overdue_clear() -> Result<()> {
     }
     // Set an old overdueSince while relay currently reports none.
     a.store(|s| s.put_setting("overdueSince", "12345"))?;
+    // Every upload of the first call fits its budget.
+    a.budget.set(Duration::from_secs(60));
     for attempt in 0..3 {
         let before = relay.routes("/v2/push");
         let res = a.sync_once()?;

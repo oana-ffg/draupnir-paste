@@ -45,6 +45,9 @@ internal sealed class App : Application
     internal static VaultState Vault { get; private set; }
     internal static bool VaultReady => Vault == VaultState.Ready;
     internal static string SyncStatus { get; private set; } = "Off";
+    // What a newest-first catch-up has yet to bring, from the last sync that succeeded; null when no
+    // clip is missing. The shelf shows a loading card for it while sync is active.
+    internal static SyncLoading? SyncLoading { get; private set; }
     // Sync is turned on, paired, and the relay has not rejected this device.
     internal static bool SyncActive => Keys != null && account is { Active: true };
     internal static bool SyncRevoked => account is { Revoked: true };
@@ -334,6 +337,13 @@ internal sealed class App : Application
         syncTimer.Stop();
         wake.Clear();
         sync.Reset();
+        // Sync was turned off, stopped, revoked, forgotten or reconfigured: nothing arrives until
+        // the next sync succeeds and says again what is still missing.
+        if (SyncLoading != null)
+        {
+            SyncLoading = null;
+            drawer.Refresh();
+        }
         if (!Account.Active)
         {
             if (!Account.Revoked) Problems.Clear(SyncProblem);
@@ -842,9 +852,11 @@ internal sealed class App : Application
         {
             var reply = await Account.RequestAsync("sync", generation);
             if (Superseded(generation)) return;
+            var loading = SyncReport.Loading(reply);
             Problems.Clear(SyncProblem);
             Problems.ReportGroup("sync", SyncReport.Problems(reply, DateTimeOffset.UtcNow));
             SyncStatus = $"Last synced at {DateTime.Now:t}";
+            SyncLoading = loading;
             drawer.Refresh();
             SettingsWindow.HistoryChanged();
             Arm(sync.Succeeded(reply.Flag("more"), SyncReport.RetryAfter(reply)));

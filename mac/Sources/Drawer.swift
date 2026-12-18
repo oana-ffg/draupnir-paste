@@ -41,12 +41,23 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// The selection is the clip's ID; the index is where it was, for when
     /// that clip goes away.
     private var selectedID: String?
-    private var selected = 0, generation = 0
+    private var selected = 0, generation = 0, arrivalChecks = 0
     private let pageSize = 40
     /// The pages above the current one (keyset paging): where each next page
     /// starts, and the IDs shown on the page before it.
     private var anchors: [(before: JSON, above: Set<String>)] = []
     private var canAdvance = false
+    /// Where the strip shows the loading row (`LoadingRow`), or nil.
+    private var loadingRow: Int?
+    /// The catch-up state when the read behind the shown page began. The row
+    /// goes only with a read begun after the catch-up ended, which holds the
+    /// last of its clips; an earlier read may lack them.
+    private var loading: SyncReport.Loading?
+    /// A reload is on its way. Its page brings what changed meanwhile, so
+    /// nothing fills in the strip until it arrives.
+    private var awaitingPage = false
+    /// A check for arrivals came during a reload or a drag and runs after it.
+    private var checkDeferred = false
     /// The first page as it was loaded, and how many items arrived above it since.
     private var loadedTop: PageTop?
     private var arrived = 0
@@ -318,11 +329,14 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         guard isVisible else { return }
         generation += 1
         let version = generation, page = anchors.last, tab = selectedTab, query = search.stringValue, limit = pageSize
+        let loading = app.cloud.loading
         let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys, vaultKeys = app.vaultKeys
         updatePause()
         footer.stringValue = "Loading…"
         clips = []
         canAdvance = false
+        loadingRow = nil
+        awaitingPage = true
         strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
         // A Secure Enclave prompt may take the focus from the drawer.
         if session != nil { modal = true }
@@ -335,6 +349,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             app?.vaultResult(result, context: session)
             guard let self, self.generation == version, self.isVisible else { return }
             self.modal = false
+            self.awaitingPage = false
+            self.runDeferredCheck()
             if let session, self.app.vault.context !== session { self.reload(); return }
             self.makeKeyAndOrderFront(nil)
             do {
@@ -349,7 +365,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
                         self.loadedTop = PageTop(items)
                         self.showArrivals(0)
                     }
-                    self.show(items, labels: labels, notes: notes + [notice].compactMap { $0 })
+                    self.show(items, labels: labels, loading: loading, notes: notes + [notice].compactMap { $0 })
                 case .locked:
                     self.show([], labels: labels, locked: true)
                 case .activity(let audit, let slots):
@@ -368,6 +384,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// History changed elsewhere: a capture, a sync or an agent. Lists the
     /// user pastes from keep their order and offer what arrived instead, so
     /// nothing moves under the user; read-only lists load again in place.
+    /// Below the loading row of a sync catch-up, arrivals fill in.
     func changed() {
         guard isVisible else { return }
         switch selectedTab {
@@ -377,21 +394,60 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         default: break
         }
         arrivalCheck?.cancel()
-        let check = DispatchWorkItem { [weak self] in self?.countArrivals() }
+        let check = DispatchWorkItem { [weak self] in self?.checkArrivals() }
         arrivalCheck = check
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: check)
     }
 
-    private func countArrivals() {
+    /// Count what arrived above the first page. While the loading row is on
+    /// this page, load the page again too and fill in below the row; the
+    /// cards above it stay as they are, so ⌘1–9 above it keep their clips.
+    private func checkArrivals() {
+        // A reload on its way may have read the history before this change.
+        guard !awaitingPage else { checkDeferred = true; return }
         // Before the first page has loaded, that load brings the new items.
-        guard isVisible, let loadedTop else { return }
+        guard isVisible, loadedTop != nil else { return }
         let version = generation, tab = selectedTab, query = search.stringValue, limit = pageSize
         let session = tab == .vault ? app.vault.context : nil, keys = app.profile.keys, vault = app.vaultKeys
-        Core.background({ try Drawer.content(tab, query: query, before: nil, limit: limit, keys: keys, vault: vault, session: session) }) { [weak self, weak app] result in
+        let page = anchors.last, refill = loadingRow != nil, loading = app.cloud.loading
+        arrivalChecks += 1
+        let check = arrivalChecks
+        Core.background({ () throws -> (top: Content, page: Content?) in
+            let top = try Drawer.content(tab, query: query, before: nil, limit: limit, keys: keys, vault: vault, session: session)
+            guard refill else { return (top, nil) }
+            guard let page else { return (top, top) }
+            return (top, try Drawer.content(tab, query: query, before: page.before, limit: limit, keys: keys, vault: vault,
+                                            session: session))
+        }) { [weak self, weak app] result in
             app?.vaultResult(result, context: session)
-            guard let self, self.generation == version, self.isVisible else { return }
+            // A later check read the history after this one did.
+            guard let self, self.generation == version, self.arrivalChecks == check, self.isVisible else { return }
             do {
-                if case .clips(let items, _, _) = try result.get() { self.showArrivals(loadedTop.arrivals(in: items)) }
+                let (top, current) = try result.get()
+                // A redraw would end the drag, so check again after it.
+                if self.drag != nil {
+                    self.checkDeferred = true
+                } else {
+                    self.loading = loading
+                    var adopted = false
+                    if case .clips(var items, let more, _)? = current, let row = self.loadingRow {
+                        // As in `reload`: a page whose anchor was deleted starts with items the page before showed.
+                        if let above = page?.above { items.removeAll { above.contains($0.string("id")) } }
+                        let spliced = LoadingRow.splice(items, into: self.clips, kept: self.loadedAbove(row))
+                        if !(spliced as NSArray).isEqual(to: self.clips) || more != self.canAdvance {
+                            adopted = true
+                            self.clips = spliced
+                            self.canAdvance = more
+                            // What arrived above the kept cards still counts as new.
+                            if page == nil { self.loadedTop = PageTop(spliced) }
+                        }
+                    }
+                    // The page taken in, or a loading row that moved, appeared or ended.
+                    if adopted || self.placeLoadingRow() != self.loadingRow { self.redrawInPlace() }
+                }
+                if let loadedTop = self.loadedTop, case .clips(let items, _, _) = top {
+                    self.showArrivals(loadedTop.arrivals(in: items))
+                }
             } catch { self.footer.stringValue = error.localizedDescription }
         }
     }
@@ -411,10 +467,13 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     // MARK: Cards
 
-    /// Show a list in the current tab. `notes` are conditions the list came
-    /// with; a `locked` vault shows only how many entries it holds.
-    func show(_ items: [JSON], labels: [String], notes: [String] = [], locked: Bool = false) {
+    /// Show a list in the current tab. `loading` is the catch-up state when
+    /// the list was read and `notes` are conditions it came with; a `locked`
+    /// vault shows only how many entries it holds.
+    func show(_ items: [JSON], labels: [String], loading: SyncReport.Loading? = nil, notes: [String] = [],
+              locked: Bool = false) {
         self.labels = labels
+        self.loading = loading
         self.locked = locked
         clips = items
         render(notes: notes)
@@ -423,11 +482,51 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private func render(notes: [String] = []) {
         endDrag()
         updateTabs()
+        fillStrip()
+        contentView?.layoutSubtreeIfNeeded()
+        let items = shown
+        let kept = selectedID.flatMap { id in items.firstIndex { $0.string("id") == id } }
+        select(kept ?? min(selected, items.count - 1))
+        loadPreviews()
+        undo.isHidden = app.deletions.pending == nil
+        footer.stringValue = (notes + [footerText()]).joined(separator: "     ")
+    }
+
+    /// Show a page taken in, or a loading row that moved, without disturbing
+    /// the user: the scroll position, the selected clip and a paste on its way
+    /// stay. Only when the selected clip is gone is the one in its place selected.
+    private func redrawInPlace() {
+        fillStrip()
+        contentView?.layoutSubtreeIfNeeded()
+        let items = shown
+        if let kept = selectedID.flatMap({ id in items.firstIndex { $0.string("id") == id } }) {
+            mark(kept)
+        } else {
+            select(min(selected, items.count - 1))
+        }
+        loadPreviews()
+    }
+
+    /// How many of `clips` are above the loading row at `row` of `shown`,
+    /// counting the user's pending deletions among them.
+    private func loadedAbove(_ row: Int) -> Int {
+        guard row > 0, let last = clips.firstIndex(where: { $0.string("id") == shown[row - 1].string("id") }) else { return 0 }
+        return last + 1
+    }
+
+    /// Where the loading row belongs on the page as it is now.
+    private func placeLoadingRow() -> Int? {
+        LoadingRow.position(loading, tab: selectedTab, items: shown, more: canAdvance)
+    }
+
+    /// The cards of the shown clips, with the loading row among them while a sync catch-up runs.
+    private func fillStrip() {
         strip.arrangedSubviews.forEach { $0.removeFromSuperview() }
         let items = shown
+        loadingRow = placeLoadingRow()
         if locked {
             strip.addArrangedSubview(lockedVault())
-        } else if items.isEmpty {
+        } else if items.isEmpty && loadingRow == nil {
             strip.addArrangedSubview(label(selectedTab == .archive ? "No archived items" : "No items here", 16, .muted))
         }
         let style: Card.Style = selectedTab == .vault ? .vault : selectedTab == .archive ? .archive : .history
@@ -445,12 +544,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
             card.actions = { [weak self, unowned card] in self?.menu(for: item, card: card) ?? NSMenu() }
             strip.addArrangedSubview(card)
         }
-        contentView?.layoutSubtreeIfNeeded()
-        let kept = selectedID.flatMap { id in items.firstIndex { $0.string("id") == id } }
-        select(kept ?? min(selected, items.count - 1))
-        loadPreviews()
-        undo.isHidden = app.deletions.pending == nil
-        footer.stringValue = (notes + [footerText()]).joined(separator: "     ")
+        // Not a card: never selected, numbered, pasted or dragged.
+        if let loadingRow { strip.insertArrangedSubview(label(LoadingRow.text, 16, .muted), at: loadingRow) }
     }
 
     // Stay inside the nonactivating panel. No system drag image, pasteboard or
@@ -492,6 +587,13 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         drag = nil
         dragBadge.removeFromSuperview()
         dropTarget = nil
+        runDeferredCheck()
+    }
+
+    private func runDeferredCheck() {
+        guard checkDeferred else { return }
+        checkDeferred = false
+        changed()
     }
 
     private func footerText() -> String {
@@ -524,14 +626,18 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     private func select(_ index: Int) {
         cancelPaste()
-        let items = shown
-        guard items.indices.contains(index) else { return }
-        selected = index
-        let id = items[index].string("id")
-        selectedID = id.isEmpty ? nil : id
+        guard shown.indices.contains(index) else { return }
+        mark(index)
         let views = cards
-        for (i, card) in views.enumerated() { card.selected = i == index }
         if views.indices.contains(index) { strip.scrollToVisible(views[index].frame) }
+    }
+
+    /// Show the clip at `index` of `shown` as the selected one.
+    private func mark(_ index: Int) {
+        selected = index
+        let id = shown[index].string("id")
+        selectedID = id.isEmpty ? nil : id
+        for (i, card) in cards.enumerated() { card.selected = i == index }
     }
 
     /// The selected clip, found by its ID.

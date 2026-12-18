@@ -105,7 +105,7 @@ internal static class ShelfCommandTests
         shelf.Reset(loaded.Items);
         Require(shelf.SelectedId == "52" && page == 2 && !loaded.Exhausted, "Page two selection survives refresh");
         var changed = new[] { all[3] with { Created = 150 }, all[8], all[1] };
-        shelf.Reconcile(changed);
+        shelf.Reset(shelf.Refreshed(changed, reach: null, loadingAt: null).Items);
         Require(shelf.Items.Select(i => i.Id).SequenceEqual(["1", "3", "8"]) && shelf.Items[1].Created == 150,
             "Removals and metadata reconcile in place without reordering");
     }
