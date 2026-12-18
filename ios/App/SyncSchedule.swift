@@ -9,8 +9,9 @@ import Foundation
 /// - `retryAt`, after a failed call, from 30 seconds doubling to 15 minutes:
 ///   a lower bound on automatic syncs. Returning to Draupnir, pull to
 ///   refresh and Sync now clear it.
-/// - `due` (60 seconds after a sync, 2 while the relay has more) and `dirty`
-///   (2 seconds after a local change): when a sync is wanted.
+/// - `due` (60 seconds after a sync, half a second while the relay has
+///   more) and `dirty` (2 seconds after a local change): when a sync is
+///   wanted.
 struct SyncSchedule: Equatable, Sendable {
     static let initialBackoff: TimeInterval = 30
     static let maximumBackoff: TimeInterval = 900
@@ -18,8 +19,11 @@ struct SyncSchedule: Equatable, Sendable {
 
     static func pause(_ requested: Int) -> Int { min(maximumPause, max(requested, 1)) }
     static let interval: TimeInterval = 60
-    /// While the relay has more to send, and after a local change.
+    /// After a local change, so a burst of edits shares one sync.
     static let soon: TimeInterval = 2
+    /// While the relay has more to send. The core paces its own requests
+    /// below the relay's limit, so the next call need not wait long.
+    static let continuation: TimeInterval = 0.5
     /// Another sync call holds the core's sync lock; it ends soon.
     static let busy: TimeInterval = 5
 
@@ -68,7 +72,7 @@ struct SyncSchedule: Equatable, Sendable {
         backoff = Self.initialBackoff
         retryAt = nil
         notBefore = retryAfter.map { now.addingTimeInterval(TimeInterval(Self.pause($0))) }
-        due = notBefore ?? now.addingTimeInterval(more ? Self.soon : Self.interval)
+        due = notBefore ?? now.addingTimeInterval(more ? Self.continuation : Self.interval)
     }
 
     mutating func failed(_ code: CoreError.Code, at now: Date) -> Outcome {

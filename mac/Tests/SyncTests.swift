@@ -11,8 +11,21 @@ func verifySyncReport() throws {
     try expect(attachments.problems.last?.message.contains("64 minutes") == true)
     let quiet = try SyncReport(["more": false, "problems": [], "quarantined": 0], now: now)
     try expect(quiet.problems.isEmpty && quiet.delay(changedMeanwhile: false) == 60)
-    try expect(quiet.delay(changedMeanwhile: true) == SyncReport.soon)
-    try expect(try SyncReport(["more": true, "problems": [], "quarantined": 0], now: now).delay(changedMeanwhile: false) == 2)
+    try expect(quiet.delay(changedMeanwhile: true) == SyncReport.soon && SyncReport.soon == 2)
+    // More to come continues shortly, sooner than the debounce for local changes.
+    let more = try SyncReport(["more": true, "problems": [], "quarantined": 0], now: now)
+    try expect(more.delay(changedMeanwhile: false) == 0.5 && more.delay(changedMeanwhile: true) == SyncReport.continuation)
+    try expect(quiet.loading == nil && more.loading == nil)
+
+    // A newest-first catch-up says how far it got: nothing yet, or up to a capture time.
+    let started = try SyncReport(["more": true, "problems": [], "quarantined": 0, "loading": [:]], now: now)
+    try expect(started.loading == SyncReport.Loading(until: nil))
+    let filling = try SyncReport(["more": true, "problems": [], "quarantined": 0, "loading": ["until": 1_799_913_600]], now: now)
+    try expect(filling.loading == SyncReport.Loading(until: 1_799_913_600))
+    for loading: Any in ["soon", NSNull(), [1_799_913_600], ["until": "yesterday"], ["until": NSNull()]] {
+        let reply: JSON = ["more": true, "problems": [], "quarantined": 0, "loading": loading]
+        try expect(failure { try SyncReport(reply, now: now) }?.localizedDescription == "Invalid sync reply")
+    }
 
     // The relay's pause wins over everything, and the list says when sync continues.
     let throttled = try SyncReport(["more": true, "problems": [], "quarantined": 0, "retryAfter": 270], now: now)
@@ -230,12 +243,14 @@ func verifySyncTransitions(_ app: App, _ keychain: FakeKeychain, config: String)
     try expect(shows("Show Enrollment Details…"))
     cloud.synced(.failure(CoreError(.unauthorized, "Unauthorized")))
     try expect(cloud.state == .on && app.problems.entries[.sync]?.first?.message.hasPrefix("The relay has not accepted") == true)
-    cloud.synced(.success(["more": false, "problems": [], "quarantined": 0]))
+    cloud.synced(.success(["more": false, "problems": [], "quarantined": 0, "loading": [:]]))
     try expect(cloud.state == .on && !cloud.enrolling && keychain.items[.cloudState] == nil && app.problems.entries[.sync] == nil)
+    try expect(cloud.loading == SyncReport.Loading(until: nil))
 
     // A revocation is recorded for this credential and survives a relaunch.
     cloud.synced(.failure(CoreError(.unauthorized, "Unauthorized")))
     try expect(cloud.state == .revoked && keychain.items[.cloudState] == "revoked \(tag)" && cloud.nextSync == nil)
+    try expect(cloud.loading == nil)
     cloud.restore()
     try expect(cloud.state == .revoked && app.problems.entries[.sync]?.first?.action?.title == "Forget Pairing…")
     keychain.items[.cloudState] = nil
@@ -261,12 +276,19 @@ func verifySyncTransitions(_ app: App, _ keychain: FakeKeychain, config: String)
     clock += 300
     timed.synced(.failure(CoreError(.busy, "Busy")))
     try expect(next(Cloud.contention))
+    // The latest report says what is still loading; a failed sync keeps it, and a report without it ends it.
+    timed.synced(.success(["more": true, "problems": [], "quarantined": 0, "loading": ["until": 1_700_000_000]]))
+    try expect(next(SyncReport.continuation) && timed.loading == SyncReport.Loading(until: 1_700_000_000))
+    timed.synced(.failure(CoreError(.busy, "Busy")))
+    try expect(timed.loading == SyncReport.Loading(until: 1_700_000_000))
     timed.synced(.success(["more": false, "problems": [], "quarantined": 0]))
-    try expect(next(SyncReport.interval))
+    try expect(next(SyncReport.interval) && timed.loading == nil)
     timed.modified()
     try expect(next(SyncReport.soon))
+    // Turning sync off ends it too: nothing arrives meanwhile.
+    timed.synced(.success(["more": true, "problems": [], "quarantined": 0, "loading": [:]]))
     timed.disable()
-    try expect(timed.nextSync == nil && keychain.items[.cloudEnabled] == nil)
+    try expect(timed.nextSync == nil && keychain.items[.cloudEnabled] == nil && timed.loading == nil)
 
     // Forgetting records its intent first; a forget that stopped half way is
     // still unfinished after a relaunch, and running it again finishes it.
@@ -458,10 +480,13 @@ private func verifyTerminalFailures(_ workspace: URL, config: String) throws {
     cloud.restore()
     for code: CoreError.Code in [.accountKeyMismatch, .accountMismatch, .updateRequired, .invalid] {
         let before = notices
+        cloud.synced(.success(["more": true, "problems": [], "quarantined": 0, "loading": ["until": 1_700_000_000]]))
+        try expect(cloud.loading != nil)
         cloud.synced(.failure(CoreError(code, "Synthetic refusal")))
         cloud.syncNow()
         cloud.modified()
-        try expect(cloud.nextSync == nil && cloud.maintenance == true)
+        // Paused sync brings nothing more, so nothing shows as loading.
+        try expect(cloud.nextSync == nil && cloud.maintenance == true && cloud.loading == nil)
         try expect(notices == before + 1)
         let problem = app.problems.entries[.sync]?.first
         try expect(problem?.code == code.rawValue && problem?.action != nil)

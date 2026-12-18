@@ -1,4 +1,5 @@
 import { AwsV4Signer } from "aws4fetch";
+import { DELETION_ROWS, HISTORY, LIVE_ROWS, PAGE, gapRows, gapStatements, position } from "./gap.js";
 
 const INLINE = 32 * 1024;
 const MAX_SIZE = 48 * 1024 * 1024;
@@ -189,55 +190,65 @@ async function push({ DB, BLOBS }, device, body) {
 
 // Live versions and tombstones in history, plus signed deletions whose
 // tombstones were pruned. Snapshots below the tombstone floor include them.
-const CHANGES = `SELECT * FROM (
-    SELECT h.cursor, h.id, h.nonce, h.expires, h.keep, h.anchor, h.grace, h.expired, h.proof, h.cipher, h.metadata,
-      h.object_key IS NOT NULL AS blob, h.deleted_at>0 AS deleted, u.size
-    FROM history h LEFT JOIN uploads u ON u.object_key=h.object_key
-    UNION ALL
-    SELECT cursor, id, nonce, 0, 0, NULL, 0, 0, proof, NULL, NULL, 0, 1, NULL FROM deletions)`;
+const CHANGES = `SELECT * FROM (SELECT ${LIVE_ROWS} FROM ${HISTORY} UNION ALL SELECT ${DELETION_ROWS} FROM deletions)`;
 
-function change(row) {
+function change({ rank, ...row }) {
   return { ...row, keep: !!row.keep, expired: !!row.expired, blob: !!row.blob, deleted: !!row.deleted };
 }
 
-async function pull({ DB }, device, { cursor }) {
+async function pull({ DB }, device, { cursor, top, before = null }) {
   requireThat(Number.isSafeInteger(cursor));
   const from = Math.abs(cursor);
-  const [, status, rows] = await DB.batch([
+  const gap = top !== undefined;
+  requireThat(!gap || (Number.isSafeInteger(top) && top > from && (before === null || position(before))));
+  const pages = gap
+    ? gapStatements(DB, from, top, before)
+    : [DB.prepare(`${CHANGES} WHERE cursor>? ORDER BY cursor LIMIT ${PAGE}`).bind(from)];
+  const [, status, ...parts] = await DB.batch([
     DB.prepare("UPDATE devices SET last_seen=unixepoch() WHERE id=? AND last_seen<=unixepoch()-?")
       .bind(device, LAST_SEEN_STEP),
+    // The overdue scan reads every live row, so only the stream reports it.
+    // Devices keep a positive report until a caught-up poll clears it.
     DB.prepare(`SELECT (SELECT coalesce(max(cursor),0) FROM retired) AS floor,
       max((SELECT coalesce(max(cursor),0) FROM history), (SELECT coalesce(max(cursor),0) FROM retired)) AS head,
-      (SELECT min(${DUE}) FROM history WHERE ${EXPIRABLE} AND preserved=0) AS due,
+      CASE WHEN ?1 THEN NULL ELSE (SELECT min(${DUE}) FROM history WHERE ${EXPIRABLE} AND preserved=0) END AS due,
       (SELECT v FROM meta WHERE k='epoch') AS epoch, (SELECT v FROM meta WHERE k='keycheck') AS keycheck,
       p.days, p.at, p.nonce, p.mac, unixepoch() AS time
-      FROM (SELECT 1) LEFT JOIN policy p ON p.id=1`),
-    DB.prepare(`${CHANGES} WHERE cursor>? ORDER BY cursor LIMIT 16`).bind(from),
+      FROM (SELECT 1) LEFT JOIN policy p ON p.id=1`).bind(gap ? 1 : 0),
+    ...pages,
   ]);
   const state = status.results[0];
   // A cursor beyond everything this database ever issued means it was
   // restored or replaced: clients rescan and republish what it lost. A
   // cursor below the tombstone floor only missed pruned tombstones.
-  const restore = cursor !== 0 && from > state.head;
+  const restore = (cursor !== 0 && from > state.head) || (gap && top > state.head);
   const reset = restore || (cursor > 0 && cursor < state.floor);
   const changes = [];
   if (!reset) {
-    for (const row of rows.results) {
+    for (const row of gap ? gapRows(parts) : parts[0].results) {
       if (row.blob && changes.length) break;
       changes.push(change(row));
       if (row.blob) break;
     }
   }
-  // A negative continuation resumes a snapshot that still has older live
-  // rows to read below the tombstone floor. Never skip those rows on reset.
-  const next = changes.at(-1)?.cursor ?? Math.max(state.floor, from);
   const overdueSince = state.due !== null && state.due <= state.time - OVERDUE_AFTER ? state.due : null;
   const policy = state.nonce === null ? null : { days: state.days, at: state.at, nonce: state.nonce, mac: state.mac };
+  // `head` is the gap's top: everything this database issued, retired
+  // cursors included, so a snapshot that covers it is never below the floor.
   return json({
     changes, reset, restore, overdueSince, policy, keycheck: state.keycheck,
-    epoch: state.epoch, serverTime: state.time,
-    cursor: reset ? 0 : (next < state.floor ? -next : next),
+    epoch: state.epoch, serverTime: state.time, head: state.head,
+    cursor: reset ? 0 : gap ? cursor : continuation(changes, from, state.floor),
   });
+}
+
+// Where the next forward page starts. A gap page leaves the cursor alone
+// instead: the device moves it to the top once the gap is filled. A negative
+// continuation resumes a snapshot that still has older live rows to read
+// below the tombstone floor. Never skip those rows on reset.
+function continuation(changes, from, floor) {
+  const next = changes.at(-1)?.cursor ?? Math.max(floor, from);
+  return next < floor ? -next : next;
 }
 
 async function receipt(DB, body) {

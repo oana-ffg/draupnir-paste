@@ -506,6 +506,29 @@ func verifyDrawer(_ workspace: URL) throws {
     try expect(top.arrivals(in: [clip("c5", created: 150)] + page.filter { $0.string("id") != "c5" }) == 1)
     try expect(PageTop([]).arrivals(in: page) == 8)
 
+    // While a sync catch-up runs, the loading row sits before the first clip it
+    // may still bring. It is not a card: arrows skip it and ⌘-numbers ignore it.
+    drawer.show(page, labels: [], loading: .init(until: 96))
+    func strip() -> [NSView] { (cards().first?.superview as? NSStackView)?.arrangedSubviews ?? [] }
+    func loadingRow() -> Int? { strip().firstIndex { ($0 as? NSTextField)?.stringValue == LoadingRow.text } }
+    try expect(loadingRow() == 3 && strip().count == page.count + 1)
+    try expect(cards().map(\.number) == (1...8).map { Optional($0) })
+    for _ in page { try press(123) }
+    try expect(selection() == "c1")
+    for _ in 0..<3 { try press(124) }
+    try expect(selection() == "c4" && drawer.clip(numbered: 4)?.string("id") == "c4")
+    // Before anything of the gap has arrived, an empty list is still loading rather than empty.
+    drawer.show([], labels: [], loading: .init(until: nil))
+    let texts = descendants(content).compactMap { ($0 as? NSTextField)?.stringValue }
+    try expect(texts.contains(LoadingRow.text) && !texts.contains("No items here"))
+    // The catch-up ended while this page was read: its last clips may be missing, so the row stays
+    // until a later read brings them.
+    app.cloud.synced(.success(["more": false, "problems": [], "quarantined": 0]))
+    drawer.show(page, labels: [], loading: .init(until: 96))
+    try expect(app.cloud.loading == nil && loadingRow() == 3)
+    drawer.show(page, labels: [])
+    try expect(loadingRow() == nil && strip().count == page.count && selection() == "c4")
+
     drawer.hide()
     try expect(cards().isEmpty)
     try expect(app.settings.frame.height < 760)

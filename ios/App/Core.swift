@@ -227,6 +227,26 @@ struct SyncReply: Decodable, Sendable {
     let overdueSince: Int64?
     /// The relay asked for a pause of this many seconds.
     let retryAfter: Int?
+    /// Present while a device far behind fills its gap, newest capture day first.
+    let loading: Loading?
+
+    struct Loading: Decodable, Equatable, Sendable {
+        /// Clips created at or before this time (Unix seconds) may still be
+        /// arriving, and some from the following day may still complete.
+        /// Later clips are all there. Nil while nothing of the gap has
+        /// arrived: anything may still be missing.
+        let until: Int64?
+
+        /// Where a list of clips, newest first, shows that older ones are
+        /// still arriving: the index of the clip the row precedes, or
+        /// `clips.count` after the last one. Nil while a further page,
+        /// not loaded yet, may hold its place.
+        func row(in clips: [Clip], more: Bool) -> Int? {
+            guard let until else { return 0 }
+            if let index = clips.firstIndex(where: { $0.created <= until }) { return index }
+            return more ? nil : clips.count
+        }
+    }
 }
 
 struct MaintainReply: Decodable, Sendable {

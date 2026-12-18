@@ -101,7 +101,7 @@ Require OS authentication before reading the private key. Prefer `draupnir_vault
 Blocking network calls; keep credentials in the OS key store and never log replies. See [sync](sync.md) for the pairing flow.
 
 - `bootstrap {url}` → `{config, deviceId, digest}`. `pair {config}` → `{code, expires}`: a one-time pairing code. `join {config}` takes a pairing code (or a full configuration) and returns `{config, deviceId}`; store the returned `config`.
-- `sync {config}` → `{more, problems, quarantined, serverTime?, overdueSince?, retryAfter?}`. Run when the drawer opens, about 2 s after a local change and every 60 s; wait `retryAfter` seconds (1–3,600) when present, otherwise continue soon while `more` is true.
+- `sync {config}` → `{more, problems, quarantined, serverTime?, overdueSince?, retryAfter?, loading?}`. Run when the drawer opens, about 2 s after a local change and every 60 s; wait `retryAfter` seconds (1–3,600) when present, otherwise continue after half a second while `more` is true. A call can take about five seconds. `loading` (`{until?}`) is present while older history is still arriving; see [sync](sync.md).
 - `devices {config}` → `{items:[{id, label, created, lastSeen, current}]}`; `label`, `created` and `lastSeen` may be null. `revoke {config, deviceId}` → `{}`, including this device, which also forgets the account. `forgetAccount {}` → `{}` drops the local account binding so the device can be paired again; local clips and unsent changes stay.
 
 ## Archive

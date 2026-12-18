@@ -56,6 +56,44 @@ enum DrawerTab: Hashable {
     }
 }
 
+/// "Loading older items…" in the card strip while a newest-first catch-up
+/// runs. It marks where clips may still arrive. Cards above it stay put, and
+/// what arrives below it fills in while the drawer is open.
+enum LoadingRow {
+    static let text = "Loading older items…"
+
+    /// The index of the card the row goes before in `items` (a page, newest
+    /// first), `items.count` for after the last card, or nil when the row is
+    /// not on this page. `more`: another page follows. Private clips never
+    /// sync, so nothing can be missing from that tab.
+    static func position(_ loading: SyncReport.Loading?, tab: DrawerTab, items: [JSON], more: Bool) -> Int? {
+        switch tab {
+        case .all, .pinned, .board, .staged: break
+        case .private, .vault, .archive, .activity: return nil
+        }
+        guard let loading else { return nil }
+        guard let until = loading.until else { return 0 }
+        if let index = items.firstIndex(where: { created($0) <= until }) { return index }
+        // Older clips are on a later page; the row shows there.
+        return more ? nil : items.count
+    }
+
+    /// The page to show after loading it again as `fresh`: the first `kept`
+    /// of `current` exactly as they are, then what `fresh` lists after the
+    /// lowest kept card it still holds (or the whole of `fresh` when it holds
+    /// none). Fresh items that would land above or between kept cards wait for
+    /// the next full load, even when a repeated copy moved a kept card to the
+    /// top, so no card above the row ever moves.
+    static func splice(_ fresh: [JSON], into current: [JSON], kept: Int) -> [JSON] {
+        let above = Array(current.prefix(kept)), ids = Set(above.map { $0.string("id") })
+        let anchor = above.compactMap { card in fresh.firstIndex { $0.string("id") == card.string("id") } }.max()
+        let below = fresh[(anchor.map { $0 + 1 } ?? 0)...].filter { !ids.contains($0.string("id")) }
+        return above + below
+    }
+
+    private static func created(_ item: JSON) -> TimeInterval { (item["created"] as? NSNumber)?.doubleValue ?? 0 }
+}
+
 /// A drawer-local gesture. Nothing is written to a drag pasteboard.
 struct LabelDrag {
     let id: String

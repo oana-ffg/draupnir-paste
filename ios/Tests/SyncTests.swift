@@ -671,4 +671,60 @@ extension Tests {
         await model.tick()
         expect(rig.relay == ["sync", "sync"])
     }
+
+    /// Where history says that older synced clips are still arriving, and
+    /// how long the sync status keeps saying so.
+    @MainActor
+    static func loadingHistory(_ root: URL) async throws {
+        typealias Loading = SyncReply.Loading
+        let clips = try [300, 200, 100].map { try ModelRig.clip(id: "c\($0)", hidden: false, created: $0) }
+        expect(Loading(until: nil).row(in: clips, more: true) == 0)
+        expect(Loading(until: nil).row(in: [], more: false) == 0)
+        expect(Loading(until: 400).row(in: clips, more: true) == 0)
+        expect(Loading(until: 250).row(in: clips, more: true) == 1)
+        expect(Loading(until: 200).row(in: clips, more: true) == 1)
+        expect(Loading(until: 50).row(in: clips, more: true) == nil, "A further page may hold the row's place")
+        expect(Loading(until: 50).row(in: clips, more: false) == 3)
+
+        let rig = try ModelRig(root)
+        let model = try await rig.paired()
+        let rows = [300, 200, 100].map { ModelRig.row(id: "c\($0)", hidden: false, created: $0) }
+        func synced(_ loading: [String: Any]?, more: Bool = true) async throws {
+            var reply: [String: Any] = ["problems": [], "more": more, "quarantined": 0]
+            reply["loading"] = loading
+            try rig.calls.reply("sync", reply)
+            try rig.calls.reply("list", ["items": rows])
+            await model.syncNow()
+        }
+        // Each successful sync reloads the list, so clips and row move together.
+        try await synced([:])
+        expect(model.clips.count == 3 && model.sync.more && model.sync.loading == Loading(until: nil))
+        expect(model.loadingRow == 0)
+        try await synced(["until": 250])
+        expect(model.loadingRow == 1)
+        try await synced(["until": 50])
+        expect(!model.hasMore && model.loadingRow == 3)
+        model.board = .private
+        expect(model.loadingRow == nil, "Private clips never sync")
+        model.board = .all
+
+        rig.calls.fail("sync", .offline)
+        await model.syncNow()
+        expect(model.sync.failure != nil && model.sync.loading == Loading(until: 50))
+        try rig.calls.reply("sync", ["problems": [], "more": true, "quarantined": 0, "loading": ["until": "soon"]])
+        await model.syncNow()
+        expect(model.sync.failure != nil && model.sync.loading == Loading(until: 50), "Malformed loading was accepted")
+        try await synced(nil, more: false)
+        expect(model.sync.failure == nil && model.sync.loading == nil && model.loadingRow == nil)
+
+        try await synced(["until": 250])
+        await model.configure(.disable)
+        expect(model.sync.loading == nil && model.loadingRow == nil)
+        await model.configure(.enable)
+        try await synced(["until": 250])
+        expect(model.loadingRow == 1)
+        rig.calls.fail("sync", .unauthorized)
+        await model.syncNow()
+        expect(model.sync.stop != nil && model.sync.loading == nil && model.loadingRow == nil)
+    }
 }

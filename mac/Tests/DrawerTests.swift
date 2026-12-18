@@ -23,6 +23,39 @@ func verifyDrawerModel() throws {
     try expect(tabs.filter(\.prefill.offered) == [.pinned, .board("Sites"), .board("Work")])
     try expect(DrawerTab.board("Work").prefill.label == "Work")
 
+    // The loading row of a sync catch-up: before the first clip it may still bring, in the tabs sync fills (not Private).
+    let day: [JSON] = [["id": "a", "created": 300], ["id": "b", "created": 200], ["id": "c", "created": 200], ["id": "d", "created": 100]]
+    let started = SyncReport.Loading(until: nil), filling = SyncReport.Loading(until: 200)
+    try expect(tabs.map { LoadingRow.position(started, tab: $0, items: day, more: true) } == [0, 0, 0, 0, 0, nil, nil, nil, nil])
+    try expect(LoadingRow.position(nil, tab: .all, items: day, more: false) == nil)
+    try expect(LoadingRow.position(started, tab: .all, items: [], more: false) == 0)
+    try expect(LoadingRow.position(filling, tab: .staged, items: day, more: true) == 1)
+    try expect(LoadingRow.position(SyncReport.Loading(until: 50), tab: .all, items: day, more: false) == 4)
+    try expect(LoadingRow.position(SyncReport.Loading(until: 50), tab: .all, items: day, more: true) == nil)
+    try expect(LoadingRow.position(SyncReport.Loading(until: 50), tab: .all, items: [], more: false) == 0)
+
+    // A page loaded again keeps the cards above the row as shown and fills in below the lowest of them.
+    func ids(_ items: [JSON]) -> [String] { items.map { $0.string("id") } }
+    let below: JSON = ["id": "below", "created": 150], top: JSON = ["id": "top", "created": 400]
+    let late: JSON = ["id": "late", "created": 250]
+    // Arrivals below the row fill in.
+    try expect(ids(LoadingRow.splice([day[0], below] + day[1...], into: day, kept: 1)) == ["a", "below", "b", "c", "d"])
+    // Top arrivals and late items between kept cards wait; what lies below still fills in.
+    try expect(ids(LoadingRow.splice([top, day[0], late, day[1], below, day[2], day[3]], into: day, kept: 2))
+               == ["a", "b", "below", "c", "d"])
+    // A kept card that is gone stays as shown; the lowest kept card still listed places the rest.
+    try expect(ids(LoadingRow.splice([top, day[0], below, day[2], day[3]], into: day, kept: 2)) == ["a", "b", "below", "c", "d"])
+    // With the row first, nothing is kept and the whole page fills in.
+    try expect(ids(LoadingRow.splice([top] + day, into: day, kept: 0)) == ["top", "a", "b", "c", "d"])
+    // When the page holds none of the kept cards, everything it lists comes below them.
+    try expect(ids(LoadingRow.splice([below], into: day, kept: 2)) == ["a", "b", "below"])
+    // Nothing changed: the same page.
+    try expect((LoadingRow.splice(day, into: day, kept: 2) as NSArray).isEqual(to: day))
+    // A kept card listed again lower down never shows twice.
+    try expect(ids(LoadingRow.splice([day[1], day[0], below], into: day, kept: 2)) == ["a", "b", "below"])
+    // A kept card copied again moves to the top: what arrived above the lowest kept card waits with it.
+    try expect(ids(LoadingRow.splice([day[1], top, day[0], below], into: day, kept: 2)) == ["a", "b", "below"])
+
     for pinned in [false, true] {
         let clip: JSON = ["id": "clip-1", "label": "Sites", "pinned": pinned, "text": "synthetic", "data": "bytes"]
         let sources = tabs.filter { LabelDrag(clip, from: $0) != nil }

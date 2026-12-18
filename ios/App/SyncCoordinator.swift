@@ -32,6 +32,8 @@ actor SyncCoordinator {
         var health: [CoreProblem] = []
         var lastSynced: Date?
         var more = false
+        /// Older history is still arriving; see `SyncReply.Loading`.
+        var loading: SyncReply.Loading?
         var devices: DeviceList?
 
         var canCheckDevices: Bool {
@@ -215,6 +217,7 @@ actor SyncCoordinator {
                 status.health = Self.report(reply, now: finished)
                 status.lastSynced = finished
                 status.more = reply.more
+                status.loading = reply.loading
                 persist()
                 return needsSave ? .failed : .succeeded
             } catch {
@@ -291,6 +294,7 @@ actor SyncCoordinator {
     private func stop(_ error: Error) {
         state.stop = SyncFailure(error)
         status.failure = nil
+        status.loading = nil
         status.devices?.confirmed = false
         persist()
     }
@@ -471,7 +475,12 @@ actor SyncCoordinator {
         await exclusive {
             guard available, expected == state.device else { return }
             state.enabled = on
-            if on { schedule.requested(at: now) } else { status.devices = nil }
+            if on {
+                schedule.requested(at: now)
+            } else {
+                status.devices = nil
+                status.loading = nil
+            }
             persist()
         }
     }

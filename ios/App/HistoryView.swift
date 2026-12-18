@@ -209,14 +209,16 @@ private struct HistoryView: View {
                     Text("Private clips are masked and kept on this device only. There is no search here.")
                         .font(.footnote).foregroundStyle(Color.muted)
                 }
-                if model.clips.isEmpty {
+                let loadingRow = model.loadingRow
+                if model.clips.isEmpty && loadingRow == nil {
                     ContentUnavailableView(
                         model.query.isEmpty ? "No clips yet" : "No results",
                         systemImage: "doc.on.clipboard",
                         description: Text(model.query.isEmpty ? "Use Paste or share to Draupnir from another app. Tap a clip to copy it." : "Try another search or board.")
                     ).padding(.top, 40)
                 }
-                ForEach(model.clips) { clip in
+                ForEach(Array(model.clips.enumerated()), id: \.element.id) { index, clip in
+                    if index == loadingRow { loadingOlder }
                     HStack(alignment: .top) {
                         Button { Task { await model.copy(clip) } } label: { card(clip) }
                             .buttonStyle(.plain)
@@ -228,11 +230,23 @@ private struct HistoryView: View {
                     .padding(12)
                     .background(Color.card, in: RoundedRectangle(cornerRadius: 12))
                 }
+                if loadingRow == model.clips.count { loadingOlder }
                 if model.hasMore { Button("Load more") { Task { await model.load(more: true) } } }
             }
             .padding(.horizontal)
         }
         .refreshable { await model.refresh(userInitiated: true) }
+    }
+
+    /// Not a clip: nothing to copy, select or act on.
+    private var loadingOlder: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+            Text("Loading older items…")
+        }
+        .font(.subheadline).foregroundStyle(Color.muted)
+        .frame(maxWidth: .infinity).padding(12)
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder

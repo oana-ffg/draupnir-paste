@@ -55,6 +55,8 @@ pub(crate) struct Store {
     /// Held by maintenance and storage moves, whose file work runs without
     /// the history lock; identifies this opened history across their steps.
     pub file_work: std::sync::Arc<std::sync::Mutex<()>>,
+    /// Which sync phase goes first in the next sync step.
+    pub(crate) sync_turn: usize,
 }
 pub fn dir(path: &str) -> Result<PathBuf> {
     let p = Path::new(path);
@@ -608,6 +610,7 @@ impl Store {
             reset: None,
             scan: Default::default(),
             file_work: Default::default(),
+            sync_turn: 0,
         };
         // Slots live in memory only, so their receipts must not outlive them.
         store

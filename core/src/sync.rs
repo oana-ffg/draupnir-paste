@@ -7,15 +7,21 @@ use archive::Preserved;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use transport::{Change, Client, Http, Payload, Policy, Push, Retention, Throttled, Ureq};
+use std::time::{Duration, Instant};
+use transport::{
+    Change, Client, Gap, Http, Page, Payload, Policy, Push, Retention, Throttled, Ureq,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// The encrypted retention policy of protocol v1. The relay holds the policy
 /// now; a leftover record is ignored.
 const POLICY: &str = "00000000-0000-4000-8000-000000000001";
-/// Uploads attempted per call. Calls are paced by the shell.
+/// Uploads attempted per step.
 const UPLOADS: usize = 6;
+/// How long one sync call keeps taking steps while more work waits. The
+/// transport paces requests below the relay's rate limit.
+const BUDGET: Duration = Duration::from_secs(5);
 /// Operations this account can publish. Temporary gates (snapshot,
 /// storage, backoff) delay attempts but still need problem reporting.
 /// A private copy's edits wait for clearance and are not upload failures.
@@ -40,6 +46,9 @@ pub(crate) const STORAGE: &str = "storage_unavailable";
 /// that its own operation, merged into it, had already been committed.
 const SUPERSEDED: &str = "superseded";
 const TRANSFER: &str = "transfer_failed";
+/// Reason for a replacement that arrived in a gap. It applies once the gap
+/// is filled, after the expiries the stream has before it.
+const AWAITING_ORIGINAL: &str = "awaiting_original";
 static SYNC: Mutex<()> = Mutex::new(());
 
 /// Device credentials. Shells keep this compact JSON string in the OS key store.
@@ -154,6 +163,12 @@ fn replacement_id(root: &[u8; 32], id: &str) -> String {
     uuid::Builder::from_custom_bytes(bytes)
         .into_uuid()
         .to_string()
+}
+/// Read the relay's stream from the start again, leaving any gap.
+fn restart_stream(db: &rusqlite::Connection) -> Result<()> {
+    db.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
+    db.execute("DELETE FROM settings WHERE k='gap'", [])?;
+    Ok(())
 }
 /// The relay sees dates rounded up to a day, not the capture second.
 fn round_up_to_day(time: i64) -> i64 {
@@ -566,10 +581,10 @@ impl Store {
         }
         tx.execute(
             "DELETE FROM settings WHERE k IN ('account','epoch','labelSent',
-             'restore','keyFor','policy','policyAt','policyDirty','overdueSince','clockSkew')",
+             'restore','keyFor','policy','policyAt','policyDirty','overdueSince','clockSkew','waitingUntil')",
             [],
         )?;
-        tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
+        restart_stream(&tx)?;
         tx.execute("DELETE FROM versions", [])?;
         tx.execute("DELETE FROM unapplied", [])?;
         tx.commit()?;
@@ -900,10 +915,11 @@ impl Store {
         Ok(())
     }
 
-    fn rescan(&self) -> Result<()> {
-        self.db
-            .execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
-        self.db.execute("UPDATE versions SET stale=1", [])?;
+    fn rescan(&mut self) -> Result<()> {
+        let tx = self.db.transaction()?;
+        restart_stream(&tx)?;
+        tx.execute("UPDATE versions SET stale=1", [])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -946,7 +962,7 @@ impl Store {
              WHERE conflicts>0",
             [],
         )?;
-        tx.execute("UPDATE settings SET v='0' WHERE k='cursor'", [])?;
+        restart_stream(&tx)?;
         tx.execute("UPDATE versions SET stale=1,received=0", [])?;
         tx.commit()?;
         Ok(())
@@ -1081,7 +1097,7 @@ impl Store {
 
     /// The second conflict of an upload rescans. From the third, pulling
     /// cannot resolve it: it waits behind every other upload.
-    fn conflict(&self, id: &str, nonce: &str) -> Result<Conflict> {
+    fn conflict(&mut self, id: &str, nonce: &str) -> Result<Conflict> {
         let count: Option<i64> = self
             .db
             .query_row(
@@ -1174,6 +1190,26 @@ impl Store {
     }
     fn set_cursor(&self, cursor: i64) -> Result<()> {
         self.put_setting("cursor", &cursor.to_string())
+    }
+    /// The gap this device is filling newest first, if any.
+    fn gap(&self) -> Result<Option<Gap>> {
+        self.setting("gap")?
+            .map(|gap| serde_json::from_str(&gap).context("invalid gap"))
+            .transpose()
+    }
+    fn set_gap(&self, gap: &Gap) -> Result<()> {
+        self.put_setting("gap", &serde_json::to_string(gap)?)
+    }
+    /// Leave the gap and read the stream from `cursor`.
+    fn close_gap(&mut self, cursor: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM settings WHERE k='gap'", [])?;
+        tx.execute(
+            "UPDATE settings SET v=? WHERE k='cursor'",
+            [cursor.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     fn defer_upload(&self, id: &str) -> Result<()> {
@@ -1629,6 +1665,16 @@ impl Store {
                 self.delete_remote(id, true)?;
                 return self.republish_deletion(id);
             }
+            // A gap reads newest first, so the replacement can come before
+            // the expiry that made it, of a capture here or of an earlier
+            // replacement of one. Wait for the expiries, as in the stream, so
+            // this device never holds two editable copies of one clip.
+            if self.gap()?.is_some() {
+                let created = data["created"].as_i64().unwrap_or(0).clamp(0, now());
+                let until = self.waiting_until()?.map_or(created, |u| u.max(created));
+                self.put_setting("waitingUntil", &until.to_string())?;
+                return Err(set_aside(AWAITING_ORIGINAL));
+            }
         }
         let pending: Option<(String, i64)> = self
             .db
@@ -1739,12 +1785,13 @@ impl Store {
 
     /// Set-aside changes worth fetching again: waiting for storage that is
     /// back, superseded, or quarantined by a different core version.
+    /// Replacements a gap set aside wait for `waiting_replacements`.
     fn retries_due(&self) -> Result<Vec<(String, String)>> {
         Ok(self
             .db
             .prepare(
                 "SELECT id,nonce FROM unapplied
-                 WHERE version!=?3 OR (retry_at<=?6 AND
+                 WHERE (version!=?3 AND reason!=?8) OR (retry_at<=?6 AND
                       ((reason=?1 AND ?2) OR reason IN (?5,?7)))
                  ORDER BY attempts,cursor LIMIT ?4",
             )?
@@ -1756,11 +1803,50 @@ impl Store {
                     RETRIES as i64,
                     SUPERSEDED,
                     now(),
-                    TRANSFER
+                    TRANSFER,
+                    AWAITING_ORIGINAL
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Replacements a gap set aside, in stream order.
+    fn waiting_replacements(&self) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .db
+            .prepare("SELECT id,nonce FROM unapplied WHERE reason=? ORDER BY cursor")?
+            .query_map([AWAITING_ORIGINAL], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Whether a replacement just fetched still waits, because a peer changed
+    /// it since the stream was read. The stream then has its newer version or
+    /// its end. If it waits again once the stream is read on, the relay has
+    /// neither, as after a reset, and there is nothing left to wait for.
+    fn still_waiting(&self, id: &str, nonce: &str) -> Result<bool> {
+        let first = self.db.execute(
+            "UPDATE unapplied SET retry_at=0 WHERE id=? AND nonce=? AND reason=? AND retry_at>0",
+            params![id, nonce, AWAITING_ORIGINAL],
+        )? == 1;
+        if !first {
+            self.db.execute(
+                "DELETE FROM unapplied WHERE id=? AND nonce=? AND reason=?",
+                params![id, nonce, AWAITING_ORIGINAL],
+            )?;
+        }
+        Ok(first)
+    }
+
+    /// The newest capture date among the replacements a gap set aside.
+    fn waiting_until(&self) -> Result<Option<i64>> {
+        if self.waiting_replacements()?.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .setting("waitingUntil")?
+            .map(|v| v.parse())
+            .transpose()?)
     }
 
     /// Archived versions awaiting a receipt. Each is verified before sending.
@@ -1792,8 +1878,8 @@ impl Store {
     /// Current conditions of this device's sync, as problems.
     fn sync_problems(&self, problems: &mut Vec<Value>) -> Result<i64> {
         let quarantined: i64 = self.db.query_row(
-            "SELECT count(*) FROM unapplied WHERE reason NOT IN (?,?,?)",
-            [STORAGE, SUPERSEDED, TRANSFER],
+            "SELECT count(*) FROM unapplied WHERE reason NOT IN (?,?,?,?)",
+            [STORAGE, SUPERSEDED, TRANSFER, AWAITING_ORIGINAL],
             |r| r.get(0),
         )?;
         let (conflict, failed_upload): (bool, bool) = self.db.query_row(
@@ -1876,6 +1962,8 @@ impl Store {
 trait Host {
     fn store<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T>;
     fn http(&self) -> Box<dyn Http>;
+    /// How long one sync call keeps taking steps.
+    fn budget(&self) -> Duration;
 }
 
 struct Live;
@@ -1885,6 +1973,9 @@ impl Host for Live {
     }
     fn http(&self) -> Box<dyn Http> {
         Box::new(Ureq::new())
+    }
+    fn budget(&self) -> Duration {
+        BUDGET
     }
 }
 
@@ -1944,13 +2035,14 @@ fn join(host: &impl Host, text: &str) -> Result<Value> {
     // A full configuration from a recovery copy or an earlier version.
     let config: Config = serde_json::from_str(text).map_err(|_| invalid_pairing())?;
     let session = Session::open(host, config)?;
-    let page = session
-        .client
-        .pull(0)
-        .map_err(|error| match error.downcast_ref::<Coded>() {
-            Some(coded) if coded.code == "unauthorized" => invalid_pairing(),
-            _ => error,
-        })?;
+    let page =
+        session
+            .client
+            .pull(0, None)
+            .map_err(|error| match error.downcast_ref::<Coded>() {
+                Some(coded) if coded.code == "unauthorized" => invalid_pairing(),
+                _ => error,
+            })?;
     // A bearer credential alone does not prove the account key.
     let confirmed =
         confirm_key(&session.root, page.keycheck.as_deref()).map_err(|_| invalid_pairing())?;
@@ -1985,7 +2077,10 @@ fn redeem(host: &impl Host, code: &Code) -> Result<Value> {
     };
     let session = Session::open(host, config)?;
     // The ticket proved the key to the relay. The check record must agree.
-    confirm_key(&session.root, session.client.pull(0)?.keycheck.as_deref())?;
+    confirm_key(
+        &session.root,
+        session.client.pull(0, None)?.keycheck.as_deref(),
+    )?;
     host.store(|db| {
         db.account(&session.root, &session.config.url, true)?;
         db.put_setting("labelSent", &name)
@@ -2081,17 +2176,26 @@ impl<'h, H: Host> Session<'h, H> {
 
     fn sync(&self) -> Result<Value> {
         let mut report = Report::default();
-        let more = match self.step(&mut report) {
-            Ok(more) => more,
-            Err(error) => match error.downcast_ref::<Throttled>() {
-                Some(Throttled(seconds)) => {
-                    report.retry_after = Some(*seconds);
-                    true
-                }
-                None => return Err(error),
-            },
+        let mut allowance = Allowance::new(self.host.budget());
+        let more = loop {
+            match self.step(&mut report, &mut allowance) {
+                Ok(true) if allowance.open() => continue,
+                Ok(more) => break more,
+                Err(error) => match error.downcast_ref::<Throttled>() {
+                    Some(Throttled(seconds)) => {
+                        report.retry_after = Some(*seconds);
+                        break true;
+                    }
+                    None => return Err(error),
+                },
+            }
         };
-        let (quarantined, overdue) = self.host.store(|db| {
+        if report.repaired > 0 {
+            report
+                .problems
+                .push(archive::repaired_problem(report.repaired));
+        }
+        let (quarantined, overdue, loading) = self.host.store(|db| {
             if db.clock_skewed()? {
                 report.problems.push(problem(
                     "clock_skew",
@@ -2110,7 +2214,11 @@ impl<'h, H: Host> Session<'h, H> {
                      It deletes unconfirmed items 14 days after they fall due.",
                 ));
             }
-            Ok((db.sync_problems(&mut report.problems)?, overdue))
+            Ok((
+                db.sync_problems(&mut report.problems)?,
+                overdue,
+                loading(db.gap()?, db.waiting_until()?),
+            ))
         })?;
         let mut out = json!({
             "more":more,"problems":report.problems,"quarantined":quarantined,
@@ -2124,14 +2232,18 @@ impl<'h, H: Host> Session<'h, H> {
         if let Some(seconds) = report.retry_after {
             out["retryAfter"] = json!(seconds);
         }
+        if let Some(loading) = loading {
+            out["loading"] = loading;
+        }
         Ok(out)
     }
 
     /// One pull, then, once caught up, retries, receipts and uploads.
     /// Returns whether more work is waiting.
-    fn step(&self, report: &mut Report) -> Result<bool> {
+    fn step(&self, report: &mut Report, allowance: &mut Allowance) -> Result<bool> {
         let root = &*self.root;
-        let page = self.client.pull(self.host.store(|db| db.cursor())?)?;
+        let (cursor, gap) = self.host.store(|db| Ok((db.cursor()?, db.gap()?)))?;
+        let page = self.client.pull(cursor, gap.as_ref())?;
         if !confirm_key(root, page.keycheck.as_deref())? {
             // Upgraded accounts get the check from a device that already
             // holds the verified key.
@@ -2195,11 +2307,35 @@ impl<'h, H: Host> Session<'h, H> {
             self.host.store(|db| db.rescan())?;
             return Ok(true);
         }
-        if !page.changes.is_empty() {
-            for change in page.changes {
-                let change = self.download(change)?;
-                self.host.store(|db| db.receive(root, change))?;
+        match (gap, page.head) {
+            (Some(gap), Some(_)) => return self.fill(gap, page),
+            // A relay without gaps answered with the stream. Read on in order.
+            (Some(_), None) if cursor > 0 => self.host.store(|db| db.close_gap(cursor))?,
+            // A snapshot read past what the gap applied. A version it applied
+            // may have expired since and left no tombstone, so scan again.
+            (Some(_), None) => {
+                self.host.store(|db| db.rescan())?;
+                if cursor < 0 {
+                    return Ok(true);
+                }
             }
+            (None, Some(head)) => {
+                // A restore merges what this device protects in stream order.
+                let ordered = self.host.store(|db| Ok(db.setting("restore")?.is_some()))?;
+                if !ordered && page.changes.last().is_some_and(|last| last.cursor < head) {
+                    // More than this page is waiting. Read it newest first.
+                    let gap = Gap {
+                        top: head,
+                        before: None,
+                    };
+                    self.host.store(|db| db.set_gap(&gap))?;
+                    return Ok(true);
+                }
+            }
+            (None, None) => {}
+        }
+        if !page.changes.is_empty() {
+            self.receive_all(page.changes)?;
             self.host.store(|db| db.set_cursor(page.cursor))?;
             return Ok(true);
         }
@@ -2207,20 +2343,30 @@ impl<'h, H: Host> Session<'h, H> {
             db.finish_snapshot(root)?;
             db.set_cursor(page.cursor)
         })?;
-        let mut more = self.retry()?;
-        more |= self.send_receipts(report)?;
-        if let Some(name) = self.host.store(|db| db.label_due())? {
-            self.client
-                .label(&seal_label(root, &self.config.device, &name)?)?;
-            self.host.store(|db| db.put_setting("labelSent", &name))?;
+        // Only now are captures retired whose expiries the relay pruned.
+        if self.apply_waiting(allowance)? {
+            return Ok(true);
         }
-        let (rekeys, more_rekeys) = self.host.store(|db| db.reborn(false))?;
-        more |= more_rekeys;
+        let (rekeys, mut more) = self.host.store(|db| db.reborn(false))?;
         for id in rekeys {
             // Failed rekeys are reported by sync_problems.
             self.host.store(|db| db.try_rebirth(&id))?;
         }
-        more |= self.upload()?;
+        // The phases take turns going first, so one whose operations keep
+        // using up the budget never starves the others.
+        let turn = self.host.store(|db| {
+            let turn = db.sync_turn;
+            db.sync_turn = (turn + 1) % PHASES.len();
+            Ok(turn)
+        })?;
+        for phase in PHASES.iter().cycle().skip(turn).take(PHASES.len()) {
+            more |= match phase {
+                Phase::Retry => self.retry(allowance)?,
+                Phase::Receipts => self.send_receipts(report, allowance)?,
+                Phase::Label => self.send_label(allowance)?,
+                Phase::Upload => self.upload(allowance)?,
+            };
+        }
         if !more && page.overdue_since.is_none() {
             self.host.store(|db| {
                 db.db
@@ -2229,6 +2375,33 @@ impl<'h, H: Host> Session<'h, H> {
             })?;
         }
         Ok(more)
+    }
+
+    /// Apply one page of the gap, or leave the gap once it is filled.
+    fn fill(&self, gap: Gap, page: Page) -> Result<bool> {
+        if page.changes.is_empty() {
+            // Read on above the top. The top is the relay's head when the
+            // gap opened, never below its tombstone floor then. A floor that
+            // passed it meanwhile pruned tombstones this device never saw,
+            // and the relay asks for a rescan.
+            self.host.store(|db| db.close_gap(gap.top))?;
+            return Ok(true);
+        }
+        self.receive_all(page.changes)?;
+        let gap = Gap {
+            before: page.last,
+            ..gap
+        };
+        self.host.store(|db| db.set_gap(&gap))?;
+        Ok(true)
+    }
+
+    fn receive_all(&self, changes: Vec<Change>) -> Result<()> {
+        for change in changes {
+            let change = self.download(change)?;
+            self.host.store(|db| db.receive(&self.root, change))?;
+        }
+        Ok(())
     }
 
     fn download(&self, change: Change) -> Result<Change> {
@@ -2261,9 +2434,49 @@ impl<'h, H: Host> Session<'h, H> {
         Ok(Change { payload, ..change })
     }
 
-    fn retry(&self) -> Result<bool> {
+    fn send_label(&self, allowance: &mut Allowance) -> Result<bool> {
+        let Some(name) = self.host.store(|db| db.label_due())? else {
+            return Ok(false);
+        };
+        if !allowance.claim() {
+            return Ok(true);
+        }
+        self.client
+            .label(&seal_label(&self.root, &self.config.device, &name)?)?;
+        self.host.store(|db| db.put_setting("labelSent", &name))?;
+        Ok(false)
+    }
+
+    /// Apply the replacements a filled gap set aside, now that the stream
+    /// is read to its end. Returns whether some still wait.
+    fn apply_waiting(&self, allowance: &mut Allowance) -> Result<bool> {
+        let mut waiting = false;
+        for (id, nonce) in self.host.store(|db| db.waiting_replacements())? {
+            if !allowance.claim() {
+                return Ok(true);
+            }
+            if let Some(change) = self.client.record(&id, &nonce)? {
+                let change = self.download(change)?;
+                self.host.store(|db| db.receive(&self.root, change))?;
+            }
+            waiting |= self.host.store(|db| db.still_waiting(&id, &nonce))?;
+        }
+        if !waiting {
+            self.host.store(|db| {
+                db.db
+                    .execute("DELETE FROM settings WHERE k='waitingUntil'", [])?;
+                Ok(())
+            })?;
+        }
+        Ok(waiting)
+    }
+
+    fn retry(&self, allowance: &mut Allowance) -> Result<bool> {
         let due = self.host.store(|db| db.retries_due())?;
         for (id, nonce) in &due {
+            if !allowance.claim() {
+                return Ok(true);
+            }
             match self.client.record(id, nonce)? {
                 // The relay moved on. The stream carries the newer version.
                 None => self.host.store(|db| {
@@ -2282,7 +2495,7 @@ impl<'h, H: Host> Session<'h, H> {
         Ok(due.len() == RETRIES && self.host.store(|db| Ok(!db.retries_due()?.is_empty()))?)
     }
 
-    fn send_receipts(&self, report: &mut Report) -> Result<bool> {
+    fn send_receipts(&self, report: &mut Report, allowance: &mut Allowance) -> Result<bool> {
         // Verification can replace a damaged archive and its recorded digest.
         // Never race a path switch copying the old file, and never wait for
         // a slow drive under the history mutex or hold file work over HTTP.
@@ -2293,6 +2506,9 @@ impl<'h, H: Host> Session<'h, H> {
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         };
         let due = self.host.store(|db| db.receipts_due())?;
+        if !due.is_empty() && !allowance.claim() {
+            return Ok(true);
+        }
         let mut verified = Vec::new();
         let mut repaired = 0;
         for (id, nonce) in &due {
@@ -2338,9 +2554,7 @@ impl<'h, H: Host> Session<'h, H> {
             }
         }
         drop(guard);
-        if repaired > 0 {
-            report.problems.push(archive::repaired_problem(repaired));
-        }
+        report.repaired += repaired;
         if verified.is_empty() {
             return self.host.store(|db| {
                 Ok(due.len() == RECEIPTS && db.archive_ready() && !db.receipts_due()?.is_empty())
@@ -2359,10 +2573,13 @@ impl<'h, H: Host> Session<'h, H> {
         Ok(due.len() == RECEIPTS)
     }
 
-    fn upload(&self) -> Result<bool> {
+    fn upload(&self, allowance: &mut Allowance) -> Result<bool> {
         let root = &*self.root;
         let mut progressed = false;
         for _ in 0..UPLOADS {
+            if !allowance.claim() {
+                return Ok(true);
+            }
             let upload = match self.host.store(|db| db.prepare_next(root))? {
                 Preparation::Idle => return Ok(false),
                 Preparation::Deferred => continue,
@@ -2477,11 +2694,68 @@ impl<'h, H: Host> Session<'h, H> {
     }
 }
 
+/// The work a sync step does once it has read the stream.
+#[derive(Clone, Copy)]
+enum Phase {
+    Retry,
+    Receipts,
+    Label,
+    Upload,
+}
+
+const PHASES: [Phase; 4] = [Phase::Retry, Phase::Receipts, Phase::Label, Phase::Upload];
+
+/// What one sync call may still start. Its first operation after a pull
+/// always runs, so even a spent budget makes progress. Later ones start
+/// only before the deadline.
+struct Allowance {
+    deadline: Instant,
+    used: bool,
+}
+
+impl Allowance {
+    fn new(budget: Duration) -> Self {
+        Self {
+            deadline: Instant::now() + budget,
+            used: false,
+        }
+    }
+
+    fn open(&self) -> bool {
+        Instant::now() < self.deadline
+    }
+
+    /// Claim the next operation, or report that the call is out of time.
+    fn claim(&mut self) -> bool {
+        let granted = !self.used || self.open();
+        self.used |= granted;
+        granted
+    }
+}
+
 #[derive(Default)]
 struct Report {
     problems: Vec<Value>,
     server_time: Option<i64>,
     retry_after: Option<u64>,
+    /// Damaged archive files rewritten from history.
+    repaired: usize,
+}
+
+/// How far a gap has arrived, for a loading row in the history list. Live
+/// versions arrive newest capture day first, so clips created up to the day
+/// before the last one applied are still on their way, and some of that
+/// day's may be too. Without a position nothing has arrived yet. Clips
+/// without a capture date come last: `until` 0 puts the row after every
+/// clip. Once only tombstones and deletions remain, no clip is missing but
+/// the replacements set aside, the newest of them created at `waiting`.
+fn loading(gap: Option<Gap>, waiting: Option<i64>) -> Option<Value> {
+    let arriving = match gap.map(|gap| gap.before) {
+        Some(None) => return Some(json!({})),
+        Some(Some((transport::ENDED, _))) | None => None,
+        Some(Some((rank, _))) => Some((rank - DAY).max(0)),
+    };
+    arriving.max(waiting).map(|until| json!({"until": until}))
 }
 
 #[cfg(test)]

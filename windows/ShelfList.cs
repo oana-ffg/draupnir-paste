@@ -78,12 +78,41 @@ internal sealed class ShelfList
         return added;
     }
 
-    // Apply removals and changed classifications without inserting or resorting
-    // captures under the user's pointer. F5 explicitly adopts the new ordering.
-    internal void Reconcile(IEnumerable<ShelfItem> fresh)
+    // The cards a refresh shows, leaving this list as it is so its cards stay live until the caller
+    // renders the result. `fresh` is the history from the top, read as deep as the shelf is loaded
+    // and no deeper; `reach` is the creation time of the oldest clip that read covered, or null when
+    // it reached the end. Captures are never inserted or resorted under the user's pointer: cards
+    // keep their order, changed classifications apply, and cards the read covered but no longer
+    // lists go. A card it did not reach may still exist further down, so it stays as it is. F5
+    // explicitly adopts the new ordering. While a loading card is shown before card `loadingAt`,
+    // only the cards before it are kept that way, so Ctrl+1–9 still paste the clips shown there.
+    // After it, where clips are still arriving, come the fresh cards below the lowest kept card in
+    // the fresh list, or all of them when it holds none (as on an empty shelf). Fresh cards above
+    // or between kept cards wait for F5, even when a repeated copy moved a kept card to the top. A refresh never shows more cards than were loaded (at
+    // least a page); Cut says it left some out, so scrolling loads them.
+    internal (IReadOnlyList<ShelfItem> Items, bool Cut) Refreshed(IReadOnlyList<ShelfItem> fresh, long? reach, int? loadingAt)
     {
-        var current = fresh.ToDictionary(item => item.Id);
-        Reset(items.Where(item => current.ContainsKey(item.Id)).Select(item => current[item.Id]).ToList());
+        var current = fresh.Select((item, index) => (item, index)).ToDictionary(pair => pair.item.Id);
+        bool Gone(ShelfItem item) => !current.ContainsKey(item.Id) && (reach is not long oldest || item.Created > oldest);
+        ShelfItem Updated(ShelfItem item) => current.TryGetValue(item.Id, out var found) ? found.item : item;
+        var kept = items.Take(loadingAt ?? items.Count).Where(item => !Gone(item)).Select(Updated).ToList();
+        if (items.Count != 0 && loadingAt == null) return (kept, false);
+        int anchor = kept.Select(item => current.TryGetValue(item.Id, out var found) ? found.index : -1).DefaultIfEmpty(-1).Max();
+        var shown = kept.Select(item => item.Id).ToHashSet();
+        var next = kept.Concat(fresh.Skip(anchor + 1).Where(item => !shown.Contains(item.Id))).ToList();
+        int limit = Math.Max(items.Count, PageSize);
+        return next.Count > limit ? (next[..limit], true) : (next, false);
+    }
+
+    // Where the "Loading older items…" card goes among these cards: before the first clip created
+    // at or before `until`, as older clips may still arrive around it, or first while nothing of the
+    // gap has arrived. Null while no loaded card qualifies and more pages exist: it appears with them.
+    internal static int? LoadingIndex(IReadOnlyList<ShelfItem> items, SyncLoading loading, bool exhausted)
+    {
+        if (loading.Until is not long until) return 0;
+        for (int i = 0; i < items.Count; i++)
+            if (items[i].Created <= until) return i;
+        return exhausted ? items.Count : null;
     }
 
     // Take a card away; the selection moves as it does when a reload no longer has the clip.
@@ -108,12 +137,21 @@ internal sealed class ShelfList
     // The keyset anchor for the next page.
     internal object? Before => items.Count == 0 ? null : new { created = items[^1].Created, id = items[^1].Id };
 
-    // How many cards a fresh first page has before the current first card: new captures and
-    // repeats moved to the top. A full page without the current first card counts as all new.
-    internal int NewerCount(IReadOnlyList<ShelfItem> fresh)
+    // The "N new" button's text, or null to hide it.
+    internal static string? NewerLabel(int count) =>
+        count <= 0 ? null : count >= PageSize ? $"↑ {count}+ new  ·  F5" : $"↑ {count} new  ·  F5";
+
+    // How many clips a fresh first page holds above the first shown card: new captures and repeats
+    // moved to the top. Cards above it in the fresh page are never ones a refresh spliced in, as
+    // those follow it. Without the first shown card (the read did not reach it), "above" means
+    // created after it, and clips already shown, such as those spliced in after the loading card,
+    // do not count.
+    internal static int NewerCount(IReadOnlyList<ShelfItem> shown, IReadOnlyList<ShelfItem> fresh)
     {
-        if (items.Count == 0) return fresh.Count;
-        int index = fresh.ToList().FindIndex(item => item.Id == items[0].Id);
-        return index >= 0 ? index : fresh.Count;
+        if (shown.Count == 0) return fresh.Count;
+        int first = fresh.ToList().FindIndex(item => item.Id == shown[0].Id);
+        if (first >= 0) return first;
+        var displayed = shown.Select(item => item.Id).ToHashSet();
+        return fresh.Count(item => item.Created > shown[0].Created && !displayed.Contains(item.Id));
     }
 }

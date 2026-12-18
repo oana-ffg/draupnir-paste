@@ -4,6 +4,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
+import { PAGE, gapRows, gapStatements } from "../gap.js";
 
 const bundle = async options => (await build({ ...options, write: false, format: "esm", bundle: true })).outputFiles[0].text;
 const worker = await bundle({ entryPoints: ["index.js"] });
@@ -217,6 +218,188 @@ test("idempotence reports the current version, delete wins, snapshots continue p
   assert.equal(end.cursor, changes[0].cursor);
   assert.equal(end.changes.length, 0);
   await call("push", b, 409);
+});
+
+// The [rank, cursor] a device continues a gap from after this row.
+const continueAfter = row => row.deleted ? [-2, -row.cursor] : [row.anchor ?? -1, row.cursor];
+
+async function fillGap(call, cursor, top) {
+  const seen = [];
+  let before = null;
+  for (;;) {
+    const page = await call("pull", { cursor, top, before });
+    assert.equal(page.cursor, cursor);
+    if (!page.changes.length) return seen;
+    seen.push(...page.changes);
+    before = continueAfter(page.changes.at(-1));
+  }
+}
+
+const insertV1 = (db, row) => db.prepare("INSERT INTO history(id,nonce,expires,cipher) VALUES(?,?,0,?)")
+  .bind(row.id, row.nonce, row.cipher).run();
+
+test("a gap fills newest capture day first, then undated v1 clips, then tombstones and signed deletions in stream order", async t => {
+  const { call, sweep, db } = await fixture(t);
+  const v1 = [text(), text()];
+  for (const row of v1) await insertV1(db, row);
+  const days = [3, 1, 2, 0, 1].map(back => text(today - back * DAY));
+  for (const row of days) await call("push", row);
+  const expired = text(today - 20 * DAY);
+  await call("push", expired);
+  const removed = text(today);
+  await call("push", removed);
+  const remove = deletion(removed.id);
+  await call("push", remove);
+  await call("policy", policy(1), 204);
+  await db.prepare("UPDATE history SET received=0").run();
+  await sweep();
+  // The signed deletion is pruned from history but stays in the stream.
+  await db.prepare("UPDATE history SET deleted_at=1 WHERE deleted_at>0 AND expired=0").run();
+  await sweep();
+  const { head, changes } = await call("pull", { cursor: 0 });
+  assert.equal(head, Math.max(...changes.map(c => c.cursor)));
+  // Rows after the top belong to the forward stream, not the gap.
+  await call("push", text(today));
+  const seen = await fillGap(call, 0, head);
+  assert.deepEqual(seen.slice(0, 5).map(c => c.id), [3, 4, 1, 2, 0].map(i => days[i].id));
+  assert.deepEqual(seen.slice(5, 7).map(c => c.id), [v1[1].id, v1[0].id]);
+  assert.deepEqual(new Set(seen.slice(7).map(c => c.id)), new Set([expired.id, removed.id]));
+  // They come as the stream has them: by cursor, ascending.
+  assert.ok(seen.slice(7).every(c => c.deleted) && seen[7].cursor < seen[8].cursor);
+  assert.equal(seen.find(c => c.id === removed.id).proof, remove.proof);
+  assert.equal(seen.length, 9);
+  // The page carries the same fields as the forward stream.
+  const forward = (await call("pull", { cursor: 0 })).changes.find(c => c.id === days[0].id);
+  assert.deepEqual(seen.find(c => c.id === days[0].id), forward);
+});
+
+test("a gap page holds at most one blob and sixteen rows, checks its bounds and detects a restore", async t => {
+  const { call, db } = await fixture(t);
+  const bytes = randomBytes(INLINE_PLUS);
+  const nonce = id();
+  const { key } = await call("upload", { nonce, size: bytes.length });
+  await call("stream", { key, bytes }, 204);
+  for (let i = 0; i < 20; i++) await call("push", text(today - DAY));
+  const blob = { id: id(), nonce, keep: false, anchor: today - DAY, grace: 0, deleted: false, key };
+  await call("push", blob);
+  for (let i = 0; i < 3; i++) await call("push", text(today));
+  const { head } = await call("pull", { cursor: 0 });
+  // Today first. The blob, newest of its day, gets a page of its own.
+  const first = await call("pull", { cursor: 0, top: head, before: null });
+  assert.equal(first.changes.length, 3);
+  const alone = await call("pull", { cursor: 0, top: head, before: continueAfter(first.changes.at(-1)) });
+  assert.deepEqual(alone.changes.map(c => [c.id, c.size]), [[blob.id, bytes.length]]);
+  const second = await call("pull", { cursor: 0, top: head, before: continueAfter(alone.changes[0]) });
+  assert.equal(second.changes.length, 16);
+  // A catch-up gap starts after the device's cursor.
+  const after = await call("pull", { cursor: second.changes[0].cursor, top: head, before: null });
+  assert.ok(after.changes.every(c => c.cursor > second.changes[0].cursor));
+  for (const bad of [{ top: 0 }, { top: head, before: [1] }, { top: head, before: [1, "2"] }, { top: "1" }]) {
+    await call("pull", { cursor: 0, ...bad }, 400);
+  }
+  // The gap's top lies beyond what a replaced database ever issued.
+  await db.prepare("DELETE FROM history WHERE cursor>?").bind(head - 5).run();
+  const restored = await call("pull", { cursor: 0, top: head, before: null });
+  assert.deepEqual([restored.restore, restored.reset, restored.changes.length, restored.cursor], [true, true, 0, 0]);
+});
+
+test("only the stream scans for overdue items", async t => {
+  const { call, db } = await fixture(t);
+  await call("policy", policy(1), 204);
+  await call("push", text(today - 10 * DAY));
+  await call("push", text(today - 10 * DAY));
+  await db.prepare("UPDATE history SET received=0").run();
+  const stream = await call("pull", { cursor: 0 });
+  assert.ok(stream.overdueSince !== null);
+  const gap = await call("pull", { cursor: 0, top: stream.head, before: null });
+  assert.equal(gap.overdueSince, null);
+});
+
+test("each gap page reads about a page of rows, however long the history", async t => {
+  const { call, db } = await fixture(t, { limit: 10_000 });
+  // One busy day, older days, undated v1 clips and tombstones.
+  for (let i = 0; i < 300; i++) await call("push", text(today - (i < 200 ? 0 : (i % 10) + 1) * DAY));
+  // Captured on the Unix epoch day, the earliest a clip can carry.
+  for (let i = 0; i < 20; i++) await call("push", { ...text(0), keep: true });
+  for (let i = 0; i < 60; i++) await insertV1(db, text());
+  for (let i = 0; i < 60; i++) {
+    const row = text(today - 2 * DAY);
+    await call("push", row);
+    await call("push", deletion(row.id));
+  }
+  const { head } = await call("pull", { cursor: 0 });
+  let before = null, rows = 0, last = [Infinity, Infinity];
+  const below = (a, b) => a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+  for (let page = 0; ; page++) {
+    const parts = await db.batch(gapStatements(db, 0, head, before));
+    const read = parts.reduce((sum, part) => sum + part.meta.rows_read, 0);
+    // Five parts, each about a page, its LIMIT probe and the uploads lookup.
+    assert.ok(read <= 5 * 2 * (PAGE + 1), `page ${page} read ${read} rows`);
+    const rowsOfPage = gapRows(parts);
+    if (!rowsOfPage.length) break;
+    rows += rowsOfPage.length;
+    // Every row follows the one before, across pages too.
+    for (const row of rowsOfPage) {
+      const position = continueAfter({ ...row, deleted: !!row.deleted });
+      assert.ok(below(position, last), `page ${page} out of order`);
+      last = position;
+    }
+    before = continueAfter(rowsOfPage.at(-1));
+  }
+  assert.equal(rows, 300 + 20 + 60 + 60);
+});
+
+// Rows read and pages taken to fill the gap (from, top].
+async function gapReads(db, from, top) {
+  let before = null, rows = 0, total = 0, pages = 0, most = 0;
+  for (;;) {
+    const parts = await db.batch(gapStatements(db, from, top, before));
+    const read = parts.reduce((sum, part) => sum + part.meta.rows_read, 0);
+    total += read;
+    most = Math.max(most, read);
+    pages++;
+    // A blob ends a page, as in the Worker's response.
+    const all = gapRows(parts);
+    const blob = all.findIndex(row => row.blob);
+    const page = blob < 0 ? all : all.slice(0, Math.max(blob, 1));
+    if (!page.length) return { rows, total, pages, most };
+    rows += page.length;
+    before = continueAfter(page.at(-1));
+  }
+}
+
+test("a gap over a long synced history reads the history it skips about twice", async t => {
+  const { call, db } = await fixture(t, { limit: 10_000 });
+  const synced = 1_000;
+  for (let i = 0; i < synced; i++) await call("push", text(today - DAY));
+  const { head: from } = await call("pull", { cursor: 0 });
+  for (let i = 0; i < 100; i++) await call("push", text(today));
+  const { head } = await call("pull", { cursor: from });
+  const plain = await gapReads(db, from, head);
+  assert.equal(plain.rows, 100);
+  // The skipped history is read only once the newest day runs out.
+  assert.ok(plain.total <= 2 * synced + plain.pages * 5 * 2 * (PAGE + 1), JSON.stringify(plain));
+  // A blob fills a page alone, so the day above still leaves no room.
+  await db.prepare("UPDATE history SET object_key='blob-'||cursor,cipher=NULL WHERE cursor>?").bind(from).run();
+  const blobs = await gapReads(db, from, head);
+  assert.equal(blobs.rows, 100);
+  assert.ok(blobs.total <= 2 * synced + blobs.pages * 5 * 2 * (PAGE + 1), JSON.stringify(blobs));
+});
+
+test("gap pages keep their index plans once the database has statistics", async t => {
+  const { call, db } = await fixture(t, { limit: 10_000 });
+  for (let i = 0; i < 600; i++) await call("push", text(today));
+  for (let i = 0; i < 100; i++) await call("push", text(today - (i % 5 + 1) * DAY));
+  const { head: from } = await call("pull", { cursor: 0 });
+  for (let i = 0; i < 40; i++) await call("push", text(today));
+  const { head } = await call("pull", { cursor: from });
+  await db.prepare("ANALYZE").run();
+  const snapshot = await gapReads(db, 0, head);
+  assert.equal(snapshot.rows, 740);
+  assert.ok(snapshot.most <= 5 * 2 * (PAGE + 1), JSON.stringify(snapshot));
+  const news = await gapReads(db, from, head);
+  assert.equal(news.rows, 40);
+  assert.ok(news.total <= 2 * 700 + news.pages * 5 * 2 * (PAGE + 1), JSON.stringify(news));
 });
 
 test("a later signed deletion replaces an earlier one, also after pruning", async t => {
