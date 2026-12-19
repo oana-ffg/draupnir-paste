@@ -418,6 +418,27 @@ test("legacy and dated deadlines seek the first warning and sweep only a page", 
   }
 });
 
+for (const mode of ["unset", "Never"]) {
+  test(`${mode} policy bypasses deadline scans but still runs maintenance`, async t => {
+    const f = await fixture(t);
+    const { db, call } = f;
+    const { poll, health, sweep } = meteredRelay(t, f);
+    await db.prepare(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+      INSERT INTO history(id,nonce,cipher,anchor,keep,expires,received,preserved)
+      SELECT 'id-'||i,'nonce-'||i,'clip',CASE WHEN i%3!=0 THEN 0 END,
+        0,1,CASE WHEN i%3=2 THEN ? ELSE 0 END,i%2 FROM seq`).bind(today - 30 * DAY).run();
+    if (mode === "Never") await call("policy", policy(0), 204);
+    for (const analyze of [false, true]) {
+      if (analyze) await db.prepare("ANALYZE").run();
+      assert.equal((await poll({ cursor: 10000 })).overdueSince, null);
+      await db.prepare("UPDATE maintenance SET last_success=0").run();
+      await sweep(40);
+      await health(200);
+    }
+    assert.equal((await db.prepare("SELECT count(*) AS n FROM history WHERE expired=1").first()).n, 0);
+  });
+}
+
 test("stream pages merge signed deletions and live versions in cursor order", async t => {
   const f = await fixture(t);
   const { poll } = meteredRelay(t, f);

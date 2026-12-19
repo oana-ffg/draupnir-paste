@@ -40,7 +40,7 @@ const EXPIRABLE = `deleted_at=0 AND ${DAYS} > 0
 // can scan an entire index. The minimum enabled retention is one day, so
 // only delayed captures need to compare their floor to the current policy.
 function dueRows(preserved, cutoff, limit) {
-  const live = `deleted_at=0 AND preserved=${preserved} AND ${DAYS}>0`;
+  const live = `deleted_at=0 AND preserved=${preserved}`;
   const dated = `${live} AND keep=0 AND anchor IS NOT NULL`;
   return `SELECT * FROM (
       SELECT id, nonce, ${V1_DUE} AS due_at FROM history INDEXED BY expiry_v1
@@ -57,13 +57,16 @@ function dueRows(preserved, cutoff, limit) {
       ORDER BY due_at LIMIT ${limit})`;
 }
 
-const OVERDUE = `(SELECT min(due_at) FROM (${dueRows(0, `unixepoch()-${OVERDUE_AFTER}`, 1)}))`;
+// Gate both searches before entering any index. A policy check in each
+// WHERE clause can still walk all matching rows when retention is off.
+const OVERDUE = `CASE WHEN ${DAYS}>0 THEN
+  (SELECT min(due_at) FROM (${dueRows(0, `unixepoch()-${OVERDUE_AFTER}`, 1)})) END`;
 const SWEEP_LIMIT = 25;
 // Group by receipt state to stay within D1's compound SELECT limit.
 // https://developers.cloudflare.com/d1/platform/limits/
 const SWEEP = `SELECT * FROM (${dueRows(1, "?1", SWEEP_LIMIT)})
   UNION ALL SELECT * FROM (${dueRows(0, "?1-?2", SWEEP_LIMIT)})
-  ORDER BY due_at LIMIT ${SWEEP_LIMIT}`;
+  ORDER BY due_at LIMIT CASE WHEN ${DAYS}>0 THEN ${SWEEP_LIMIT} ELSE 0 END`;
 
 const ROUTES = new Set(["join", "upload", "push", "pull", "record", "blob", "receipt", "label",
   "devices", "ticket", "revoke", "policy", "keycheck", "stream"]);
