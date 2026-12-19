@@ -316,48 +316,121 @@ test("only the stream scans for overdue items", async t => {
   assert.equal(gap.overdueSince, null);
 });
 
-// Count the complete pull batch, including status, using the real D1 binding.
-test("ordinary polls and gap pages skip archived, kept and recent history", async t => {
-  const { call, db, owner, headers } = await fixture(t);
+// Keep real D1 query plans and count the whole request, including auth,
+// first() calls (which normally discard metadata), and every batch part.
+function meteredRelay(t, { db, owner, headers, bucket }) {
+  let reads = 0;
+  function count(part) {
+    reads += part.meta.rows_read;
+    return part;
+  }
+  function statement(raw) {
+    return {
+      raw,
+      bind: (...args) => statement(raw.bind(...args)),
+      all: async () => count(await raw.all()),
+      run: async () => count(await raw.run()),
+      first: async () => count(await raw.all()).results[0] ?? null,
+    };
+  }
+  const DB = {
+    prepare: sql => statement(db.prepare(sql)),
+    batch: async parts => (await db.batch(parts.map(part => part.raw))).map(count),
+  };
+  const env = { DB, BLOBS: bucket, RATE: { limit: () => ({ success: true }) } };
+  function check(name, budget) {
+    t.diagnostic(`${name} read ${reads} rows`);
+    assert.ok(reads > 0 && reads <= budget, `${name} read ${reads} rows`);
+    reads = 0;
+  }
+  return {
+    async poll(params, budget = 32) {
+      const body = JSON.stringify(params);
+      const request = new Request("https://example.org/v2/pull", {
+        method: "POST", headers: { ...headers(owner), "Content-Length": String(body.length) }, body,
+      });
+      const reply = await relay.fetch(request, env);
+      assert.equal(reply.status, 200);
+      check(`pull ${body}`, budget);
+      return reply.json();
+    },
+    async health(status) {
+      const reply = await relay.fetch(new Request("https://example.org/health"), env);
+      assert.equal(reply.status, status);
+      check("health", 20);
+    },
+    async sweep(budget) {
+      await relay.scheduled(null, env);
+      check("sweep", budget);
+    },
+  };
+}
+
+test("polls, restore pages and health skip archived, kept and recent history", async t => {
+  const f = await fixture(t);
+  const { call, db } = f;
+  const { poll, health } = meteredRelay(t, f);
   await call("policy", policy(7), 204);
   await db.prepare(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
-    INSERT INTO history(id,nonce,cipher,anchor,keep,preserved)
-    SELECT 'id-'||i,'nonce-'||i,'clip',CASE WHEN i%3=0 THEN ? ELSE 0 END,i%3=1,i%3=2 FROM seq`)
+    INSERT INTO history(id,nonce,cipher,anchor,keep,preserved,received,grace)
+    SELECT 'id-'||i,'nonce-'||i,'clip',CASE WHEN i%5=0 THEN ?1 ELSE 0 END,
+      i%5=1,i%5=2,CASE WHEN i%5=3 THEN ?1 ELSE 0 END,CASE WHEN i%5=4 THEN ?1 ELSE 0 END FROM seq`)
     .bind(today).run();
   const late = text(today - 12 * DAY);
   await call("push", late);
   await db.prepare("UPDATE history SET received=0 WHERE id=?").bind(late.id).run();
   const { head } = await call("pull", { cursor: 0 });
-  async function poll(params, budget) {
-    let reads = 0;
-    const DB = {
-      prepare: sql => db.prepare(sql),
-      async batch(statements) {
-        const parts = await db.batch(statements);
-        for (const part of parts) reads += part.meta.rows_read;
-        return parts;
-      },
-    };
-    const body = JSON.stringify(params);
-    const request = new Request("https://example.org/v2/pull", {
-      method: "POST", headers: { ...headers(owner), "Content-Length": String(body.length) }, body,
-    });
-    const reply = await relay.fetch(request, { DB, RATE: { limit: () => ({ success: true }) } });
-    assert.equal(reply.status, 200);
-    t.diagnostic(`pull ${body} read ${reads} rows`);
-    assert.ok(reads > 0 && reads <= budget, `pull ${body} read ${reads} rows`);
-    return reply.json();
-  }
   for (const analyze of [false, true]) {
     if (analyze) await db.prepare("ANALYZE").run();
-    const idle = await poll({ cursor: head }, 32);
+    const idle = await poll({ cursor: head });
     assert.deepEqual(idle.changes, []);
     assert.equal(idle.overdueSince, late.anchor + 7 * DAY);
-    assert.equal((await poll({ cursor: head - 1 }, 32)).changes[0].id, late.id);
+    assert.equal((await poll({ cursor: head - 1 })).changes[0].id, late.id);
     assert.equal((await poll({ cursor: 0, top: head }, 200)).overdueSince, null);
+    assert.equal((await poll({ cursor: 0 }, 100)).changes.length, PAGE);
+    await health(503);
   }
   await call("receipt", { items: [{ id: late.id, nonce: late.nonce }] }, 204);
-  assert.equal((await poll({ cursor: head }, 32)).overdueSince, null);
+  assert.equal((await poll({ cursor: head })).overdueSince, null);
+  await health(200);
+});
+
+test("legacy and dated deadlines seek the first warning and sweep only a page", async t => {
+  const f = await fixture(t);
+  const { db, call } = f;
+  const { poll, health, sweep } = meteredRelay(t, f);
+  await call("policy", policy(7), 204);
+  await db.prepare(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+    INSERT INTO history(id,nonce,cipher,anchor,keep,expires)
+    SELECT 'id-'||i,'nonce-'||i,'clip',CASE WHEN i%2 THEN ?1 END,0,?2 FROM seq`)
+    .bind(today, today + DAY).run();
+  for (const overdue of [false, true]) {
+    if (overdue) await db.prepare(`UPDATE history SET expires=?,
+      anchor=CASE WHEN anchor IS NOT NULL THEN ? END`).bind(today - 30 * DAY, today - 35 * DAY).run();
+    for (const analyze of [false, true]) {
+      if (analyze) await db.prepare("ANALYZE").run();
+      assert.equal((await poll({ cursor: 10000 })).overdueSince, overdue ? today - 30 * DAY : null);
+      await health(overdue ? 503 : 200);
+    }
+    await sweep(overdue ? 500 : 40);
+    const expired = await db.prepare("SELECT count(*) AS n FROM history WHERE expired=1").first();
+    assert.equal(expired.n, overdue ? 25 : 0);
+  }
+});
+
+test("stream pages merge signed deletions and live versions in cursor order", async t => {
+  const f = await fixture(t);
+  const { poll } = meteredRelay(t, f);
+  await f.db.prepare(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<1000)
+    INSERT INTO history(cursor,id,nonce,cipher,anchor,keep)
+    SELECT 2*i,'id-'||i,'nonce-'||i,'clip',0,1 FROM seq`).run();
+  await f.db.prepare(`INSERT INTO deletions(id,cursor,nonce,proof)
+    SELECT 'removed-'||id,cursor-1,'removed-'||nonce,'proof' FROM history`).run();
+  for (const cursor of [0, PAGE, 999, 2000 - PAGE]) {
+    const page = await poll({ cursor }, 100);
+    assert.deepEqual(page.changes.map(c => c.cursor), Array.from({ length: PAGE }, (_, i) => cursor + i + 1));
+    assert.ok(page.changes.every(c => c.deleted === (c.cursor % 2 === 1)));
+  }
 });
 
 test("each gap page reads about a page of rows, however long the history", async t => {
@@ -884,7 +957,6 @@ test("the sweep rechecks retention when Never is committed after selection", asy
   await call("push", old);
   await db.prepare("UPDATE history SET received=0").run();
   await call("policy", policy(1), 204);
-  const { default: relay } = await import("../index.js");
   await relay.scheduled(null, { BLOBS: bucket, DB: {
     prepare: sql => db.prepare(sql),
     async batch(writes) {

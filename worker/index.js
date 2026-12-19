@@ -28,21 +28,43 @@ const DAYS = "(SELECT days FROM policy WHERE id=1)";
 // change applies to every item at once. A row written by protocol v1 has no
 // anchor and keeps the expiry it was written with.
 const V1_DUE = "max(expires, received)";
-const V2_DUE = `max(anchor + ${DAYS} * ${DAY}, grace, received)`;
+const RETENTION = `${DAYS} * ${DAY}`;
+const FLOOR = "max(grace, received)";
+const V2_DUE = `max(anchor + ${RETENTION}, ${FLOOR})`;
 const DUE = `CASE WHEN anchor IS NULL THEN ${V1_DUE} ELSE ${V2_DUE} END`;
 const EXPIRABLE = `deleted_at=0 AND ${DAYS} > 0
   AND CASE WHEN anchor IS NULL THEN expires > 0 ELSE keep = 0 END`;
 
-// Seek separately by legacy due time and by capture day. Grace and receipt
-// time can only postpone a v2 warning, so newer captures cannot qualify.
-const OVERDUE = `CASE WHEN ${DAYS}>0 THEN (SELECT min(due) FROM (
-    SELECT min(${V1_DUE}) AS due FROM history INDEXED BY archive_pending_v1
-      WHERE deleted_at=0 AND preserved=0 AND anchor IS NULL AND expires>0
-    UNION ALL
-    SELECT min(${V2_DUE}) AS due FROM history INDEXED BY archive_pending
-      WHERE deleted_at=0 AND preserved=0 AND keep=0 AND anchor IS NOT NULL
-        AND anchor<=unixepoch()-${OVERDUE_AFTER}-${DAYS}*${DAY}
-  ) WHERE due<=unixepoch()-${OVERDUE_AFTER}) END`;
+// Each arm can contribute at most one page to the earliest deadlines.
+// Keep ORDER BY and LIMIT inside each arm: a MIN aggregate inside UNION ALL
+// can scan an entire index. The minimum enabled retention is one day, so
+// only delayed captures need to compare their floor to the current policy.
+function dueRows(preserved, cutoff, limit) {
+  const live = `deleted_at=0 AND preserved=${preserved} AND ${DAYS}>0`;
+  const dated = `${live} AND keep=0 AND anchor IS NOT NULL`;
+  return `SELECT * FROM (
+      SELECT id, nonce, ${V1_DUE} AS due_at FROM history INDEXED BY expiry_v1
+      WHERE ${live} AND anchor IS NULL AND expires>0 AND ${V1_DUE}<=${cutoff}
+      ORDER BY ${V1_DUE} LIMIT ${limit})
+    UNION ALL SELECT * FROM (
+      SELECT id, nonce, anchor + ${RETENTION} AS due_at FROM history INDEXED BY expiry_capture
+      WHERE ${dated} AND ${FLOOR}<=anchor+${DAY} AND anchor<=${cutoff}-${RETENTION}
+      ORDER BY anchor LIMIT ${limit})
+    UNION ALL SELECT * FROM (
+      SELECT id, nonce, ${V2_DUE} AS due_at FROM history INDEXED BY expiry_delayed
+      WHERE ${dated} AND ${FLOOR}>anchor+${DAY} AND ${FLOOR}<=${cutoff}
+        AND anchor<=${cutoff}-${RETENTION}
+      ORDER BY due_at LIMIT ${limit})`;
+}
+
+const OVERDUE = `(SELECT min(due_at) FROM (${dueRows(0, `unixepoch()-${OVERDUE_AFTER}`, 1)}))`;
+const SWEEP_LIMIT = 25;
+// Group by receipt state to stay within D1's compound SELECT limit.
+// https://developers.cloudflare.com/d1/platform/limits/
+const SWEEP = `SELECT * FROM (${dueRows(1, "?1", SWEEP_LIMIT)})
+  UNION ALL SELECT * FROM (${dueRows(0, "?1-?2", SWEEP_LIMIT)})
+  ORDER BY due_at LIMIT ${SWEEP_LIMIT}`;
+
 const ROUTES = new Set(["join", "upload", "push", "pull", "record", "blob", "receipt", "label",
   "devices", "ticket", "revoke", "policy", "keycheck", "stream"]);
 const noStore = { "Cache-Control": "no-store" };
@@ -202,7 +224,12 @@ async function push({ DB, BLOBS }, device, body) {
 
 // Live versions and tombstones in history, plus signed deletions whose
 // tombstones were pruned. Snapshots below the tombstone floor include them.
-const CHANGES = `SELECT * FROM (SELECT ${LIVE_ROWS} FROM ${HISTORY} UNION ALL SELECT ${DELETION_ROWS} FROM deletions)`;
+// Limit each side before merging so a restore never sorts the entire tail.
+const STREAM = `SELECT * FROM (
+    SELECT ${LIVE_ROWS} FROM ${HISTORY} WHERE h.cursor>?1 ORDER BY h.cursor LIMIT ${PAGE})
+  UNION ALL SELECT * FROM (
+    SELECT ${DELETION_ROWS} FROM deletions WHERE cursor>?1 ORDER BY cursor LIMIT ${PAGE})
+  ORDER BY cursor LIMIT ${PAGE}`;
 
 function change({ rank, ...row }) {
   return { ...row, keep: !!row.keep, expired: !!row.expired, blob: !!row.blob, deleted: !!row.deleted };
@@ -215,7 +242,7 @@ async function pull({ DB }, device, { cursor, top, before = null }) {
   requireThat(!gap || (Number.isSafeInteger(top) && top > from && (before === null || position(before))));
   const pages = gap
     ? gapStatements(DB, from, top, before)
-    : [DB.prepare(`${CHANGES} WHERE cursor>? ORDER BY cursor LIMIT ${PAGE}`).bind(from)];
+    : [DB.prepare(STREAM).bind(from)];
   const [, status, ...parts] = await DB.batch([
     DB.prepare("UPDATE devices SET last_seen=unixepoch() WHERE id=? AND last_seen<=unixepoch()-?")
       .bind(device, LAST_SEEN_STEP),
@@ -392,7 +419,8 @@ async function handle(request, env, pathname) {
     case "/v2/pull": return pull(env, device, body);
     case "/v2/record": {
       requireThat(uuid(body.id) && uuid(body.nonce));
-      const row = await DB.prepare(`${CHANGES} WHERE id=? AND nonce=?`).bind(body.id, body.nonce).first();
+      const row = await DB.prepare(`SELECT ${LIVE_ROWS} FROM ${HISTORY} WHERE h.id=?1 AND h.nonce=?2
+        UNION ALL SELECT ${DELETION_ROWS} FROM deletions WHERE id=?1 AND nonce=?2`).bind(body.id, body.nonce).first();
       return json({ change: row && change(row) });
     }
     case "/v2/blob": {
@@ -467,10 +495,7 @@ export default {
 
   async scheduled(_event, { DB, BLOBS }) {
     const { time } = await DB.prepare("SELECT unixepoch() AS time").first();
-    const doomed = await DB.prepare(`SELECT id, nonce, due_at FROM (
-        SELECT id, nonce, preserved, ${DUE} AS due_at FROM history WHERE ${EXPIRABLE})
-      WHERE due_at <= ?1 - CASE WHEN preserved THEN 0 ELSE ?2 END
-      ORDER BY due_at LIMIT 25`).bind(time, GRACE).all();
+    const doomed = await DB.prepare(SWEEP).bind(time, GRACE).all();
     // A pin changes the nonce. An intervening policy change does not,
     // so the write must also check that the row is still due.
     const writes = doomed.results.map(({ id, nonce }) => DB.prepare(`
