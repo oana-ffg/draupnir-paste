@@ -27,10 +27,22 @@ const DAYS = "(SELECT days FROM policy WHERE id=1)";
 // When a live row falls due under the account retention policy, so a policy
 // change applies to every item at once. A row written by protocol v1 has no
 // anchor and keeps the expiry it was written with.
-const DUE = `CASE WHEN anchor IS NULL THEN max(expires, received)
-  ELSE max(anchor + ${DAYS} * ${DAY}, grace, received) END`;
+const V1_DUE = "max(expires, received)";
+const V2_DUE = `max(anchor + ${DAYS} * ${DAY}, grace, received)`;
+const DUE = `CASE WHEN anchor IS NULL THEN ${V1_DUE} ELSE ${V2_DUE} END`;
 const EXPIRABLE = `deleted_at=0 AND ${DAYS} > 0
   AND CASE WHEN anchor IS NULL THEN expires > 0 ELSE keep = 0 END`;
+
+// Seek separately by legacy due time and by capture day. Grace and receipt
+// time can only postpone a v2 warning, so newer captures cannot qualify.
+const OVERDUE = `CASE WHEN ${DAYS}>0 THEN (SELECT min(due) FROM (
+    SELECT min(${V1_DUE}) AS due FROM history INDEXED BY archive_pending_v1
+      WHERE deleted_at=0 AND preserved=0 AND anchor IS NULL AND expires>0
+    UNION ALL
+    SELECT min(${V2_DUE}) AS due FROM history INDEXED BY archive_pending
+      WHERE deleted_at=0 AND preserved=0 AND keep=0 AND anchor IS NOT NULL
+        AND anchor<=unixepoch()-${OVERDUE_AFTER}-${DAYS}*${DAY}
+  ) WHERE due<=unixepoch()-${OVERDUE_AFTER}) END`;
 const ROUTES = new Set(["join", "upload", "push", "pull", "record", "blob", "receipt", "label",
   "devices", "ticket", "revoke", "policy", "keycheck", "stream"]);
 const noStore = { "Cache-Control": "no-store" };
@@ -207,11 +219,11 @@ async function pull({ DB }, device, { cursor, top, before = null }) {
   const [, status, ...parts] = await DB.batch([
     DB.prepare("UPDATE devices SET last_seen=unixepoch() WHERE id=? AND last_seen<=unixepoch()-?")
       .bind(device, LAST_SEEN_STEP),
-    // The overdue scan reads every live row, so only the stream reports it.
+    // Only the stream reports overdue items.
     // Devices keep a positive report until a caught-up poll clears it.
     DB.prepare(`SELECT (SELECT coalesce(max(cursor),0) FROM retired) AS floor,
       max((SELECT coalesce(max(cursor),0) FROM history), (SELECT coalesce(max(cursor),0) FROM retired)) AS head,
-      CASE WHEN ?1 THEN NULL ELSE (SELECT min(${DUE}) FROM history WHERE ${EXPIRABLE} AND preserved=0) END AS due,
+      CASE WHEN ?1 THEN NULL ELSE ${OVERDUE} END AS overdueSince,
       (SELECT v FROM meta WHERE k='epoch') AS epoch, (SELECT v FROM meta WHERE k='keycheck') AS keycheck,
       p.days, p.at, p.nonce, p.mac, unixepoch() AS time
       FROM (SELECT 1) LEFT JOIN policy p ON p.id=1`).bind(gap ? 1 : 0),
@@ -231,12 +243,11 @@ async function pull({ DB }, device, { cursor, top, before = null }) {
       if (row.blob) break;
     }
   }
-  const overdueSince = state.due !== null && state.due <= state.time - OVERDUE_AFTER ? state.due : null;
   const policy = state.nonce === null ? null : { days: state.days, at: state.at, nonce: state.nonce, mac: state.mac };
   // `head` is the gap's top: everything this database issued, retired
   // cursors included, so a snapshot that covers it is never below the floor.
   return json({
-    changes, reset, restore, overdueSince, policy, keycheck: state.keycheck,
+    changes, reset, restore, overdueSince: state.overdueSince, policy, keycheck: state.keycheck,
     epoch: state.epoch, serverTime: state.time, head: state.head,
     cursor: reset ? 0 : gap ? cursor : continuation(changes, from, state.floor),
   });
@@ -330,11 +341,11 @@ async function join(DB, { ticket: secret, check, device, digest: hash, label: na
 
 async function health(env) {
   const state = await env.DB.prepare(`SELECT last_success, unixepoch() AS time,
-    (SELECT min(${DUE}) FROM history WHERE ${EXPIRABLE} AND preserved=0) AS due
+    ${OVERDUE} AS overdueSince
     FROM maintenance WHERE id=1`).first();
   await env.BLOBS.head("probe");
   const configured = [env.ACCOUNT_ID, env.R2_ACCESS_KEY_ID, env.R2_SECRET_ACCESS_KEY].filter(Boolean).length;
-  const ok = !!(state && (state.due === null || state.due > state.time - OVERDUE_AFTER)
+  const ok = !!(state && state.overdueSince === null
     && state.last_success > state.time - 3600 && [0, 3].includes(configured));
   return json({ ok }, ok ? 200 : 503);
 }

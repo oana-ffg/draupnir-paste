@@ -4,6 +4,7 @@ import { readFile, readdir } from "node:fs/promises";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Miniflare, convertV4MiniflareOptions } from "miniflare";
 import { build } from "esbuild";
+import relay from "../index.js";
 import { PAGE, gapRows, gapStatements } from "../gap.js";
 
 const bundle = async options => (await build({ ...options, write: false, format: "esm", bundle: true })).outputFiles[0].text;
@@ -313,6 +314,50 @@ test("only the stream scans for overdue items", async t => {
   assert.ok(stream.overdueSince !== null);
   const gap = await call("pull", { cursor: 0, top: stream.head, before: null });
   assert.equal(gap.overdueSince, null);
+});
+
+// Count the complete pull batch, including status, using the real D1 binding.
+test("ordinary polls and gap pages skip archived, kept and recent history", async t => {
+  const { call, db, owner, headers } = await fixture(t);
+  await call("policy", policy(7), 204);
+  await db.prepare(`WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<10000)
+    INSERT INTO history(id,nonce,cipher,anchor,keep,preserved)
+    SELECT 'id-'||i,'nonce-'||i,'clip',CASE WHEN i%3=0 THEN ? ELSE 0 END,i%3=1,i%3=2 FROM seq`)
+    .bind(today).run();
+  const late = text(today - 12 * DAY);
+  await call("push", late);
+  await db.prepare("UPDATE history SET received=0 WHERE id=?").bind(late.id).run();
+  const { head } = await call("pull", { cursor: 0 });
+  async function poll(params, budget) {
+    let reads = 0;
+    const DB = {
+      prepare: sql => db.prepare(sql),
+      async batch(statements) {
+        const parts = await db.batch(statements);
+        for (const part of parts) reads += part.meta.rows_read;
+        return parts;
+      },
+    };
+    const body = JSON.stringify(params);
+    const request = new Request("https://example.org/v2/pull", {
+      method: "POST", headers: { ...headers(owner), "Content-Length": String(body.length) }, body,
+    });
+    const reply = await relay.fetch(request, { DB, RATE: { limit: () => ({ success: true }) } });
+    assert.equal(reply.status, 200);
+    t.diagnostic(`pull ${body} read ${reads} rows`);
+    assert.ok(reads > 0 && reads <= budget, `pull ${body} read ${reads} rows`);
+    return reply.json();
+  }
+  for (const analyze of [false, true]) {
+    if (analyze) await db.prepare("ANALYZE").run();
+    const idle = await poll({ cursor: head }, 32);
+    assert.deepEqual(idle.changes, []);
+    assert.equal(idle.overdueSince, late.anchor + 7 * DAY);
+    assert.equal((await poll({ cursor: head - 1 }, 32)).changes[0].id, late.id);
+    assert.equal((await poll({ cursor: 0, top: head }, 200)).overdueSince, null);
+  }
+  await call("receipt", { items: [{ id: late.id, nonce: late.nonce }] }, 204);
+  assert.equal((await poll({ cursor: head }, 32)).overdueSince, null);
 });
 
 test("each gap page reads about a page of rows, however long the history", async t => {
@@ -641,6 +686,28 @@ test("direct S3 presign binds size and prevents overwrite", async t => {
 const writeV1 = db => (row, deletedAt = 0, expired = 0, key = null) => db.prepare(`INSERT INTO history
   (id,nonce,expires,cipher,object_key,deleted_at,expired,proof) VALUES(?,?,?,?,?,?,?,?)`)
   .bind(row.id, row.nonce, row.expires ?? 0, deletedAt || key ? null : row.cipher, key, deletedAt, expired, row.proof ?? null).run();
+
+test("archive warnings choose the oldest effective deadline across both protocols", async t => {
+  const { call, db, health } = await fixture(t);
+  const legacy = { ...text(), expires: today - 5 * DAY };
+  await writeV1(db)(legacy);
+  const late = { ...text(today - 20 * DAY), grace: today - 4 * DAY };
+  await call("push", late);
+  await db.prepare("UPDATE history SET received=0 WHERE id=?").bind(late.id).run();
+  const status = async (due) => {
+    assert.equal((await call("pull", { cursor: 0 })).overdueSince, due);
+    assert.equal(await health(), due === null ? 200 : 503);
+  };
+  await status(null); // No policy yet.
+  await call("policy", policy(7), 204);
+  await status(legacy.expires);
+  await call("receipt", { items: [{ id: legacy.id, nonce: legacy.nonce }] }, 204);
+  await status(late.grace);
+  await call("policy", { ...policy(30), at: time + 1 }, 204);
+  await status(null);
+  await call("policy", { ...policy(0), at: time + 2 }, 204);
+  await status(null);
+});
 
 test("the v2 migration upgrades a populated database without losing rows or credentials", async t => {
   const { call, client, db, migrate, enroll, sweep, bucket, health } = await fixture(t, { upgrade: false });
