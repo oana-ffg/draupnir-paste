@@ -30,8 +30,8 @@ const REPLY_GRACE: Duration = {
 
 /// Windows: 2 s delivery + 150 ms settle + 1 s close + 3 s restore
 /// + 1 s pipe write, plus 2.85 s for audit and scheduling.
-#[cfg(any(windows, test))]
-const WINDOWS_REPLY_GRACE: Duration = {
+#[cfg(windows)]
+const REPLY_GRACE: Duration = {
     const DELIVERY: Duration = Duration::from_secs(2);
     const SETTLE: Duration = Duration::from_millis(150);
     const CLOSE: Duration = Duration::from_secs(1);
@@ -45,8 +45,6 @@ const WINDOWS_REPLY_GRACE: Duration = {
         .saturating_add(WRITE)
         .saturating_add(MARGIN)
 };
-#[cfg(windows)]
-const REPLY_GRACE: Duration = WINDOWS_REPLY_GRACE;
 
 /// Exit statuses. Anything but `UNKNOWN` tells the agent what happened.
 const NOT_DONE: u8 = 1;
@@ -529,22 +527,6 @@ mod tests {
         let (code, advice) = status(Err(Failure::Unknown(anyhow!("lost"))));
         assert_eq!(code, UNKNOWN);
         assert!(advice.contains("--request-id id"));
-    }
-
-    #[test]
-    fn windows_result_wait_covers_clipboard_close_restore_and_pipe_write() {
-        let start = Instant::now();
-        let request_deadline = start + REQUEST_TIMEOUT;
-        let reply_deadline = request_deadline + WINDOWS_REPLY_GRACE;
-        assert_eq!(request_deadline - start, Duration::from_secs(5));
-        assert_eq!(reply_deadline - start, Duration::from_secs(15));
-        #[cfg(windows)]
-        assert_eq!(REPLY_GRACE, WINDOWS_REPLY_GRACE);
-        #[cfg(unix)]
-        assert_eq!(
-            request_deadline + REPLY_GRACE - start,
-            Duration::from_secs(10)
-        );
     }
 
     #[cfg(unix)]

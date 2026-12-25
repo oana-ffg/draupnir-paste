@@ -82,17 +82,23 @@ struct IOTests {
 
     /// Carbon protection on the text itself or on a concealed marker.
     private static func notSaved(_ board: NSPasteboard, concealed: Bool = true) throws {
+        let before = board.changeCount
         var reference: Pasteboard?
         try check(PasteboardCreate(board.name.rawValue as CFString, &reference) == noErr)
         guard let reference, let item = PasteboardItemID(bitPattern: 1) else { throw Check(line: #line) }
         try check(PasteboardClear(reference) == noErr)
         try check(PasteboardPutItemFlavor(reference, item, "public.utf8-plain-text" as CFString, text("hunter2") as CFData,
                                           concealed ? [] : .notSaved) == noErr)
-        guard concealed else { return }
-        try check(PasteboardPutItemFlavor(reference, item, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
-                                          text("synthetic transaction") as CFData, []) == noErr)
-        try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
-                                          .notSaved) == noErr)
+        if concealed {
+            try check(PasteboardPutItemFlavor(reference, item, NSPasteboard.PasteboardType.transaction.rawValue as CFString,
+                                              text("synthetic transaction") as CFData, []) == noErr)
+            try check(PasteboardPutItemFlavor(reference, item, "org.nspasteboard.ConcealedType" as CFString, Data() as CFData,
+                                              .notSaved) == noErr)
+        }
+        // Carbon can return before NSPasteboard reports the change.
+        let until = Date.now + 5
+        while board.changeCount == before, Date.now < until { usleep(500) }
+        try check(board.changeCount != before)
     }
     private static func lazy(_ board: NSPasteboard, _ provider: Provider) throws {
         let item = NSPasteboardItem()
