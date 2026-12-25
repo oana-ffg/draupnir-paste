@@ -1657,13 +1657,15 @@ impl Store {
         moves: &[(PathBuf, PathBuf)],
         copied: &HashSet<(PathBuf, PathBuf)>,
     ) -> Result<()> {
+        let current: HashSet<_> = moves.iter().collect();
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO settings VALUES('paths',?)",
             [serde_json::to_string(&(blobs, archive))?],
         )?;
-        for (src, dest) in copied {
-            if moves.contains(&(src.clone(), dest.clone())) {
+        for file in copied {
+            let (src, dest) = file;
+            if current.contains(file) {
                 retain(&tx, dest)?;
                 defer(&tx, src)?;
             } else {
@@ -1768,7 +1770,10 @@ impl Store {
         }
         let tx = self.db.transaction()?;
         if trusted {
-            tx.execute("DELETE FROM vault WHERE created<=?", [time - 30 * DAY])?;
+            tx.execute(
+                "DELETE FROM vault WHERE created<=?",
+                [time - store::VAULT_DAYS * DAY],
+            )?;
         }
         tx.execute(
             "DELETE FROM epochs WHERE NOT EXISTS(
@@ -2762,13 +2767,13 @@ mod tests {
     }
 
     /// Run `work` on another thread and, once it reads the blocked file,
-    /// capture through the same store lock. Then release the file.
+    /// use the history through the same store lock. Then release the file.
     #[cfg(unix)]
-    fn capture_during(
+    fn act_during(
         store: &mut Store,
         fifo: &Path,
         bytes: &[u8],
-        capture: &Value,
+        act: impl FnOnce(&mut Store) -> Result<Value>,
         work: impl FnOnce(&Mutex<&mut Store>) -> Result<Value> + Send,
     ) -> Result<(Result<Value>, Value)> {
         use std::time::{Duration, Instant};
@@ -2783,9 +2788,9 @@ mod tests {
                 .recv_timeout(Duration::from_secs(10))
                 .context("the worker never read the file")??;
             let deadline = Instant::now() + Duration::from_secs(5);
-            let captured = loop {
+            let acted = loop {
                 if let Ok(mut store) = shared.try_lock() {
-                    break store.capture(capture, Origin::Native);
+                    break act(&mut store);
                 }
                 if Instant::now() > deadline {
                     break Err(anyhow::anyhow!("history stayed locked during file work"));
@@ -2797,7 +2802,7 @@ mod tests {
             let worked = worker
                 .join()
                 .map_err(|_| anyhow::anyhow!("worker panicked"))??;
-            Ok((captured, worked))
+            Ok((acted, worked))
         })
     }
 
@@ -2808,9 +2813,13 @@ mod tests {
         let fifo = store.blobs.join(&id);
         let bytes = block(&fifo)?;
         let capture = json!({"kind":"text","text":"during maintenance","source":"test"});
-        let (captured, result) = capture_during(&mut store, &fifo, &bytes, &capture, |shared| {
-            maintain(shared, &unsynced())
-        })?;
+        let (captured, result) = act_during(
+            &mut store,
+            &fifo,
+            &bytes,
+            |store| store.capture(&capture, Origin::Native),
+            |shared| maintain(shared, &unsynced()),
+        )?;
         let captured = captured?;
         assert_eq!(result, json!({"problems":[],"more":false}));
         // Archived from the slow file and expired; the capture stays.
@@ -2837,9 +2846,13 @@ mod tests {
         let paths = json!({"blobs":moved,"archive":store.archive});
         let capture =
             json!({"kind":"png","text":"during move","source":"test","data":b64(b"new image")});
-        let (captured, result) = capture_during(&mut store, &fifo, &bytes, &capture, |shared| {
-            move_storage(shared, &paths)
-        })?;
+        let (captured, result) = act_during(
+            &mut store,
+            &fifo,
+            &bytes,
+            |store| store.capture(&capture, Origin::Native),
+            |shared| move_storage(shared, &paths),
+        )?;
         let captured = captured?;
         assert_eq!(result, json!({"problems":[]}));
         assert_eq!(store.blobs, fs::canonicalize(&moved)?);
@@ -2850,6 +2863,36 @@ mod tests {
             b64(b"new image")
         );
         assert_eq!(fs::read_dir(&moved)?.count(), 2);
+        assert_eq!(count(&store, "garbage")?, 0);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_image_deleted_while_storage_moves_leaves_no_copy() -> Result<()> {
+        let (root, mut store, id) = archived_store()?;
+        let kept = store.capture(
+            &json!({"kind":"png","source":"test","data":b64(b"kept image")}),
+            Origin::Local,
+        )?;
+        let kept = req(&kept, "id")?;
+        let old = store.blobs.clone();
+        let fifo = old.join(&id);
+        let bytes = block(&fifo)?;
+        let moved = root.path().join("moved");
+        let paths = json!({"blobs":moved,"archive":store.archive});
+        let (deleted, result) = act_during(
+            &mut store,
+            &fifo,
+            &bytes,
+            |store| store.delete(&id, true),
+            |shared| move_storage(shared, &paths),
+        )?;
+        assert_eq!(deleted?, json!({"problems":[]}));
+        assert_eq!(result, json!({"problems":[]}));
+        assert_eq!(store.full(kept)?["data"], b64(b"kept image"));
+        assert!(!old.join(&id).exists() && !moved.join(&id).exists());
+        assert_eq!(fs::read_dir(&moved)?.count(), 1);
         assert_eq!(count(&store, "garbage")?, 0);
         Ok(())
     }
