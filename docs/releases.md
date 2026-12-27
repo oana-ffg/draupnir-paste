@@ -87,12 +87,13 @@ Repeat with `windows` for the other key. `release.py draft` repeats the comparis
 
 Every app and release artifact carries the project's MIT [LICENSE](../LICENSE) and [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt), byte for byte as committed; `release.py draft` refuses a candidate whose copies differ. [notices.py](../scripts/notices.py) generates the notices from what ships:
 
+- the Rust standard library, compiler builtins and libraries installed for the three targets;
 - the crates of the core and CLI for each shipped target (Cargo.lock);
 - the Windows app's NuGet packages, and the two SDK packs its framework-dependent publish includes: the apphost, which becomes `Draupnir.Paste.exe`, and the Windows SDK projection, `Microsoft.Windows.SDK.NET.dll` and `WinRT.Runtime.dll`;
 - Velopack's `Setup.exe`, `Update.exe` and launcher stub, which vpk copies into every Windows release: the crates of Velopack's lock file at the commit the restored Velopack package names, and Microsoft's WebView2 loader, which `webview2-com-sys` links statically;
 - Sparkle.
 
-The file starts with an index of every component and the platforms it ships on. Licence texts come from the packages. A package without one needs its upstream file, pinned by commit and SHA-256, in `UPSTREAM`, or a committed copy in `LOCAL`. After changing Cargo.lock, a NuGet package, Velopack, Sparkle or the .NET SDK, run `mac/sparkle.sh` once (from any directory, it installs Sparkle into `mac/build/Sparkle`), then `python3 scripts/notices.py`, and commit the result. The script checks out Velopack's Rust workspace sparsely under `target/notices/`.
+The file starts with an index of every component and the platforms it ships on. Licence texts come from the packages. A package without one needs its upstream file, pinned by commit and SHA-256, in `UPSTREAM`, or a committed copy in `LOCAL`. Before generating notices, run `rustup component add rust-src` and `rustup target add aarch64-apple-darwin aarch64-apple-ios x86_64-pc-windows-msvc`. After changing rust-toolchain.toml, Cargo.lock, a NuGet package, Velopack, Sparkle or the .NET SDK, run `mac/sparkle.sh` once (from any directory, it installs Sparkle into `mac/build/Sparkle`), then `python3 scripts/notices.py`, and commit the result. The script checks out Velopack's Rust workspace sparsely under `target/notices/`.
 
 The apphost and Windows SDK projection versions follow the SDK, so [global.json](../global.json) pins it exactly (`rollForward: disable`). Install that SDK to build; raise it deliberately and regenerate the notices.
 
@@ -100,7 +101,7 @@ The apphost and Windows SDK projection versions follow the SDK, so [global.json]
 
 **Terms that apply beyond attribution.** The Windows SDK projection is redistributable under the [Windows SDK licence](../scripts/licenses/windows-sdk.txt) (it is on Microsoft's [REDIST list](https://learn.microsoft.com/en-us/legal/windows-sdk/redist) for apps that call WinRT APIs). That licence also requires the program to add significant primary functionality and display a valid copyright notice; the app executable carries the project copyright in its file properties, and `LICENSE` ships beside it. It requires distributors and end users to agree to terms that protect the SDK files at least as much as that licence. It requires indemnifying Microsoft for claims related to the distribution or use of the program, and running only on Microsoft operating systems. Microsoft's notices must stay unaltered. The MIT licence alone does not bind end users to such terms; the owner decides how to meet that requirement.
 
-**Not covered yet.** Rust binaries also contain the Rust standard library and its dependencies (MIT or Apache-2.0), such as `rustc-demangle`, which `--check-publish` therefore exempts in Velopack's programs. Their notices are not in the file. The pinned toolchain ships them as `share/doc/rust/COPYRIGHT-library.html` (1.5 MB of HTML).
+The generator uses the in-tree notices in Rust's `COPYRIGHT-library.html` and matches the libraries installed for each target to `rust-src`'s lock file and vendored licence texts. This includes some libraries the final linker may discard. Velopack uses its own Rust compiler. Review its crate versions on each vpk upgrade, including `rustc-demangle`, which is absent from Velopack’s lock file. The publish check rejects unknown versions.
 
 ## Desktop release
 

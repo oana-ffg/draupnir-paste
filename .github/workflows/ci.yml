@@ -188,6 +188,8 @@ jobs:
       - run: mac/build.sh "$PWD/mac/build" "MARKETING_VERSION=$BUILD_VERSION"
         env:
           BUILD_VERSION: ${{ needs.version.outputs.build }}
+      - run: rustup component add rust-src
+      - run: rustup target add aarch64-apple-darwin aarch64-apple-ios x86_64-pc-windows-msvc
       - name: Check that THIRD_PARTY_NOTICES.txt matches the shipped dependencies
         run: python3 -B scripts/notices.py --check
       - run: mac/test.sh
