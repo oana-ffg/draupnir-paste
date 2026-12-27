@@ -28,7 +28,7 @@ struct ConcealedCopy: Equatable {
     let transaction: String
     /// The clipboard generation that holds it.
     var generation: Int
-    let expires: Date
+    var expires: Date
 }
 
 /// A provider may never return. Keep at most one read outstanding per
@@ -206,6 +206,13 @@ struct ClipboardSnapshot {
         // Before any data is read, so a protected copy's provider is never asked.
         let protected = listing.contains { $0.flavors.contains(where: protects) }
         return (reference, listing, protected)
+    }
+
+    /// A generation can be reused. Check the original transaction without
+    /// requesting any promised data or reading the concealed content.
+    static func owns(_ copy: ConcealedCopy, on board: NSPasteboard) throws -> Bool {
+        let (reference, listing, _) = try inspect(board.name)
+        return isOwn(listing, copy, in: reference)
     }
 
     /// Check every item's Carbon flags before capture reads even a source marker.

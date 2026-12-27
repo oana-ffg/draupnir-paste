@@ -123,7 +123,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return cloud
     }()
     var updater: SPUStandardUpdaterController?
-    var paused: Bool { preferences.bool(.paused) }
+    var paused: Bool { preferences.bool(.paused) || !waitingFor.isEmpty }
     var denied: Set<String> { Set(preferences.strings(.denied)) }
     lazy var io = MacIO(board: profile.pasteboard, agent: { [weak self] data in
         let result = Core.agent(data)
@@ -151,12 +151,12 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return Data(#"{"ok":false,"error":"Invalid agent message","code":"invalid"}"#.utf8)
         }
     }, capture: { [weak self] event in
-        guard case .captured(let request) = event else {
+        guard case .captured(let request, let transfer) = event else {
             return DispatchQueue.main.async { [weak self] in self?.captureChanged(event) }
         }
         // On the capture queue, so captures reach history in copy order.
         let result = Result { try Core.call(request) }
-        DispatchQueue.main.async { [weak self] in self?.captured(result) }
+        DispatchQueue.main.async { [weak self] in self?.captured(result, transfer: transfer) }
     }, agentProblem: { [weak self] message in
         DispatchQueue.main.async { [weak self] in self?.problems.report(.agents, code: "error", message) }
     }, audit: { [weak self] request in
@@ -167,11 +167,40 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Copies not saved since the user last dismissed them, by reason.
     private lazy var skipped = preferences.dictionary(.skipped) as? [String: Int] ?? [:]
 
-    private func captured(_ result: Result<JSON, Error>) {
+    private var pendingTransfer: ClipboardWatcher.Transfer?
+    private(set) var transferNotice: String? {
+        didSet { drawer?.updateTransfer() }
+    }
+
+    func dismissTransferFailure() {
+        if pendingTransfer == nil { transferNotice = nil }
+    }
+
+    var transferPending: Bool { pendingTransfer != nil }
+
+    /// The main thread receives results from both the board and processing queues.
+    /// Only the latest transfer may change the banner, even if an earlier save finishes late.
+    private func finishCapture(_ transfer: ClipboardWatcher.Transfer?, code: String, failure: String? = nil) {
+        guard transfer != nil || failure != nil else { return }
+        var event: JSON = ["time": Date(), "code": code, "remote": transfer != nil]
+        if let transfer {
+            event["elapsedMs"] = (DispatchTime.now().uptimeNanoseconds - transfer.started.uptimeNanoseconds) / 1_000_000
+            if pendingTransfer == transfer {
+                pendingTransfer = nil
+                transferNotice = failure
+            }
+        }
+        preferences.captureEvents.append(event)
+    }
+
+    func captured(_ result: Result<JSON, Error>, transfer: ClipboardWatcher.Transfer?) {
         do {
             announce(try result.get())
+            finishCapture(transfer, code: "saved")
             historyChanged()
         } catch {
+            finishCapture(transfer, code: "save." + (error.coreCode?.rawValue ?? "error"),
+                          failure: "Universal Clipboard copy could not be saved. Check Problems before copying again.")
             if error.coreCode == .storageUnavailable {
                 skip("Attachment storage is unavailable. Reconnect the image drive and copy again.")
             } else {
@@ -190,19 +219,41 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func captureChanged(_ event: ClipboardWatcher.Event) {
+    func captureChanged(_ event: ClipboardWatcher.Event) {
         switch event {
         case .captured: break
-        case .skipped(let reason):
-            switch reason {
-            case .tooLarge: skip("Too large to keep.")
-            case .unreadable: skip("Could not be read.")
-            case .unsupported: skip("In a format Draupnir does not keep.")
-            case .backlog: skip("Arrived while earlier images were still being saved.")
-            case .unknownOrigin: skip("Copied while no app could be named, so excluded apps could not be checked.")
-            case .localTimeout: skip("An app took too long to supply a copy. Copy it again.")
-            case .remoteTimeout: skip("A Universal Clipboard copy took too long to arrive.")
+        case .pending(let transfer):
+            pendingTransfer = transfer
+            transferNotice = "Waiting for Universal Clipboard… The cards below are earlier copies. You can copy again."
+        case .cancelled(let transfer):
+            // Exclusions and privacy pauses leave no diagnostic record.
+            if pendingTransfer == transfer {
+                pendingTransfer = nil
+                transferNotice = nil
             }
+        case .cleanupFailed(true):
+            problems.report(.cleanup, code: "error", "Could not verify an expired concealed copy for cleanup. Draupnir will retry.")
+        case .cleanupFailed(false): problems.clear(.cleanup)
+        case .missedDuringLock:
+            transferNotice = "Clipboard changed while capture was suspended. Copy again to save it."
+        case .interrupted(let transfer):
+            if pendingTransfer == transfer {
+                pendingTransfer = nil
+                transferNotice = "Capture paused during a Universal Clipboard transfer. Copy again when capture resumes."
+            }
+        case .skipped(let reason, let transfer):
+            let message: String
+            switch reason {
+            case .tooLarge: message = "Too large to keep."
+            case .unreadable: message = "Could not be read."
+            case .unsupported: message = "In a format Draupnir does not keep."
+            case .backlog: message = "Arrived while earlier images were still being saved."
+            case .unknownOrigin: message = "Copied while no app could be named, so excluded apps could not be checked."
+            case .localTimeout: message = "An app took too long to supply a copy. Copy it again."
+            case .remoteUnavailable: message = "The copy did not arrive. Copy it again on the sending device."
+            }
+            finishCapture(transfer, code: reason.rawValue, failure: "Universal Clipboard failed. " + message)
+            skip(message)
         case .access(.allowed), .access(.undecided): problems.clear(.clipboard)
         case .access(let state):
             let setting = state == .ask ? "Ask" : "Deny"
@@ -327,9 +378,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(resume(_:)), name: event, object: nil)
         }
         for event in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(lock), name: event, object: nil)
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(lock(_:)), name: event, object: nil)
         }
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(lock),
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(lock(_:)),
             name: Notification.Name("com.apple.screenIsLocked"), object: nil)
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(resume(_:)),
             name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
@@ -370,19 +421,32 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// before one (a pairing code on its way, say) is not shown after it.
     private(set) var locks = 0
 
-    @objc func lock() {
+    // A wake can precede screen unlock. Wait for every corresponding resume.
+    private var waitingFor = Set<Notification.Name>()
+
+    @objc func lock(_ notification: Notification? = nil) {
+        switch notification?.name {
+        case NSWorkspace.willSleepNotification: waitingFor.insert(NSWorkspace.didWakeNotification)
+        case NSWorkspace.sessionDidResignActiveNotification: waitingFor.insert(NSWorkspace.sessionDidBecomeActiveNotification)
+        default: waitingFor.insert(Notification.Name("com.apple.screenIsUnlocked"))
+        }
         locks += 1
         settingsWindow?.cancelRecording()
         cloud.pairingPanel?.withdraw()
         if !io.clearConcealed() { status("Clearing the concealed copy as soon as the current clipboard operation ends.") }
         drawer?.hide()
         vault.end()
+        if ready { refreshMenu() }
     }
 
     /// Wake, unlock and session activation start a new interval. Launch and
     /// manual sync retries have no notification and keep existing connections.
     @objc func resume(_ notification: Notification? = nil) {
         io.resume(newSession: notification != nil)
+        if let notification, waitingFor.remove(notification.name) != nil, waitingFor.isEmpty {
+            configureIO()
+            if ready { refreshMenu() }
+        }
         problems.checkDeadlines()
         if cloud.state == .unknown { cloud.restore() }
         maintain()
@@ -539,7 +603,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func configureIO() {
-        io.configure(.init(paused: paused, ignoreRemote: preferences.bool(.ignoreRemote), denied: denied,
+        io.configure(.init(paused: preferences.bool(.paused), sessionPaused: !waitingFor.isEmpty,
+                           ignoreRemote: preferences.bool(.ignoreRemote), denied: denied,
                            suspendFullscreen: preferences.bool(.fullscreen)))
     }
 
@@ -556,7 +621,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func togglePause() {
-        preferences.set(!paused, .paused)
+        // An explicit Resume from the menu or drawer also recovers a missed unlock notification.
+        let shouldPause = !paused
+        waitingFor.removeAll()
+        preferences.set(shouldPause, .paused)
         configureIO()
         drawer?.updatePause()
         refreshMenu()
