@@ -56,15 +56,11 @@ The CLI ships inside the app:
 | macOS | `/Applications/Draupnir.app/Contents/Helpers/draupnir` |
 | Windows | `%LOCALAPPDATA%\Draupnir.Paste\current\draupnir.exe` |
 
-On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, replaces only an earlier link, and says when the folder is not on `PATH`. By hand, with the same rule:
+On macOS, choose **Install Command Line Tool** in Settings › General. It links the bundled CLI into `/usr/local/bin` when that folder exists and is writable, otherwise into `~/.local/bin`, never replaces a file or link that is already there, and says when the folder may not be on `PATH`. By hand:
 
 ```sh
 mkdir -p ~/.local/bin
-if [ -e ~/.local/bin/draupnir ] && [ ! -L ~/.local/bin/draupnir ]; then
-  echo "~/.local/bin/draupnir exists and is not a link; remove it first" >&2
-else
-  ln -sfn /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
-fi
+ln -s /Applications/Draupnir.app/Contents/Helpers/draupnir ~/.local/bin/draupnir
 ```
 
 On Windows, setup adds the stable `current` directory to your user `PATH` on first install, and uninstalling removes it; open a new terminal afterwards. Updates leave `PATH` alone, so a directory you removed stays removed; **Add CLI to PATH** in Settings › General adds it again. The portable build leaves `PATH` alone; add its `current` directory yourself.
