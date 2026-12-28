@@ -683,6 +683,66 @@ class MacSigningIdentity(unittest.TestCase):
         (self.root / "mac/Draupnir.entitlements").write_bytes(source.read_bytes())
         self.entitlements = release.expected_entitlements(self.team, self.bundle, self.root)
 
+    def test_publisher_and_notary_use_the_selected_keychain_only_for_release(self):
+        keychain = self.root / "signing test.keychain-db"
+        keychain.touch()
+        app = self.root / "Test.app"
+        identity = f"Developer ID Application: Example Maker ({self.team})"
+        for selected in (None, str(keychain)):
+            env = {"NOTARY_PROFILE": "publisher"}
+            if selected:
+                env["MAC_SIGNING_KEYCHAIN"] = selected
+            with self.subTest(selected=selected), patch.dict(os.environ, env, clear=True):
+                with patch.object(release, "run") as run:
+                    release.sign(app, identity)
+                    commands = [c.args for c in run.call_args_list if "--sign" in c.args]
+                    self.assertEqual([cmd[-1] for cmd in commands], release.signed_components(app))
+                    run.reset_mock()
+                    release.sign(app)
+                    for call in run.call_args_list:
+                        self.assertNotIn("--keychain", call.args)
+                with patch.object(subprocess, "run") as submit:
+                    submit.return_value = subprocess.CompletedProcess(
+                        [], 0, stdout='{"id":"test","status":"Accepted"}'
+                    )
+                    with patch("builtins.print"):
+                        release.notarize(self.root / "submit.zip")
+                    notary = submit.call_args.args[0]
+                    self.assertEqual(notary[notary.index("--keychain-profile") + 1], "publisher")
+                for command in [*commands, notary]:
+                    if selected:
+                        self.assertEqual(command[command.index("--keychain") + 1], selected)
+                    else:
+                        self.assertNotIn("--keychain", command)
+
+    def test_notary_rejection_fetches_log_before_keychain_cleanup(self):
+        keychain = self.root / "temporary.keychain-db"
+        keychain.touch()
+        submission = self.root / "submit.zip"
+        path = self.root / "notarization-log.json"
+        rejected = subprocess.CompletedProcess([], 1, stdout='{"id":"test","status":"Invalid"}')
+        for log in (subprocess.TimeoutExpired("notarytool", 60), subprocess.CompletedProcess([], 0, stdout=b"{}")):
+            with self.subTest(log=log), patch.dict(
+                os.environ, MAC_SIGNING_KEYCHAIN=str(keychain), NOTARY_PROFILE="publisher"
+            ), patch.object(subprocess, "run", side_effect=[rejected, log]) as run, patch("builtins.print"):
+                failure = "Could not save" if isinstance(log, Exception) else "Inspect"
+                with self.assertRaisesRegex(SystemExit, f"Notarization failed for test.*{failure}"):
+                    release.notarize(submission)
+                self.assertEqual(run.call_args.args[0], [
+                    "xcrun", "notarytool", "log", "test", "--keychain", str(keychain),
+                    "--keychain-profile", "publisher",
+                ])
+                if isinstance(log, Exception):
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(path.read_bytes(), b"{}")
+
+    def test_no_fallback_to_default_for_invalid_keychain(self):
+        for path in ("", "relative", str(self.root), str(self.root / "missing")):
+            with self.subTest(path=path), patch.dict(os.environ, MAC_SIGNING_KEYCHAIN=path):
+                with self.assertRaisesRegex(SystemExit, "MAC_SIGNING_KEYCHAIN"):
+                    release.signing_keychain_args()
+
     def test_team_comes_from_the_identity_name(self):
         identity = f"Developer ID Application: Example Maker ({self.team})"
         self.assertEqual(release.signing_team(identity), self.team)

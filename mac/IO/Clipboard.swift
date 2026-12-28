@@ -37,6 +37,8 @@ enum Clipboard {
 
     /// Content on the clipboard that Draupnir does not keep, such as an app's private format.
     struct Unsupported: Error {}
+    /// The provider advertised a supported representation but supplied no usable data.
+    struct Unavailable: Error {}
 
     struct Clip {
         let kind: String
@@ -90,7 +92,7 @@ enum Clipboard {
                       url.isFileURL, [nil, "", "localhost"].contains(url.host) else { return nil }
                 return url.path
             }
-            guard !paths.isEmpty else { throw Unsupported() }
+            guard !paths.isEmpty else { throw Unavailable() }
             return try Clip("file", paths.joined(separator: "\n"))
         }
         let text = item.string(forType: .string) ?? ""
@@ -117,6 +119,10 @@ enum Clipboard {
             if let data = item.data(forType: flavor), !data.isEmpty { return try Clip(kind, data: data) }
         }
         if item.types.isEmpty { return nil }
+        if images.contains(where: { item.types.contains($0.0) }) ||
+            item.types.contains(where: { [.string, .URL, .color].contains($0) }) {
+            throw Unavailable()
+        }
         throw Unsupported()
     }
 }

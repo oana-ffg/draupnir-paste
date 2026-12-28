@@ -1,6 +1,7 @@
 """Generate THIRD_PARTY_NOTICES.txt from the third-party code that ships in the apps.
 
 Sources, all pinned by the repository:
+- Rust standard library notices from the pinned toolchain (rust-toolchain.toml).
 - Rust crates compiled into the core and CLI for the shipped targets (Cargo.lock).
 - NuGet packages of the Windows app (its restore), and the SDK packs its publish output includes:
   the apphost and the Windows SDK projection. global.json pins the SDK, and so their versions.
@@ -12,7 +13,7 @@ Sources, all pinned by the repository:
 Licence texts come from the packages. UPSTREAM lists the few packages that ship none, with the
 file from their source repository at the packaged commit, checked by SHA-256.
 
-Run mac/sparkle.sh first. Needs cargo, git, the .NET SDK and network access.
+Install rust-src and the targets in TARGETS, then run mac/sparkle.sh. Needs cargo, git, the .NET SDK and network access.
 
 --check-publish runs after windows/pack.ps1 and needs none of that. It checks that the committed
 notices cover every file of the publish folder and every crate visible in Velopack's programs.
@@ -33,6 +34,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 
 NOTICES = Path("THIRD_PARTY_NOTICES.txt")
@@ -57,9 +59,6 @@ VELOPACK_REPOSITORY = "https://github.com/velopack/velopack"
 VELOPACK_COMMIT = "92d6a1c91716729d449034df5c50307dcce39493"
 # The programs vpk copies into a win-x64 release: Setup.exe, Update.exe and the execution stub.
 VELOPACK_PROGRAMS = ("setup_x64.exe", "update_x64.exe", "stub_x64.exe")
-# Crates of Rust's standard library. Velopack builds it from source, so their paths show up in its
-# programs. Rust's own notices are not covered yet (docs/releases.md, "Third-party notices").
-RUST_STD = {"rustc-demangle"}
 DOTNET = "https://raw.githubusercontent.com/dotnet/dotnet/d203efbcc95e6e682202de9bfe890a1bfd20a3f9/LICENSE.TXT"
 DOTNET_SHA256 = "ae48df11a335dc1a615f4f938b69cba73bcf4485c4f97af49b38efb0f216353b"
 VELOPACK = f"https://raw.githubusercontent.com/velopack/velopack/{VELOPACK_COMMIT}/LICENSE"
@@ -297,6 +296,8 @@ def crates():
     for target, platform in TARGETS.items():
         add_crates(components, packages, platform, "--workspace", "--target", target)
     velopack_crates(components)
+    rust_library(components)
+    velopack_standard_library(components)
     components = list(components.values())
     return components + [webview2(components)]
 
@@ -369,6 +370,122 @@ def nuget():
     # vpk is not restored with the app; it supplies the shipped Setup.exe and Update.exe.
     components.append(nuget_component("vpk", tool, "MIT", None))
     return components
+
+
+class LibraryNotices(HTMLParser):
+    """Preserve text, including collapsed licences and external link destinations."""
+
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self.href = dict(attrs).get("href")
+        elif tag in {"p", "h1", "h2", "h3", "pre", "summary", "li", "br"}:
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.href and not self.href.startswith("#") and self.parts[-1] != self.href:
+            self.parts.append(f" ({self.href})")
+
+    def text(self):
+        return re.sub(r"\n{3,}", "\n\n", normalize("".join(self.parts).encode()))
+
+
+def standard_dependencies(root, library, components):
+    """Match installed target rlibs to the compiler's vendored, locked sources."""
+    packages = tomllib.loads((library / "Cargo.lock").read_text())["package"]
+    index = {}
+    for package in packages:
+        index.setdefault(package["name"].replace("-", "_"), []).append(package)
+    for target, platform in TARGETS.items():
+        binaries = root / "lib/rustlib" / target / "lib"
+        names = {path.name[3:].split("-")[0] for path in binaries.glob("lib*.rlib")}
+        if "std" not in names:
+            fail(f"install the pinned standard library with rustup target add {target}")
+        for crate in sorted(names):
+            if len(index.get(crate, [])) != 1:
+                fail(f"no unique Rust library lock entry for {crate} on {target}")
+            package = index[crate][0]
+            if "source" not in package:
+                continue  # Rust workspace code covered by the in-tree notices
+            key = name, version = package["name"], package["version"]
+            if key not in components:
+                directory = library / "vendor" / f"{name}-{version}"
+                meta = tomllib.loads((directory / "Cargo.toml").read_text())["package"]
+                texts = read_texts(directory, license_names(directory))
+                if not texts or (meta["name"], meta["version"]) != key:
+                    fail(f"missing licence or incorrect source for {name} {version}")
+                components[key] = Component(name, version, meta.get("license", ""), texts=texts)
+            components[key].platforms.add(platform)
+
+
+def rust_library(components):
+    version = tomllib.loads(Path("rust-toolchain.toml").read_text())["toolchain"]["channel"]
+    actual = subprocess.check_output(["rustc", "--version"], text=True).split()[1]
+    if actual != version:
+        fail(f"Rust {actual} is active, expected {version} for standard library notices")
+    root = Path(subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip())
+    library = root / "lib/rustlib/src/rust/library"
+    if not (library / "Cargo.lock").is_file():
+        fail("install the pinned Rust sources with rustup component add rust-src")
+    standard_dependencies(root, library, components)
+    docs = root / "share/doc/rust"
+    source = docs / "COPYRIGHT-library.html"
+    # The HTML dependency list includes tools and misses linked crates. Use
+    # only its in-tree section, with the actual dependencies collected above.
+    html = source.read_text("utf-8")
+    start = html.index('<h2 id="short-version">')
+    end = html.index('<h2 id="out-of-tree-dependencies">', start)
+    parser = LibraryNotices()
+    parser.feed(html[start:end])
+    parser.close()
+    texts = [(source.name, parser.text())]
+    texts += read_texts(docs / "licenses", ["MIT.txt", "Apache-2.0.txt", "Unicode-3.0.txt", "BSD-2-Clause.txt"])
+    texts += read_texts(library / "backtrace", license_names(library / "backtrace"))
+    components["rust-std", version] = Component("rust-std", version, "", set(TARGETS.values()), texts)
+    builtins = library / "compiler-builtins"
+    for folder, directory in [("compiler-builtins", builtins), ("libm", builtins / "libm")]:
+        meta = tomllib.loads((builtins / folder / "Cargo.toml").read_text())["package"]
+        key = meta["name"], meta["version"]
+        components[key] = Component(*key, meta["license"], set(TARGETS.values()), read_texts(directory, ["LICENSE.txt"]))
+
+
+# vpk builds its own std. Its binaries can contain different versions from
+# both the Velopack lock file and our toolchain. Pin the fallback licence sources.
+VELOPACK_STD = {
+    "1.2.161": {
+        ("rustc-demangle", "0.1.28"): (
+            "1fd8a3e2a25e6cb5a75cf7806dc0c421cfd94465",
+            "378f5840b258e2779c39418f3f2d7b2ba96f1c7917dd6be0713f88305dbda397",
+        ),
+        ("hashbrown", "0.17.1"): (
+            "c62a63a61b7caf2de8f9ecb7b06a66b0ab6bdf3d",
+            "ff8f68cb076caf8cefe7a6430d4ac086ce6af2ca8ce2c4e5a2004d4552ef52a2",
+        ),
+    },
+}
+
+
+def velopack_standard_library(components):
+    version = vpk_version()
+    if version not in VELOPACK_STD:
+        fail(f"review the standard library crates in Velopack {version}")
+    for key, (commit, mit_digest) in VELOPACK_STD[version].items():
+        if key not in components:
+            url = f"https://raw.githubusercontent.com/rust-lang/{key[0]}/{commit}/"
+            apache_digest = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+            texts = [
+                ("LICENSE-APACHE", normalize(download(url + "LICENSE-APACHE", apache_digest))),
+                ("LICENSE-MIT", normalize(download(url + "LICENSE-MIT", mit_digest))),
+            ]
+            components[key] = Component(*key, "MIT OR Apache-2.0", texts=texts)
+        components[key].platforms.add(WINDOWS)
 
 
 def sparkle():
@@ -464,7 +581,7 @@ def publish_problems(publish, vendor, notices):
             continue
         for name, version in sorted(set(CRATE_PATH.findall(path.read_bytes()))):
             crate = (name.decode(), version.decode())
-            if crate not in listed and crate[0] not in RUST_STD:
+            if crate not in listed:
                 problems.append(f"Velopack's {program} contains crate {crate[0]} {crate[1]}, which is not listed")
     return problems
 

@@ -559,6 +559,21 @@ struct IOTests {
             try result?.get()
             try check(board.string(forType: .string) == text && board.types?.contains(.concealed) == true)
         }
+        // Model a remote overlay with a second private pasteboard. On return
+        // the transaction, not just its generation number, must still match.
+        let overlay = Self.board()
+        let hidden = try Paste.copy(PasteContent(["kind": "text", "text": "hidden"]), concealed: true, to: board)
+        var tracked: ConcealedCopy? = .init(transaction: hidden.transaction, generation: hidden.generation, expires: .now + 60)
+        if overlay.changeCount == hidden.generation { overlay.clearContents() }
+        try check(try Paste.withdraw(&tracked, from: overlay) == nil)
+        try check(tracked?.expires == .distantPast)
+        try check(try Paste.withdraw(&tracked, from: board) != nil)
+        try check(tracked == nil && board.pasteboardItems?.isEmpty == true)
+        let reused = try Paste.copy(PasteContent(["kind": "text", "text": "different"]), concealed: true, to: board)
+        tracked = .init(transaction: hidden.transaction, generation: reused.generation, expires: .distantPast)
+        try check(try Paste.withdraw(&tracked, from: board) == nil)
+        try check(tracked == nil && board.string(forType: .string) == "different")
+
         // Cleared when its time is up.
         try copy("expires")
         let until = Date.now + 5
@@ -934,7 +949,7 @@ struct IOTests {
             if lock.withLock({ holdOCR }) { ocrStarted.signal(); ocrGate.wait() }
             if ocrFails { throw OCR.Failed() }
             return "recognised"
-        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150), remoteTimeout: .milliseconds(400)) { event in
+        }, budget: largest.data.count + 100, remoteDelay: .milliseconds(150)) { event in
             lock.withLock { events.append(event) }
         }
         queue.sync {
@@ -959,7 +974,7 @@ struct IOTests {
         }
         func requests(_ count: Int, line: Int = #line) throws -> [[String: Any]] {
             try take(count, line: line).map {
-                guard case .captured(let request) = $0 else { throw Check(line: line) }
+                guard case .captured(let request, _) = $0 else { throw Check(line: line) }
                 return request
             }
         }
@@ -971,7 +986,7 @@ struct IOTests {
         let first = try take(4)
         guard case .access(.allowed) = first[0] else { throw Check(line: #line) }
         let ordered = try first.dropFirst().map { event -> [String: Any] in
-            guard case .captured(let request) = event else { throw Check(line: #line) }
+            guard case .captured(let request, _) = event else { throw Check(line: #line) }
             return request
         }
         try check(ordered.map { $0["text"] as? String } == ["one", "two", "three"])
@@ -1013,7 +1028,7 @@ struct IOTests {
         // With exclusions set, a copy no app can be named for is not kept, and that is reported.
         front = .init(bundle: nil, name: nil)
         try copy(text("unknown app"))
-        guard case .skipped(.unknownOrigin) = try take(1)[0] else { throw Check(line: #line) }
+        guard case .skipped(.unknownOrigin, nil) = try take(1)[0] else { throw Check(line: #line) }
         try copy(text("named by its marker", [("org.nspasteboard.source", Data("com.example.helper".utf8))]))
         try check(try requests(1)[0]["text"] as? String == "named by its marker")
         front = editor
@@ -1031,14 +1046,19 @@ struct IOTests {
         fullscreen = false
         try copy(text("phone, then full screen", [("com.apple.is-remote-clipboard", Data())]))
         fullscreen = true
-        _ = try take(0)
+        let paused = try take(2)
+        guard case .pending(let interrupted) = paused[0], case .interrupted(interrupted) = paused[1]
+        else { throw Check(line: #line) }
         fullscreen = false
         queue.sync { watcher.options.suspendFullscreen = false }
 
         // Universal Clipboard: two quick copies keep the latest.
         try copy(text("phone one", [("com.apple.is-remote-clipboard", Data())]))
         try copy(text("phone two", [("com.apple.is-remote-clipboard", Data())]))
-        let remote = try requests(1)[0]
+        let burst = try take(4)
+        guard case .pending(let first) = burst[0], case .cancelled(first) = burst[1],
+              case .pending(let second) = burst[2], case .captured(let remote, second) = burst[3],
+              first != second else { throw Check(line: #line) }
         try check(remote["text"] as? String == "phone two" && remote["remote"] as? Bool == true
                   && remote["source"] as? String == "Universal Clipboard")
 
@@ -1047,7 +1067,7 @@ struct IOTests {
         let local = Provider("local late", needsMain: true)
         try lazy(board, local)
         queue.sync { watcher.poll() }
-        guard case .skipped(.localTimeout) = try lock.withLock({ () throws -> ClipboardWatcher.Event in
+        guard case .skipped(.localTimeout, nil) = try lock.withLock({ () throws -> ClipboardWatcher.Event in
             guard events.count == 1 else { throw Check(line: #line) }
             return events.removeFirst()
         }) else { throw Check(line: #line) }
@@ -1055,22 +1075,81 @@ struct IOTests {
         while !local.finished && Date.now < limit { _ = RunLoop.main.run(mode: .default, before: limit) }
         try check(local.finished)
 
-        // A transfer that stalls (here: a provider waiting for the main thread,
-        // which this test keeps busy) is given up after a hard limit and
-        // reported. Local copies are kept meanwhile; the late result is dropped.
+        // A delayed provider must not lose a still-current copy after three seconds.
         let phone = Provider("phone, late", needsMain: true), remoteItem = NSPasteboardItem()
         try check(remoteItem.setDataProvider(phone, forTypes: [.string]) && remoteItem.setData(Data(), forType: .remote))
         board.clearContents()
         try check(board.writeObjects([remoteItem]))
         queue.sync { watcher.poll() }
-        guard case .skipped(.remoteTimeout) = try take(1)[0] else { throw Check(line: #line) }
-        RunLoop.main.run(until: .now + 0.5) // The stalled read now gets its answer, too late.
+        guard case .pending(let delayed) = try take(1)[0] else { throw Check(line: #line) }
+        Thread.sleep(forTimeInterval: 3.2)
+        RunLoop.main.run(until: .now + 0.5)
+        guard case .captured(let late, delayed) = try take(1)[0] else { throw Check(line: #line) }
+        try check(phone.requests > 0 && late["text"] as? String == "phone, late")
+
+        // A real promise is blocked waiting for the main thread. The local
+        // reader must deliver a newer local write before we unblock it.
+        let waiting = Provider("stale", needsMain: true), promised = NSPasteboardItem()
+        let started = DispatchSemaphore(value: 0)
+        waiting.onRequest = { started.signal() }
+        try check(promised.setDataProvider(waiting, forTypes: [.string]) && promised.setData(Data(), forType: .remote))
+        board.clearContents()
+        try check(board.writeObjects([promised]))
+        queue.sync { watcher.poll() }
+        try check(started.wait(timeout: .now() + 3) == .success)
+        try copy(text("wins during read"))
+        let concurrent = try take(3)
+        guard case .pending(let blocked) = concurrent[0], case .cancelled(blocked) = concurrent[1],
+              case .captured(let winner, nil) = concurrent[2] else { throw Check(line: #line) }
+        try check(!waiting.finished && winner["text"] as? String == "wins during read")
+        RunLoop.main.run(until: .now + 0.5)
+        try check(waiting.finished)
         _ = try take(0)
-        try check(phone.requests > 0)
+
+        // Empty data for an advertised image is different from an unknown type.
+        try copy([[("public.png", Data()), ("com.apple.is-remote-clipboard", Data())]])
+        let failed = try take(2)
+        guard case .pending(let missing) = failed[0], case .skipped(.remoteUnavailable, missing) = failed[1]
+        else { throw Check(line: #line) }
+        try copy([[("public.png", Data())]])
+        guard case .skipped(.unreadable, nil) = try take(1)[0] else { throw Check(line: #line) }
         try copy(text("local meanwhile"))
         try check(try requests(1)[0]["text"] as? String == "local meanwhile")
-        try copy(text("phone three", [("com.apple.is-remote-clipboard", Data())]))
-        try check(try requests(1)[0]["text"] as? String == "phone three")
+
+        // A remote generation can roll back to the exact previous copy.
+        let previous = board.changeCount
+        try copy(text("remote", [("com.apple.is-remote-clipboard", Data())]))
+        queue.sync { watcher.poll(previous) }
+        let rollback = try take(2)
+        guard case .pending(let lost) = rollback[0], case .skipped(.remoteUnavailable, lost) = rollback[1]
+        else { throw Check(line: #line) }
+
+        // Even a generation only seen during Secure Input must not make
+        // the previous excluded copy look new. A fresh local write still wins.
+        front = vault
+        try copy(text("excluded"))
+        front = editor
+        secure = true
+        queue.sync { watcher.poll(board.changeCount + 10) }
+        secure = false
+        queue.sync { watcher.poll() }
+        _ = try take(0)
+        queue.sync { watcher.options.paused = true; watcher.poll(board.changeCount + 10); watcher.options.paused = false }
+        try copy(text("new local"))
+        try check(try requests(1)[0]["text"] as? String == "new local")
+
+        // A copy seen during a locked session is never read, even after
+        // unlock. The drawer gets a notice without a history entry.
+        let locked = Provider("locked")
+        try lazy(board, locked)
+        queue.sync {
+            watcher.options.sessionPaused = true
+            watcher.poll()
+            watcher.options.sessionPaused = false
+            watcher.poll()
+        }
+        guard case .missedDuringLock = try take(1)[0] else { throw Check(line: #line) }
+        try check(locked.requests == 0)
 
         // A paste never hides a copy the watcher had not seen yet: it is captured
         // before the paste replaces it, and once only.
@@ -1092,7 +1171,10 @@ struct IOTests {
         try write(board, text("phone, pasted over", [("com.apple.is-remote-clipboard", Data())]))
         queue.sync { watcher.poll() }
         try paste()
-        try check(try requests(1)[0]["text"] as? String == "phone, pasted over")
+        let restored = try take(2)
+        guard case .pending(let original) = restored[0], case .captured(let request, original) = restored[1]
+        else { throw Check(line: #line) }
+        try check(request["text"] as? String == "phone, pasted over")
 
         // Images: stored formats, a preview, OCR, and Private when OCR fails.
         for format in formats {
@@ -1117,9 +1199,9 @@ struct IOTests {
         lock.withLock { holdOCR = false }
         ocrGate.signal()
         let queued = try take(4)
-        guard case .skipped(.backlog) = queued[0] else { throw Check(line: #line) }
+        guard case .skipped(.backlog, nil) = queued[0] else { throw Check(line: #line) }
         let saved = try queued.dropFirst().map { event -> [String: Any] in
-            guard case .captured(let request) = event else { throw Check(line: #line) }
+            guard case .captured(let request, _) = event else { throw Check(line: #line) }
             return request
         }
         try check(saved.map { $0["kind"] as? String } == [largest.kind, "text", "text"])
@@ -1142,7 +1224,7 @@ struct IOTests {
 
         // Content Draupnir does not read is reported; an empty clipboard is not.
         try copy([[("com.example.private-format", Data([1, 2, 3]))]])
-        guard case .skipped(.unsupported) = try take(1)[0] else { throw Check(line: #line) }
+        guard case .skipped(.unsupported, nil) = try take(1)[0] else { throw Check(line: #line) }
         board.clearContents()
         queue.sync { watcher.poll() }
         _ = try take(0)
@@ -1315,14 +1397,15 @@ struct IOTests {
         let board = board(), queue = DispatchQueue(label: "test.remote")
         var secure = false, tasks: [() -> Void] = [], timers: [() -> Void] = []
         let lock = NSLock()
-        var delivered = 0, timeouts = 0, unknown = 0
+        var delivered = 0, cancellations = 0, interruptions = 0, unknown = 0
         let watcher = ClipboardWatcher(board: board, queue: queue, origin: { .init(bundle: nil, name: nil) },
             fullscreen: { false }, secureInput: { secure }, access: { _ in .allowed }, ocr: { _ in "" },
             schedule: { _, task in timers.append(task) }, transferRead: { tasks.append($0) }) { event in
             lock.withLock {
                 if case .captured = event { delivered += 1 }
-                if case .skipped(.remoteTimeout) = event { timeouts += 1 }
-                if case .skipped(.unknownOrigin) = event { unknown += 1 }
+                if case .cancelled = event { cancellations += 1 }
+                if case .interrupted = event { interruptions += 1 }
+                if case .skipped(.unknownOrigin, nil) = event { unknown += 1 }
             }
         }
         queue.sync { watcher.options.paused = false; watcher.poll() }
@@ -1336,6 +1419,10 @@ struct IOTests {
         tasks.removeFirst()()
         queue.sync {}
         queue.sync { secure = false }
+        try remote("temporary pause")
+        queue.sync { secure = true; watcher.poll(); secure = false }
+        tasks.removeFirst()()
+        queue.sync {}
         try remote("second")
         // A newer local provider must not be touched by an old remote read.
         let newer = Provider("local")
@@ -1343,30 +1430,33 @@ struct IOTests {
         tasks.removeFirst()()
         queue.sync {}
         try check(newer.requests == 0)
+        // Stalled work cannot queue unlimited readers or hold up a local copy.
         try remote("stalled")
-        queue.sync { timers.removeLast()() }
         try remote("also waiting")
-        queue.sync { timers.removeLast()() }
-        try check(lock.withLock { timeouts == 2 })
+        try check(tasks.count == 1 && timers.isEmpty)
+        try write(board, [[("public.utf8-plain-text", text("local"))]])
+        queue.sync { watcher.poll() }
         try remote("superseded by copy")
-        queue.sync { watcher.own(board.clearContents()); timers.removeLast()() }
-        let afterCopy = lock.withLock { timeouts }
+        queue.sync { watcher.own(board.clearContents()) }
         try remote("superseded by paste")
-        queue.sync {
-            watcher.pasting { change in change(.own(board.clearContents())) }
-            timers.removeLast()()
-        }
+        queue.sync { watcher.pasting { change in change(.own(board.clearContents())) } }
+        try remote("keep newest")
+        tasks.removeFirst()()
+        queue.sync {}
+        try check(tasks.count == 1)
+        tasks.removeFirst()()
+        queue.sync {}
+        try remote("paused")
+        queue.sync { watcher.options.paused = true; watcher.options.paused = false }
+        tasks.removeFirst()()
         queue.sync {
             watcher.options.denied = ["test.denied"]
             board.clearContents()
             watcher.poll()
         }
-        try check(lock.withLock { unknown == 0 })
-        try check(afterCopy == 2)
-        try check(lock.withLock { timeouts == 2 })
-        tasks.removeFirst()()
-        queue.sync {}
-        try check(watcher.drain(within: .seconds(2)) && lock.withLock { delivered == 0 })
+        try check(tasks.isEmpty && timers.isEmpty)
+        try check(watcher.drain(within: .seconds(2)))
+        try check(lock.withLock { unknown == 0 && delivered == 3 && cancellations == 6 && interruptions == 1 })
     }
 
     private static func auditTests() throws {

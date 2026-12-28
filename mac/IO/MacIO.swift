@@ -2,7 +2,7 @@ import AppKit
 import Carbon
 
 /// The Mac side of Draupnir's clipboard: capture, paste, copy and the agent
-/// socket. Every access to the pasteboard happens on one queue.
+/// socket. The board queue serializes paste transactions and capture decisions.
 final class MacIO {
     /// The general pasteboard, except in the footprint probe.
     private let board: NSPasteboard
@@ -59,7 +59,11 @@ final class MacIO {
     }
 
     func configure(_ options: ClipboardWatcher.Options) {
-        boardQueue.async { self.watcher.options = options }
+        boardQueue.async {
+            // Account for changes during sleep before allowing capture again.
+            if self.watcher.options.sessionPaused && !options.sessionPaused { self.watcher.poll() }
+            self.watcher.options = options
+        }
     }
 
     /// Answer agents on the socket in the locked data directory.
@@ -76,7 +80,16 @@ final class MacIO {
     func startCapture() {
         let timer = DispatchSource.makeTimerSource(queue: boardQueue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(240), leeway: .milliseconds(30))
-        timer.setEventHandler { [weak self] in autoreleasepool { self?.watcher.poll() } }
+        timer.setEventHandler { [weak self] in
+            autoreleasepool {
+                guard let self else { return }
+                let count = self.board.changeCount
+                self.watcher.poll(count)
+                if let copy = self.concealedCopy, copy.generation == count, copy.expires <= Date() {
+                    self.clearConcealedCopy()
+                }
+            }
+        }
         self.timer = timer
         timer.resume()
     }
@@ -101,13 +114,16 @@ final class MacIO {
         }
     }
 
-    /// Clear Draupnir's concealed copy now if it is still on the clipboard:
-    /// when the screen locks or the Mac sleeps. Returns false when a paste in
+    /// Suspend capture and withdraw Draupnir's concealed copy when the screen
+    /// locks or the Mac sleeps. Returns false when a paste in
     /// progress delayed it; it then happens as soon as that paste ends.
     @discardableResult
     func clearConcealed() -> Bool {
         endSession()
-        return onBoard(within: .seconds(3)) { self.clearConcealedCopy() }
+        return onBoard(within: .seconds(3)) {
+            self.watcher.options.sessionPaused = true
+            self.clearConcealedCopy()
+        }
     }
 
     func resume(newSession: Bool) {
@@ -131,11 +147,18 @@ final class MacIO {
         return done.wait(timeout: .now() + limit) == .success
     }
 
+    private var cleanupFailed = false {
+        didSet { if cleanupFailed != oldValue { capture(.cleanupFailed(cleanupFailed)) } }
+    }
+
     /// Call on the pasteboard queue.
     private func clearConcealedCopy() {
-        defer { concealedCopy = nil }
-        guard let copy = concealedCopy, let cleared = Paste.clear(board, ifStill: copy.generation) else { return }
-        watcher.own(cleared)
+        do {
+            if let cleared = try Paste.withdraw(&concealedCopy, from: board) { watcher.own(cleared) }
+            if concealedCopy == nil { cleanupFailed = false }
+        } catch {
+            cleanupFailed = true
+        }
     }
 
     func target() -> String? { PasteTarget.current()?.name }
@@ -203,6 +226,7 @@ final class MacIO {
                 guard valid(), until > Date() else { throw Paste.Abort(.expired, "The copy expired.") }
                 let copied = try Paste.copy(content, concealed: concealed, to: self.board)
                 self.watcher.own(copied.generation)
+                self.cleanupFailed = false
                 guard concealed else { return }
                 self.concealedCopy = ConcealedCopy(transaction: copied.transaction, generation: copied.generation,
                                                    expires: until)

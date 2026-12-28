@@ -578,10 +578,23 @@ def signed_components(app):
     ]
 
 
+def signing_keychain_args():
+    """Restrict the publisher identity and notary profile to the same optional keychain."""
+    path = os.environ.get("MAC_SIGNING_KEYCHAIN")
+    if path is None:
+        return []
+    require(
+        Path(path).is_absolute() and Path(path).is_file(),
+        "MAC_SIGNING_KEYCHAIN must point to an existing keychain by absolute path",
+    )
+    return ["--keychain", path]
+
+
 def sign(app, identity="-", entitlements=None):
     command = ["codesign", "--force", "--sign", identity]
     if identity != "-":
         command.extend(["--options", "runtime", "--timestamp"])
+        command.extend(signing_keychain_args())
     *nested, _ = signed_components(app)
     for component in nested:
         run(*command, component)
@@ -759,7 +772,9 @@ def provision(app, team, bundle, work):
 def notarize(submission):
     """Submit and wait. Report the submission ID even when Apple rejects the build."""
     command = ["xcrun", "notarytool", "submit", submission, "--wait"]
-    command += ["--keychain-profile", os.environ["NOTARY_PROFILE"], "--output-format", "json"]
+    keychain = signing_keychain_args()
+    credentials = [*keychain, "--keychain-profile", os.environ["NOTARY_PROFILE"]]
+    command += [*credentials, "--output-format", "json"]
     result = subprocess.run(command, check=False, capture_output=True, text=True)
     try:
         reply = json.loads(result.stdout)
@@ -768,11 +783,27 @@ def notarize(submission):
             f"notarytool exited {result.returncode}: {result.stderr.strip()}"
         ) from None
     print(f"Notarization submission {reply.get('id')}: {reply.get('status')}")
-    require(
-        result.returncode == 0 and reply.get("status") == "Accepted",
-        f"Notarization failed. Inspect: xcrun notarytool log {reply.get('id')} "
-        '--keychain-profile "$NOTARY_PROFILE"',
-    )
+    if result.returncode == 0 and reply.get("status") == "Accepted":
+        return
+    identifier = reply.get("id")
+    require(identifier, "Notarization failed without a submission ID")
+    if not keychain:
+        raise SystemExit(
+            f'Notarization failed. Inspect: xcrun notarytool log {identifier} '
+            '--keychain-profile "$NOTARY_PROFILE"'
+        )
+    # A temporary keychain may be destroyed as soon as the draft command exits.
+    log = submission.with_name("notarization-log.json")
+    try:
+        diagnostic = subprocess.run(
+            ["xcrun", "notarytool", "log", identifier, *credentials],
+            capture_output=True, timeout=60, check=True,
+        )
+        with log.open("xb") as file:
+            file.write(diagnostic.stdout)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(f"Notarization failed for {identifier}. Could not save the log: {error}") from None
+    raise SystemExit(f"Notarization failed for {identifier}. Inspect {log}")
 
 
 def sign_and_notarize(app, identity, team, bundle, entitlements, work):

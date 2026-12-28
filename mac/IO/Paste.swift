@@ -306,6 +306,23 @@ enum Paste {
         return Copied(generation: count, transaction: written.transaction)
     }
 
+    /// A remote copy may temporarily hide an expired or withdrawn generation.
+    /// Keep its original identity for the next poll. Never clear a reused count.
+    static func withdraw(_ tracked: inout ConcealedCopy?, from board: NSPasteboard) throws -> Int? {
+        guard let copy = tracked else { return nil }
+        tracked?.expires = .distantPast
+        guard board.changeCount == copy.generation else { return nil }
+        let owned = try ClipboardSnapshot.owns(copy, on: board)
+        guard board.changeCount == copy.generation else { return nil }
+        guard owned else {
+            tracked = nil
+            return nil
+        }
+        guard let cleared = clear(board, ifStill: copy.generation) else { return nil }
+        tracked = nil
+        return cleared
+    }
+
     /// Clear concealed content that is still the clipboard's current contents.
     /// Returns the new change count when it cleared.
     static func clear(_ board: NSPasteboard, ifStill count: Int) -> Int? {

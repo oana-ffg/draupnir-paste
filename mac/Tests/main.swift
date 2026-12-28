@@ -463,6 +463,55 @@ func verifyDrawer(_ workspace: URL) throws {
         try bitmap.representation(using: .png, properties: [:])?.write(to: workspace.appending(path: "drawer.png"))
     }
 
+    // A transfer notice stays separate from history and follows only its own save.
+    let old = ClipboardWatcher.Transfer(), latest = ClipboardWatcher.Transfer()
+    app.captureChanged(.pending(old))
+    app.captureChanged(.pending(latest))
+    app.captureChanged(.cancelled(old))
+    app.dismissTransferFailure()
+    drawer.updateTransfer()
+    content.layoutSubtreeIfNeeded()
+    func visibleNotice() -> Bool {
+        content.layoutSubtreeIfNeeded()
+        return descendants(content).compactMap { $0 as? NSTextField }.contains {
+            $0.stringValue == app.transferNotice && !$0.isHiddenOrHasHiddenAncestor &&
+                $0.visibleRect.width >= $0.intrinsicContentSize.width
+        }
+    }
+    try expect(app.transferPending && drawer.frame.height > 324 && visibleNotice())
+    try expect(app.profile.preferences.captureEvents.isEmpty)
+    try expect(cards().count == page.count && drawer.clip(numbered: 1)?.string("id") == "c1")
+    app.captureChanged(.skipped(.remoteUnavailable, latest))
+    drawer.updateTransfer()
+    try expect(!app.transferPending && app.transferNotice != nil && visibleNotice())
+    try expect(drawer.frame.height > 324 && drawer.clip(numbered: 1)?.string("id") == "c1")
+    app.dismissTransferFailure()
+    drawer.updateTransfer()
+    try expect(drawer.frame.height == 324 && app.transferNotice == nil)
+    let prior = app.profile.preferences.captureEvents.count
+    app.captureChanged(.pending(old))
+    app.captureChanged(.interrupted(old))
+    try expect(!app.transferPending && app.transferNotice != nil && app.profile.preferences.captureEvents.count == prior)
+    app.dismissTransferFailure()
+    app.captureChanged(.missedDuringLock)
+    try expect(app.transferNotice != nil && app.profile.preferences.captureEvents.count == prior)
+    app.captureChanged(.cleanupFailed(true))
+    try expect(app.problems.entries[.cleanup] != nil)
+    app.captureChanged(.cleanupFailed(false))
+    try expect(app.problems.entries[.cleanup] == nil)
+    for _ in 0..<33 {
+        app.captureChanged(.skipped(.unreadable))
+    }
+    app.captureChanged(.pending(latest))
+    app.captured(.failure(CoreError(.invalid, "private fixture")), transfer: latest)
+    let diagnostics = app.profile.preferences.captureEvents
+    try expect(diagnostics.count == 32 && diagnostics.last?.string("code") == "save.invalid")
+    try expect(diagnostics.last?["time"] is Date && diagnostics.last?["elapsedMs"] != nil)
+    try expect(!String(describing: diagnostics).contains("private fixture") && app.transferNotice != nil)
+    app.captureChanged(.pending(old))
+    app.captured(.success(["class": "ordinary"]), transfer: old)
+    try expect(!app.transferPending && app.transferNotice == nil)
+
     // The selection follows the clip when the list changes; ⌘N is the number on the card.
     func press(_ keyCode: UInt16) throws {
         guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
