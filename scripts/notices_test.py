@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import notices
 from notices import WINDOWS, Component
@@ -20,12 +21,67 @@ SHIPPED = [
     component("Microsoft.Windows.SDK.NET.Ref", "10.0.1", WINDOWS),
     component("Microsoft.NETCore.App.Host.win-x64", "10.0.12", WINDOWS),
     component("TesseractOCR.Languages.English", "1.0.0", WINDOWS),
+    component("rustc-demangle", "0.1.28", WINDOWS),
     component("zip", "8.6.0", WINDOWS),
     component("serde", "1.0.0", "macOS", "iOS", WINDOWS),
 ]
 
 
+class RustLibrary(unittest.TestCase):
+    def test_compiler_must_match_the_pin(self):
+        with patch.object(notices.subprocess, "check_output", return_value="rustc 0.0.0"):
+            with self.assertRaisesRegex(SystemExit, "expected"):
+                notices.rust_library({})
+
+    def test_velopack_versions_are_independent_of_the_app_toolchain(self):
+        newer = component("rustc-demangle", "0.1.29", "macOS")
+        components = {(newer.name, newer.version): newer}
+        with patch.object(notices, "vpk_version", return_value="1.2.161"), patch.object(
+            notices, "download", return_value=b"licence"
+        ):
+            notices.velopack_standard_library(components)
+        self.assertEqual(newer.platforms, {"macOS"})
+        for key in [("rustc-demangle", "0.1.28"), ("hashbrown", "0.17.1")]:
+            self.assertEqual(components[key].platforms, {WINDOWS})
+            self.assertEqual(len(components[key].texts), 2)
+
+    def test_uses_target_libraries_and_rejects_unknown_crates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            library = root / "library"
+            package = library / "vendor/example-crate-1.0"
+            package.mkdir(parents=True)
+            meta = 'name = "example-crate"\nversion = "1.0"'
+            (package / "Cargo.toml").write_text("[package]\n" + meta)
+            (package / "LICENSE").write_text("Example licence")
+            (library / "Cargo.lock").write_text(
+                '[[package]]\nname = "std"\nversion = "0.0.0"\n[[package]]\nsource = "registry"\n' + meta
+            )
+            for target, platform in notices.TARGETS.items():
+                binaries = root / "lib/rustlib" / target / "lib"
+                binaries.mkdir(parents=True)
+                (binaries / "libstd-123.rlib").touch()
+                if platform != WINDOWS:
+                    (binaries / "libexample_crate-123.rlib").touch()
+            components = {}
+            notices.standard_dependencies(root, library, components)
+            included = components["example-crate", "1.0"]
+            self.assertEqual(included.platforms, {"macOS", "iOS"})
+            self.assertEqual(included.texts, [("LICENSE", "Example licence")])
+            (binaries / "libunknown-123.rlib").touch()
+            with self.assertRaisesRegex(SystemExit, "unknown"):
+                notices.standard_dependencies(root, library, components)
+
+
 class Index(unittest.TestCase):
+    def test_library_notices_preserve_hidden_licences_entities_and_links(self):
+        parser = notices.LibraryNotices()
+        parser.feed('<details><summary>Notice</summary><pre>A &amp; B\n  C &lt;D&gt;</pre></details>'
+                    '<p><a href="https://example.org/">Licence</a></p>')
+        parser.close()
+        self.assertIn("A & B\n  C <D>", parser.text())
+        self.assertIn("Licence (https://example.org/)", parser.text())
+
     def test_lists_components_shipped_on_windows(self):
         rendered = notices.render([*SHIPPED, component("Sparkle", "2.10.1", "macOS")])
         listed = notices.listed_components(rendered)
@@ -144,6 +200,10 @@ class Publish(unittest.TestCase):
         for program in notices.VELOPACK_PROGRAMS:
             self.assert_problem(problems, f"{program} contains crate zip 8.6.0")
         self.assertFalse(any("rustc-demangle" in p for p in problems), problems)
+
+    def test_velopack_standard_library_crate_needs_the_exact_version(self):
+        wrong = self.without("rustc-demangle") + [component("rustc-demangle", "0.1.27", WINDOWS)]
+        self.assert_problem(self.problems(wrong), "contains crate rustc-demangle 0.1.28")
 
     def test_missing_velopack_program_fails(self):
         (self.vendor / "stub_x64.exe").unlink()
