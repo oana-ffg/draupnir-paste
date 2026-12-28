@@ -11,7 +11,7 @@
 
 ## Testing builds
 
-Open the Actions run for the reviewed commit and check **all** job results. Artifacts remain available for ten days. Some upload before the tests finish so a failed run can still provide debugging binaries. Pull request binaries are untrusted.
+Open the Actions run for the reviewed commit and check **all** job results. Pull requests and pushes to main build and test Windows packages without uploading Windows binaries. Only the manual [desktop signing workflow](../.github/workflows/release.yml) uploads the two Windows artifacts. Confirm redistribution rights before dispatching it, since those files are downloadable before signing approval. Artifacts remain available for ten days. Some upload before the tests finish so a failed run can still provide debugging binaries. Pull request binaries are untrusted.
 
 | Artifact | Contents and limits |
 | --- | --- |

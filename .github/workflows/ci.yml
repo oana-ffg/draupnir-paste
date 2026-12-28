@@ -104,6 +104,7 @@ jobs:
       # Release profile, so the vendored OpenSSL and SQLCipher builds are reused.
       - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release
         with:
           name: windows-rust-x64
           path: |
@@ -136,6 +137,7 @@ jobs:
         if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
         run: python -B scripts/notices.py --check-publish
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.release
         with:
           name: windows-x64
           path: windows/bin/releases/*
