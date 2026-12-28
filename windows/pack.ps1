@@ -10,7 +10,7 @@ $releases = Join-Path $PSScriptRoot 'bin/releases'
 $icon = Join-Path $PSScriptRoot '../assets/AppIcon.ico'
 $manifest = Join-Path $PSScriptRoot 'app.manifest'
 $identity = Join-Path $PSScriptRoot 'obj/identity'
-foreach ($file in 'draupnir.exe','draupnir_paste_core.dll') {
+foreach ($file in 'draupnir.exe','draupnir_paste_core.dll','draupnir_windows.dll') {
     if (!(Test-Path "$PSScriptRoot/../target/release/$file")) { throw "Run cargo build --release --workspace before packaging. Missing $file." }
 }
 if (Test-Path $output) {
@@ -56,7 +56,7 @@ if ($IdentityCertificateThumbprint) {
 }
 dotnet publish "$PSScriptRoot/Draupnir.Paste.csproj" -c Release -r win-x64 --self-contained false -p:PublishReadyToRun=true "-p:Version=$Version" "-p:ApplicationManifest=$manifest" -o $output
 if ($LASTEXITCODE) { throw 'Windows publish failed' }
-foreach ($file in 'Draupnir.Paste.exe','draupnir.exe','draupnir_paste_core.dll') {
+foreach ($file in 'Draupnir.Paste.exe','draupnir.exe','draupnir_paste_core.dll','draupnir_windows.dll') {
     if (!(Test-Path "$output/$file")) { throw "Missing $file from publish directory" }
 }
 if ($IdentityCertificateThumbprint) {

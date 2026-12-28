@@ -145,6 +145,8 @@ class Candidate:
             "Draupnir.Paste.dll": b"MZ assembly " + release.update_key_attribute(key) + b" end",
             "draupnir.exe": b"MZ cli",
             "draupnir_paste_core.dll": b"MZ core",
+            "draupnir_windows.dll": b"MZ bindings",
+            "Draupnir.Paste.deps.json": b'{"libraries": {}}',
             "Squirrel.exe": b"MZ updater",
             "Draupnir Paste_ExecutionStub.exe": b"MZ launcher",
             "tessdata/eng.traineddata": os.urandom(256),
@@ -337,8 +339,16 @@ class WindowsCandidate(unittest.TestCase):
             self.candidate.files["package"], "0.2.0", self.key.public, self.root
         )
 
+    def test_stale_sdk_reference(self):
+        app = {**self.candidate.app, "Draupnir.Paste.deps.json": b'{"libraries":{"runtimepack.Microsoft.Windows.SDK.NET.Ref/1":{}}}'}
+        self.candidate.write_package(app=app)
+        with self.refused("Windows SDK projection"):
+            self.check_package()
+
     def test_package_structure(self):
         for extra, reason in (
+            ([("lib/app/nested/WINRT.Runtime.dll", b"MZ")], "Windows SDK projection"),
+            ([("lib/app/Microsoft.Windows.SDK.NET.dll", b"MZ")], "Windows SDK projection"),
             ([("lib/app/Other.nuspec", nuspec())], "exactly the manifest"),
             ([("lib/app/UPPER.NUSPEC", nuspec())], "exactly the manifest"),
             ([("../escape.txt", b"x")], "unsafe"),

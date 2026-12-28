@@ -124,14 +124,14 @@ internal sealed class ImageProcess(Process process, Action<Exception> failed, Ca
         deadline.Dispose();
     }
 
-    internal static async Task<byte[]> ReadBytesAsync(Stream stream, int cap, CancellationToken token)
+    internal static async Task<byte[]> ReadBytesAsync(Stream stream, int cap, CancellationToken token, int reserve = 0)
     {
         byte[] prefix = new byte[4];
         await stream.ReadExactlyAsync(prefix, token);
         int size = BitConverter.ToInt32(prefix);
         if (size < 0 || size > cap) throw new InvalidDataException("A worker message exceeds its limit.");
-        byte[] data = new byte[size];
-        await stream.ReadExactlyAsync(data, token);
+        byte[] data = new byte[checked(size + reserve)];
+        await stream.ReadExactlyAsync(data.AsMemory(reserve), token);
         return data;
     }
 }

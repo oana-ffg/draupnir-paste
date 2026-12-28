@@ -2,8 +2,6 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks;
-using Windows.ApplicationModel;
-using Windows.Management.Deployment;
 
 namespace Draupnir;
 
@@ -30,14 +28,11 @@ internal static class Identity
         return Task.CompletedTask;
     }
 
-    // Keep the WinRT types out of the unsigned tray process.
     private static async Task RegisterPackageAsync()
     {
         try
         {
-            var options = new AddPackageOptions { ExternalLocationUri = new Uri(AppContext.BaseDirectory) };
-            var result = await new PackageManager().AddPackageByUriAsync(new Uri(FileName), options);
-            if (result.ExtendedErrorCode != null) throw result.ExtendedErrorCode;
+            await WinRt.RegisterAsync(new Uri(FileName), new Uri(AppContext.BaseDirectory));
             App.Problems.Clear("ocr-identity");
         }
         catch (Exception ex)
@@ -50,8 +45,6 @@ internal static class Identity
 
     internal static void Remove()
     {
-        if (!Available || !HasIdentity() || Package.Current.Id.Name != "Draupnir.Paste") return;
-        var result = new PackageManager().RemovePackageAsync(Package.Current.Id.FullName).AsTask().GetAwaiter().GetResult();
-        if (result.ExtendedErrorCode != null) throw result.ExtendedErrorCode;
+        if (Available && HasIdentity()) WinRt.Remove();
     }
 }

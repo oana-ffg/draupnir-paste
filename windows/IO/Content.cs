@@ -84,30 +84,31 @@ internal sealed record Content(string Kind, string Text, byte[]? Data = null)
     // A clipboard DIB has no BITMAPFILEHEADER. Accept uncompressed and bit-field bitmaps of 1 to 32
     // bits per pixel up to MaxBitmapPixels, and reject linked or embedded colour profiles (no path
     // access by a codec).
-    internal static byte[] WrapBitmap(byte[] dib)
+    internal const int BitmapHeaderSize = 14;
+    internal static byte[] BitmapHeader(ReadOnlySpan<byte> dib)
     {
         if (dib.Length < 40) throw new InvalidDataException("Incomplete image header.");
-        int field(int offset) => BinaryPrimitives.ReadInt32LittleEndian(dib.AsSpan(offset));
-        int size = field(0), width = field(4), height = field(8), compression = field(16), colors = field(32);
-        int bits = BinaryPrimitives.ReadUInt16LittleEndian(dib.AsSpan(14));
+        static int Field(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadInt32LittleEndian(data[offset..]);
+        int size = Field(dib, 0), width = Field(dib, 4), height = Field(dib, 8);
+        int compression = Field(dib, 16), colors = Field(dib, 32);
+        int bits = BinaryPrimitives.ReadUInt16LittleEndian(dib[14..]);
         int palette = bits <= 8 ? 1 << bits : 256;
         if (size is not (40 or 108 or 124) || size > dib.Length || width <= 0 ||
             height == 0 || (long)width * Math.Abs((long)height) > MaxBitmapPixels ||
             bits is not (1 or 4 or 8 or 16 or 24 or 32) || !(compression == 0 || (compression == 3 && bits is 16 or 32)) ||
             colors < 0 || colors > palette ||
-            (size >= 108 && field(56) is 0x4c494e4b or 0x4d424544) ||
-            (size == 124 && (field(112) != 0 || field(116) != 0)))
+            (size >= 108 && Field(dib, 56) is 0x4c494e4b or 0x4d424544) ||
+            (size == 124 && (Field(dib, 112) != 0 || Field(dib, 116) != 0)))
             throw new InvalidDataException("Unsupported image format.");
         // Bit masks follow a 40-byte header; a colour table follows the header and the masks.
         long table = (bits <= 8 && colors == 0 ? palette : colors) * 4L;
         long offset = size + (size == 40 && compression == 3 ? 12 : 0) + table;
         if (offset + ((width * (long)bits + 31) / 32 * 4) * Math.Abs((long)height) > dib.Length)
             throw new InvalidDataException("Incomplete image.");
-        byte[] bmp = new byte[dib.Length + 14];
-        "BM"u8.CopyTo(bmp);
-        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(2), bmp.Length);
-        BinaryPrimitives.WriteInt32LittleEndian(bmp.AsSpan(10), (int)offset + 14);
-        dib.CopyTo(bmp, 14);
-        return bmp;
+        byte[] header = new byte[BitmapHeaderSize];
+        "BM"u8.CopyTo(header);
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(2), checked(dib.Length + header.Length));
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(10), (int)offset + header.Length);
+        return header;
     }
 }

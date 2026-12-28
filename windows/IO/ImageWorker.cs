@@ -2,15 +2,12 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices.WindowsRuntime;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using Imaging = System.Windows.Media.Imaging;
-using Windows.Graphics.Imaging;
-using Windows.Media.Ocr;
 
 namespace Draupnir;
 
@@ -89,54 +86,15 @@ internal static class ImageWorker
             using var input = Console.OpenStandardInput();
             int mode = input.ReadByte();
             string kind = ImagePolicy.InputKind(input.ReadByte());
-            byte[] data = await ImageProcess.ReadBytesAsync(input, kind == "dib" ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit, CancellationToken.None);
-            if (kind == "dib") data = Content.WrapBitmap(data);
+            // Reserve room for the BMP header instead of copying up to 256 MiB of pixels.
+            int reserve = kind == "dib" ? Content.BitmapHeaderSize : 0;
+            byte[] data = await ImageProcess.ReadBytesAsync(input, kind == "dib" ? ImagePolicy.InputLimit : ImagePolicy.EncodedLimit,
+                CancellationToken.None, reserve);
+            if (kind == "dib") Content.BitmapHeader(data.AsSpan(reserve)).CopyTo(data, 0);
 
-            using var stream = new MemoryStream(data).AsRandomAccessStream();
-            var decoder = await BitmapDecoder.CreateAsync(stream);
-            if (decoder.PixelWidth == 0 || decoder.PixelHeight == 0 || (ulong)decoder.PixelWidth * decoder.PixelHeight > Content.MaxBitmapPixels) return 3;
-            var expected = kind switch
-            {
-                "dib" => BitmapDecoder.BmpDecoderId,
-                "png" => BitmapDecoder.PngDecoderId,
-                "webp" => BitmapDecoder.WebpDecoderId,
-                "jpeg" => BitmapDecoder.JpegDecoderId,
-                "heic" => BitmapDecoder.HeifDecoderId,
-                "tiff" => BitmapDecoder.TiffDecoderId,
-                _ => throw new InvalidDataException("Unknown image format.")
-            };
-            if (decoder.DecoderInformation.CodecId != expected) return 4;
-            using var stdout = Console.OpenStandardOutput();
-            async Task Send(params byte[][] parts)
-            {
-                foreach (var bytes in parts)
-                {
-                    await stdout.WriteAsync(BitConverter.GetBytes(bytes.Length));
-                    await stdout.WriteAsync(bytes);
-                }
-                await stdout.FlushAsync();
-            }
-            switch (mode)
-            {
-                case Normalize:
-                    var (storedKind, stored) = await StoreAsync(decoder, kind);
-                    await Send([storedKind], stored);
-                    break;
-                case Inspect:
-                    await Send(await ThumbAsync(decoder));
-                    await Send(await RecognizeAsync(decoder));
-                    break;
-                case Clipboard:
-                    var (png, dib) = await ConvertAsync(decoder);
-                    await Send(png, dib);
-                    break;
-                case Preview:
-                    await Send(await ThumbAsync(decoder));
-                    break;
-                default:
-                    return 5;
-            }
-            return 0;
+            var request = new Request(mode, ImagePolicy.KindCode(kind), mode == Inspect && Identity.HasIdentity() ? 1 : 0,
+                (uint)Content.MaxBitmapPixels, ImagePolicy.MaxPixels, Content.MaxBlob, ThumbSide, ThumbLimit, Content.MaxText);
+            return await Task.Run(() => ProcessJob(request, data));
         }
         catch (Exception ex)
         {
@@ -146,74 +104,58 @@ internal static class ImageWorker
         }
     }
 
-    private static Task<SoftwareBitmap> DecodeAsync(BitmapDecoder decoder, double scale, BitmapAlphaMode alpha)
-    {
-        var (width, height) = ImagePolicy.Size(decoder.PixelWidth, decoder.PixelHeight, scale);
-        var transform = new BitmapTransform { ScaledWidth = width, ScaledHeight = height, InterpolationMode = BitmapInterpolationMode.Fant };
-        return decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, alpha, transform,
-            ExifOrientationMode.RespectExifOrientation, ColorManagementMode.DoNotColorManage).AsTask();
-    }
+    // Mirrors native/src/image.rs. The native worker owns each slice only
+    // for the duration of this callback. No exception may cross the ABI.
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly record struct Request(int Mode, int Kind, int Identity, uint InputPixels, uint Pixels,
+        uint Blob, uint ThumbnailSide, uint ThumbnailBytes, uint Text);
 
-    private static double Scale(BitmapDecoder decoder) =>
-        Math.Min(1, Math.Sqrt(ImagePolicy.MaxPixels / ((double)decoder.PixelWidth * decoder.PixelHeight)));
+    private enum Part { Bytes, Bgra, LocalOcr }
 
-    private static async Task<(byte Kind, byte[] Data)> StoreAsync(BitmapDecoder decoder, string kind)
-    {
-        using var bitmap = await DecodeAsync(decoder, Scale(decoder), BitmapAlphaMode.Straight);
-        return await ImagePolicy.StillAsync(kind, jpeg => jpeg
-            ? EncodeAsync(bitmap, BitmapEncoder.JpegEncoderId, 0.9)
-            : EncodeAsync(bitmap, BitmapEncoder.PngEncoderId, boundedPng: true));
-    }
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate int Emit(Part part, byte* data, int length, int width, int height);
 
-    // A preview of at most 512 px: PNG, or JPEG when that is smaller than 96 KiB; empty when neither fits.
-    private static async Task<byte[]> ThumbAsync(BitmapDecoder decoder)
+    [DefaultDllImportSearchPaths(WinRt.Search)]
+    [DllImport(WinRt.Library, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+    private static extern int process_image(in Request request, byte[] input, int length, Emit emit);
+
+    private static unsafe int ProcessJob(Request request, byte[] data)
     {
-        double scale = Math.Min(1, ThumbSide / (double)Math.Max(decoder.PixelWidth, decoder.PixelHeight));
-        using var bitmap = await DecodeAsync(decoder, scale, BitmapAlphaMode.Straight);
-        foreach (var (codec, quality) in new[] { (BitmapEncoder.PngEncoderId, 0d), (BitmapEncoder.JpegEncoderId, 0.8), (BitmapEncoder.JpegEncoderId, 0.6) })
+        using var output = Console.OpenStandardOutput();
+        Exception? failure = null;
+        int Send(Part part, byte* pointer, int length, int width, int height)
         {
-            var thumb = await EncodeAsync(bitmap, codec, quality);
-            if (thumb.Length <= ThumbLimit) return thumb;
+            try
+            {
+                var bytes = new ReadOnlySpan<byte>(pointer, length);
+                switch (part)
+                {
+                    case Part.Bytes: break;
+                    case Part.Bgra:
+                        bytes = Dib.V5(width, height, bytes);
+                        break;
+                    case Part.LocalOcr:
+                        bytes = Content.Utf8.GetBytes(LocalOcr.Read(bytes.ToArray()));
+                        if (bytes.Length > Content.MaxText) throw new InvalidDataException("OCR text exceeds the limit.");
+                        break;
+                    default: throw new InvalidDataException("Unknown image reply.");
+                }
+                output.Write(BitConverter.GetBytes(bytes.Length));
+                output.Write(bytes);
+                output.Flush();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+                return 1;
+            }
         }
-        return [];
-    }
 
-    private static async Task<byte[]> RecognizeAsync(BitmapDecoder decoder)
-    {
-        var engine = Identity.HasIdentity() ? OcrEngine.TryCreateFromUserProfileLanguages() : null;
-        uint cap = engine == null ? 4096 : Math.Min(4096, OcrEngine.MaxImageDimension);
-        using var bitmap = await DecodeAsync(decoder, Math.Min(1d, cap / (double)Math.Max(decoder.PixelWidth, decoder.PixelHeight)), BitmapAlphaMode.Ignore);
-        string recognized = engine == null
-            ? LocalOcr.Read(await EncodeAsync(bitmap, BitmapEncoder.PngEncoderId))
-            : string.Join("\n", (await engine.RecognizeAsync(bitmap)).Lines.Select(line => line.Text));
-        var text = Content.Utf8.GetBytes(recognized);
-        return text.Length <= Content.MaxText ? text : throw new InvalidDataException("The recognized text exceeds the text limit.");
-    }
-
-    // Optional PNG and CF_DIBV5 with straight alpha, at most 24 MP.
-    private static async Task<(byte[] Png, byte[] Dib)> ConvertAsync(BitmapDecoder decoder)
-    {
-        using var bitmap = await DecodeAsync(decoder, Scale(decoder), BitmapAlphaMode.Straight);
-        var pixels = new byte[checked(bitmap.PixelWidth * bitmap.PixelHeight * 4)];
-        bitmap.CopyToBuffer(pixels.AsBuffer());
-        return (await EncodeAsync(bitmap, BitmapEncoder.PngEncoderId, boundedPng: true),
-            Dib.V5(bitmap.PixelWidth, bitmap.PixelHeight, pixels));
-    }
-
-    // quality applies to JPEG only.
-    private static async Task<byte[]> EncodeAsync(SoftwareBitmap bitmap, Guid codec, double quality = 0, bool boundedPng = false)
-    {
-        using var buffer = new MemoryStream();
-        using var output = buffer.AsRandomAccessStream();
-        var encoder = quality > 0
-            ? await BitmapEncoder.CreateAsync(codec, output,
-                new BitmapPropertySet { ["ImageQuality"] = new BitmapTypedValue((float)quality, Windows.Foundation.PropertyType.Single) })
-            : await BitmapEncoder.CreateAsync(codec, output);
-        // JPEG has no alpha channel.
-        using var opaque = codec == BitmapEncoder.JpegEncoderId ? SoftwareBitmap.Convert(bitmap, BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore) : null;
-        encoder.SetSoftwareBitmap(opaque ?? bitmap);
-        await encoder.FlushAsync();
-        return boundedPng ? ImagePolicy.OptionalPng(buffer) : buffer.ToArray();
+        int result = process_image(in request, data, data.Length, Send);
+        if (failure != null) throw new IOException("Image processing failed.", failure);
+        Marshal.ThrowExceptionForHR(result);
+        return result;
     }
 
     // Exercise DIB capture, the IPC stream, real OCR, previews and the paste conversion without
@@ -238,6 +180,18 @@ internal static class ImageWorker
         tiff.Frames.Add(Imaging.BitmapFrame.Create(bitmap));
         using var encoded = new MemoryStream();
         tiff.Save(encoded);
+        var jpeg = new Imaging.JpegBitmapEncoder();
+        jpeg.Frames.Add(Imaging.BitmapFrame.Create(bitmap));
+        using var photo = new MemoryStream();
+        jpeg.Save(photo);
+        var normalized = await NormalizeAsync(new Content("jpeg", "", photo.ToArray()), Failed, CancellationToken.None);
+        if (normalized.Kind != "jpeg" || ImageHeader.Size(normalized.Data!) is not (800, 170)) return 17;
+        try
+        {
+            await NormalizeAsync(new Content("png", "", photo.ToArray()), Failed, CancellationToken.None);
+            return 18;
+        }
+        catch (IOException ex) when (ex.Message.Contains("does not match", StringComparison.Ordinal)) { /* Expected codec rejection. */ }
         var page = await NormalizeAsync(new Content("tiff", "", encoded.ToArray()), Failed, CancellationToken.None);
         if (page.Kind != "png" || ImageHeader.Size(page.Data!) is not (800, 170)) return 16;
         var captured = await NormalizeAsync(new Content("dib", "", stream.ToArray()[14..]), Failed, CancellationToken.None);

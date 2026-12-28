@@ -10,13 +10,15 @@ $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-
 ./windows/pack.ps1 -Version $version
 ```
 
+The workspace builds `draupnir_windows.dll` for Windows Hello availability, sparse package registration and WinRT imaging. The WPF shell calls the library on MTA workers. Image decoding and OCR stay in the isolated child process. Run `windows/bin/publish/Draupnir.Paste.exe --test-ocr` against unpackaged output to test the pipeline with synthetic images.
+
 See [Desktop design](../docs/desktop.md#drawer-windows) for drawer controls, shortcut recovery, capture limits and sync behavior.
 
 Velopack writes the installer, portable build and update feed to `windows/bin/releases`. The app and `draupnir.exe` ship together. The app uses the shared x64 .NET 10 Desktop Runtime to reduce memory usage and download size. Portable installs require that runtime and the x64 Visual C++ 14.x runtime. The installer checks for both prerequisites and can install missing runtimes, which may require elevation. Update checks and cloud sync each default to off. Run Draupnir as your ordinary desktop user. Running the clipboard manager elevated is unsupported. Storage destinations must support Windows permissions.
 
 ## Resident memory
 
-The drawer uses WPF software rendering. This spends CPU while drawing the shelf to avoid retaining a GPU driver context while hidden. Card menus are created on demand. The tray uses the existing shelf window and the Windows shell API, so no Windows Forms message loop or controls are needed. Only new profile enrollment and optional package registration need the Windows Runtime projections at startup. The updater, QR encoder and OCR engines stay separate from the rendering code.
+The drawer uses WPF software rendering. This spends CPU while drawing the shelf to avoid retaining a GPU driver context while hidden. Card menus are created on demand. The tray uses the existing shelf window and the Windows shell API, so no Windows Forms message loop or controls are needed. Only new profile enrollment and optional package registration need the native Windows bindings at startup. The updater, QR encoder and OCR engines stay separate from the rendering code.
 
 Ten seconds after the shelf hides, a single blocking, compacting full collection asks .NET to decommit unused managed heap pages. Reopening cancels the timer. If Settings or a modal prompt is open when the timer fires, the collection is skipped.
 
@@ -53,7 +55,7 @@ The update key is read at build time from `assets/update-public-key-windows.txt`
 
 Unsigned builds run [local Tesseract OCR](IO/OCR-NOTICES.md) in a short-lived worker. To enable native Windows OCR, pass `-IdentityCertificateThumbprint` to the packaging script with a trusted code-signing certificate available in the current user's personal store and Windows SDK MakeAppx and SignTool on PATH. This signs the optional external-location identity package only. The identity is registered at app startup. OCR workers started after successful registration can use Windows.Media.Ocr. No model downloads occur at runtime.
 
-The synthetic `--test-ocr` mode captures a generated bitmap through the image worker and checks its OCR text, stored PNG, preview and paste conversion. The worker test also normalizes a TIFF and checks that an animated PNG loses metadata and extra frames. HEIC needs a working Windows codec and a separate device check. Workers use kill-on-close jobs and run with the current user's permissions. Windows CI runs this test and `--benchmark` on the published executable. Both use synthetic data and leave the real profile and clipboard alone.
+The synthetic `--test-ocr` mode captures a generated bitmap through the image worker and checks its OCR text, stored PNG, preview and paste conversion. The worker test also normalizes TIFF and JPEG, rejects a mismatched codec and checks that an animated PNG loses metadata and extra frames. HEIC needs a working Windows codec and a separate device check. Workers use kill-on-close jobs and run with the current user's permissions. Windows CI runs this test and `--benchmark` on the published executable. Both use synthetic data and leave the real profile and clipboard alone.
 
 `--benchmark` opens an encrypted test database and shows one card. It fails if the shelf is hidden, the card is missing or has no visible layout, or the app reports a problem. The runner needs access to the cursor and monitor. CI captures stderr and passes `--benchmark <report-path>` to create a new report. Without a path the report is `result.txt` in a unique temporary directory.
 

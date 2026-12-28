@@ -7,7 +7,6 @@ using System.Text;
 using System.Threading.Tasks;
 using System.Windows;
 using Microsoft.Win32.SafeHandles;
-using Windows.Security.Credentials.UI;
 
 namespace Draupnir;
 
@@ -29,21 +28,12 @@ internal static class VaultLock
     internal static async Task<WrappedKey> WrapAsync(byte[] secret, Window? owner, System.Threading.CancellationToken token)
     {
         nint handle = Dialogs.Handle(owner);
-        var availability = await UserConsentVerifier.CheckAvailabilityAsync();
+        if (WinRt.UseHello(await WinRt.AvailabilityAsync(token), token))
+            return await Modal.PromptAsync(() => HelloVault.Enroll(secret, Owner(handle)));
+        if (!Dialogs.Confirm(owner, "Windows Hello isn't set up. Protect the Sensitive Vault with your Windows sign-in password instead?"))
+            throw new OperationCanceledException();
         token.ThrowIfCancellationRequested();
-        switch (availability)
-        {
-            case UserConsentVerifierAvailability.Available:
-                return await Modal.PromptAsync(() => HelloVault.Enroll(secret, Owner(handle)));
-            case UserConsentVerifierAvailability.DisabledByPolicy or UserConsentVerifierAvailability.DeviceNotPresent or
-                UserConsentVerifierAvailability.NotConfiguredForUser:
-                if (!Dialogs.Confirm(owner, "Windows Hello isn't set up. Protect the Sensitive Vault with your Windows sign-in password instead?"))
-                    throw new OperationCanceledException();
-                token.ThrowIfCancellationRequested();
-                return await Modal.PromptAsync(() => WrapWithPassword(secret, handle));
-            default:
-                throw new InvalidOperationException($"Windows Hello is unavailable ({availability}).");
-        }
+        return await Modal.PromptAsync(() => WrapWithPassword(secret, handle));
     }
 
     internal static Task<VaultKey> UnlockAsync(WrappedKey wrapped, Window? owner, System.Threading.CancellationToken token)

@@ -21,6 +21,8 @@ import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
+from windows_payload import BRIDGE, DEPS, projection_problems
+
 BUILD = Path("mac/build")
 APP = BUILD / "Build/Products/Release/Draupnir.app"
 # Each desktop platform has its own update signing key, so a leaked or lost key affects one
@@ -42,6 +44,8 @@ WINDOWS_APP_FILES = (
     f"{PACKAGE_ID}.dll",
     "draupnir.exe",
     "draupnir_paste_core.dll",
+    BRIDGE,
+    DEPS,
 )
 # The Windows client refuses larger packages too.
 MAX_PACKAGE_SIZE = 512 * 1024**2
@@ -329,6 +333,8 @@ def check_windows_package(package, version, key, root=Path(".")):
         app = {name.removeprefix("lib/app/") for name in entries if name.startswith("lib/app/")}
         missing = {*WINDOWS_APP_FILES, "sq.version", *SHIPPED_TEXTS} - app
         require(not missing, f"The Windows package lacks {sorted(missing)}")
+        problems = projection_problems(entries, json.loads(bundle.read(f"lib/app/{DEPS}")))
+        require(not problems, ", ".join(problems))
         nuspec = bundle.read(manifests[0])
         # The installed copy of the manifest, which the app reads its version from.
         require(

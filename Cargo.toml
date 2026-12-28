@@ -1,5 +1,5 @@
 [workspace]
-members = ["core","cli"]
+members = ["core","cli","windows/native"]
 resolver = "2"
 
 # The single version source for every shipped build. Keep `MARKETING_VERSION` and the

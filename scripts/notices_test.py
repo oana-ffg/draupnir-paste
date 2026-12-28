@@ -18,7 +18,6 @@ def component(name, version, *platforms, text="licence"):
 SHIPPED = [
     component("Lib", "1.0.0", WINDOWS),
     component("Native", "2.0.0", WINDOWS),
-    component("Microsoft.Windows.SDK.NET.Ref", "10.0.1", WINDOWS),
     component("Microsoft.NETCore.App.Host.win-x64", "10.0.12", WINDOWS),
     component("TesseractOCR.Languages.English", "1.0.0", WINDOWS),
     component("rustc-demangle", "0.1.28", WINDOWS),
@@ -120,9 +119,6 @@ class Publish(unittest.TestCase):
                         "resources": {"lib/net10.0/da/Lib.resources.dll": {"locale": "da"}},
                     },
                     "Native/2.0.0": {"native": {"runtimes/win-x64/native/native.dll": {}}},
-                    "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.1": {
-                        "runtime": {"WinRT.Runtime.dll": {}}
-                    },
                 },
             },
             "libraries": {
@@ -130,7 +126,6 @@ class Publish(unittest.TestCase):
                 "Draupnir.Paste/1.0.0": {"type": "project"},
                 "Lib/1.0.0": {"type": "package"},
                 "Native/2.0.0": {"type": "package"},
-                "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.1": {"type": "runtimepack"},
             },
         }
         self.write("Draupnir.Paste.deps.json", json.dumps(deps))
@@ -139,7 +134,7 @@ class Publish(unittest.TestCase):
             "Lib.dll",
             "da/Lib.resources.dll",
             "native.dll",
-            "WinRT.Runtime.dll",
+            "draupnir_windows.dll",
             "Draupnir.Paste.exe",
             "draupnir_paste_core.dll",
             "LICENSE",
@@ -184,8 +179,17 @@ class Publish(unittest.TestCase):
         mac_only = [*self.without("Native"), component("Native", "2.0.0", "macOS")]
         self.assert_problem(self.problems(mac_only), "native.dll")
 
-    def test_runtime_pack_files_need_the_pack(self):
-        self.assert_problem(self.problems(self.without("Microsoft.Windows.SDK.NET.Ref")), "WinRT.Runtime.dll")
+    def test_sdk_projection_is_forbidden_even_with_notices(self):
+        deps = json.loads((self.publish / notices.DEPS).read_text())
+        pack = "runtimepack.Microsoft.Windows.SDK.NET.Ref/10.0.1"
+        deps["libraries"][pack] = {"type": "runtimepack"}
+        self.write(notices.DEPS, json.dumps(deps))
+        self.write("WINRT.Runtime.dll", "")
+        self.write("nested/Microsoft.Windows.SDK.NET.dll", "")
+        problems = self.problems([*SHIPPED, component("Microsoft.Windows.SDK.NET.Ref", "10.0.1", WINDOWS)])
+        self.assert_problem(problems, "Unexpected Windows SDK projection file WINRT.Runtime.dll")
+        self.assert_problem(problems, "Unexpected Windows SDK projection file nested/Microsoft.Windows.SDK.NET.dll")
+        self.assert_problem(problems, "still references")
 
     def test_apphost_needs_its_notice(self):
         problems = self.problems(self.without("Microsoft.NETCore.App.Host.win-x64"))

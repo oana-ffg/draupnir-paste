@@ -43,6 +43,16 @@ await TestRun.Portable(nameof(PasteTests), PasteTests.RunAsync);
 await TestRun.Portable(nameof(ClipboardShutdownTests), ClipboardShutdownTests.RunAsync);
 await TestRun.Portable(nameof(ProblemsTests), ProblemsTests.RunAsync);
 await TestRun.Portable(nameof(ProfileStoreTests), ProfileStoreTests.RunAsync);
+await TestRun.Portable("Hello enrollment policy", () =>
+{
+    Check(WinRt.UseHello(0, default), "use available Hello");
+    foreach (int status in new[] { 1, 2, 3 })
+        Check(!WinRt.UseHello(status, default), "offer password only for explicit unavailability");
+    foreach (int status in new[] { 4, 99 })
+        Throws<InvalidOperationException>(() => WinRt.UseHello(status, default), "busy or unknown must fail closed");
+    Throws<UnauthorizedAccessException>(() => WinRt.UseHello(unchecked((int)0x80070005), default), "propagate access denied");
+    Throws<OperationCanceledException>(() => WinRt.UseHello(0, new(true)), "cancel before prompting");
+});
 await TestRun.Portable(nameof(VaultTransitionTests), VaultTransitionTests.RunAsync);
 await TestRun.Portable(nameof(ShelfTests), ShelfTests.Run);
 await TestRun.Portable(nameof(SyncTests), SyncTests.Run);
@@ -76,11 +86,11 @@ static async Task ContentAsync()
     dib[0] = 40;
     dib[4] = dib[8] = dib[12] = 1;
     dib[14] = 24;
-    var bitmap = Content.WrapBitmap(dib);
-    Check(bitmap.AsSpan(0, 2).SequenceEqual("BM"u8) && bitmap[10] == 54, "DIB pixel start");
-    await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(dib[..42])));
+    var bitmap = Content.BitmapHeader(dib);
+    Check(bitmap.AsSpan(0, 2).SequenceEqual("BM"u8) && bitmap[10] == 54 && BitConverter.ToInt32(bitmap, 2) == 58, "DIB pixel start and file length");
+    await Reject<InvalidDataException>(() => Task.FromResult(Content.BitmapHeader(dib[..42])));
     dib[7] = 1;
-    await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(dib)));
+    await Reject<InvalidDataException>(() => Task.FromResult(Content.BitmapHeader(dib)));
 
     // A one-pixel bitmap; the pixels start after the header, any bit masks and the colour table.
     static byte[] Bitmap(int bits, int compression, int colors, int length)
@@ -93,36 +103,24 @@ static async Task ContentAsync()
         BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(32), colors);
         return header;
     }
-    static int PixelStart(byte[] dib) => BinaryPrimitives.ReadInt32LittleEndian(Content.WrapBitmap(dib).AsSpan(10));
+    static int PixelStart(byte[] dib) => BinaryPrimitives.ReadInt32LittleEndian(Content.BitmapHeader(dib).AsSpan(10));
     Check(PixelStart(Bitmap(8, 0, 0, 40 + 1024 + 4)) == 14 + 40 + 1024, "a full 8-bit colour table");
     Check(PixelStart(Bitmap(1, 0, 2, 40 + 8 + 4)) == 14 + 40 + 8, "a 1-bit colour table");
     Check(PixelStart(Bitmap(16, 3, 0, 40 + 12 + 4)) == 14 + 40 + 12, "16-bit masks after a short header");
-    await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 1, 0, 40 + 1024 + 4))));
-    await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 0, 300, 40 + 1200 + 4))));
-    await Reject<InvalidDataException>(() => Task.FromResult(Content.WrapBitmap(Bitmap(8, 0, 0, 40 + 1024))));
+    await Reject<InvalidDataException>(() => Task.FromResult(Content.BitmapHeader(Bitmap(8, 1, 0, 40 + 1024 + 4))));
+    await Reject<InvalidDataException>(() => Task.FromResult(Content.BitmapHeader(Bitmap(8, 0, 300, 40 + 1200 + 4))));
+    await Reject<InvalidDataException>(() => Task.FromResult(Content.BitmapHeader(Bitmap(8, 0, 0, 40 + 1024))));
 
     var single = new ByteBudget(20);
     Check(single.Read(21, () => throw new Exception("allocated too early")).Status == ReadStatus.TooLarge, "reserve before copying");
     Check(single.Read(20, () => null).Status == ReadStatus.Unreadable, "a failed lock returns its reservation");
     Throws<IOException>(() => single.Read(20, () => throw new IOException()), "failed allocation");
     Check(single.Read(20, () => new byte[20]).Status == ReadStatus.Data && !single.TryTake(long.MaxValue), "claims survive successful reads");
-    foreach (var input in new[] { "heic", "tiff" })
-    {
-        string kind = ImagePolicy.InputKind(ImagePolicy.KindCode(input));
-        var image = await ImagePolicy.StillAsync(kind, jpeg => Task.FromResult<byte[]>(jpeg ? [1] : [2]));
-        Check(kind == input && (input == "heic" ? image is (4, [1]) : image is (2, [2])),
-            "Worker routes HEIC to a JPEG still and TIFF to PNG");
-    }
-    var still = await ImagePolicy.StillAsync("png", jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [1, 2]));
-    Check(still is (2, [1, 2]), "a still is built from the primary frame encoder");
-    Check(await ImagePolicy.StillAsync("png", jpeg => Task.FromResult<byte[]>(jpeg ? [9] : [])) is (4, [9]), "oversized PNG becomes JPEG");
-    await Reject<InvalidDataException>(() => ImagePolicy.StillAsync("jpeg", _ => Task.FromResult(Array.Empty<byte>())));
-    using (var oversized = new MemoryStream(new byte[Content.MaxBlob + 1]))
-    {
-        var fallback = new ConvertedImage(ImagePolicy.OptionalPng(oversized), Dib.V5(1, 1, new byte[4]));
-        Check(fallback.Payload(123).Formats is [(ClipboardFormats.DibV5, _)], "an oversized PNG leaves the bounded bitmap available");
-    }
-    Check(ImagePolicy.Size(64 * 1024 * 1024, 1, 0.6) == (ImagePolicy.MaxPixels, 1u), "very thin images fit the pixel cap");
+    string[] kinds = ["dib", "png", "webp", "jpeg", "heic", "tiff"];
+    for (int i = 0; i < kinds.Length; i++)
+        Check(ImagePolicy.KindCode(kinds[i]) == i + 1 && ImagePolicy.InputKind(i + 1) == kinds[i], "native worker codec mapping");
+    var fallback = new ConvertedImage([], Dib.V5(1, 1, new byte[4]));
+    Check(fallback.Payload(123).Formats is [(ClipboardFormats.DibV5, _)], "an oversized PNG leaves the bounded bitmap available");
     var budget = new ByteBudget(100);
     Check(!budget.TryTake(150), "a single oversized image must be refused even with an empty queue");
     Check(budget.TryTake(60) && budget.TryTake(40) && !budget.TryTake(1), "images share the limit");

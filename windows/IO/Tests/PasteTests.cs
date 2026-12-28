@@ -635,7 +635,7 @@ internal static class PasteTests
         Check(dib.Length == 124 + 16 && Field(0) == 124 && Field(4) == 2 && Field(8) == 2 && Field(16) == 3 && (uint)Field(52) == 0xFF000000 &&
             Field(56) == 0x73524742, "CF_DIBV5 header with alpha and sRGB");
         Check(dib.AsSpan(124, 8).SequenceEqual(pixels.AsSpan(8, 8)) && dib.AsSpan(132, 8).SequenceEqual(pixels.AsSpan(0, 8)), "rows are bottom-up");
-        var bitmap = Content.WrapBitmap(dib);
+        var bitmap = Content.BitmapHeader(dib);
         Check(BitConverter.ToInt32(bitmap, 10) == 14 + 124, "the worker accepts its own CF_DIBV5");
         Throws<ArgumentException>(() => Dib.V5(2, 2, pixels[..12]), "a short pixel buffer is rejected");
     }

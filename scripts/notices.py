@@ -2,9 +2,8 @@
 
 Sources, all pinned by the repository:
 - Rust standard library notices from the pinned toolchain (rust-toolchain.toml).
-- Rust crates compiled into the core and CLI for the shipped targets (Cargo.lock).
-- NuGet packages of the Windows app (its restore), and the SDK packs its publish output includes:
-  the apphost and the Windows SDK projection. global.json pins the SDK, and so their versions.
+- Rust crates compiled into the core, CLI and Windows bindings for the shipped targets (Cargo.lock).
+- NuGet packages of the Windows app and its apphost, pinned by global.json.
 - Velopack's Setup, Update and stub programs, which vpk copies into every Windows release: the
   crates of Velopack's lock file at the commit the restored Velopack package names, and the
   WebView2 loader they link statically.
@@ -36,6 +35,8 @@ import zipfile
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
+
+from windows_payload import BRIDGE, DEPS, projection_problems
 
 NOTICES = Path("THIRD_PARTY_NOTICES.txt")
 WINDOWS = "Windows"
@@ -118,18 +119,8 @@ UPSTREAM = {
     # Apache-2.0 by its Cargo.toml; its repository has no licence file at the packaged commit.
     ("fs_at", "0.2.1"): [(APACHE, APACHE_SHA256)],
 }
-# Licence texts committed to this repository: (name, version) -> file.
-# The Windows SDK licence that Microsoft.Windows.SDK.NET.Ref names (https://aka.ms/WinSDKLicenseURL)
-# is published only as RTF: https://download.microsoft.com/download/0/F/F/0FF2B061-47DD-4F55-89B6-FD1D8C44F14D/sdk_license.rtf
-# (SHA-256 dd07eb178e00c6bba4148457fc00ff77cd4887eb521d504186fe59c9ec8bbe62), converted with
-# `textutil -convert txt`.
-LOCAL = {
-    ("Microsoft.Windows.SDK.NET.Ref", "10.0.19041.57"): Path("scripts/licenses/windows-sdk.txt"),
-}
-# The SDK packs whose files the framework-dependent publish includes: the apphost becomes
-# Draupnir.Paste.exe, and the Windows SDK projection ships Microsoft.Windows.SDK.NET.dll and
-# WinRT.Runtime.dll. Their versions follow the SDK that global.json pins.
-SHIPPED_PACKS = ("Microsoft.NETCore.App.Host.win-x64", "Microsoft.Windows.SDK.NET.Ref")
+# The apphost becomes Draupnir.Paste.exe.
+SHIPPED_PACKS = ("Microsoft.NETCore.App.Host.win-x64",)
 # The Microsoft WebView2 SDK release whose WebView2LoaderStatic.lib a webview2-com-sys version
 # links into Velopack's programs (crates/update-bindings at the crate's commit), as a NuGet package
 # with the same library: crate version -> (SDK version, package URL, SHA-256).
@@ -141,9 +132,10 @@ WEBVIEW2 = {
     ),
 }
 # Files in the Windows publish folder that deps.json does not list, with the component each comes
-# from, or None for this project's own files. The Rust DLL and CLI are covered by their crates.
+# from, or None for this project's own files. The Rust DLLs and CLI are covered by their crates.
 PUBLISH_FILES = {
-    "Draupnir.Paste.deps.json": None,
+    DEPS: None,
+    BRIDGE: None,
     "Draupnir.Paste.runtimeconfig.json": None,
     "Draupnir.Paste.exe": "Microsoft.NETCore.App.Host.win-x64",
     "draupnir.exe": None,
@@ -204,12 +196,7 @@ def download(url, digest):
 
 
 def recorded_texts(name, version):
-    """The UPSTREAM and LOCAL licence texts of a package or crate."""
-    texts = [(url, normalize(download(url, digest))) for url, digest in UPSTREAM.get((name, version), [])]
-    if (name, version) in LOCAL:
-        path = LOCAL[(name, version)]
-        texts.append((path.name, normalize(path.read_bytes())))
-    return texts
+    return [(url, normalize(download(url, digest))) for url, digest in UPSTREAM.get((name, version), [])]
 
 
 def cargo_packages(*arguments):
@@ -323,7 +310,7 @@ def nuget_component(name, version, license, directory):
     texts += recorded_texts(name, version)
     # A third-party notices file lists what a package bundles, not the package's own licence.
     if all(THIRD_PARTY.search(name) for name, _ in texts):
-        fail(f"NuGet package {name} {version} has no licence text; add it to UPSTREAM or LOCAL")
+        fail(f"NuGet package {name} {version} has no licence text; add it to UPSTREAM")
     return Component(name, version, license, {WINDOWS}, texts)
 
 
@@ -560,10 +547,13 @@ def publish_problems(publish, vendor, notices):
     """What the notices do not cover in a Windows publish folder and Velopack's programs."""
     listed = listed_components(notices)
     names = {name for name, _ in listed}
-    assets = deps_assets(json.loads((publish / "Draupnir.Paste.deps.json").read_text("utf-8")))
-    problems = []
-    for path in sorted(p for p in publish.rglob("*") if p.is_file()):
-        relative = path.relative_to(publish).as_posix()
+    deps = json.loads((publish / DEPS).read_text("utf-8"))
+    assets = deps_assets(deps)
+    files = sorted(p.relative_to(publish).as_posix() for p in publish.rglob("*") if p.is_file())
+    problems = projection_problems(files, deps)
+    if BRIDGE not in files:
+        problems.append(f"Missing native Windows binding {BRIDGE}")
+    for relative in files:
         if relative in assets:
             name, version, kind = assets[relative]
             if kind != "project" and (name, version) not in listed:
