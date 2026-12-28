@@ -9,7 +9,7 @@ final class Problems {
     /// Where a problem comes from, in menu order. `sync` is a sync request
     /// that failed; `syncReport` holds the conditions the last sync reported.
     enum Source: String, CaseIterable {
-        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, capture, sync, syncReport, syncKeychain, maintenance, notifications
+        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, cleanup, capture, sync, syncReport, syncKeychain, maintenance, notifications
     }
 
     struct Action {
@@ -75,7 +75,7 @@ final class Problems {
     var all: [Problem] { Source.allCases.flatMap { entries[$0] ?? [] } }
 
     private func withDismiss(_ problem: Problem, _ source: Source) -> Problem {
-        guard source == .notifications || source == .syncKeychain else { return problem }
+        guard source == .notifications || source == .syncKeychain || source == .cleanup else { return problem }
         var result = problem
         result.action = .init(title: "Dismiss") { [weak self] in self?.clear(source) }
         return result

@@ -61,7 +61,7 @@ struct Profile {
 final class Preferences {
     enum Key: String {
         /// `shortcut` is the preset number earlier versions saved; `hotkey` replaces it.
-        case shortcut, hotkey, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems, skipped
+        case shortcut, hotkey, paused, ignoreRemote, fullscreen, denied, deniedSeeded, device, blobs, archive, problems, skipped, captureEvents
         /// Prior private-key mismatches. Rechecked on launch against the restored key's tag.
         case vaultDamaged
     }
@@ -92,6 +92,12 @@ final class Preferences {
     func integer(_ key: Key) -> Int? { read(key.rawValue) as? Int }
     func string(_ key: Key) -> String? { read(key.rawValue) as? String }
     func strings(_ key: Key) -> [String] { read(key.rawValue) as? [String] ?? [] }
+    /// Fixed event codes and timings only. Never persist clipboard contents, providers or error messages.
+    var captureEvents: [[String: Any]] {
+        get { read(Key.captureEvents.rawValue) as? [[String: Any]] ?? [] }
+        set { set(Array(newValue.suffix(32)), .captureEvents) }
+    }
+
     func dictionary(_ key: Key) -> [String: Any]? { read(key.rawValue) as? [String: Any] }
     func set(_ value: Any?, _ key: Key) { write(key.rawValue, value) }
 

@@ -2,11 +2,12 @@ import AppKit
 import Carbon
 
 /// Turns each new copy on a pasteboard into a capture request. All pasteboard
-/// access happens on the pasteboard queue; requests are prepared one at a
-/// time, oldest first, so history keeps the order of the copies.
+/// decisions run on the board queue. Separate readers fetch local and remote
+/// data, then the processing queue prepares accepted copies in order.
 final class ClipboardWatcher {
     struct Options {
         var paused = true
+        var sessionPaused = false
         var ignoreRemote = false
         /// Bundle IDs whose copies are never kept.
         var denied: Set<String> = []
@@ -21,20 +22,32 @@ final class ClipboardWatcher {
     }
 
     /// Why a copy was not saved. Excluded apps and marked copies are by design and not reported.
-    enum Skip: Hashable {
+    enum Skip: String {
         case tooLarge, unreadable, unsupported
         /// Images arrived faster than they could be saved and the queue was full.
         case backlog
         /// No app could be named for the copy, so whether it came from an excluded app is unknown.
         case unknownOrigin
-        /// A remote transfer or local provider did not finish within its time limit.
-        case remoteTimeout, localTimeout
+        case localTimeout, remoteUnavailable
+    }
+
+    /// Follow the copy through the network read, image processing and history write.
+    /// Pasteboard generations can be restored or reused, so they are not identities.
+    struct Transfer: Equatable {
+        let id = UUID()
+        let started = DispatchTime.now()
     }
 
     enum Event {
+        case pending(Transfer)
+        case cancelled(Transfer)
+        /// A privacy change stopped an announced transfer. Never logged.
+        case interrupted(Transfer)
+        case missedDuringLock
+        case cleanupFailed(Bool)
         /// A capture request, delivered on the processing queue in copy order.
-        case captured([String: Any])
-        case skipped(Skip)
+        case captured([String: Any], Transfer?)
+        case skipped(Skip, Transfer? = nil)
         /// Whether Draupnir may read the clipboard changed.
         case access(ClipboardAccess)
     }
@@ -58,21 +71,37 @@ final class ClipboardWatcher {
     private let deliver: (Event) -> Void
     private let budget: Int
     private let remoteDelay: DispatchTimeInterval
-    private let remoteTimeout: DispatchTimeInterval
 
     // Only on `queue`.
     var options = Options() {
-        didSet { if options.paused || options.ignoreRemote { remote = nil } }
+        didSet {
+            if options.sessionPaused { cancelTransfer(interrupted: true) }
+            else if options.paused || options.ignoreRemote { cancelTransfer() }
+        }
     }
-    private var lastChange: Int?
+    /// Universal Clipboard can expose an earlier generation again. Remember
+    /// observations even while paused, without reading any types or contents.
+    private var generations: [Int] = []
+    private var lastChange: Int? { generations.last }
+
+    @discardableResult
+    private func observe(_ count: Int) -> Bool {
+        guard count != lastChange else { return false }
+        // A new local write may already have followed the rollback (9 → 19 → 10).
+        // Below our observation window we cannot rule out a previously excluded copy.
+        let restored = generations.contains(count) || generations.first.map { count < $0 } == true
+        while let previous = generations.last, previous >= count { generations.removeLast() }
+        generations.append(count)
+        if generations.count > 64 { generations.removeFirst() }
+        return restored
+    }
+
     private var lastAccess: ClipboardAccess?
     private var queued = 0
 
-    /// A paste may restore this same copy under a new generation. Its ID
-    /// and timeout survive the restore. A new copy gets its own deadline,
-    /// even while an earlier, uncancellable read is still stuck.
+    /// A paste may restore this same copy under a new generation.
     private struct Remote {
-        let id: Int
+        let transfer = Transfer()
         let created: Int
         var count: Int
         var ready = false
@@ -90,7 +119,6 @@ final class ClipboardWatcher {
          secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() },
          access: @escaping (NSPasteboard) -> ClipboardAccess = ClipboardAccess.of, ocr: @escaping (Data) throws -> String,
          budget: Int = budget, remoteDelay: DispatchTimeInterval = .milliseconds(450),
-         remoteTimeout: DispatchTimeInterval = .seconds(3),
          schedule: ((DispatchTimeInterval, @escaping () -> Void) -> Void)? = nil,
          transferRead: @escaping (@escaping () -> Void) -> Void = { task in
              DispatchQueue.global(qos: .utility).async(execute: DispatchWorkItem(block: task))
@@ -108,15 +136,21 @@ final class ClipboardWatcher {
         self.ocr = ocr
         self.budget = budget
         self.remoteDelay = remoteDelay
-        self.remoteTimeout = remoteTimeout
         self.deliver = deliver
     }
 
     /// A change Draupnir made itself, which is not a copy.
     func own(_ count: Int) {
         dispatchPrecondition(condition: .onQueue(queue))
-        lastChange = count
+        observe(count)
+        cancelTransfer()
+    }
+
+    private func cancelTransfer(interrupted: Bool = false) {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let target = remote else { return }
         remote = nil
+        deliver(interrupted ? .interrupted(target.transfer) : .cancelled(target.transfer))
     }
 
     /// Run a paste on `queue`. A copy not seen yet is captured before the
@@ -129,27 +163,35 @@ final class ClipboardWatcher {
         poll()
         // Intermediate own writes may still be followed by a restore. Only
         // the final generation decides whether the pending transfer survives.
-        defer { if remote?.count != lastChange { remote = nil } }
+        defer { if remote?.count != lastChange { cancelTransfer() } }
         return try paste { change in
             switch change {
             case .own(let count):
-                lastChange = count
+                observe(count)
             case .restored(let count, let previous):
-                lastChange = count
+                observe(count)
                 if remote?.count == previous { remote?.count = count }
             }
         }
     }
 
     /// Look for a new copy. The first call only records where the clipboard stands.
-    func poll() {
+    func poll() { poll(board.changeCount) }
+
+    func poll(_ count: Int) {
         dispatchPrecondition(condition: .onQueue(queue))
-        let count = board.changeCount
         guard count != lastChange else { return }
         let first = lastChange == nil
-        lastChange = count
-        remote = nil
+        if observe(count) {
+            if let target = remote {
+                remote = nil
+                deliver(.skipped(.remoteUnavailable, target.transfer))
+            }
+            return
+        }
+        cancelTransfer()
         guard !first, !options.paused else { return }
+        guard !options.sessionPaused else { return deliver(.missedDuringLock) }
         let access = access(board)
         if access != lastAccess {
             lastAccess = access
@@ -162,15 +204,12 @@ final class ClipboardWatcher {
             guard !options.ignoreRemote else { return }
             // Universal Clipboard data arrives over the network. Wait briefly; a
             // newer copy meanwhile replaces this one, and only the latest is kept.
-            remote = Remote(id: count, created: created, count: count)
+            let target = Remote(created: created, count: count)
+            remote = target
+            deliver(.pending(target.transfer))
             schedule(remoteDelay) { [weak self] in
-                guard let self, self.remote?.id == count else { return }
+                guard let self, self.remote?.transfer == target.transfer else { return }
                 self.remote?.ready = true
-                self.schedule(self.remoteTimeout) { [weak self] in
-                    guard let self, self.remote?.id == count else { return }
-                    self.remote = nil
-                    self.deliver(.skipped(.remoteTimeout))
-                }
                 self.startTransfer()
             }
             return
@@ -179,7 +218,7 @@ final class ClipboardWatcher {
         guard let result = local.run(within: 1, { [denied = options.denied] in
             self.read(count, observed: app.bundle, remote: false, denied: denied)
         }) else { return deliver(.skipped(.localTimeout)) }
-        handle(result, count: count, source: app.name ?? "Clipboard", created: created, remote: false)
+        handle(result, count: count, source: app.name ?? "Clipboard", created: created, transfer: nil)
     }
 
     private func paused() -> Bool {
@@ -188,7 +227,7 @@ final class ClipboardWatcher {
 
     private func canRead() -> Bool {
         let state = access(board)
-        return (state == .allowed || state == .undecided) && !options.paused && !paused()
+        return (state == .allowed || state == .undecided) && !options.paused && !options.sessionPaused && !paused()
     }
 
     private struct UnknownOrigin: Error {}
@@ -199,8 +238,11 @@ final class ClipboardWatcher {
     private func read(_ count: Int, observed: String?, remote: Bool, denied: Set<String>) -> Result<Clipboard.Clip?, Error> {
         func excluded(_ name: String) -> Bool { name == Bundle.main.bundleIdentifier || denied.contains(name) }
         if let observed, excluded(observed) { return .success(nil) }
-        guard board.changeCount == count, let items = board.pasteboardItems, !items.isEmpty,
-              items.allSatisfy({ Clipboard.excluded.isDisjoint(with: $0.types) }) else { return .success(nil) }
+        guard board.changeCount == count else { return .success(nil) }
+        guard let items = board.pasteboardItems, !items.isEmpty else {
+            return remote ? .failure(Clipboard.Unavailable()) : .success(nil)
+        }
+        guard items.allSatisfy({ Clipboard.excluded.isDisjoint(with: $0.types) }) else { return .success(nil) }
         do {
             if try ClipboardSnapshot.isProtected(board.name) { return .success(nil) }
         } catch { return .failure(error) }
@@ -217,20 +259,27 @@ final class ClipboardWatcher {
         return Result { try Clipboard.read(items) }
     }
 
-    private func handle(_ result: Result<Clipboard.Clip?, Error>, count: Int, source: String, created: Int, remote: Bool) {
-        guard canRead(), board.changeCount == count else { return }
+    private func handle(_ result: Result<Clipboard.Clip?, Error>, count: Int, source: String, created: Int,
+                        transfer: Transfer?) {
+        guard canRead(), board.changeCount == count else {
+            if let transfer { deliver(.interrupted(transfer)) }
+            return
+        }
         switch result {
-        case .failure(let error): deliver(.skipped(Self.skip(error)))
-        case .success(let clip): if let clip { enqueue(clip, source: source, created: created, remote: remote) }
+        case .failure(let error):
+            let reason: Skip = transfer != nil && error is Clipboard.Unavailable ? .remoteUnavailable : Self.skip(error)
+            deliver(.skipped(reason, transfer))
+        case .success(let clip?):
+            enqueue(clip, source: source, created: created, transfer: transfer)
+        case .success(nil):
+            if let transfer { deliver(.cancelled(transfer)) }
         }
     }
 
     private func startTransfer() {
         guard !reading, let target = remote, target.ready else { return }
-        guard canRead(), !options.ignoreRemote, board.changeCount == target.count else {
-            remote = nil
-            return
-        }
+        guard canRead(), !options.ignoreRemote else { return cancelTransfer(interrupted: true) }
+        guard board.changeCount == target.count else { return } // The next poll handles the change.
         reading = true
         let denied = options.denied
         transferRead { [weak self] in
@@ -239,18 +288,20 @@ final class ClipboardWatcher {
             self.queue.async {
                 self.reading = false
                 // Start over for a replaced or restored copy, or new exclusions.
-                guard self.remote?.id == target.id, self.remote?.count == target.count, self.options.denied == denied
+                guard self.remote?.transfer == target.transfer, self.remote?.count == target.count, self.options.denied == denied
                 else { return self.startTransfer() }
+                guard self.board.changeCount == target.count else { return } // Leave it for poll().
                 self.remote = nil
-                self.handle(result, count: target.count, source: "Universal Clipboard", created: target.created, remote: true)
+                self.handle(result, count: target.count, source: "Universal Clipboard", created: target.created,
+                            transfer: target.transfer)
             }
         }
     }
 
-    private func enqueue(_ clip: Clipboard.Clip, source: String, created: Int, remote: Bool) {
+    private func enqueue(_ clip: Clipboard.Clip, source: String, created: Int, transfer: Transfer?) {
         var clip = clip
         if let data = clip.data, queued + data.count + clip.text.utf8.count > budget {
-            guard let plain = clip.plain else { return deliver(.skipped(.backlog)) }
+            guard let plain = clip.plain else { return deliver(.skipped(.backlog, transfer)) }
             clip = plain
         }
         let size = (clip.data?.count ?? 0) + clip.text.utf8.count
@@ -259,8 +310,8 @@ final class ClipboardWatcher {
             // At quit there is no time for OCR: the image is kept as private instead.
             let check: (Data) throws -> String = finishLock.withLock { finishing } ? { _ in throw OCR.Failed() } : ocr
             let event = autoreleasepool { () -> Event in
-                do { return .captured(try clip.request(source: source, remote: remote, created: created, ocr: check)) }
-                catch { return .skipped(Self.skip(error)) }
+                do { return .captured(try clip.request(source: source, remote: transfer != nil, created: created, ocr: check), transfer) }
+                catch { return .skipped(Self.skip(error), transfer) }
             }
             deliver(event)
             queue.async { self.queued -= size }

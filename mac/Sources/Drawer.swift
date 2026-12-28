@@ -11,6 +11,11 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private let tabBar = row([], spacing: 6)
     private let scroller = NSScrollView()
     private let activity = ActivityView()
+    private let transferText = label("", 13, .gold, .semibold)
+    private lazy var dismissTransfer = ActionButton("Dismiss") { [weak self] in
+        self?.app.dismissTransferFailure()
+    }
+    private lazy var transferBar = row([transferText, NSView(), dismissTransfer])
     private let footer = label("", 12, .muted)
     private let length = NSPopUpButton()
     private let passwordBar = row([])
@@ -176,7 +181,8 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         undo.toolTip = "Bring the deleted item back (⌘Z)"
         let bottom = row([footer, NSView(), undo, arrivals, prefill, revoke, previous, next])
         activity.isHidden = true
-        let content = column([header, tabScroller, scroller, activity, bottom], spacing: 9)
+        transferBar.isHidden = true
+        let content = column([header, tabScroller, transferBar, scroller, activity, bottom], spacing: 9)
         content.translatesAutoresizingMaskIntoConstraints = false
         box.addSubview(content)
         NSLayoutConstraint.activate([
@@ -190,6 +196,21 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         configure(for: .all)
     }
 
+    /// Separate from the selectable cards so the notice never becomes a paste target.
+    func updateTransfer() {
+        let notice = app.transferNotice
+        transferText.stringValue = notice ?? ""
+        transferText.toolTip = notice
+        dismissTransfer.isHidden = app.transferPending
+        transferBar.isHidden = notice == nil
+        let height: CGFloat = notice == nil ? 324 : 362
+        if frame.height != height {
+            var resized = frame
+            resized.size.height = height
+            setFrame(resized, display: isVisible)
+        }
+    }
+
     func toggle() {
         if isVisible { hide(); return }
         targetWindow = app.io.target()
@@ -197,6 +218,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         guard let bounds = screen?.visibleFrame else { return }
         let width = min(bounds.width * 0.94, 1320)
         setFrame(NSRect(x: bounds.midX - width/2, y: bounds.minY + 14, width: width, height: 324), display: false)
+        updateTransfer()
         makeKeyAndOrderFront(nil)
         selectTab(.all)
         makeFirstResponder(search)
