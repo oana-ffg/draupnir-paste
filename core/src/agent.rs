@@ -310,6 +310,14 @@ fn agent_text(text: &str) -> Result<&str> {
 
 impl Store {
     pub fn agent(&mut self, q: &Value) -> Result<Value> {
+        self.agent_with_deadline_clock(q, now_ms)
+    }
+
+    fn agent_with_deadline_clock(
+        &mut self,
+        q: &Value,
+        clock_ms: impl Fn() -> i64,
+    ) -> Result<Value> {
         let op = req(q, "op")?;
         let explained = match op {
             "slot.put" | "slot.delete" | "stage" | "paste-once" | "archive.restore" => true,
@@ -334,7 +342,7 @@ impl Store {
             params![time, op, agent, purpose],
         )?;
         let attempt = self.db.last_insert_rowid();
-        let result = self.agent_request(op, agent, &purpose, q, time);
+        let result = self.agent_request(op, agent, &purpose, q, time, clock_ms);
         let (item, outcome) = match &result {
             Ok((_, item)) => (item.as_str(), "ok"),
             Err(e) => ("", code_of(e)),
@@ -358,6 +366,7 @@ impl Store {
         purpose: &str,
         q: &Value,
         time: i64,
+        clock_ms: impl Fn() -> i64,
     ) -> Result<(Value, String)> {
         let deadline = q["deadline"]
             .as_i64()
@@ -366,12 +375,12 @@ impl Store {
             .map_err(|_| coded("invalid", "requestId must be a UUID"))?
             .to_string();
         check(
-            deadline <= now_ms() + MAX_DEADLINE_MS,
+            deadline <= clock_ms() + MAX_DEADLINE_MS,
             "invalid",
             "deadline too far ahead",
         )?;
         check(
-            now_ms() <= deadline,
+            clock_ms() <= deadline,
             "expired",
             "the request deadline passed before Draupnir could run it",
         )?;
@@ -720,8 +729,13 @@ impl Store {
 
 /// An agent request as the CLI sends it.
 #[cfg(test)]
-pub(crate) fn request(mut q: Value) -> Value {
-    q["deadline"] = json!(now_ms() + 5_000);
+pub(crate) fn request(q: Value) -> Value {
+    request_at(q, now_ms())
+}
+
+#[cfg(test)]
+fn request_at(mut q: Value, time_ms: i64) -> Value {
+    q["deadline"] = json!(time_ms + 5_000);
     q["requestId"] = json!(uuid::Uuid::new_v4().to_string());
     q
 }
@@ -1021,24 +1035,29 @@ mod tests {
     #[test]
     fn deadlines_and_request_ids_make_retries_safe() -> Result<()> {
         let (_dir, mut store) = test_store();
+        // Exercise the real validation and audit path without letting scheduling
+        // or database latency consume the request's delivery window.
+        let start = 1_700_000_000_000_i64;
+        let make_request = |q| request_at(q, start);
+        let send = |store: &mut Store, q: &Value| store.agent_with_deadline_clock(q, || start);
         let stage = json!({"op":"stage","agent":"dev","purpose":"Notes","text":"draft"});
-        assert_eq!(failure(store.agent(&stage)), "invalid");
-        let mut late = request(stage.clone());
-        late["deadline"] = json!(now_ms() - 1);
-        assert_eq!(failure(store.agent(&late)), "expired");
+        assert_eq!(failure(send(&mut store, &stage)), "invalid");
+        let mut late = make_request(stage.clone());
+        late["deadline"] = json!(start - 1);
+        assert_eq!(failure(send(&mut store, &late)), "expired");
         assert!(!store.db.prepare("SELECT 1 FROM clips")?.exists([])?);
         assert_eq!(audit(&store)["outcome"], "expired");
-        late["deadline"] = json!(now_ms() + MAX_DEADLINE_MS + 1_000);
-        assert_eq!(failure(store.agent(&late)), "invalid");
-        late["deadline"] = json!(now_ms() + 1_000);
+        late["deadline"] = json!(start + MAX_DEADLINE_MS + 1);
+        assert_eq!(failure(send(&mut store, &late)), "invalid");
+        late["deadline"] = json!(start + 1_000);
         late["requestId"] = json!("not-a-uuid");
-        assert_eq!(failure(store.agent(&late)), "invalid");
+        assert_eq!(failure(send(&mut store, &late)), "invalid");
         // A retry gets the first reply; the stage happens once.
-        let first = request(stage);
-        let created = store.agent(&first)?;
+        let first = make_request(stage);
+        let created = send(&mut store, &first)?;
         let mut retry = first.clone();
-        retry["deadline"] = json!(now_ms() + 2_000);
-        assert_eq!(store.agent(&retry)?, created);
+        retry["deadline"] = json!(start + 2_000);
+        assert_eq!(send(&mut store, &retry)?, created);
         assert_eq!(audit(&store)["item"], created["id"]);
         assert_eq!(
             store
@@ -1047,17 +1066,22 @@ mod tests {
             1
         );
         retry["text"] = json!("other");
-        assert_eq!(failure(store.agent(&retry)), "invalid");
+        assert_eq!(failure(send(&mut store, &retry)), "invalid");
         // A paste is never injected twice.
-        let paste = request(
+        let paste = make_request(
             json!({"op":"paste-once","agent":"dev","purpose":"Notes","text":"hi","target":"Editor#1"}),
         );
-        assert_eq!(store.agent(&paste)?["inject"], true);
-        assert_eq!(failure(store.agent(&paste)), "refused");
+        assert_eq!(send(&mut store, &paste)?["inject"], true);
+        assert_eq!(failure(send(&mut store, &paste)), "refused");
         // Reads run again.
-        let history = request(json!({"op":"history","agent":"dev"}));
-        store.agent(&history)?;
-        store.agent(&history)?;
+        let history = make_request(json!({"op":"history","agent":"dev"}));
+        send(&mut store, &history)?;
+        // Exactly at the deadline a read still runs. One millisecond later it expires.
+        store.agent_with_deadline_clock(&history, || start + 5_000)?;
+        assert_eq!(
+            failure(store.agent_with_deadline_clock(&history, || start + 5_001)),
+            "expired"
+        );
         Ok(())
     }
 
