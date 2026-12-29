@@ -2114,12 +2114,16 @@ fn snapshot_after_pruning_delivers_manual_deletes_and_expiries() -> Result<()> {
 
 /// Clips captured `days` ago, oldest first, one per entry.
 fn captured(node: &Node, days: &[i64]) -> Vec<String> {
+    captured_at(node, now(), days)
+}
+
+fn captured_at(node: &Node, base: i64, days: &[i64]) -> Vec<String> {
     days.iter()
         .enumerate()
         .map(|(i, back)| {
             node.capture(
                 json!({"kind":"text","text":format!("clip {i} {}", Uuid::new_v4()),"source":"app",
-                "created":now() - back * DAY}),
+                "created":base - back * DAY}),
             )
         })
         .collect()
@@ -2145,7 +2149,10 @@ fn gap_a_device_far_behind_receives_the_newest_capture_days_first() -> Result<()
     let a = Node::first(&relay, "Desk");
     // Five days, eight clips a day, captured oldest first.
     let days = (0..40).map(|i| 4 - i / 8).collect::<Vec<_>>();
-    let ids = captured(&a, &days);
+    // Keep every capture and the loading cutoff relative to the same UTC
+    // noon, safely in the past even when the test straddles midnight.
+    let yesterday_noon = now().div_euclid(DAY) * DAY - DAY / 2;
+    let ids = captured_at(&a, yesterday_noon, &days);
     a.sync()?;
     let b = Node::new(&relay, "Laptop");
     b.join(s(&a.call("pair", json!({}))?, "code"))?;
@@ -2162,7 +2169,7 @@ fn gap_a_device_far_behind_receives_the_newest_capture_days_first() -> Result<()
     assert!(arrival(&b).iter().all(|id| newest.contains(id)));
     // Everything from the newest two days is here, so the row sits below
     // the second newest day.
-    let anchor = round_up_to_day(now() - DAY);
+    let anchor = round_up_to_day(yesterday_noon - DAY);
     assert_eq!(first["loading"], json!({"until": anchor - DAY}));
     // A clip edited during the gap leaves it and follows above the top.
     let edited = &ids[0];
