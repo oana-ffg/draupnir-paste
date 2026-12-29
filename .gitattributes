@@ -1,0 +1,3 @@
+# Release packages must carry the exact committed bytes on every platform.
+/LICENSE text eol=lf
+/THIRD_PARTY_NOTICES.txt text eol=lf
