@@ -432,6 +432,75 @@ func runStartupScenario(_ scenario: String, _ directory: URL) throws {
     }
 }
 
+/// A login item can start behind a locked screen. History then waits for the
+/// unlock instead of failing, and a locked Keychain is never taken for an empty one.
+func verifyLockedStartup() throws {
+    let keychain = FakeKeychain()
+    keychain.locked = true
+    for exists in [false, true] {
+        try expect((failure { try Startup.keys(databaseExists: exists, store: keychain.store) } as? KeychainError)?.locked == true)
+    }
+    try expect(keychain.items.isEmpty)
+
+    let opened = Startup.Opened(vault: nil, vaultReason: nil, problems: [])
+    let lock = NSLock()
+    var attempts = 0, outcomes: [Result<Startup.Opened, Error>] = []
+    var during: () -> Void = {}
+    var waits = 0, finished: [Result<Startup.Opened, Error>] = []
+    let opener = HistoryOpener(open: {
+        let outcome = lock.withLock { attempts += 1; return outcomes.removeFirst() }
+        DispatchQueue.main.sync { during() }
+        return try outcome.get()
+    }, waiting: { waits += 1 }, finished: { finished.append($0) })
+    let locked = Result<Startup.Opened, Error>.failure(KeychainError(status: errSecInteractionNotAllowed))
+
+    // Locked: it waits, and goes back to waiting when it tried too early.
+    outcomes = [locked, locked, .success(opened)]
+    opener.start()
+    try waitFor { waits == 1 }
+    opener.unlocked()
+    try waitFor { waits == 2 }
+    try expect(finished.isEmpty && attempts == 2)
+    opener.unlocked()
+    try waitFor { finished.count == 1 }
+    try expect((try? finished[0].get()) != nil && attempts == 3 && waits == 2)
+    // Later unlocks leave open history alone.
+    opener.unlocked()
+    RunLoop.main.run(until: .now + 0.05)
+    try expect(attempts == 3 && finished.count == 1)
+
+    // An unlock during an attempt that still found the Keychain locked is not lost.
+    outcomes = [locked, .success(opened)]
+    during = { [weak opener] in
+        during = {}
+        opener?.unlocked()
+    }
+    opener.start()
+    try waitFor { finished.count == 2 }
+    try expect((try? finished[1].get()) != nil && attempts == 5 && waits == 2)
+
+    // Every other failure is reported at once.
+    outcomes = [.failure(KeychainError(status: errSecNotAvailable)), .failure(Startup.MissingHistoryKey())]
+    opener.start()
+    try waitFor { finished.count == 3 }
+    opener.start()
+    try waitFor { finished.count == 4 }
+    try expect(attempts == 7 && waits == 2)
+    try expect(failure { try finished[3].get() } is Startup.MissingHistoryKey)
+
+    // A dropped unlock notification only delays it, and nothing runs after it opened.
+    attempts = 0
+    waits = 0
+    outcomes = [locked, locked, .success(opened)]
+    let unnotified = HistoryOpener(interval: 0.02, open: {
+        try lock.withLock { attempts += 1; return outcomes.removeFirst() }.get()
+    }, waiting: { waits += 1 }, finished: { finished.append($0) })
+    unnotified.start()
+    try waitFor { finished.count == 5 }
+    RunLoop.main.run(until: .now + 0.1)
+    try expect((try? finished[4].get()) != nil && attempts == 3 && waits == 2 && finished.count == 5)
+}
+
 func verifyInterruptedMoves(_ workspace: URL) throws {
     let files = FileManager.default
     let suffixes = ["-journal", "-wal", "-shm", ".spool", ""]

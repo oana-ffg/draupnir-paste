@@ -8,8 +8,10 @@ import Foundation
 final class Problems {
     /// Where a problem comes from, in menu order. `sync` is a sync request
     /// that failed; `syncReport` holds the conditions the last sync reported.
+    /// `keychain` is a launch waiting for the unlock, apart from `history` so
+    /// that waiting never replaces what the last opening reported.
     enum Source: String, CaseIterable {
-        case history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, cleanup, capture, sync, syncReport, syncKeychain, maintenance, notifications
+        case keychain, history, paths, deletion, archive, mutation, vault, shortcut, agents, clipboard, cleanup, capture, sync, syncReport, syncKeychain, maintenance, notifications
     }
 
     struct Action {

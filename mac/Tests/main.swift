@@ -22,6 +22,8 @@ final class FakeKeychain {
         set { memory.items = newValue }
     }
     var unreadable: Set<Keychain.Account> = []
+    /// Every read fails, as behind a locked screen.
+    var locked = false
     /// Adding, setting or deleting these fails.
     var unwritable: Set<Keychain.Account> = []
     /// Called before every read, on the reading thread.
@@ -37,6 +39,7 @@ final class FakeKeychain {
         let read = store.readData
         store.readData = { [self] account, context in
             onRead(account)
+            if locked { throw KeychainError(status: errSecInteractionNotAllowed) }
             if unreadable.contains(account) { throw Failure("Keychain • simulated failure") }
             return try read(account, context)
         }
@@ -269,6 +272,21 @@ func verifyProblems() throws {
         problems.checkDeadlines()
         try expect(notified.count == start + 2 && notified.last == "Offline")
     }
+    // Waiting for the Keychain at launch keeps the age of a history problem.
+    problems.report(.history, code: "storage_unavailable", "Disconnected")
+    let known = notified.count
+    clock += 23 * 3600
+    problems = make()
+    problems.report(.keychain, code: "error", "Locked")
+    problems = make()
+    problems.clear(.keychain)
+    problems.report(.history, code: "storage_unavailable", "Disconnected")
+    try expect(notified.count == known && problems.entries[.keychain] == nil)
+    clock += 3600
+    problems.checkDeadlines()
+    problems.checkDeadlines()
+    try expect(notified.count == known + 1 && notified.last == "Disconnected")
+    problems.clear(.history)
     problems.report(.notifications, code: "error", "Synthetic failure")
     let fresh = problems.entries[.notifications]?.first?.action
     problems = make()
@@ -596,6 +614,7 @@ if CommandLine.arguments.count == 3 {
 
 do {
     try verifyKeySetup()
+    try verifyLockedStartup()
     try verifyProblems()
     try verifyProbeProfile(URL(fileURLWithPath: CommandLine.arguments[1]))
     try verifyIdentity()

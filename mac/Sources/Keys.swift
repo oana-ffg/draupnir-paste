@@ -166,6 +166,8 @@ struct KeychainError: LocalizedError {
         "Keychain • " + (SecCopyErrorMessageString(status, nil) as String? ?? String(status))
     }
     var cancelled: Bool { status == errSecUserCanceled }
+    /// The item is readable only while the Mac is unlocked, and it is locked.
+    var locked: Bool { status == errSecInteractionNotAllowed }
 }
 
 /// Keychain items in memory, as the real Keychain behaves: adding an item

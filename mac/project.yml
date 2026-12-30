@@ -31,8 +31,8 @@ targets:
         CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
         # Cargo.toml holds the version. CURRENT_PROJECT_VERSION is derived from it
         # (major·10000 + minor·100 + patch); scripts/release.py versions checks both.
-        MARKETING_VERSION: 0.1.1
-        CURRENT_PROJECT_VERSION: 101
+        MARKETING_VERSION: 0.1.2
+        CURRENT_PROJECT_VERSION: 102
         RUST_DIR: $(SRCROOT)/../target/release
         LIBRARY_SEARCH_PATHS: ['$(inherited)', '$(RUST_DIR)']
         OTHER_LDFLAGS: ['$(inherited)', '$(RUST_DIR)/libdraupnir_paste_core.a']
