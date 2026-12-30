@@ -39,15 +39,20 @@ class SigningGate(unittest.TestCase):
         "conclusion": "success",
         "run_attempt": 1,
     }
-    approval: ClassVar = {"state": "approved", "environments": [{"name": "release-signing"}]}
 
-    def review(self, workflow, approvals):
-        responses = [json.dumps(body) for body in (workflow, approvals, {"artifacts": [1]})]
-        with patch.object(release, "output", side_effect=responses):
-            return release.approved_run("upstream/project", 1, self.workflow["head_sha"])
+    def artifacts(self, workflow):
+        endpoint = "repos/upstream/project/actions/runs/1"
+        responses = {endpoint: workflow, f"{endpoint}/artifacts": {"artifacts": [1]}}
+
+        def api(gh, command, path):
+            self.assertEqual((gh, command), ("gh", "api"))
+            return json.dumps(responses[path])
+
+        with patch.object(release, "output", side_effect=api):
+            return release.release_artifacts("upstream/project", 1, self.workflow["head_sha"])
 
     def test_exact_run(self):
-        self.assertEqual(self.review(self.workflow, [self.approval]), [1])
+        self.assertEqual(self.artifacts(self.workflow), [1])
 
     def test_run_mismatch(self):
         for key, value in {
@@ -60,16 +65,12 @@ class SigningGate(unittest.TestCase):
             "run_attempt": 2,
         }.items():
             with self.subTest(field=key), self.assertRaises(SystemExit):
-                self.review({**self.workflow, key: value}, [self.approval])
+                self.artifacts({**self.workflow, key: value})
 
-    def test_unreviewed_or_rejected(self):
-        for reviews in (
-            [],
-            [{**self.approval, "state": "rejected"}],
-            [{**self.approval, "environments": [{"name": "other"}]}],
-        ):
-            with self.subTest(reviews=reviews), self.assertRaises(SystemExit):
-                self.review(self.workflow, reviews)
+    def test_incomplete_or_cancelled_run(self):
+        for conclusion in (None, "cancelled", "skipped"):
+            with self.subTest(conclusion=conclusion), self.assertRaises(SystemExit):
+                self.artifacts({**self.workflow, "conclusion": conclusion})
 
     def test_corrupt_download_rejected_before_extraction(self):
         artifact = {

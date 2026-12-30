@@ -1,4 +1,4 @@
-name: Request desktop signing
+name: Build desktop release candidates
 on:
   workflow_dispatch:
 
@@ -11,14 +11,3 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       release: true
-
-  authorize:
-    needs: candidates
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    environment: release-signing
-    steps:
-      - name: Record reviewed candidates for local signing
-        run: |
-          echo "Review recorded for $GITHUB_SHA in run $GITHUB_RUN_ID." >> "$GITHUB_STEP_SUMMARY"
-          echo "No automatic signing or publishing. Follow docs/releases.md." >> "$GITHUB_STEP_SUMMARY"

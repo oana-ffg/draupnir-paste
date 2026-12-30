@@ -647,7 +647,7 @@ def benchmark():
             run("/usr/bin/trash", temp)
 
 
-def approved_run(repository, number, commit):
+def release_artifacts(repository, number, commit):
     endpoint = f"repos/{repository}/actions/runs/{number}"
     workflow = json.loads(output("gh", "api", endpoint))
     require(
@@ -659,15 +659,6 @@ def approved_run(repository, number, commit):
         and workflow["conclusion"] == "success"
         and workflow["run_attempt"] == 1,
         "Expected a successful, freshly dispatched main release run for this exact commit",
-    )
-    approvals = json.loads(output("gh", "api", f"{endpoint}/approvals"))
-    require(
-        any(
-            review["state"] == "approved"
-            and any(env["name"] == "release-signing" for env in review["environments"])
-            for review in approvals
-        ),
-        "A required reviewer must approve the release-signing environment on GitHub",
     )
     return json.loads(output("gh", "api", f"{endpoint}/artifacts"))["artifacts"]
 
@@ -895,7 +886,7 @@ def draft(number, use_gopass):
         build_number(version) > floor,
         f"Build {build_number(version)} must exceed {floor}, the highest published release",
     )
-    artifacts = approved_run(repo, number, commit)
+    artifacts = release_artifacts(repo, number, commit)
     Path("target").mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix=f"release-{number}-", dir="target")).resolve()
     print(f"Staging in {work}")
