@@ -2,6 +2,52 @@ import CryptoKit
 import Foundation
 import LocalAuthentication
 
+/// Opens history off the main thread, waiting while the Keychain is locked.
+/// macOS can start login items behind a locked screen, as it does after an
+/// update, and the history key is readable only while the Mac is unlocked.
+/// Every other outcome goes to `finished`. Main thread only.
+final class HistoryOpener {
+    private let open: () throws -> Startup.Opened
+    private let waiting: () -> Void
+    private let finished: (Result<Startup.Opened, Error>) -> Void
+    private enum State { case idle, opening, waiting }
+    private var state = State.idle
+    /// An unlock during an attempt that may have read the Keychain just before it.
+    private var unlockedMeanwhile = false
+
+    init(open: @escaping () throws -> Startup.Opened, waiting: @escaping () -> Void,
+         finished: @escaping (Result<Startup.Opened, Error>) -> Void) {
+        self.open = open
+        self.waiting = waiting
+        self.finished = finished
+    }
+
+    func start() {
+        guard state != .opening else { return }
+        state = .opening
+        unlockedMeanwhile = false
+        Core.background(open) { [weak self] in self?.attempted($0) }
+    }
+
+    /// The Mac may have been unlocked: try again if that is what history waits for.
+    func unlocked() {
+        switch state {
+        case .idle: break
+        case .opening: unlockedMeanwhile = true
+        case .waiting: start()
+        }
+    }
+
+    private func attempted(_ result: Result<Startup.Opened, Error>) {
+        guard case .failure(let error as KeychainError) = result, error.locked else {
+            state = .idle
+            return finished(result)
+        }
+        state = .waiting
+        if unlockedMeanwhile { start() } else { waiting() }
+    }
+}
+
 /// Opening history at launch (docs/bridge.md, "Opening history"). History
 /// opens whenever its own key works: Keychain, Secure Enclave and vault
 /// binding failures leave only the Sensitive Vault unavailable.

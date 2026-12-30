@@ -296,14 +296,25 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             confirm("Could not start Draupnir", error.localizedDescription)
             return NSApp.terminate(nil)
         }
-        openHistory()
+        // Before the first attempt, so no unlock is missed. Waking and session activation
+        // can come before the unlock; an attempt that is too early goes back to waiting.
+        for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(unlocked(_:)), name: event, object: nil)
+        }
+        // Immediately, because AppKit can hold distributed notifications back from a background app.
+        DistributedNotificationCenter.default().addObserver(self, selector: #selector(unlocked(_:)),
+            name: Notification.Name("com.apple.screenIsUnlocked"), object: nil, suspensionBehavior: .deliverImmediately)
+        opener.start()
     }
 
-    private func openHistory() {
-        Core.background({ [profile] in try Startup.open(profile) }) { [self] result in
-            do { started(try result.get()) } catch { recover(from: error) }
-        }
-    }
+    @objc private func unlocked(_ notification: Notification) { opener.unlocked() }
+
+    private lazy var opener: HistoryOpener = .init(open: { [profile] in try Startup.open(profile) }, waiting: { [weak self] in
+        self?.problems.report(.history, code: "error", "The Keychain is locked. History opens when this Mac is unlocked.",
+                              action: .init(title: "Try Again") { [weak self] in self?.opener.unlocked() })
+    }, finished: { [weak self] result in
+        do { self?.started(try result.get()) } catch { self?.recover(from: error) }
+    })
 
     /// The footprint probe has nobody to answer a dialog.
     private func probeFailed(_ error: Error) -> Never {
@@ -336,7 +347,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 stamp.dateFormat = "yyyyMMdd-HHmmss"
                 let moved = try Startup.moveAside(profile, stamp: stamp.string(from: .now))
                 status("The old history was kept as \(moved.lastPathComponent) in the Draupnir folder.")
-                openHistory()
+                opener.start()
             } catch {
                 confirm("Could not move the old history aside", error.localizedDescription)
                 NSApp.terminate(nil)
@@ -346,7 +357,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     + "Install the latest version to open it. Nothing was changed.")
             NSApp.terminate(nil)
         } else if confirm("Could not open your clipboard history", error.localizedDescription, action: "Try Again", cancel: "Quit") {
-            openHistory()
+            opener.start()
         } else {
             NSApp.terminate(nil)
         }
