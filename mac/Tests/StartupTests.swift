@@ -487,6 +487,18 @@ func verifyLockedStartup() throws {
     try waitFor { finished.count == 4 }
     try expect(attempts == 7 && waits == 2)
     try expect(failure { try finished[3].get() } is Startup.MissingHistoryKey)
+
+    // A dropped unlock notification only delays it, and nothing runs after it opened.
+    attempts = 0
+    waits = 0
+    outcomes = [locked, locked, .success(opened)]
+    let unnotified = HistoryOpener(interval: 0.02, open: {
+        try lock.withLock { attempts += 1; return outcomes.removeFirst() }.get()
+    }, waiting: { waits += 1 }, finished: { finished.append($0) })
+    unnotified.start()
+    try waitFor { finished.count == 5 }
+    RunLoop.main.run(until: .now + 0.1)
+    try expect((try? finished[4].get()) != nil && attempts == 3 && waits == 2 && finished.count == 5)
 }
 
 func verifyInterruptedMoves(_ workspace: URL) throws {

@@ -14,9 +14,13 @@ final class HistoryOpener {
     private var state = State.idle
     /// An unlock during an attempt that may have read the Keychain just before it.
     private var unlockedMeanwhile = false
+    /// Tries again while waiting, because macOS may drop the unlock notification.
+    private var fallback: Timer?
+    private let interval: TimeInterval
 
-    init(open: @escaping () throws -> Startup.Opened, waiting: @escaping () -> Void,
+    init(interval: TimeInterval = 30, open: @escaping () throws -> Startup.Opened, waiting: @escaping () -> Void,
          finished: @escaping (Result<Startup.Opened, Error>) -> Void) {
+        self.interval = interval
         self.open = open
         self.waiting = waiting
         self.finished = finished
@@ -25,6 +29,8 @@ final class HistoryOpener {
     func start() {
         guard state != .opening else { return }
         state = .opening
+        fallback?.invalidate()
+        fallback = nil
         unlockedMeanwhile = false
         Core.background(open) { [weak self] in self?.attempted($0) }
     }
@@ -44,7 +50,11 @@ final class HistoryOpener {
             return finished(result)
         }
         state = .waiting
-        if unlockedMeanwhile { start() } else { waiting() }
+        if unlockedMeanwhile { return start() }
+        let timer = Timer(timeInterval: interval, repeats: false) { [weak self] _ in self?.unlocked() }
+        RunLoop.main.add(timer, forMode: .common)
+        fallback = timer
+        waiting()
     }
 }
 

@@ -296,12 +296,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             confirm("Could not start Draupnir", error.localizedDescription)
             return NSApp.terminate(nil)
         }
-        // Before the first attempt, so no unlock is missed. Waking and session activation
-        // can come before the unlock; an attempt that is too early goes back to waiting.
-        for event in [NSWorkspace.didWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(unlocked(_:)), name: event, object: nil)
-        }
-        // Immediately, because AppKit can hold distributed notifications back from a background app.
+        // Before the first attempt, so an unlock during it counts. Delivered immediately,
+        // because AppKit can hold distributed notifications back from a background app.
         DistributedNotificationCenter.default().addObserver(self, selector: #selector(unlocked(_:)),
             name: Notification.Name("com.apple.screenIsUnlocked"), object: nil, suspensionBehavior: .deliverImmediately)
         opener.start()
@@ -310,9 +306,10 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func unlocked(_ notification: Notification) { opener.unlocked() }
 
     private lazy var opener: HistoryOpener = .init(open: { [profile] in try Startup.open(profile) }, waiting: { [weak self] in
-        self?.problems.report(.history, code: "error", "The Keychain is locked. History opens when this Mac is unlocked.",
+        self?.problems.report(.keychain, code: "error", "The Keychain is locked. History opens when this Mac is unlocked.",
                               action: .init(title: "Try Again") { [weak self] in self?.opener.unlocked() })
     }, finished: { [weak self] result in
+        self?.problems.clear(.keychain)
         do { self?.started(try result.get()) } catch { self?.recover(from: error) }
     })
 
@@ -377,6 +374,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             catch { problems.report(.agents, code: "error", "Agents cannot reach Draupnir. \(error.localizedDescription)") }
         }
         ready = true
+        refreshMenu()
         registerShortcut()
         NotificationCenter.default.addObserver(self, selector: #selector(layoutChanged),
             name: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil)
@@ -773,15 +771,20 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if !found.isEmpty { menu.addItem(.separator()) }
         menu.delegate = self
-        captureItem = menu.addItem(withTitle: Self.captureStatus(paused: paused, secureInput: io.secureInput),
-                                   action: nil, keyEquivalent: "")
-        menu.addItem(ActionItem("Show Draupnir") { [weak self] in self?.toggleDrawer() })
-        menu.addItem(ActionItem(paused ? "Resume capture" : "Pause capture") { [weak self] in self?.togglePause() })
-        menu.addItem(ActionItem("Delete Last Item…") { [weak self] in self?.deleteLast() })
-        if deletions.pending != nil { menu.addItem(ActionItem("Undo Delete") { [weak self] in self?.deletions.undo() }) }
-        menu.addItem(.separator())
-        menu.addItem(withTitle: message, action: nil, keyEquivalent: "")
-        menu.addItem(ActionItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
+        if ready {
+            captureItem = menu.addItem(withTitle: Self.captureStatus(paused: paused, secureInput: io.secureInput),
+                                       action: nil, keyEquivalent: "")
+            menu.addItem(ActionItem("Show Draupnir") { [weak self] in self?.toggleDrawer() })
+            menu.addItem(ActionItem(paused ? "Resume capture" : "Pause capture") { [weak self] in self?.togglePause() })
+            menu.addItem(ActionItem("Delete Last Item…") { [weak self] in self?.deleteLast() })
+            if deletions.pending != nil { menu.addItem(ActionItem("Undo Delete") { [weak self] in self?.deletions.undo() }) }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: message, action: nil, keyEquivalent: "")
+            menu.addItem(ActionItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
+        } else {
+            // Everything else needs open history.
+            menu.addItem(withTitle: "History is not open. Nothing is being captured.", action: nil, keyEquivalent: "")
+        }
         menu.addItem(ActionItem("Quit Draupnir", key: "q") { NSApp.terminate(nil) })
         statusItem.menu = menu
         statusItem.button?.image = Self.icon(problems: found.count)
