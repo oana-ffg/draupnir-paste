@@ -759,6 +759,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func refreshMenu() {
         let menu = NSMenu()
         let found = problems.all
+        let summary = ready ? message : "History is not open. Nothing is being captured."
         for problem in found {
             let item = NSMenuItem(title: Self.wrap(problem.message), action: nil, keyEquivalent: "")
             item.image = NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: "Problem")
@@ -779,16 +780,16 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(ActionItem("Delete Last Item…") { [weak self] in self?.deleteLast() })
             if deletions.pending != nil { menu.addItem(ActionItem("Undo Delete") { [weak self] in self?.deletions.undo() }) }
             menu.addItem(.separator())
-            menu.addItem(withTitle: message, action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: summary, action: nil, keyEquivalent: "")
             menu.addItem(ActionItem("Settings…", key: ",") { [weak self] in self?.showSettings() })
         } else {
             // Everything else needs open history.
-            menu.addItem(withTitle: "History is not open. Nothing is being captured.", action: nil, keyEquivalent: "")
+            menu.addItem(withTitle: summary, action: nil, keyEquivalent: "")
         }
         menu.addItem(ActionItem("Quit Draupnir", key: "q") { NSApp.terminate(nil) })
         statusItem.menu = menu
         statusItem.button?.image = Self.icon(problems: found.count)
-        statusItem.button?.toolTip = found.isEmpty ? message : "\(message)\n\(found.count) problem(s)"
+        statusItem.button?.toolTip = found.isEmpty ? summary : "\(summary)\n\(found.count) problem(s)"
         statusItem.button?.appearsDisabled = paused
     }
 
