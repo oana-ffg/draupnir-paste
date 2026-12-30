@@ -26,7 +26,7 @@ from windows_payload import BRIDGE, DEPS, projection_problems
 BUILD = Path("mac/build")
 APP = BUILD / "Build/Products/Release/Draupnir.app"
 # Each desktop platform has its own update signing key, so a leaked or lost key affects one
-# platform only. The private halves live in the signing Mac's Keychain under these accounts.
+# platform only. These are the default Keychain accounts on the signing Mac.
 ACCOUNTS = {"mac": "draupnir-paste-mac", "windows": "draupnir-paste-windows"}
 APP_NAME = "Draupnir Paste"
 MANIFEST = "release-manifest.json"
@@ -824,24 +824,54 @@ def sign_and_notarize(app, identity, team, bundle, entitlements, work):
     run("spctl", "--assess", "--type", "execute", app)
 
 
-def appcast(app, tools, assets, prefix, version):
+def sparkle_signer(tools, platform, use_gopass):
+    """Check the selected key before notarization and reuse it for this platform only."""
+    secret = None
+    if use_gopass:
+        result = subprocess.run(
+            ["gopass", "show", "-o", f"draupnir/update-key-{platform}"],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True,
+        )
+        secret = result.stdout.strip()
+        check_key_backup(platform, secret)
+        source = ["--ed-key-file", "-"]
+    else:
+        account = ACCOUNTS[platform]
+        source = ["--account", account]
+        require(
+            output(tools / "generate_keys", *source, "-p") == update_key(platform),
+            f"The Keychain key {account} does not match {update_key_path(platform)}. "
+            "Installed apps would reject its signatures.",
+        )
+
+    def invoke(tool, *args):
+        # Capture diagnostics so a tool error cannot echo key material to the terminal.
+        result = subprocess.run(
+            [tools / tool, *source, *args], input=secret, capture_output=True, check=True,
+        )
+        return result.stdout.strip()
+
+    return invoke
+
+
+def appcast(app, sparkle, assets, prefix, version):
     update = assets / f"Draupnir-{version}-macos-arm64.zip"
     archive(app, update)
-    account = ACCOUNTS["mac"]
-    run(tools / "generate_appcast", "--account", account, "--download-url-prefix", prefix, assets)
+    sparkle("generate_appcast", "--download-url-prefix", prefix, assets)
     feed = assets / "appcast.xml"
-    verify = [tools / "sign_update", "--account", account, "--verify"]
-    run(*verify, feed)
+    sparkle("sign_update", "--verify", feed)
     enclosure = ET.parse(feed).find("./channel/item/enclosure")
     require(
         enclosure is not None and enclosure.get("url") == prefix + update.name,
         "Unexpected Sparkle download URL",
     )
-    run(*verify, update, enclosure.attrib[SPARKLE + "edSignature"])
+    signature = enclosure.get(SPARKLE + "edSignature")
+    require(signature, "Sparkle did not sign the update archive. Check the app's public key.")
+    sparkle("sign_update", "--verify", update, signature)
     return [feed, update]
 
 
-def draft(number):
+def draft(number, use_gopass):
     require(not os.environ.get("CI"), "Signing is local only")
     require(not output("git", "status", "--porcelain"), "Use a clean checkout")
     identity = os.environ["MAC_SIGNING_IDENTITY"]
@@ -886,12 +916,8 @@ def draft(number):
     sparkle = work / "sparkle"
     run("mac/sparkle.sh", sparkle)
     tools = sparkle / "bin"
-    for platform, account in ACCOUNTS.items():
-        require(
-            output(tools / "generate_keys", "--account", account, "-p") == keys[platform],
-            f"The Keychain key {account} does not match {update_key_path(platform)}. "
-            "Installed apps would reject its signatures.",
-        )
+    mac_signer = sparkle_signer(tools, "mac", use_gopass)
+    windows_signer = sparkle_signer(tools, "windows", use_gopass)
     entitlements = provision(app, team, info["CFBundleIdentifier"], work)
     require(
         input(f"Type {tag} to sign {commit}, notarize and upload a GitHub draft: ") == tag,
@@ -900,9 +926,12 @@ def draft(number):
     sign_and_notarize(app, identity, team, info["CFBundleIdentifier"], entitlements, work)
     assets = work / "assets"
     assets.mkdir()
-    files.extend(appcast(app, tools, assets, base + f"download/{tag}/", version))
+    files.extend(appcast(app, mac_signer, assets, base + f"download/{tag}/", version))
+
     def sign_windows(path):
-        return output(tools / "sign_update", "--account", ACCOUNTS["windows"], "-p", path)
+        signature = windows_signer("sign_update", "-p", path)
+        decode(signature, 64, "Windows update signature")
+        return signature.decode("ascii")
 
     files.extend(sign_updates(updates, sign_windows))
     verify_updates(updates, keys["windows"])
@@ -936,7 +965,9 @@ if __name__ == "__main__":
     commands.add_parser("candidate")
     commands.add_parser("benchmark")
     commands.add_parser("versions", help="check version copies and print the version")
-    commands.add_parser("draft").add_argument("run_id", type=int)
+    prepare = commands.add_parser("draft")
+    prepare.add_argument("run_id", type=int)
+    prepare.add_argument("--gopass", action="store_true", help="use encrypted gopass update keys")
     commands.add_parser(
         "verify", help="compare a GitHub release with the signed local manifest (read-only)"
     ).add_argument("manifest", type=Path)
@@ -961,4 +992,4 @@ if __name__ == "__main__":
         require(not sys.stdin.isatty(), "Pipe the backup in; typing it would show it on screen")
         check_key_backup(args.platform, sys.stdin.read())
     else:
-        draft(args.run_id)
+        draft(args.run_id, args.gopass)

@@ -500,6 +500,54 @@ class ReleaseChecks(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "windows update public key"):
             release.check_key_backup("windows", key.keychain_secret, self.root)
 
+    def test_gopass_uses_only_the_selected_key_on_stdin(self):
+        for platform in release.ACCOUNTS:
+            with self.subTest(platform=platform):
+                key = Throwaway(self.root)
+                secret = key.keychain_secret.encode()
+                real_run = subprocess.run
+
+                def execute(command, **options):
+                    self.assertNotIn(key.keychain_secret, str(command))
+                    if command[0] == "gopass":
+                        self.assertEqual(command[1:], ["show", "-o", f"draupnir/update-key-{platform}"])
+                        self.assertTrue(options["capture_output"])
+                        return subprocess.CompletedProcess(command, 0, stdout=secret + b"\n")
+                    if command[0] == self.root / "sign_update":
+                        self.assertEqual(command[1:], ["--ed-key-file", "-", "-p", "update"])
+                        self.assertEqual(options["input"], secret)
+                        self.assertTrue(options["capture_output"])
+                        return subprocess.CompletedProcess(command, 0, stdout=b"signature\n")
+                    return real_run(command, **options)
+
+                with patch.object(release.subprocess, "run", side_effect=execute), patch.object(
+                    release, "update_key", return_value=key.public
+                ) as public:
+                    signer = release.sparkle_signer(self.root, platform, True)
+                    self.assertEqual(signer("sign_update", "-p", "update"), b"signature")
+                    public.assert_called_once_with(platform, Path("."))
+
+    def test_missing_gopass_key_does_not_fall_back_to_keychain(self):
+        failure = subprocess.CalledProcessError(1, ["gopass"], stderr=b"private diagnostic")
+        with patch.object(release.subprocess, "run", side_effect=failure) as attempted:
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                release.sparkle_signer(self.root, "mac", True)
+        attempted.assert_called_once()
+        self.assertNotIn("private diagnostic", str(error.exception))
+
+    def test_default_signer_checks_and_uses_platform_account(self):
+        account = release.ACCOUNTS["mac"]
+        with patch.object(release, "output", return_value="key") as check, patch.object(
+            release, "update_key", return_value="key"
+        ), patch.object(release.subprocess, "run") as invoke:
+            signer = release.sparkle_signer(self.root, "mac", False)
+            check.assert_called_once_with(self.root / "generate_keys", "--account", account, "-p")
+            signer("sign_update", "--verify", "feed.xml")
+            invoke.assert_called_once_with(
+                [self.root / "sign_update", "--account", account, "--verify", "feed.xml"],
+                input=None, capture_output=True, check=True,
+            )
+
     def test_platforms_use_separate_keys(self):
         self.assertEqual(len(set(release.ACCOUNTS.values())), len(release.ACCOUNTS))
         paths = {release.update_key_path(platform) for platform in release.ACCOUNTS}
