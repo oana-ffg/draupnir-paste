@@ -161,7 +161,9 @@ final class MacIO {
         }
     }
 
-    func target() -> String? { PasteTarget.current()?.name }
+    /// Nil when no single window is in front. Throws when macOS does not allow
+    /// Draupnir to paste into the front app.
+    func target() throws -> String? { try PasteTarget.current()?.name }
 
     /// How far ahead an agent request deadline may lie, as the core allows.
     private static let maxDeadlineAhead: Int64 = 60_000
@@ -178,7 +180,7 @@ final class MacIO {
     /// read-only, it is not audited or replayed, and the core's
     /// credential-looking-name check does not apply.
     static func answerTarget(_ request: [String: Any], now: () -> Int64 = nowMillis,
-                             query: () -> String?) -> [String: Any] {
+                             query: () throws -> String?) -> [String: Any] {
         func refusal(_ code: String, _ error: String) -> [String: Any] { ["ok": false, "code": code, "error": error] }
         let agent = request["agent"] as? String ?? ""
         guard (1...64).contains(agent.utf8.count), agent.utf8.allSatisfy(agentNameBytes.contains)
@@ -193,10 +195,14 @@ final class MacIO {
         guard deadline <= now() + maxDeadlineAhead else { return refusal("invalid", "deadline too far ahead") }
         let expired = refusal("expired", "the request deadline passed before Draupnir could run it")
         guard now() <= deadline else { return expired }
-        let window = query()
+        let window = Result { try query() }
         guard now() <= deadline else { return expired }
-        guard let window else { return refusal("not_found", "No unambiguous foreground window.") }
-        return ["ok": true, "target": window]
+        switch window {
+        case .success(let window?): return ["ok": true, "target": window]
+        case .success(nil): return refusal("not_found", "No unambiguous foreground window.")
+        case .failure(let error):
+            return refusal(((error as? Paste.Abort)?.code ?? .error).rawValue, error.localizedDescription)
+        }
     }
 
     /// Whether secure event input is on system-wide (a password field, or
@@ -260,10 +266,7 @@ final class MacIO {
     private func inject(_ content: PasteContent, target: String, protection: Paste.Protection, prepared: ClipboardSnapshot?,
                         allowUnrestorable: Bool, key: CGKeyCode, deadline: DispatchTime,
                         valid: () -> Bool, connected: () -> Bool = { true }) throws -> Paste.Outcome {
-        guard AXIsProcessTrusted() else {
-            throw Paste.Abort(.permissionRequired, "Allow Accessibility access for Draupnir to paste.")
-        }
-        guard let before = PasteTarget.current(), before.name == target else {
+        guard let before = try PasteTarget.current(), before.name == target else {
             throw Paste.Abort(.targetMismatch, "The target window is no longer in front. Nothing was pasted.")
         }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
@@ -274,8 +277,8 @@ final class MacIO {
         return try watcher.pasting { observe in
             try Paste.transaction(board, content: content, protection: protection, prepared: prepared, own: concealedCopy,
                                   allowUnrestorable: allowUnrestorable, deadline: deadline,
-                                  track: track, connected: connected, verify: {
-                guard let current = PasteTarget.current() else { return false }
+                                  track: track, connected: connected, verify: { () throws(Paste.Abort) in
+                guard let current = try PasteTarget.current() else { return false }
                 return current.name == target && current.pid == before.pid && valid()
             }, send: {
                 down.postToPid(before.pid)

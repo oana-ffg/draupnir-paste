@@ -2,6 +2,30 @@ import AppKit
 import ApplicationServices
 import Carbon
 
+/// Permission to read the focused window of other apps and send them ⌘V.
+/// macOS 27.3 moved it from Accessibility to System & App Protection Override,
+/// where people can allow single apps, and no longer lets apps ask for it.
+enum PasteAccess {
+    static let refusal = Paste.Abort(.permissionRequired, "macOS does not allow Draupnir to paste into this app. "
+                                     + "Use Paste Permission… in Draupnir's Settings.")
+
+    static var explanation: String {
+        if #available(macOS 27.3, *) {
+            return "To paste into other apps, add Draupnir to System & App Protection Override. "
+                + "Allow every app, or only the apps you paste into."
+        }
+        return "Lets Draupnir paste into other apps."
+    }
+
+    static func request() {
+        if #available(macOS 27.3, *) {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+        } else {
+            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
+        }
+    }
+}
+
 /// The window a paste goes to: the focused window of the frontmost app,
 /// identified only from current, positive and unique evidence. The keystroke
 /// itself goes to the process, so this never guarantees a particular field.
@@ -16,8 +40,9 @@ struct PasteTarget: Equatable {
     struct System {
         /// The frontmost app other than Draupnir.
         var frontmost: () -> (pid: pid_t, bundle: String)?
-        /// The frame of the app's Accessibility focused window; nil without an answer.
-        var focusedFrame: (pid_t) -> CGRect?
+        /// The frame of the app's Accessibility focused window; nil without an
+        /// answer. Throws when macOS does not allow Draupnir to ask this app.
+        var focusedFrame: (pid_t) throws(Paste.Abort) -> CGRect?
         /// The app's on-screen windows, front to back.
         var windows: (pid_t) -> [Window]
 
@@ -25,7 +50,7 @@ struct PasteTarget: Equatable {
             guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
                   app.processIdentifier != getpid() else { return nil }
             return (app.processIdentifier, bundle)
-        }, focusedFrame: { FocusedWindow($0)?.frame }, windows: PasteTarget.windows(of:))
+        }, focusedFrame: { pid throws(Paste.Abort) in try FocusedWindow(pid)?.frame }, windows: PasteTarget.windows(of:))
     }
 
     let pid: pid_t
@@ -35,8 +60,8 @@ struct PasteTarget: Equatable {
 
     /// Nil unless Accessibility names a focused window that matches exactly
     /// one listed window and the same app is still in front afterwards.
-    static func current(_ system: System = .live) -> Self? {
-        guard let app = system.frontmost(), let focused = system.focusedFrame(app.pid),
+    static func current(_ system: System = .live) throws(Paste.Abort) -> Self? {
+        guard let app = system.frontmost(), let focused = try system.focusedFrame(app.pid),
               let window = choose(focused: focused, among: system.windows(app.pid)),
               let after = system.frontmost(), after.pid == app.pid else { return nil }
         return Self(pid: app.pid, bundle: app.bundle, window: window.id)
@@ -55,10 +80,10 @@ struct PasteTarget: Equatable {
 
     /// Whether the front window is known to fill a display: Accessibility
     /// reports native full screen, or the front app's frontmost normal window
-    /// covers a display exactly. Unknown counts as not full screen.
+    /// covers a display exactly. Unknown or not allowed counts as not full screen.
     static func frontIsFullscreen() -> Bool {
         guard let app = System.live.frontmost() else { return false }
-        if FocusedWindow(app.pid)?.fullscreen == true { return true }
+        if (try? FocusedWindow(app.pid))?.fullscreen == true { return true }
         guard let front = windows(of: app.pid).first(where: { $0.layer == 0 }) else { return false }
         return displays().contains(front.bounds)
     }
@@ -89,15 +114,17 @@ private struct FocusedWindow {
     let frame: CGRect
     let fullscreen: Bool
 
-    init?(_ pid: pid_t) {
-        guard AXIsProcessTrusted() else { return nil }
+    /// The app itself refuses the request when macOS does not allow it, because
+    /// `AXIsProcessTrusted` is also true when only other apps are allowed.
+    init?(_ pid: pid_t) throws(Paste.Abort) {
         let app = AXUIElementCreateApplication(pid)
         // A hung app must not stall the paste queue for the default six
         // seconds. The timeout is per element, so the window gets its own.
         AXUIElementSetMessagingTimeout(app, 0.3)
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let answer = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
+        guard answer != .apiDisabled else { throw PasteAccess.refusal }
+        guard answer == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         let window = value as! AXUIElement // Checked by type ID above.
         AXUIElementSetMessagingTimeout(window, 0.3)
         func attribute(_ name: String) -> CFTypeRef? {
@@ -341,15 +368,16 @@ enum Paste {
     ///   put back (a human confirmed it). Ordinary content then stays on the
     ///   clipboard as a plain copy; concealed content is cleared after delivery.
     /// - `protection`: see `Protection`.
-    /// - `verify`: the target check. It may block, so ownership of the
-    ///   clipboard is checked after it, immediately before `send`.
+    /// - `verify`: the target check, which throws when macOS no longer allows
+    ///   it. It may block, so ownership of the clipboard is checked after it,
+    ///   immediately before `send`.
     /// - `changed`: every generation Draupnir itself produced, so the
     ///   clipboard watcher does not capture them.
     static func transaction(_ board: NSPasteboard, content: PasteContent, protection: Protection,
                             prepared: ClipboardSnapshot? = nil, own: ConcealedCopy? = nil, allowUnrestorable: Bool,
                             deadline: DispatchTime, timing: PasteDelivery.Timing = .init(),
                             track: (PasteDelivery) -> Void = { _ in },
-                            connected: () -> Bool, verify: () -> Bool, send: () -> Void,
+                            connected: () -> Bool, verify: () throws(Abort) -> Bool, send: () -> Void,
                             changed: (Change) -> Void) throws -> Outcome {
         // A drawer confirmation covers one generation only. Never transfer it
         // to a new snapshot when a copy arrives during a fetch or unlock.
@@ -363,8 +391,8 @@ enum Paste {
                 : Abort(.unrestorable, "The clipboard holds \(reason.explanation), which cannot be put back. Nothing was pasted.")
         }
         // The target check can take a moment, so the cheap checks follow it.
-        func ready() throws {
-            guard verify() else { throw Abort(.targetMismatch, "The target window is no longer in front. Nothing was pasted.") }
+        func ready() throws(Abort) {
+            guard try verify() else { throw Abort(.targetMismatch, "The target window is no longer in front. Nothing was pasted.") }
             guard connected() else { throw Abort(.disconnected, "The agent disconnected.") }
             guard DispatchTime.now() < deadline else { throw Abort(.expired, "The paste request expired.") }
         }
@@ -403,7 +431,7 @@ enum Paste {
             if board.changeCount != own { throw Abort(.clipboardChanged, changedMessage) }
             throw undo(Abort(.error, "Could not write to the clipboard. Nothing was pasted."))
         }
-        do { try ready() } catch let abort as Abort { throw undo(abort) }
+        do { try ready() } catch { throw undo(error) }
         // After the last check that can block: a newer copy stays and is never pasted.
         guard owns(board, own, written.transaction) else { throw Abort(.clipboardChanged, changedMessage) }
         if keep {
