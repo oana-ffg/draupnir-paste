@@ -625,7 +625,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         case .vault where locked: hint = "↩  Unlock"
         case .archive: hint = "↩  Restore     ⌘⌫  Delete everywhere"
         default:
-            if !AXIsProcessTrusted() {
+            if case .failure = targetWindow {
                 hint = selectedTab == .vault ? "Allow pasting in Settings to paste secrets"
                                      : "⌘C  Copy     Allow pasting in Settings for direct paste"
             } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     ⌘[ ⌘]  Tabs     Right-click for actions" }

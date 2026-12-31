@@ -50,7 +50,7 @@ struct PasteTarget: Equatable {
             guard let app = NSWorkspace.shared.frontmostApplication, let bundle = app.bundleIdentifier,
                   app.processIdentifier != getpid() else { return nil }
             return (app.processIdentifier, bundle)
-        }, focusedFrame: { pid throws(Paste.Abort) in try FocusedWindow(pid)?.frame }, windows: PasteTarget.windows(of:))
+        }, focusedFrame: { pid throws(Paste.Abort) in try FocusedWindow(pid)?.frame() }, windows: PasteTarget.windows(of:))
     }
 
     let pid: pid_t
@@ -60,11 +60,16 @@ struct PasteTarget: Equatable {
 
     /// Nil unless Accessibility names a focused window that matches exactly
     /// one listed window and the same app is still in front afterwards.
-    static func current(_ system: System = .live) throws(Paste.Abort) -> Self? {
-        guard let app = system.frontmost(), let focused = try system.focusedFrame(app.pid),
+    ///
+    /// `name` and `pid` limit it to an earlier target. Another app in front is
+    /// then never asked, so macOS cannot refuse or prompt for the wrong app.
+    static func current(_ system: System = .live, named name: String? = nil, pid: pid_t? = nil) throws(Paste.Abort) -> Self? {
+        guard let app = system.frontmost(), app.pid == pid ?? app.pid, name?.hasPrefix("\(app.bundle)#") ?? true,
+              let focused = try system.focusedFrame(app.pid),
               let window = choose(focused: focused, among: system.windows(app.pid)),
               let after = system.frontmost(), after.pid == app.pid else { return nil }
-        return Self(pid: app.pid, bundle: app.bundle, window: window.id)
+        let target = Self(pid: app.pid, bundle: app.bundle, window: window.id)
+        return target.name == name ?? target.name ? target : nil
     }
 
     /// The listed window with the Accessibility focused window's frame, so
@@ -83,7 +88,7 @@ struct PasteTarget: Equatable {
     /// covers a display exactly. Unknown or not allowed counts as not full screen.
     static func frontIsFullscreen() -> Bool {
         guard let app = System.live.frontmost() else { return false }
-        if (try? FocusedWindow(app.pid))?.fullscreen == true { return true }
+        if (try? FocusedWindow(app.pid)?.fullscreen()) == true { return true }
         guard let front = windows(of: app.pid).first(where: { $0.layer == 0 }) else { return false }
         return displays().contains(front.bounds)
     }
@@ -109,35 +114,50 @@ struct PasteTarget: Equatable {
     }
 }
 
-/// The focused window of an app, read through Accessibility.
-private struct FocusedWindow {
-    let frame: CGRect
-    let fullscreen: Bool
+/// The focused window of an app, read through Accessibility. Every read throws
+/// when macOS does not allow Draupnir to ask the app, which can change at any time.
+struct FocusedWindow {
+    typealias Read = (AXUIElement, String) -> (AXError, CFTypeRef?)
 
-    /// The app itself refuses the request when macOS does not allow it, because
-    /// `AXIsProcessTrusted` is also true when only other apps are allowed.
-    init?(_ pid: pid_t) throws(Paste.Abort) {
-        let app = AXUIElementCreateApplication(pid)
-        // A hung app must not stall the paste queue for the default six
-        // seconds. The timeout is per element, so the window gets its own.
-        AXUIElementSetMessagingTimeout(app, 0.3)
+    private let element: AXUIElement
+    private let read: Read
+
+    /// A hung app must not stall the paste queue for the default six seconds.
+    /// The timeout is per element, so the app and the window each get one.
+    static let live: Read = { element, name in
+        guard AXIsProcessTrusted() else { return (.apiDisabled, nil) }
+        AXUIElementSetMessagingTimeout(element, 0.3)
         var value: CFTypeRef?
-        let answer = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &value)
-        guard answer != .apiDisabled else { throw PasteAccess.refusal }
-        guard answer == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        let window = value as! AXUIElement // Checked by type ID above.
-        AXUIElementSetMessagingTimeout(window, 0.3)
-        func attribute(_ name: String) -> CFTypeRef? {
-            var result: CFTypeRef?
-            return AXUIElementCopyAttributeValue(window, name as CFString, &result) == .success ? result : nil
-        }
+        return (AXUIElementCopyAttributeValue(element, name as CFString, &value), value)
+    }
+
+    init?(_ pid: pid_t, read: @escaping Read = live) throws(Paste.Abort) {
+        guard let value = try Self.value(kAXFocusedWindowAttribute, of: AXUIElementCreateApplication(pid), read),
+              CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        element = value as! AXUIElement // Checked by type ID above.
+        self.read = read
+    }
+
+    /// Nil when the app does not say.
+    func frame() throws(Paste.Abort) -> CGRect? {
         var origin = CGPoint.zero, size = CGSize.zero
-        guard let position = attribute(kAXPositionAttribute), CFGetTypeID(position) == AXValueGetTypeID(),
+        guard let position = try Self.value(kAXPositionAttribute, of: element, read), CFGetTypeID(position) == AXValueGetTypeID(),
               AXValueGetValue(position as! AXValue, .cgPoint, &origin),
-              let extent = attribute(kAXSizeAttribute), CFGetTypeID(extent) == AXValueGetTypeID(),
+              let extent = try Self.value(kAXSizeAttribute, of: element, read), CFGetTypeID(extent) == AXValueGetTypeID(),
               AXValueGetValue(extent as! AXValue, .cgSize, &size) else { return nil }
-        frame = CGRect(origin: origin, size: size)
-        fullscreen = attribute("AXFullScreen") as? Bool == true
+        return CGRect(origin: origin, size: size)
+    }
+
+    func fullscreen() throws(Paste.Abort) -> Bool {
+        try Self.value("AXFullScreen", of: element, read) as? Bool == true
+    }
+
+    /// The app's own answer decides, because `AXIsProcessTrusted` is also true
+    /// when macOS allows only other apps.
+    private static func value(_ name: String, of element: AXUIElement, _ read: Read) throws(Paste.Abort) -> CFTypeRef? {
+        let (error, value) = read(element, name)
+        guard error != .apiDisabled else { throw PasteAccess.refusal }
+        return error == .success ? value : nil
     }
 }
 

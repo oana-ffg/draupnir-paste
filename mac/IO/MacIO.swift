@@ -266,7 +266,7 @@ final class MacIO {
     private func inject(_ content: PasteContent, target: String, protection: Paste.Protection, prepared: ClipboardSnapshot?,
                         allowUnrestorable: Bool, key: CGKeyCode, deadline: DispatchTime,
                         valid: () -> Bool, connected: () -> Bool = { true }) throws -> Paste.Outcome {
-        guard let before = try PasteTarget.current(), before.name == target else {
+        guard let before = try PasteTarget.current(named: target) else {
             throw Paste.Abort(.targetMismatch, "The target window is no longer in front. Nothing was pasted.")
         }
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: true),
@@ -278,8 +278,7 @@ final class MacIO {
             try Paste.transaction(board, content: content, protection: protection, prepared: prepared, own: concealedCopy,
                                   allowUnrestorable: allowUnrestorable, deadline: deadline,
                                   track: track, connected: connected, verify: { () throws(Paste.Abort) in
-                guard let current = try PasteTarget.current() else { return false }
-                return current.name == target && current.pid == before.pid && valid()
+                try PasteTarget.current(named: target, pid: before.pid) != nil && valid()
             }, send: {
                 down.postToPid(before.pid)
                 up.postToPid(before.pid)
