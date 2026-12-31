@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "draupnir-paste-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "draupnir-paste-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -473,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "draupnir-windows"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "windows",
 ]

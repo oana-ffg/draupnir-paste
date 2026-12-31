@@ -44,7 +44,7 @@ Each request includes `op`, `agent`, `requestId` (a UUID) and `deadline` (Unix m
 | paste-once | target, text or slot | `status` and `delivery` ([guarded paste](bridge.md#desktop-ipc)) |
 | history | none | items with id, created and up to 512 characters of text |
 | get | id | item with id, created and text |
-| config | none | retentionDays, vaultMLKEM768, recentItems, recentSeconds, slotSeconds, slotBytes, slotsPerAgent, stagesPerAgent; the desktop shell adds shortcut (the registered history shortcut, empty when none) and capturePaused (boolean), and the Mac also accessibility (whether guarded paste has Accessibility permission) |
+| config | none | retentionDays, vaultMLKEM768, recentItems, recentSeconds, slotSeconds, slotBytes, slotsPerAgent, stagesPerAgent; the desktop shell adds shortcut (the registered history shortcut, empty when none) and capturePaused (boolean), and the Mac also accessibility (whether macOS lets Draupnir paste into other apps; since macOS 27.3 this is only a hint: it is also true when only some apps are allowed, and `target` and `paste-once` answer `permission_required` for the others) |
 | archive.search | query (stdin, up to 256 bytes after trimming) | items with id, created and text |
 | archive.restore | id | id |
 

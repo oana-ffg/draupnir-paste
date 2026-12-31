@@ -6,7 +6,7 @@ resolver = "2"
 # derived `CURRENT_PROJECT_VERSION` in mac/project.yml and ios/project.yml in step;
 # `python3 scripts/release.py versions` checks them in CI.
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 license = "MIT"
 rust-version = "1.99"
 

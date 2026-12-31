@@ -19,7 +19,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     private let footer = label("", 12, .muted)
     private let length = NSPopUpButton()
     private let passwordBar = row([])
-    private var targetWindow: String?
+    private var targetWindow: Result<String?, Error> = .success(nil)
     private var drag: LabelDrag?
     private let dragBadge = label("1 clip", 12, .midnight, .semibold)
     private weak var dropTarget: NSView? {
@@ -213,7 +213,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
 
     func toggle() {
         if isVisible { hide(); return }
-        targetWindow = app.io.target()
+        targetWindow = Result { try app.io.target() }
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
         guard let bounds = screen?.visibleFrame else { return }
         let width = min(bounds.width * 0.94, 1320)
@@ -618,6 +618,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         changed()
     }
 
+    /// Whether macOS refuses the app the drawer opened over, or every app.
+    private var pasteRefused: Bool {
+        if case .failure = targetWindow { return true }
+        return !AXIsProcessTrusted()
+    }
+
     private func footerText() -> String {
         let hint: String
         switch selectedTab {
@@ -625,9 +631,9 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         case .vault where locked: hint = "↩  Unlock"
         case .archive: hint = "↩  Restore     ⌘⌫  Delete everywhere"
         default:
-            if !AXIsProcessTrusted() {
-                hint = selectedTab == .vault ? "Enable Accessibility in Settings to paste secrets"
-                                     : "⌘C  Copy     Enable Accessibility in Settings for direct paste"
+            if pasteRefused {
+                hint = selectedTab == .vault ? "Allow pasting in Settings to paste secrets"
+                                     : "⌘C  Copy     Allow pasting in Settings for direct paste"
             } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     ⌘[ ⌘]  Tabs     Right-click for actions" }
         }
         let paged = selectedTab.board != nil || selectedTab == .archive
@@ -773,8 +779,15 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
     /// would take the focus from the target.
     private func paste(_ clip: JSON, mode: String = "original", confirming: PasteWarning? = nil) {
         guard pastes, !modal else { return }
-        guard let destination = targetWindow else {
-            footer.stringValue = "Accessibility could not identify one focused window. Check access and reopen Draupnir, or use Copy."
+        let destination: String
+        do {
+            guard let window = try targetWindow.get() else {
+                footer.stringValue = "Draupnir could not identify one focused window. Reopen Draupnir, or use Copy."
+                return
+            }
+            destination = window
+        } catch {
+            footer.stringValue = error.localizedDescription
             return
         }
         let id = clip.string("id"), version = generation, concealed = concealed(clip)

@@ -319,7 +319,7 @@ struct IOTests {
                                     prepared: ClipboardSnapshot? = nil, own: ConcealedCopy? = nil, allowUnrestorable: Bool = false,
                                     timing: PasteDelivery.Timing = unread,
                                     deadline: DispatchTime = .now() + 5, connected: @escaping () -> Bool = { true },
-                                    verify: @escaping () -> Bool = { true },
+                                    verify: @escaping () throws(Paste.Abort) -> Bool = { true },
                                     changed: @escaping (Paste.Change) -> Void = { _ in },
                                     send: @escaping () -> Void) throws -> Paste.Outcome {
         try offMain {
@@ -437,6 +437,17 @@ struct IOTests {
         try expect(.targetMismatch) {
             try transaction(board, verify: { checks += 1; return checks == 1 }) { fatalError("Sent after the target changed.") }
         }
+        try intact()
+        // macOS can take the permission back between the two checks.
+        checks = 0
+        try expect(.permissionRequired) {
+            try transaction(board, verify: { () throws(Paste.Abort) in
+                checks += 1
+                guard checks == 1 else { throw PasteAccess.refusal }
+                return true
+            }) { fatalError("Sent without permission.") }
+        }
+        try check(checks == 2)
         try intact()
         try expect(.expired) { try transaction(board, deadline: .now() - .seconds(1)) { fatalError("Sent after the deadline.") } }
         try expect(.disconnected) { try transaction(board, connected: { false }) { fatalError("Sent to a departed agent.") } }
@@ -721,10 +732,14 @@ struct IOTests {
         // window, and the front app must be the same after the queries.
         var front: [pid_t] = []
         var focused: CGRect? = panel.bounds
+        var allowed = true
         var listed = [main, panel]
         let system = PasteTarget.System(frontmost: {
             front.isEmpty ? nil : (front.removeFirst(), "com.example.editor")
-        }, focusedFrame: { _ in focused }, windows: { _ in listed })
+        }, focusedFrame: { _ throws(Paste.Abort) in
+            guard allowed else { throw PasteAccess.refusal }
+            return focused
+        }, windows: { _ in listed })
         front = [42, 42]
         try check(PasteTarget.current(system) == PasteTarget(pid: 42, bundle: "com.example.editor", window: panel.id))
         front = [42, 43]
@@ -736,6 +751,44 @@ struct IOTests {
         focused = main.bounds
         listed = [twin, main]
         try check(PasteTarget.current(system) == nil)
+        // macOS may allow other apps only: a refusal, not a missing window.
+        front = [42, 42]
+        allowed = false
+        try expect(.permissionRequired) { try PasteTarget.current(system) as Any }
+        // Another app, or another process of the same app, is never asked.
+        front = [42]
+        try check(PasteTarget.current(system, named: "com.example.other#7") == nil)
+        front = [42]
+        try check(PasteTarget.current(system, named: "com.example.editor#7", pid: 43) == nil)
+        allowed = true
+        focused = panel.bounds
+        listed = [main, panel]
+        front = [42, 42]
+        try check(PasteTarget.current(system, named: "com.example.editor#7", pid: 42)?.window == panel.id)
+        front = [42, 42]
+        try check(PasteTarget.current(system, named: "com.example.editor#3", pid: 42) == nil)
+
+        // macOS can take the permission back before any single read.
+        func read(denying denied: String?) -> FocusedWindow.Read {
+            { element, name in
+                guard name != denied else { return (.apiDisabled, nil) }
+                var origin = panel.bounds.origin, size = panel.bounds.size
+                switch name {
+                case kAXFocusedWindowAttribute: return (.success, element)
+                case kAXPositionAttribute: return (.success, AXValueCreate(.cgPoint, &origin))
+                case kAXSizeAttribute: return (.success, AXValueCreate(.cgSize, &size))
+                case "AXFullScreen": return (.success, true as CFBoolean)
+                default: return (.attributeUnsupported, nil)
+                }
+            }
+        }
+        let window = try FocusedWindow(getpid(), read: read(denying: nil))
+        try check(window?.frame() == panel.bounds && window?.fullscreen() == true)
+        for name in [kAXFocusedWindowAttribute, kAXPositionAttribute, kAXSizeAttribute] {
+            try expect(.permissionRequired) { try FocusedWindow(getpid(), read: read(denying: name))?.frame() as Any }
+        }
+        try expect(.permissionRequired) { try FocusedWindow(getpid(), read: read(denying: "AXFullScreen"))?.fullscreen() as Any }
+        try check(FocusedWindow(getpid(), read: { _, _ in (.cannotComplete, nil) }) == nil) // Timed out: unknown, not refused.
 
         // The `target` operation checks the agent request fields before the
         // query and the deadline again after it.
@@ -743,10 +796,11 @@ struct IOTests {
         var asked = 0
         let request: [String: Any] = ["op": "target", "agent": "dev", "requestId": UUID().uuidString,
                                       "deadline": NSNumber(value: clock + 5_000)]
-        func answer(_ request: [String: Any], slow: Int64 = 0, window: String? = "editor#1") -> [String: Any] {
+        func answer(_ request: [String: Any], slow: Int64 = 0, window: String? = "editor#1", allowed: Bool = true) -> [String: Any] {
             MacIO.answerTarget(request, now: { clock }, query: {
                 asked += 1
                 clock += slow
+                guard allowed else { throw PasteAccess.refusal }
                 return window
             })
         }
@@ -754,6 +808,8 @@ struct IOTests {
         let good = answer(request)
         try check(good["ok"] as? Bool == true && good["target"] as? String == "editor#1" && asked == 1)
         try check(code(answer(request, window: nil)) == "not_found")
+        let refused = answer(request, allowed: false)
+        try check(code(refused) == "permission_required" && refused["error"] as? String == PasteAccess.refusal.message)
         asked = 0
         let malformed: [(String, Any?)] = [
             ("agent", nil), ("agent", "has space"), ("agent", ""), ("agent", String(repeating: "a", count: 65)),

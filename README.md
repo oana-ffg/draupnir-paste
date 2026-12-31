@@ -23,7 +23,7 @@
 
 Download the latest release from this repository's **Releases** page.
 
-- **macOS:** unzip `Draupnir-X.Y.Z-macos-arm64.zip`, move `Draupnir.app` to Applications and open it. For direct paste, grant Accessibility from Settings. Without it, ⌘C in the drawer copies an ordinary clip. When macOS asks about pasteboard access, allow it only if you want automatic history. To import a Pesty export, choose its folder in Settings; the source stays in place.
+- **macOS:** unzip `Draupnir-X.Y.Z-macos-arm64.zip`, move `Draupnir.app` to Applications and open it. For direct paste, choose **Paste Permission…** in Settings. macOS 27.3 and later call this System & App Protection Override and can limit it to some apps; earlier versions ask for it themselves. Without it, ⌘C in the drawer copies an ordinary clip. When macOS asks about pasteboard access, allow it only if you want automatic history. To import a Pesty export, choose its folder in Settings; the source stays in place.
 - **Windows:** [verify](#verify-a-download) `Draupnir.Paste-win-Setup.exe`, then run it. It installs for the current user under `%LOCALAPPDATA%\Draupnir.Paste` and can install the .NET 10 Desktop Runtime and the Visual C++ runtime, which may need elevation. The installer has no Authenticode signature, so SmartScreen warns on first run and Windows cannot tell you who made it; the signed manifest below is what does.
 - **iPhone:** see [the iOS build](ios/README.md).
 

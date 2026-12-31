@@ -60,7 +60,9 @@ final class SettingsWindow: NSWindow {
         denied.widthAnchor.constraint(equalToConstant: 420).isActive = true
         days.widthAnchor.constraint(equalToConstant: 56).isActive = true
         device.widthAnchor.constraint(equalToConstant: 200).isActive = true
-        for view in [shortcutNote, loginNote, tool, storage, archive, progress] {
+        let access = ActionButton("Paste Permission…") { PasteAccess.request() }
+        let accessNote = note(PasteAccess.explanation)
+        for view in [shortcutNote, loginNote, accessNote, tool, storage, archive, progress] {
             view.widthAnchor.constraint(equalToConstant: 560).isActive = true
         }
 
@@ -69,9 +71,6 @@ final class SettingsWindow: NSWindow {
         updates.isEnabled = app.updater != nil
         let updateNote = note(app.updater != nil ? ""
             : "This build has no update key, so it cannot update itself. Release builds made with the project's key can.")
-        let access = ActionButton("Accessibility…") {
-            _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-        }
         let loginItems = ActionButton("Open Login Items…") { SMAppService.openSystemSettingsLoginItems() }
         let helper = CommandLineTool.helper(in: Bundle.main.bundleURL)
         let install = ActionButton("Install Command Line Tool") { [weak self] in self?.installTool() }
@@ -83,7 +82,8 @@ final class SettingsWindow: NSWindow {
             row([remote, fullscreen]),
             row([label("Excluded apps"), denied]),
             row([label("Device label"), device, label("After restart", 12, .secondaryLabelColor)]),
-            row([login, loginItems, access]), loginNote,
+            row([login, loginItems]), loginNote,
+            access, accessNote,
             install, tool,
             row([updates, check]), updateNote
         ], spacing: 10)
