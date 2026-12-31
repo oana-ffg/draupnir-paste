@@ -618,6 +618,12 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         changed()
     }
 
+    /// Whether macOS refuses the app the drawer opened over, or every app.
+    private var pasteRefused: Bool {
+        if case .failure = targetWindow { return true }
+        return !AXIsProcessTrusted()
+    }
+
     private func footerText() -> String {
         let hint: String
         switch selectedTab {
@@ -625,7 +631,7 @@ final class Drawer: NSPanel, NSSearchFieldDelegate, NSWindowDelegate {
         case .vault where locked: hint = "↩  Unlock"
         case .archive: hint = "↩  Restore     ⌘⌫  Delete everywhere"
         default:
-            if case .failure = targetWindow {
+            if pasteRefused {
                 hint = selectedTab == .vault ? "Allow pasting in Settings to paste secrets"
                                      : "⌘C  Copy     Allow pasting in Settings for direct paste"
             } else { hint = "← →  Select     ↩  Paste     ⌘1–9  Quick paste     ⌘[ ⌘]  Tabs     Right-click for actions" }
