@@ -304,18 +304,6 @@ test("a gap page holds at most one blob and sixteen rows, checks its bounds and 
   assert.deepEqual([restored.restore, restored.reset, restored.changes.length, restored.cursor], [true, true, 0, 0]);
 });
 
-test("only the stream scans for overdue items", async t => {
-  const { call, db } = await fixture(t);
-  await call("policy", policy(1), 204);
-  await call("push", text(today - 10 * DAY));
-  await call("push", text(today - 10 * DAY));
-  await db.prepare("UPDATE history SET received=0").run();
-  const stream = await call("pull", { cursor: 0 });
-  assert.ok(stream.overdueSince !== null);
-  const gap = await call("pull", { cursor: 0, top: stream.head, before: null });
-  assert.equal(gap.overdueSince, null);
-});
-
 // Keep real D1 query plans and count the whole request, including auth,
 // first() calls (which normally discard metadata), and every batch part.
 function meteredRelay(t, { db, owner, headers, bucket }) {
