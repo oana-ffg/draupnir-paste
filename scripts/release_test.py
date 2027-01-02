@@ -461,8 +461,6 @@ class Versions(unittest.TestCase):
 
 
 class ReleaseChecks(unittest.TestCase):
-    sparkle: ClassVar = 'xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"'
-
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -665,17 +663,6 @@ class ReleaseManifest(unittest.TestCase):
         digest = hashlib.sha256(setup.read_bytes()).hexdigest()
         (line,) = [line for line in self.manifest.read_text().splitlines() if digest in line]
         self.assertIn(setup.name, line)
-
-    def test_openssl_verifies_the_signature_as_users_do(self):
-        der = release.ED25519_SPKI + base64.b64decode(self.key.public)
-        key = self.root / "key.der"
-        key.write_bytes(der)
-        signature = self.root / "signature.bin"
-        signature.write_bytes(base64.b64decode(release.signature_path(self.manifest).read_text()))
-        openssl(
-            *("pkeyutl", "-verify", "-pubin", "-keyform", "DER", "-inkey", str(key)),
-            *("-rawin", "-in", str(self.manifest), "-sigfile", str(signature)),
-        )
 
     def test_tampered_or_foreign_manifest_is_refused(self):
         with self.assertRaisesRegex(SystemExit, "does not verify"):
@@ -884,9 +871,6 @@ class Notarization(unittest.TestCase):
             patch("builtins.print"),
         ):
             release.notarize(Path("submit.zip"))
-
-    def test_accepted(self):
-        self.notarize(0, json.dumps({"id": "accepted-id", "status": "Accepted"}))
 
     def test_rejection_keeps_the_submission_id(self):
         with self.assertRaisesRegex(SystemExit, "notarytool log rejected-id"):

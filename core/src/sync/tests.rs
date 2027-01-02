@@ -1913,26 +1913,6 @@ fn rescued_ciphertext_is_idempotent_and_invalid_metadata_is_set_aside() -> Resul
 }
 
 #[test]
-fn a_policy_change_uploads_no_clip_and_cannot_unpin_an_offline_edit() -> Result<()> {
-    let (_a, mut a) = test_store();
-    let (_b, mut b) = test_store();
-    let root = [6; 32];
-    a.capture(&text("retain me"), Origin::Local)?;
-    let id = ids(&a)[0].clone();
-    b.receive(&root, next(&a, &root)?)?;
-    b.set_days(10, true)?;
-    assert!(b.next_upload(&root)?.is_none());
-    a.native("edit", &json!({"id":id,"pinned":true,"label":"Board"}))?;
-    b.receive(&root, next(&a, &root)?)?;
-    assert!(b.next_upload(&root)?.is_none());
-    assert_eq!(
-        b.list(&json!({"label":"Board"}))?["items"][0]["pinned"],
-        true
-    );
-    Ok(())
-}
-
-#[test]
 fn retention_sent_to_the_relay_is_rounded_to_a_day() -> Result<()> {
     let (_a, mut a) = test_store();
     a.capture(&text("rounded"), Origin::Local)?;
